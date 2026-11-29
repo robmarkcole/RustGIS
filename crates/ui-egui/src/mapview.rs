@@ -308,6 +308,8 @@ pub struct MapView {
     sketch: Vec<Coord>,
     selection_gesture: Option<SelectionGesture>,
     radius_preview: Option<(Coord, f64, Vec<Option<Pos2>>)>,
+    radius_text: String,
+    radius_imperial: bool,
     /// A finished measurement stays on screen until the next click.
     sketch_done: bool,
     /// The next click splits the selected lines there (Editing pane › Split).
@@ -461,6 +463,8 @@ impl Default for MapView {
             sketch: Vec::new(),
             selection_gesture: None,
             radius_preview: None,
+            radius_text: String::new(),
+            radius_imperial: false,
             sketch_done: false,
             split_mode: false,
             vertex: None,
@@ -1022,6 +1026,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     }
 }
 
+/// Draws the interactive map and its active tool controls before dispatching pointer gestures.
 fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let t = *t;
     let rect = ui.available_rect_before_wrap();
@@ -1040,6 +1045,12 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let time = now(ui);
     app.map.record_frame(time);
 
+    if app.session.tool == Tool::SelectRadius {
+        sync_radius_units(app);
+        if !app.map.hide_overlays {
+            radius_panel(app, ui, rect);
+        }
+    }
     interact(app, ui, &resp, rect);
 
     // Render when the map changed and we're not in the middle of a pan/zoom: meanwhile the flat
@@ -1976,67 +1987,15 @@ fn show_frame(
 /// Says a tile layer's error ("{layer}: {why}", its kinds joined by "; ") once a project for each
 /// layer and kind of error, each kind a notice of its own: the count of tiles in the view a kind
 /// may carry ("12 tiles left out: …") changes with every pan or zoom, so it is said under its kind
-/// ([`tile_error_kind`]), with the count it had then, rather than again for each new count.
+/// ([`rustgis_engine::render::tile_error_kind`]), with the count it had then, rather than again for each new count.
 /// Another kind of error, or another layer's, is said all the same. `said` is the map view's
 /// [`MapView::tile_errors`].
 pub(crate) fn say_tile_error(said: &mut std::collections::HashSet<String>, session: &mut rustgis_engine::Session, error: String) {
-    let (layer, why) = error.split_once(": ").map_or(("", error.as_str()), |(l, w)| (l, w));
-    for kind in why.split("; ") {
-        let notice = if layer.is_empty() { kind.to_string() } else { format!("{layer}: {kind}") };
-        // The layer's name as it is: only the reason loses its counts.
-        if said.insert(format!("{layer}\0{}", tile_error_kind(kind))) {
+    for (key, notice) in rustgis_engine::render::tile_error_notices(session.map(), &error) {
+        if said.insert(key) {
             session.notify(notice, true);
         }
     }
-}
-
-/// Tile error reason `e` without its counts of tiles ("12 tiles left out", "3 tiles are partial",
-/// "2 warped tile components left out" each become `#`) or what follows the host in the
-/// addresses it names (each tile's differs, by its z/x/y): what it says beside them, the layer,
-/// the server and the reason, is its kind.
-fn tile_error_kind(e: &str) -> String {
-    let unaddressed = without_urls(e);
-    let mut out = String::with_capacity(unaddressed.len());
-    let mut rest = unaddressed.as_str();
-    while let Some(i) = rest.find(|c: char| c.is_ascii_digit()) {
-        let (head, tail) = rest.split_at(i);
-        out.push_str(head);
-        let n = tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len());
-        let (digits, after) = tail.split_at(n);
-        let starts_word = !out.ends_with(|c: char| c.is_alphanumeric() || c == '.' || c == ',');
-        if starts_word && (after.starts_with(" tiles ") || after.starts_with(" warped tile")) {
-            out.push('#');
-        } else {
-            out.push_str(digits);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `e` with the rest of each web address in it after its host (`http://` or `https://`, any case,
-/// up to the next space or its end) replaced by `/…`: the path and query, which name the tile,
-/// go; the server stays, so another server's failure is a kind of its own.
-fn without_urls(e: &str) -> String {
-    // ASCII lower case keeps each byte where it is, so positions in it are positions in `e`.
-    let lower = e.to_ascii_lowercase();
-    let mut out = String::with_capacity(e.len());
-    let mut at = 0;
-    while let Some(i) = lower[at..].find("http://").into_iter().chain(lower[at..].find("https://")).min().map(|i| at + i) {
-        out.push_str(&e[at..i]);
-        let end = e[i..].find(char::is_whitespace).map_or(e.len(), |n| i + n);
-        let url = &e[i..end];
-        let host_from = url.find("://").map_or(0, |n| n + 3);
-        let host_end = url[host_from..].find(['/', '?', '#']).map_or(url.len(), |n| host_from + n);
-        out.push_str(&url[..host_end]);
-        if host_end < url.len() {
-            out.push_str("/…");
-        }
-        at = end;
-    }
-    out.push_str(&e[at..]);
-    out
 }
 
 /// Says, once a project each, what the map view's frames drew otherwise than their layers ask
@@ -2046,7 +2005,7 @@ fn without_urls(e: &str) -> String {
 fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
     for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
-        if app.map.tile_errors.insert(format!("approximated\0{kind}")) {
+        if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
             app.session.warn(e);
         }
     }
@@ -2743,6 +2702,47 @@ fn finish_area_selection(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
     }
 }
 
+/// Preserves the entered physical distance on unit changes, even while the editor is hidden.
+fn sync_radius_units(app: &mut RustGisApp) {
+    let imperial = app.ui.measurement_imperial;
+    if imperial != app.map.radius_imperial {
+        if app.map.radius_text.trim().parse::<f64>().is_ok()
+            && let Ok(Some(m)) = crate::measure_units::parse_distance(&app.map.radius_text, app.map.radius_imperial)
+        {
+            app.map.radius_text = format!("{m} m");
+        }
+        app.map.radius_imperial = imperial;
+    }
+}
+
+/// Keeps radius entry clear of the map's navigation controls and below dialogs.
+fn radius_panel(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
+    let imperial = app.ui.measurement_imperial;
+    egui::Area::new(egui::Id::unique("select_radius_entry"))
+        .fixed_pos(pos2((rect.max.x - 260.0).max(rect.min.x + 70.0), rect.min.y + 12.0))
+        .constrain_to(rect)
+        .order(egui::Order::Middle)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tl!("Radius"));
+                    ui.add(egui::TextEdit::singleline(&mut app.map.radius_text).desired_width(120.0).hint_text(if imperial {
+                        tl!("ft / mi")
+                    } else {
+                        tl!("m / km")
+                    }))
+                    .labelled_by(label.id);
+                });
+                ui.small(tl!("Approximate · click centre or drag"));
+                if let Err(error) = crate::measure_units::parse_distance(&app.map.radius_text, imperial) {
+                    ui.colored_label(crate::theme::Tokens::get(ui.ctx()).red, error);
+                }
+            });
+        });
+}
+
+/// Handles polygon/lasso gestures and typed or dragged radius selection.
+/// Clicks on the radius entry belong to its own area.
 fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect: Rect) {
     let tool = app.session.tool;
     // While a shortcut is being captured, Escape cancels the capture, not the sketch.
@@ -2764,6 +2764,28 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
             } else if resp.double_clicked() {
                 finish_area_selection(app, ui, rect);
             }
+        }
+        return;
+    }
+    if tool == Tool::SelectRadius && resp.clicked() && !app.map.radius_text.trim().is_empty() {
+        let result = (|| {
+            let radius = crate::measure_units::parse_distance(&app.map.radius_text, app.ui.measurement_imperial)?;
+            let Some(radius) = radius else {
+                return Ok(());
+            };
+            if radius > 5_000_000.0 {
+                return Err(tl!("Radius must be at most 5,000 km (approximate).").to_string());
+            }
+            let point = resp.interact_pointer_pos().ok_or_else(invalid_selection)?;
+            let center = selection_coord(app, rect, point, &Flat::of(&app.session.map().projection))?;
+            radius_outline(app, rect, center, radius)?;
+            // The app dispatcher reports command failures; only pre-dispatch errors escape here.
+            let _ = app.run("select.byRadius", json!({"lon":center.x,"lat":center.y,"radius":radius,"mode":selection_mode(ui)}));
+            Ok(())
+        })();
+        app.map.cancel_sketch();
+        if let Err(error) = result {
+            app.session.notify(error, true);
         }
         return;
     }
@@ -2816,6 +2838,11 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
                     _ => radius_outline(app, rect, center, radius).is_ok(),
                 };
                 if valid {
+                    app.map.radius_text = if app.ui.measurement_imperial {
+                        format!("{} ft", radius / rustgis_engine::geom::METRES_PER_FOOT)
+                    } else {
+                        format!("{radius} m")
+                    };
                     let _ =
                         app.run("select.byRadius", json!({"lon": center.x, "lat": center.y, "radius": radius, "mode": selection_mode(ui)}));
                 } else {
@@ -3439,6 +3466,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.last_interaction = time - 1.0;
     }
 
+    // Space-click in annotation selection is navigation, including over text graphics.
+    if annotation_selection && middle && (resp.clicked() || resp.double_clicked()) {
+        return;
+    }
     // Clicks.
     if resp.double_clicked() {
         if matches!(tool, Tool::Measure | Tool::MeasureArea) || tool.draws_edit() || vertex_shape(tool) {
@@ -3514,9 +3545,6 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             } else {
                 let _ = app.run("select.rows", json!({"layer": layer, "rows": [row]}));
             }
-            return;
-        }
-        if annotation_selection && middle {
             return;
         }
         if crate::annotation::click(app, c, ui.input(|i| i.modifiers)) {
@@ -4071,7 +4099,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
             Some("Click vertices · click the start or double-click to select · Shift adds · Ctrl/Cmd removes · Esc cancels")
         }
         Tool::SelectLasso => Some("Drag an area · release to select · Shift adds · Ctrl/Cmd removes · Esc cancels"),
-        Tool::SelectRadius => Some("Drag from the centre · release to select · Shift adds · Ctrl/Cmd removes · Esc cancels"),
+        Tool::SelectRadius => Some("Type a radius and click the centre, or drag · Shift adds · Ctrl/Cmd removes · Esc cancels"),
         Tool::EditVertices if app.map.vertex.is_some() => {
             Some("Drag a vertex to move it · click an edge to add one · Delete removes the chosen vertex")
         }
@@ -4156,6 +4184,11 @@ fn navigation(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, 
 }
 
 fn scale_bar(app: &RustGisApp, p: &egui::Painter, rect: Rect, t: &Tokens) {
+    // A map too short for both, such as the strip above a phone's full-height sheet, keeps the
+    // north arrow: the bar would sit on it.
+    if rect.height() < SCALE_BAR_MIN_HEIGHT {
+        return;
+    }
     let m_per_pt = app.session.map().ground_res();
     let d = crate::measure_units::scale_distance(m_per_pt * 130.0, app.ui.measurement_imperial);
     if d <= 0.0 {
@@ -4180,6 +4213,10 @@ fn scale_bar(app: &RustGisApp, p: &egui::Painter, rect: Rect, t: &Tokens) {
         t.text,
     );
 }
+
+/// The shortest map with room for the north arrow (top left, to 51 points down) and the scale
+/// bar (its 42 points at the bottom left) apart.
+const SCALE_BAR_MIN_HEIGHT: f32 = 100.0;
 
 fn north_arrow_rect(rect: Rect) -> Rect {
     Rect::from_center_size(pos2(rect.min.x + 30.0, rect.min.y + 34.0), vec2(34.0, 34.0))
@@ -5386,7 +5423,8 @@ mod tile_redraw_tests {
     /// layer and kind; another kind or another layer's is said all the same (#2639).
     #[test]
     fn tile_errors_are_said_once_a_layer_and_kind_whatever_their_counts() {
-        use super::{say_tile_error, tile_error_kind};
+        use super::say_tile_error;
+        use rustgis_engine::render::tile_error_kind;
         assert_eq!(tile_error_kind("Tiles: 12 tiles left out: refused"), "Tiles: # tiles left out: refused");
         assert_eq!(tile_error_kind("Tiles: 3 tiles are partial (first: HTTP 404)"), "Tiles: # tiles are partial (first: HTTP 404)");
         assert_eq!(tile_error_kind("Layer 12: 2 warped tile components left out: x"), "Layer 12: # warped tile components left out: x");
@@ -5424,6 +5462,21 @@ mod tile_redraw_tests {
         say_tile_error(&mut app.map.tile_errors, &mut app.session, "2024 tiles west: missing source".into());
         say_tile_error(&mut app.map.tile_errors, &mut app.session, "2025 tiles west: missing source".into());
         assert_eq!(said(&app, mark).len(), 2);
+        // And those whose names share what comes before their first colon, each kind of both.
+        for name in ["Imagery: 2020", "Imagery: 2021"] {
+            app.session.map_mut().tiles.push(rustgis_engine::map::TileLayer::new(
+                name,
+                rustgis_engine::map::TileKind::Raster,
+                "https://tiles.test/{z}/{x}/{y}.png",
+            ));
+        }
+        let mark = app.session.notice_mark();
+        for name in ["Imagery: 2020", "Imagery: 2021"] {
+            say_tile_error(&mut app.map.tile_errors, &mut app.session, format!("{name}: 3 tiles left out: refused; sprite left out"));
+        }
+        let kinds = ["3 tiles left out: refused", "sprite left out"];
+        let each: Vec<String> = ["Imagery: 2020", "Imagery: 2021"].iter().flat_map(|n| kinds.map(|k| format!("{n}: {k}"))).collect();
+        assert_eq!(said(&app, mark), each);
     }
 
     /// What the map view's frames approximated is said once a project each (#2639).
@@ -5849,6 +5902,8 @@ mod tests {
             ambient: None,
             balanced: false,
             shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
         };
         let set = |map: &mut Map, shadow: f64, visible: bool| {
             let l = map.layer_mut(id).unwrap();
@@ -6388,6 +6443,27 @@ mod tests {
     }
 
     #[test]
+    fn annotation_space_click_leaves_text_graphics_unselected() {
+        let mut h = selection_harness();
+        let app = h.state_mut();
+        let text = app.run("graphics.add", json!({"shape":"text","points":[[2.,2.]],"text":"Label"})).unwrap();
+        let layer = text["layer"].as_u64().unwrap() as u32;
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("tool.set", json!({"tool":"select"})).unwrap();
+        h.run_steps(3);
+        let at = selection_screen(&h, [2., 2.]);
+        h.key_down(egui::Key::Space);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert!(h.state().session.map().layer(layer).unwrap().selection.is_empty());
+        h.key_up(egui::Key::Space);
+        h.run_steps(32);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(h.state().session.map().layer(layer).unwrap().selection, [0]);
+    }
+
+    #[test]
     fn annotation_selection_opens_shape_handles_instead_of_identify() {
         use egui_kittest::kittest::Queryable;
         let mut h = selection_harness();
@@ -6740,6 +6816,110 @@ mod tests {
         }
     }
 
+    /// Map-only relay captures hide the editor; ordinary and later frames retain it.
+    /// Set the capture flag after logic, as the relay does, without opening a listener.
+    #[test]
+    fn radius_entry_respects_map_only_capture() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, (app, hide): &mut (RustGisApp, bool)| {
+                app.logic(ui.ctx());
+                app.map.hide_overlays = *hide;
+                app.ui(ui);
+            },
+            (app, false),
+        );
+        h.run();
+        assert!(h.query_by_label("Radius").is_some());
+        h.state_mut().0.map.radius_text = "1000".into();
+        h.state_mut().0.ui.measurement_imperial = true;
+        h.state_mut().1 = true;
+        h.run();
+        assert!(h.query_by_label("Radius").is_none(), "map-only snapshots hide the radius editor");
+        assert_eq!(
+            crate::measure_units::parse_distance(&h.state().0.map.radius_text, true).unwrap(),
+            Some(1000.0),
+            "hidden controls preserve the entered physical distance"
+        );
+        h.state_mut().1 = false;
+        h.run();
+        assert!(h.query_by_label("Radius").is_some(), "normal selection keeps its editor");
+    }
+
+    /// A command refused after UI validation is reported once by the app dispatcher.
+    #[test]
+    fn typed_radius_command_failure_is_reported_once() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1 km".into();
+        h.state_mut().session.registry.commands.retain(|c| c.id != "select.byRadius");
+        let mark = h.state().session.notice_mark();
+        selection_click(&mut h, [0.5, 0.5]);
+        let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(errors.len(), 1, "a command refusal must produce one error notice");
+        assert!(errors[0].text.contains("select.byRadius"), "the notice names the refused command");
+        assert!(selection_rows(&h).is_empty());
+    }
+
+    /// A circle near a local projection's boundary has valid extrema but an invalid arc.
+    #[test]
+    fn typed_radius_rejects_the_same_projection_boundary_as_drag() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().run("select.rows", json!({"layer":"Points", "rows":[0]})).unwrap();
+        h.state_mut().run("map.projection", json!({"type":"local:0,45"})).unwrap();
+        h.state_mut().run("map.zoomToExtent", json!({"extent":[4,-61,6,-59]})).unwrap();
+        h.run();
+        let center = Coord::new(5.0, -60.0);
+        let rect = h.state().map.view_rect.unwrap().0;
+        assert!(validate_radius(h.state(), center, 2_250_000.0).is_ok(), "four extrema alone miss the projection boundary crossing");
+        assert!(radius_outline(h.state(), rect, center, 2_250_000.0).is_err(), "dragging rejects the sampled arc");
+        h.state_mut().map.radius_text = "2250 km".into();
+        let mark = h.state().session.notice_mark();
+        selection_click(&mut h, [5.0, -60.0]);
+        let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(errors.len(), 1, "typed circles must reject the same unsupported arc as a drag");
+        assert_eq!(errors[0].text, invalid_selection());
+        assert_eq!(selection_rows(&h), vec![0], "invalid input preserves selection");
+    }
+
+    /// Typed distances reach the real map handler in metres, preserve fractional values,
+    /// and obey the same add/remove modifiers as dragged radii.
+    #[test]
+    fn selection_tools_typed_radius_clicks_and_validation() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.run();
+        h.get_by_label("Radius").click();
+        h.run();
+        h.event(egui::Event::Text("120.125 km".into()));
+        h.step();
+        selection_click(&mut h, [0.5, 0.5]);
+        assert_eq!(selection_rows(&h), vec![0]);
+        assert_eq!(crate::measure_units::parse_distance(&h.state().map.radius_text, false).unwrap(), Some(120125.0));
+        let at = selection_screen(&h, [2.5, 0.5]);
+        let add = egui::Modifiers { shift: true, ..egui::Modifiers::NONE };
+        selection_pointer(&mut h, at, Some(true), add);
+        selection_pointer(&mut h, at, Some(false), add);
+        assert_eq!(selection_rows(&h), vec![0, 2]);
+        let remove = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+        selection_pointer(&mut h, at, Some(true), remove);
+        selection_pointer(&mut h, at, Some(false), remove);
+        assert_eq!(selection_rows(&h), vec![0]);
+        h.state_mut().map.radius_text = "NaN".into();
+        let mark = h.state().session.notice_mark();
+        selection_click(&mut h, [2., 2.]);
+        assert_eq!(selection_rows(&h), vec![0]);
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error && n.text.contains("positive distance")).count(), 1);
+        h.state_mut().map.radius_text = "1000".into();
+        h.state_mut().ui.measurement_imperial = true;
+        h.step();
+        assert_eq!(crate::measure_units::parse_distance(&h.state().map.radius_text, true).unwrap(), Some(1000.0));
+    }
+
     #[test]
     fn selection_tools_radius_release_metric_and_plain_clicks() {
         let mut h = selection_harness();
@@ -6760,7 +6940,9 @@ mod tests {
             assert_eq!(selection_rows(&h), vec![0]);
             assert_eq!(h.state().session.tool, Tool::SelectRadius);
             assert!(h.state().map.radius_preview.is_none());
+            assert!(crate::measure_units::parse_distance(&h.state().map.radius_text, false).unwrap().is_some());
         }
+        h.state_mut().map.radius_text.clear();
         for tool in ["selectLasso", "selectRadius"] {
             h.state_mut().run("tool.set", json!({"tool": tool})).unwrap();
             selection_click(&mut h, [2., 2.]);

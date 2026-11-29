@@ -1277,11 +1277,13 @@
           "blank-paper",
           "layout-frame-border",
           "layout-section",
+          "layout-profile",
           "native-coordinates",
           "layout-text-size",
           "layout-legend-fit",
           "layout-legend-class-labels",
           "layout-legend-counts",
+          "layout-legend-order",
           "layout-scale-bar-details",
           "label-guide",
           "label-weight",
@@ -1295,7 +1297,9 @@
           "layout-text-statistics",
           "layout-publication-parts",
           "layout-publication-legend",
-          "shaded-relief-shadow-softness"
+          "shaded-relief-shadow-softness",
+          "shaded-relief-aerial",
+          "shaded-relief-terrain-type"
         ],
         "type": "string"
       },
@@ -1401,11 +1405,13 @@
     "blank-paper",
     "layout-frame-border",
     "layout-section",
+    "layout-profile",
     "native-coordinates",
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-counts",
+    "layout-legend-order",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -1419,7 +1425,9 @@
     "layout-text-statistics",
     "layout-publication-parts",
     "layout-publication-legend",
-    "shaded-relief-shadow-softness"
+    "shaded-relief-shadow-softness",
+    "shaded-relief-aerial",
+    "shaded-relief-terrain-type"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

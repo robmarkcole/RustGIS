@@ -120,6 +120,10 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
+`shaded-relief-aerial` (a Shaded Relief's aerial perspective, stored or set by a saved step; 0 and
+`null` are none),
+`shaded-relief-terrain-type` (a Shaded Relief's terrain type, stored as `terrain_type`, left out at
+0, or set by a saved step's `"terrain"` on a Shaded Relief, where 0 and `null` light as before),
 `blank-paper` (a blank basemap's paper colour) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -293,6 +297,10 @@ saved `layout.addElement` of a section requires it too, and so does a `layout.up
 `section` object, which an older reader warns that it ignores. A saved `layout.import` whose `text`
 has such a frame requires it as well.
 
+Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
+so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
+`layout.import` whose `text` has one requires it as well.
+
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require
 `layout-text-size`, so an older reader refuses them instead of drawing that text at the default
@@ -325,6 +333,13 @@ the legend again without the setting (#3237). Saved `layout.addElement` and `lay
 commands with `"showCounts": true` require it too; `false` and `null` need nothing. A saved
 `layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
 layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that orders its layers itself (`layer_order` on a legend element) require
+`layout-legend-order`, so an older reader refuses them instead of listing the layers as the map
+draws them and saving the legend again without its order (#3279). Saved `layout.addElement` and
+`layout.update` commands whose `layerOrder` names a layer require it too; `null` and an empty
+list need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
+requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a scale bar that has subdivisions, divisions before zero, labels below, a unit
 label of its own or placed elsewhere, decimals or a fit other than the defaults

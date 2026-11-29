@@ -235,11 +235,11 @@ pub fn commands() -> Vec<C> {
             .when(need_notebook)
             .params(r#"{"notebook"?, "cell"?: index (default: every command cell, stopping at an error)}"#),
         C::new("notebook.save", "Save Notebook", "Notebook", |s, p| {
-            let path = ps(p, "path").ok_or("path is required")?;
-            let i = index(s, p)?;
-            let bytes = notebook_file(s, i, path.to_ascii_lowercase().ends_with(".ipynb"))?;
-            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-            Ok(json!({"path": path}))
+            super::exports::file_command(s, "notebook.save", p, |s, out| {
+                let i = index(s, p)?;
+                let bytes = notebook_within(s, i, out.path.to_ascii_lowercase().ends_with(".ipynb"), out)?;
+                Ok(super::exports::Made::new(bytes, json!({"path": out.path})))
+            })
         })
         .roles(&[])
         .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -485,11 +485,25 @@ fn jupyter_outputs(outputs: &[Value]) -> (String, bool) {
 /// A RustGIS or Jupyter notebook.
 fn parse(text: &str, fallback_name: &str) -> Result<Notebook, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not a notebook: {e}"))?;
-    // nbformat 3 keeps its cells in worksheets: opened as 4, they'd be lost on save.
-    if let Some(major) = v.get("nbformat").and_then(Value::as_u64).filter(|n| *n < 4) {
-        return Err(format!("this is an nbformat {major} notebook; RustGIS opens nbformat 4 notebooks (Jupyter converts older ones)"));
-    }
-    if v.get("nbformat").is_some() {
+    // Jupyter notebooks must be nbformat 4: older ones keep cells in worksheets and newer ones
+    // may hold structure RustGIS would lose on save.
+    if let Some(nbformat) = v.get("nbformat") {
+        match nbformat.as_u64() {
+            Some(4) => {}
+            Some(major) if major < 4 => {
+                return Err(format!(
+                    "this is an nbformat {major} notebook; RustGIS opens nbformat 4 notebooks (Jupyter converts older ones)"
+                ));
+            }
+            Some(major) => {
+                return Err(format!(
+                    "this is an nbformat {major} notebook; RustGIS opens nbformat 4 notebooks. Update RustGIS to open newer ones."
+                ));
+            }
+            None => {
+                return Err("not a Jupyter notebook: nbformat must be integer 4".into());
+            }
+        }
         let meta = v.get("metadata").filter(|m| m.is_object());
         let name = meta.and_then(|m| m.get("title")).and_then(Value::as_str).unwrap_or(fallback_name).to_string();
         // Kept even when empty: a Jupyter notebook that doesn't say it's RustGIS isn't commands.
@@ -528,6 +542,7 @@ fn parse(text: &str, fallback_name: &str) -> Result<Notebook, String> {
         }
         return Ok(nb);
     }
+    crate::project::check_format(text, "notebook")?;
     let cells = v.get("cells").and_then(Value::as_array).map_or(0, Vec::len);
     if cells > MAX_CELLS {
         return Err(format!("this notebook has {cells} cells; RustGIS opens notebooks of up to {MAX_CELLS}"));
@@ -624,10 +639,15 @@ fn jupyter_file(nb: &Notebook) -> Value {
 
 /// The notebook as a RustGIS notebook or (nbformat 4) Jupyter notebook.
 pub fn notebook_file(s: &mut Session, i: usize, jupyter: bool) -> Result<Vec<u8>, String> {
+    notebook_within(s, i, jupyter, super::exports::Output::UNLIMITED)
+}
+
+/// [`notebook_file`] for the file `out` describes.
+pub(super) fn notebook_within(s: &mut Session, i: usize, jupyter: bool, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
     let nb = s.project.notebooks.get_mut(i).ok_or("no notebook")?;
     let (bytes, report) = crate::durable::output(nb, None, |nb| {
         let v = if jupyter { jupyter_file(nb) } else { serde_json::to_value(nb).map_err(|e| e.to_string())? };
-        serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())
+        out.json_pretty(&v)
     })?;
     crate::durable::notify(s, &report);
     Ok(bytes)

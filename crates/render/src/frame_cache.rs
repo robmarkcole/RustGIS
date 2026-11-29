@@ -162,13 +162,16 @@ pub(crate) struct GpuPart {
     pub alone: usize,
     /// The pictures flushed so far, as the CPU fallback counts them.
     pub runs: crate::Runs,
+    /// The vertices its layers' meshes took of the scene's budget (`mesh::layer_room`).
+    pub meshed: usize,
 }
 
 impl GpuPart {
-    /// `cmds` shared, with `alone` layers drawn as pictures of their own and `runs`; `None` when
-    /// one can't be shared (an extrusion, which only a tilted view's scenes have).
-    pub(crate) fn of(cmds: &[DrawCmd], alone: usize, runs: crate::Runs) -> Option<GpuPart> {
-        Some(GpuPart { cmds: cmds.iter().map(DrawCmd::share).collect::<Option<_>>()?, alone, runs })
+    /// `cmds` shared, with `alone` layers drawn as pictures of their own, `runs`, and `meshed`
+    /// vertices of the layers' meshes; `None` when one can't be shared (an extrusion, which only
+    /// a tilted view's scenes have).
+    pub(crate) fn of(cmds: &[DrawCmd], alone: usize, runs: crate::Runs, meshed: usize) -> Option<GpuPart> {
+        Some(GpuPart { cmds: cmds.iter().map(DrawCmd::share).collect::<Option<_>>()?, alone, runs, meshed })
     }
 
     /// Its commands, shared again for a scene starting from it.
@@ -910,6 +913,34 @@ mod tests {
         }
         let (_, scene) = draw_gpu(&mut map, &view);
         assert_eq!(opacities(&scene), vec![100], "the raster, the squares and the points in one picture");
+    }
+
+    /// Drawing again gives no more of a tile layer whose server has none of its tiles in view, so a
+    /// frame with one is kept: restyling a layer over it draws that layer, and the layer is still said.
+    #[test]
+    fn a_frame_with_a_tile_layer_without_a_tile_in_view_is_kept() {
+        let (mut map, view, _, above) = map();
+        crate::tiles::tests::serve();
+        map.tiles.push(rustgis_map::TileLayer::new("Gone", rustgis_map::TileKind::Raster, "https://tiles.test/gone/kept/{z}/{x}/{y}.png"));
+        crate::render_complete(&mut map, &view).expect("drawn");
+        // Another test's tiles landing meanwhile rightly draw the frame whole: a drag they fell
+        // in is done again.
+        let mut started = None;
+        for drag in 0..50u8 {
+            let before = rustgis_tiles::cache::generation();
+            for step in 0..4u8 {
+                if let Some(l) = map.layer_mut(above) {
+                    l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(drag, 200, 30 + step), ..l.symbol(0) });
+                }
+                started = draw(&mut map, &view);
+            }
+            if rustgis_tiles::cache::generation() == before {
+                break;
+            }
+        }
+        assert_eq!(started, Some(1), "a drag draws from the picture under the layer");
+        let r = render(&mut map, &view).expect("drawn");
+        assert!(r.tile_errors.iter().any(|e| e.starts_with("Gone: none of the tiles in view")), "{:?}", r.tile_errors);
     }
 
     #[test]

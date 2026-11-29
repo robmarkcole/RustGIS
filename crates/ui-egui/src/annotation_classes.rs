@@ -4,20 +4,10 @@ use rustgis_engine::data::{FieldType, GeometryType};
 use rustgis_engine::map::{Layer, Renderer};
 use serde_json::{Value, json};
 
-const MAX_CLASS_NAME_CHARS: usize = 256;
-
-/// Normalise all entry points before storing a default, style or per-feature value.
+/// Trim a name typed in the pane before validating it for both the row and its style.
 fn class_name(value: &str) -> Result<String, String> {
     let name = value.trim();
-    if name.is_empty() {
-        return Err(tl!("Choose a non-empty class name.").into());
-    }
-    if name.chars().take(MAX_CLASS_NAME_CHARS + 1).count() > MAX_CLASS_NAME_CHARS {
-        return Err(tl!("Class names may contain at most 256 characters.").into());
-    }
-    if rustgis_engine::data::Value::is_null_marker(name) {
-        return Err(tl!("<Null> is reserved for missing values. Choose another class name.").into());
-    }
+    rustgis_engine::map::symbology::validate_class_name(name).map_err(|error| tl!(error).to_string())?;
     Ok(name.to_string())
 }
 
@@ -507,6 +497,10 @@ mod tests {
             assert_eq!(h.state().session.map().layer(layer).unwrap().renderer, after_renderer);
             if pitch != 0. {
                 assert!(!crate::boxedit::ready(h.state()));
+                // Undo/redo changed the pane between frames. Scroll to the current button before clicking it.
+                h.run();
+                h.get_by_label("Reset map tilt").scroll_to_me();
+                h.run();
                 h.get_by_label("Reset map tilt").click();
                 h.run();
                 assert_eq!(h.state().session.map().camera.pitch, 0.);

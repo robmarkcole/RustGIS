@@ -22,6 +22,13 @@ pub fn legend_lists(l: &rustgis_map::Layer) -> bool {
     !l.graphics && l.raster.as_ref().is_none_or(|r| r.style.renderer.draws_classes())
 }
 
+/// Where a legend ordering its layers `layer_order` (#3279) lists the layer `name`: its place in
+/// the order, or after every layer the order names. A stable sort of the map's stack by it gives
+/// the legend's order, as it draws it and as its Layers section lists it (#3294).
+pub fn legend_place(layer_order: &[String], name: &str) -> usize {
+    layer_order.iter().position(|o| o.eq_ignore_ascii_case(name)).unwrap_or(usize::MAX)
+}
+
 /// What a layer a legend lists draws at 1:`scale` ([`rustgis_map::Layer::shown_legend`]); for a
 /// classified raster, the classes it holds ([`raster_classes`]). `None` when it draws nothing
 /// there.
@@ -52,9 +59,9 @@ pub(super) fn failed_source_error(map: &Map, failed_source: Option<u64>) -> Opti
     layer.source.as_ref()?.read_error().map(|why| format!("{}: {why}", layer.name))
 }
 
-/// Complete-source legends retain one minimal value per used class, never its geometry. A layer
-/// named in `exclude` isn't read from its source. A failed traversal returns its live layer
-/// identity for the page's source-error report.
+/// Complete-source legends walk each streamed layer once, counting its used classes without
+/// retaining feature geometry. A layer named in `exclude` isn't read from its source. A failed
+/// traversal returns its live layer identity for the page's source-error report.
 pub(super) fn complete_shown_legends(
     map: &mut Map,
     scale: f64,
@@ -67,7 +74,6 @@ pub(super) fn complete_shown_legends(
     if !map.layers.iter().any(|l| l.source.as_ref().and_then(|s| s.chunk_source()).is_some()) {
         return Some(shown_legends(map, scale, show_no_data, env));
     }
-    let style_env = env.at_scale(Some(scale));
     // A layer left out is not read: its rows aren't listed, and its failure doesn't stop the rest.
     let excluded = |name: &str| exclude.iter().any(|n| n.eq_ignore_ascii_case(name));
     let wanted: Vec<usize> = map
@@ -86,77 +92,106 @@ pub(super) fn complete_shown_legends(
             }
             continue;
         };
-        let unique = match &layer.renderer {
-            rustgis_map::Renderer::Unique { field, classes, .. } => Some((field, classes)),
-            _ => None,
-        };
-        // By expression: a feature of each class seen is kept whole, for the legend to class again.
-        let by_expression = layer.renderer.expression().is_some();
-        let fi = unique.filter(|_| !by_expression).and_then(|(field, _)| layer.dataset.field_index(field));
-        let fields = if by_expression {
-            layer.dataset.fields.clone()
-        } else {
-            unique
-                .filter(|_| fi.is_some())
-                .map_or_else(Vec::new, |(field, _)| vec![rustgis_data::Field::new(field, rustgis_data::FieldType::Text)])
-        };
-        let mut sample = rustgis_data::Dataset::new("legend", layer.geometry_type(), fields);
-        let mut used = std::collections::HashSet::new();
-        let mut any = false;
-        let mut no_data = None;
-        let mut chunk = layer.clone();
-        chunk.source = None;
-        // Its chunks come in the source's own system.
-        chunk.dataset.held_in = source.coord_crs();
-        chunk.clear_cache();
-        let result = crate::visit_complete(source.as_ref(), &mut |features| {
-            chunk.dataset.features = features.into();
-            let rows = chunk.drawn_rows_with(scale, env);
-            if show_no_data && no_data.is_none() {
-                no_data = chunk.renderer.no_data_legend(&chunk.dataset, Some(&rows));
+        let mut count = rustgis_map::LegendCount::default();
+        read_whole(layer, source.as_ref(), failed_source, &mut |chunk, offset| {
+            chunk.count_for_legend(scale, &env.at_row_offset(offset), &mut count);
+        })?;
+        if count.total() > 0 {
+            let (mut entries, _) = layer.legend_of_count(&count, false, show_no_data);
+            for entry in &mut entries {
+                entry.count = None;
             }
-            let classer = by_expression.then(|| chunk.renderer.classer_with(&chunk.dataset, style_env.clone()));
-            for row in rows.iter().enumerate().filter_map(|(row, keep)| keep.then_some(row)) {
-                any = true;
-                if let Some(c) = &classer {
-                    let key = chunk.renderer.unique_class(&chunk.dataset, row, c).unwrap_or(usize::MAX);
-                    // Kept with its id ($id), without its geometry.
-                    if used.insert(key)
-                        && let Some(f) = chunk.dataset.features.get(row)
-                    {
-                        let mut f = f.clone();
-                        f.geometry = None;
-                        sample.features.push(f);
-                    }
-                } else if let Some((_, classes)) = unique {
-                    let value = fi.map(|fi| chunk.dataset.value(row, fi).to_string());
-                    let key = value.as_ref().and_then(|v| classes.iter().position(|(k, _)| k == v)).unwrap_or(classes.len());
-                    if used.insert(key) {
-                        sample.push(None, value.map_or_else(Vec::new, |v| vec![rustgis_data::Value::Text(v)]));
-                    }
-                }
-            }
-            chunk.dataset.features = Vec::new().into();
-            Ok(())
-        });
-        if let Err(e) = result {
-            if let Some(source) = &mut layer.source {
-                source.error = Some(e.to_string());
-            }
-            *failed_source = Some(layer.instance_id());
-            return None;
-        }
-        if let Some(source) = &mut layer.source {
-            source.clear_error();
-        }
-        if any {
-            // (A sample of the classes seen: classed again at this scale, by expression.)
-            let mut entries = layer.with_size_legend(layer.renderer.legend_with(&sample, &[], style_env.clone()));
-            entries.extend(no_data);
             out.push((layer.id, entries));
         }
     }
     Some(out)
+}
+
+/// Gives `visit` each chunk of `layer`'s `source` read whole, as a copy of the layer holding it,
+/// with the number of preceding rows in the source so `@row_number` keeps its position in the
+/// layer. A failed traversal leaves the layer's error, gives its live identity for the page's
+/// source-error report and returns `None`.
+fn read_whole(
+    layer: &mut rustgis_map::Layer,
+    source: &dyn rustgis_data::source::FeatureSource,
+    failed_source: &mut Option<u64>,
+    visit: &mut dyn FnMut(&rustgis_map::Layer, usize),
+) -> Option<()> {
+    let mut chunk = layer.clone();
+    chunk.source = None;
+    // Its chunks come in the source's own system.
+    chunk.dataset.held_in = source.coord_crs();
+    chunk.clear_cache();
+    let mut row_offset = 0usize;
+    let result = crate::visit_complete(source, &mut |features| {
+        let offset = row_offset;
+        row_offset = row_offset.saturating_add(features.len());
+        chunk.dataset.features = features.into();
+        visit(&chunk, offset);
+        chunk.dataset.features = Vec::new().into();
+        Ok(())
+    });
+    if let Err(e) = result {
+        if let Some(source) = &mut layer.source {
+            source.error = Some(e.to_string());
+        }
+        *failed_source = Some(layer.instance_id());
+        return None;
+    }
+    if let Some(source) = &mut layer.source {
+        source.clear_error();
+    }
+    Some(())
+}
+
+/// What a streamed layer's legend shows from its whole source: its rows with their numbers and its
+/// number of drawn features; `None` for one a legend of what its frame draws leaves out.
+pub(super) type StreamedCount = (u32, Option<(Vec<LegendEntry>, u64)>);
+
+/// Counts the features of a legend's streamed layers (#3238), whose own features are the view's:
+/// one whole read of each source that offers one (a local file). A layer read from a database or
+/// over the web has no entry here, and shows no numbers. With `all`, every visible layer and class;
+/// without, what the frame draws at 1:`scale`. A layer named in `exclude` isn't read. It reads on
+/// the caller's thread, as [`complete_shown_legends`] does: the layout view's is the UI's (#3253).
+pub(super) fn complete_counted_legends(
+    map: &mut Map,
+    scale: f64,
+    (all, show_no_data): (bool, bool),
+    exclude: &[String],
+    failed_source: &mut Option<u64>,
+    env: &Env,
+) -> Option<Vec<StreamedCount>> {
+    let excluded = |name: &str| exclude.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let wanted: Vec<usize> = map
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            let listed = if all { map.shows(l) } else { map.draws_at(l, scale) };
+            l.dataset.windowed && !l.is_raster() && listed && legend_lists(l) && !excluded(&l.name)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut out = Vec::new();
+    for index in wanted {
+        let layer = map.layers.get_mut(index)?;
+        let Some(source) = layer.source.as_ref().and_then(|s| s.count_source()) else { continue };
+        let mut count = rustgis_map::LegendCount::default();
+        read_whole(layer, source.as_ref(), failed_source, &mut |chunk, offset| {
+            chunk.count_for_legend(scale, &env.at_row_offset(offset), &mut count);
+        })?;
+        let shown = (all || count.total() > 0).then(|| layer.legend_of_count(&count, all, show_no_data));
+        out.push((layer.id, shown));
+    }
+    Some(out)
+}
+
+/// The features a legend counts (#3237): those of the layers holding all of theirs, on the page
+/// `env`, and the streamed layers' from [`complete_counted_legends`].
+#[derive(Clone, Copy)]
+pub(super) struct Counts<'a> {
+    pub(super) env: &'a Env,
+    pub(super) streamed: &'a [StreamedCount],
 }
 
 /// What a legend leaves out: `<all other values>`, layers' names over their classes and pictures
@@ -170,10 +205,12 @@ pub(super) struct LegendOptions<'a> {
     pub(super) show_no_data: bool,
     pub(super) names: bool,
     pub(super) exclude: &'a [String],
+    /// The layers listed first, by name; the others follow in the map's order (#3279).
+    pub(super) layer_order: &'a [String],
     pub(super) labels: &'a BTreeMap<String, String>,
     pub(super) class_labels: &'a ClassLabels,
-    /// The page its features are counted on (#3237); none, no numbers.
-    pub(super) counts: Option<&'a Env>,
+    /// Its features' numbers (#3237); none, no numbers.
+    pub(super) counts: Option<Counts<'a>>,
     pub(super) scale: f64,
     pub(super) size: f32,
     pub(super) text_size: f64,
@@ -944,8 +981,20 @@ pub(super) fn legend_rows_missing<'a>(
     let mut missing = false;
     let excluded = |name: &str| opts.exclude.iter().any(|n| n.eq_ignore_ascii_case(name));
     let mut rows = Vec::new();
-    // In the order the map draws them and the Layers pane lists them, top first.
-    for item in map.stack() {
+    // In the order the map draws them and the Layers pane lists them, top first; those the legend
+    // orders (#3279) come before the others, in its order. The sort is stable, so layers sharing a
+    // name keep the map's.
+    let mut stack = map.stack();
+    if !opts.layer_order.is_empty() {
+        stack.sort_by_cached_key(|item| {
+            let name = match *item {
+                rustgis_map::Drawn::Layer(i) => map.layers.get(i).map(|l| &l.name),
+                rustgis_map::Drawn::Tile(i) => map.tiles.get(i).map(|t| &t.name),
+            };
+            name.map_or(usize::MAX, |n| legend_place(opts.layer_order, n))
+        });
+    }
+    for item in stack {
         let l = match item {
             rustgis_map::Drawn::Layer(i) => match map.layers.get(i) {
                 Some(l) => l,
@@ -967,27 +1016,34 @@ pub(super) fn legend_rows_missing<'a>(
         if !(map.shows(l) && legend_lists(l) && !excluded(&l.name)) {
             continue;
         }
-        let listed = match drawn {
-            Some(d) => match d.iter().find(|(id, _)| *id == l.id) {
-                Some((_, entries)) => Some(entries),
-                None => continue,
-            },
-            None => None,
-        };
-        // Counted from the features themselves, so only a vector layer holding all of them: a
-        // streamed one holds the view's (#3237, #3238).
-        let counted = opts
-            .counts
-            .filter(|_| !l.is_raster() && !l.dataset.windowed)
-            .map(|env| l.counted_legend(opts.scale, env, listed.is_none(), opts.show_no_data));
-        let (mut entries, total) = match counted {
-            Some((entries, total)) => (entries, Some(total)),
-            None => {
-                let mut entries = listed.map_or_else(|| every_class(l), Clone::clone);
-                if listed.is_none() && opts.show_no_data {
-                    entries.extend(l.renderer.no_data_legend(&l.dataset, None));
+        // A streamed layer read whole for its numbers lists what the whole source gives.
+        let streamed = opts.counts.and_then(|c| c.streamed.iter().find(|(id, _)| *id == l.id));
+        let (mut entries, total) = if let Some((_, shown)) = streamed {
+            let Some((entries, total)) = shown else { continue };
+            (entries.clone(), Some(*total))
+        } else {
+            let listed = match drawn {
+                Some(d) => match d.iter().find(|(id, _)| *id == l.id) {
+                    Some((_, entries)) => Some(entries),
+                    None => continue,
+                },
+                None => None,
+            };
+            // Counted from the features themselves, so only a vector layer holding all of them: a
+            // streamed one holds the view's (#3237).
+            let counted = opts
+                .counts
+                .filter(|_| !l.is_raster() && !l.dataset.windowed)
+                .map(|c| l.counted_legend(opts.scale, c.env, listed.is_none(), opts.show_no_data));
+            match counted {
+                Some((entries, total)) => (entries, Some(total)),
+                None => {
+                    let mut entries = listed.map_or_else(|| every_class(l), Clone::clone);
+                    if listed.is_none() && opts.show_no_data {
+                        entries.extend(l.renderer.no_data_legend(&l.dataset, None));
+                    }
+                    (entries, None)
                 }
-                (entries, None)
             }
         };
         // The fallback row only (a class that happens to bear its name stays).
@@ -1303,6 +1359,8 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
         layer_names: true,
         text_size,
         exclude,
+        // Publication's legends and the public sizers list the map's order.
+        layer_order: &[],
         labels,
         class_labels,
         show_counts: false,
@@ -1320,6 +1378,7 @@ pub struct LegendAsked<'a> {
     pub layer_names: bool,
     pub text_size: f64,
     pub exclude: &'a [String],
+    pub layer_order: &'a [String],
     pub labels: &'a BTreeMap<String, String>,
     pub class_labels: &'a ClassLabels,
     pub show_counts: bool,
@@ -1338,14 +1397,37 @@ pub struct LegendFitted {
 /// The rows of the legend `asked` of `map` at the renderer's scale denominator `scale`, as the
 /// drawing makes them, given to `with`. `None` when a listed layer's complete source can't be read.
 fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOnce(&[LegendRow]) -> T) -> Option<T> {
-    let LegendAsked { all_classes, hide_other, show_no_data, layer_names, text_size, exclude, labels, class_labels, show_counts } = *asked;
+    let LegendAsked {
+        all_classes,
+        hide_other,
+        show_no_data,
+        layer_names,
+        text_size,
+        exclude,
+        layer_order,
+        labels,
+        class_labels,
+        show_counts,
+    } = *asked;
     let env = Env::default();
-    let drawn =
-        if all_classes { None } else { Some(complete_shown_legends(map, scale, show_no_data, exclude, &mut None, &Env::default())?) };
+    let drawn = if all_classes { None } else { Some(complete_shown_legends(map, scale, show_no_data, exclude, &mut None, &env)?) };
     let size = legend_size(text_size);
-    let counts = show_counts.then_some(&env);
-    let opts =
-        LegendOptions { show_no_data, hide_other, names: layer_names, exclude, labels, class_labels, counts, scale, size, text_size };
+    let streamed =
+        if show_counts { complete_counted_legends(map, scale, (all_classes, show_no_data), exclude, &mut None, &env)? } else { Vec::new() };
+    let counts = show_counts.then_some(Counts { env: &env, streamed: &streamed });
+    let opts = LegendOptions {
+        show_no_data,
+        hide_other,
+        names: layer_names,
+        exclude,
+        layer_order,
+        labels,
+        class_labels,
+        counts,
+        scale,
+        size,
+        text_size,
+    };
     Some(with(&legend_rows(map, drawn.as_deref(), &opts)))
 }
 
@@ -1415,3 +1497,6 @@ pub fn legend_title_width_mm(title: &str, text_size: f64) -> f64 {
 pub fn legend_title_mm(text_size: f64) -> f64 {
     f64::from(LEGEND_ROW * legend_size(text_size)) * f64::from(LEGEND_TITLE_ROWS) * 25.4 / 96.0
 }
+
+#[cfg(test)]
+mod count_tests;

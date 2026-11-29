@@ -1018,6 +1018,9 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
     if class_style && ty != FieldType::Text {
         return Err("automatic class styling requires a text field".into());
     }
+    if class_style && let Some(name) = raw.as_str() {
+        rustgis_map::symbology::validate_class_name(name)?;
+    }
     let v = typed(raw, ty)?;
     // Keep the existing finite coercion, but say when it discards information.
     let loss = numeric_loss(&input, &v, ty);

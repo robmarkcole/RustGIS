@@ -7309,7 +7309,15 @@ fn add_sample(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"layer": id}))
 }
 
-/// Legends that leave out or label layer `old` of the active map, in the frames that show it,
+/// Gives `old` its new name `new` in a legend's list of layer names, each once, should the new
+/// name have been listed already.
+fn rename_listed(names: &mut Vec<String>, old: &str, new: &str) {
+    names.iter_mut().filter(|x| x.eq_ignore_ascii_case(old)).for_each(|x| *x = new.to_string());
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|x| seen.insert(x.to_ascii_lowercase()));
+}
+
+/// Legends that leave out, order or label layer `old` of the active map, in the frames that show it,
 /// follow it: to its new name, or (`None`, the layer deleted) by dropping it, so a later layer of
 /// that name isn't left out or labelled unasked. Called once the layer is renamed or gone: while
 /// another layer still bears `old` (names may repeat), the legends keep it for that one. Renamed
@@ -7335,7 +7343,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
             .map(|e| e.id)
             .collect();
         for e in &mut layout.elements {
-            if let rustgis_map::layout::ElementKind::Legend { frame, exclude, labels, class_labels, .. } = &mut e.kind
+            if let rustgis_map::layout::ElementKind::Legend { frame, exclude, layer_order, labels, class_labels, .. } = &mut e.kind
                 && frames.contains(frame)
             {
                 // Its label (#1654), taken off the old name; onto the new one unless another layer
@@ -7367,19 +7375,14 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     Some(n) if shared && !exclude.iter().any(|x| x.eq_ignore_ascii_case(n)) => {
                         exclude.retain(|x| !x.eq_ignore_ascii_case(old));
                     }
-                    Some(n) => {
-                        exclude.iter_mut().filter(|x| x.eq_ignore_ascii_case(old)).for_each(|x| *x = n.to_string());
-                        // Once each, should the new name have been left out already.
-                        let mut seen: Vec<String> = Vec::new();
-                        exclude.retain(|x| {
-                            let first = !seen.iter().any(|y| y.eq_ignore_ascii_case(x));
-                            if first {
-                                seen.push(x.clone());
-                            }
-                            first
-                        });
-                    }
+                    Some(n) => rename_listed(exclude, old, n),
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
+                }
+                // Its place in the legend's order (#3279) goes with it; onto a name already
+                // there, the layers sharing it go together at the first of the two.
+                match new {
+                    Some(n) => rename_listed(layer_order, old, n),
+                    None => layer_order.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
             }
         }
@@ -8324,7 +8327,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     };
     let order = if rest.by_number { "by number" } else { "in text order" };
     // A view that holds the whole source says nothing.
-    let part = l.source.as_ref().is_some_and(|src| src.exact_count() != Some(l.dataset.features.len() as u64));
+    let part = l.source.as_ref().is_some_and(|src| !src.holds_only(l.dataset.features.len() as u64));
     let from_view = from_view.filter(|_| part).map(|then| (l.dataset.kept_features(&l.visible_rows()).count(), then));
     let mut dropped = None;
     let out = with(s, p, |l| {
@@ -8392,9 +8395,7 @@ fn class_ref(p: &Value) -> Result<Option<ClassRef>, String> {
 /// bounded by the 64-class automatic palette and 72 candidate colours, on the UI thread.
 pub(super) fn ensure_unique_class(l: &mut rustgis_map::Layer, field: &str, value: &str) -> Result<(), String> {
     use rustgis_map::symbology::MAX_UNIQUE;
-    if value.trim().is_empty() {
-        return Err("a new class needs a non-empty value".into());
-    }
+    rustgis_map::symbology::validate_class_name(value)?;
     let fi = l.dataset.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
     let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no such field")?;
     let g = l.geometry_type();
@@ -8480,11 +8481,11 @@ fn class_style(s: &mut Session, p: &Value) -> CmdResult {
     let preserve_fill_alpha = ps(p, "color").is_some_and(|hex| hex.trim().trim_start_matches('#').len() == 6);
     let style = ClassStyle { color: s.get_color(p, "color")?, outline: s.get_color(p, "outline")?, label, preserve_fill_alpha };
     let create = match p.get("create") {
-        None => false,
+        None | Some(Value::Null) => false,
         Some(Value::Bool(create)) => *create,
         Some(_) => return Err("create must be true or false".into()),
     };
-    if p.get("field").is_some() && !create {
+    if p.get("field").is_some_and(|v| !v.is_null()) && !create {
         return Err("field requires create: true; ordinary class styling uses the renderer's existing field".into());
     }
     if style == ClassStyle::default() && !create {

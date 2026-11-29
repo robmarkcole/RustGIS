@@ -770,6 +770,8 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             ambient: None,
             balanced,
             shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -1968,6 +1970,36 @@ fn scale_bars_without_details_save_as_before() {
     assert_eq!(ScaleBarFit::from_name("manual"), None);
 }
 
+/// A legend's own layer order (#3279) saves only when set; a hand-edited file's keeps one entry a
+/// name and stays in range, what is cut being counted.
+#[test]
+fn a_legends_layer_order_saves_only_when_set_and_loads_into_range() {
+    use serde_json::json;
+    let plain = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false}}"#;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"layer_order":["b","a"]}}"#;
+    for text in [plain, set] {
+        let k: ElementKind = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&k).unwrap(), text);
+    }
+    let load = |given: &[String]| {
+        let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+            "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+        let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50,
+            "kind": {"Legend": {"frame": 1, "title": "L", "all_classes": false, "hide_other": false, "layer_order": given}}});
+        let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+        let repairs = l.clamp();
+        let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"]["layer_order"].clone();
+        (saved, repairs.elements_adjusted, repairs.elements_cut)
+    };
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(load(&names(&["B", "a"])), (json!(["B", "a"]), 0, 0));
+    // One entry a name, in any case: the first stays, and the other is cut.
+    assert_eq!(load(&names(&["B", "a", "b"])), (json!(["B", "a"]), 1, 1));
+    let many: Vec<String> = (0..=MAX_LEGEND_EXCLUDED).map(|i| format!("l{i}")).collect();
+    let (saved, _, cut) = load(&many);
+    assert_eq!((saved.as_array().unwrap().len(), cut), (MAX_LEGEND_EXCLUDED, 1));
+}
+
 /// A legend's class labels (#3187) save only when set; a hand-edited file's are brought into
 /// range and counted, and never fail the read.
 #[test]
@@ -2011,4 +2043,94 @@ fn legend_class_labels_save_only_when_set_and_load_into_range() {
     }
     let (saved, _, cut) = load(&json!({"a": many}));
     assert_eq!((saved["a"].as_object().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
+}
+
+/// A profile beside its frame (#2863 part 2): its box is the frame's side, which it takes back after
+/// the frame moves or is resized; saved with only what isn't its default, read back as saved; a hostile file's brought into range and counted,
+/// and one saved elsewhere than its frame's side put back there.
+#[test]
+fn a_profile_keeps_to_its_frames_side() {
+    let frame = (30.0, 34.0, 186.0, 112.0);
+    for (side, rect) in [
+        (ProfileSide::Bottom, (30.0, 149.0, 186.0, 30.0)),
+        (ProfileSide::Top, (30.0, 1.0, 186.0, 30.0)),
+        (ProfileSide::Right, (219.0, 34.0, 30.0, 112.0)),
+        (ProfileSide::Left, (-3.0, 34.0, 30.0, 112.0)),
+    ] {
+        let p = Profile::new(1, "A".into(), "DEM".into(), side);
+        assert_eq!(p.rect(frame), rect, "{side:?}");
+    }
+    assert!(ProfileSide::Bottom.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert!(!ProfileSide::Left.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
+    assert_eq!(ProfileSide::default_for(SectionLine::Vertical(Coord::new(0.0, 0.0))), ProfileSide::Right);
+    // On the page, it follows its frame.
+    let mut l = Layout::new("L", 297.0, 210.0);
+    let f = l.add(
+        "Map",
+        frame,
+        ElementKind::MapFrame {
+            map: "M".into(),
+            center: Coord::new(0.0, 0.0),
+            scale: 1e6,
+            shape: FrameShape::Rectangle,
+            grid: None,
+            sections: vec![Section::new("A".into(), SectionLine::Horizontal(Coord::new(0.0, 0.0)))],
+            extent_of: None,
+            extent_color: INDICATOR_COLOR,
+            extent_width: INDICATOR_WIDTH,
+            border_color: FRAME_BORDER_COLOR,
+            border_width: FRAME_BORDER_WIDTH,
+            bearing: 0.0,
+            pitch: 0.0,
+        },
+    );
+    let p = Profile::new(f, "A".into(), "DEM".into(), ProfileSide::Bottom);
+    let id = l.add("Profile", p.rect(frame), ElementKind::Profile(p));
+    if let Some(e) = l.element_mut(f) {
+        (e.x, e.y, e.w) = (10.0, 20.0, 150.0);
+    }
+    assert_eq!(l.fit_profiles(), 1);
+    let e = l.element(id).unwrap();
+    assert_eq!((e.x, e.y, e.w, e.h), (10.0, 135.0, 150.0, 30.0));
+    assert_eq!(l.fit_profiles(), 0, "already beside it");
+    // Saved with only what isn't its default; read back as saved; a repaired one needs nothing more.
+    let text = serde_json::to_string(&l).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let saved = value["elements"].as_array().unwrap().iter().find_map(|e| e["kind"]["Profile"].as_object()).unwrap();
+    for left_out in ["band", "min", "max", "units", "guides", "color", "title", "unit"] {
+        assert!(!saved.contains_key(left_out), "{left_out} in {saved:?}");
+    }
+    assert!(saved.contains_key("section"), "the profile's own object: {saved:?}");
+    let back: Layout = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, l);
+    assert!(l.clamp().is_empty());
+    // A hostile file: out of range, a text too long, saved away from its frame.
+    let hostile = text
+        .replace("\"gap\":3.0", "\"gap\":-1e9")
+        .replace("\"line_width\":1.0", "\"line_width\":1e9,\"band\":0,\"title\":\"x\\ny\",\"unit\":\"%UNIT%\"")
+        .replace("\"y\":135.0", "\"y\":0.0")
+        .replace("%UNIT%", &"m".repeat(MAX_PROFILE_TEXT + 5));
+    let mut l: Layout = serde_json::from_str(&hostile).unwrap_or_else(|e| panic!("{e}: {hostile}"));
+    let repairs = l.clamp();
+    assert_eq!((repairs.elements_adjusted, repairs.elements_cut), (1, 1), "{repairs:?}");
+    let e = l.element(id).unwrap();
+    let ElementKind::Profile(p) = &e.kind else { panic!("a profile") };
+    assert_eq!((p.gap, p.line_width, p.band), (PROFILE_GAPS.0, PROFILE_LINE_WIDTHS.1, 1));
+    assert_eq!((p.title.as_str(), p.unit.chars().count()), ("x y", MAX_PROFILE_TEXT));
+    assert_eq!((e.x, e.y), (10.0, 132.0), "beside its frame again");
+    assert!(l.clamp().is_empty(), "a repaired profile needs nothing more");
+    // A value axis whose ends cross is the samples' own again, counted.
+    let crossed = text.replace("\"line_width\":1.0", "\"line_width\":1.0,\"min\":900.0,\"max\":900.0");
+    let mut l: Layout = serde_json::from_str(&crossed).unwrap_or_else(|e| panic!("{e}: {crossed}"));
+    assert_eq!(l.clamp().elements_adjusted, 1);
+    let ElementKind::Profile(p) = &l.element(id).unwrap().kind else { panic!("a profile") };
+    assert_eq!((p.min, p.max), (None, None));
+    // Beside a frame at the page's limit it lies past it, and that is no repair, however often read.
+    if let Some(e) = l.element_mut(f) {
+        (e.y, e.h) = (5000.0, 100.0);
+    }
+    assert_eq!(l.fit_profiles(), 1);
+    assert!(l.clamp().is_empty() && l.element(id).is_some_and(|e| e.y == 5103.0));
+    // Its frame removed, it goes with it.
+    assert!(l.remove(f) && l.element(id).is_none());
 }

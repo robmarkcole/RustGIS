@@ -1367,24 +1367,31 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
 
 /// A model as a `*.model.json` file: written to `path`, or its text returned.
 fn export_model(s: &mut Session, p: &Value) -> CmdResult {
-    let written = s.notice_mark();
-    let (name, g, _) = model_graph(s, p)?;
-    let (text, report) =
-        crate::durable::output_owned(g, |g| serde_json::to_string_pretty(&crate::model::to_file(&name, g)).map_err(|e| e.to_string()))?;
-    crate::durable::notify(s, &report);
-    let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    match ps(p, "path") {
-        Some(path) => {
-            rustgis_data::io::write_atomic(std::path::Path::new(path), text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
-            note_passed_graph(s, p);
-            s.retain_written_notices(written);
-            Ok(json!({"model": name, "path": path}))
-        }
-        None => {
-            note_passed_graph(s, p);
-            Ok(json!({"model": name, "fileName": format!("{file}.model.json"), "text": text}))
-        }
+    if ps(p, "path").is_some() {
+        return super::exports::file_command(s, "model.export", p, |s, out| {
+            let (name, text) = model_file(s, p, out)?;
+            // What the graph passed left out is said once the file is out, and not at all of one
+            // that couldn't be written.
+            let (_, left_out) = s.holding_notices(|s| note_passed_graph(s, p));
+            let left_out = left_out.into_iter().map(|n| rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None });
+            let answer = json!({"model": name, "path": out.path});
+            Ok(super::exports::Made { notes: left_out.collect(), ..super::exports::Made::new(text, answer) })
+        });
     }
+    let (name, text) = model_file(s, p, super::exports::Output::UNLIMITED)?;
+    let text = String::from_utf8(text).map_err(|e| e.to_string())?;
+    let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    note_passed_graph(s, p);
+    Ok(json!({"model": name, "fileName": format!("{file}.model.json"), "text": text}))
+}
+
+/// The model `p` names, and its `*.model.json` file for `out`, with what writing it leaves out
+/// said.
+fn model_file(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Result<(String, Vec<u8>), String> {
+    let (name, g, _) = model_graph(s, p)?;
+    let (text, report) = crate::durable::output_owned(g, |g| out.json_pretty(&crate::model::to_file(&name, g)))?;
+    crate::durable::notify(s, &report);
+    Ok((name, text))
 }
 
 /// Runs a model saved as steps (no graph) in order, putting each step's output layer name in place
@@ -2813,30 +2820,27 @@ fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) ->
         ps(p, "nameField").and_then(|n| ds.field_index(n)).or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
     let format = conversion_format(p)?;
     // Every format here is longitude/latitude, whatever system the layer holds its coordinates
-    // in: the text and what it loses are read from the copy there. A feature with a place that
-    // can't be given there is written without its geometry, and said.
-    let (lonlat, unplaced) = ds.in_lonlat_leaving_out()?;
-    let encode = |limit: &rustgis_data::capped::Limit| rustgis_data::io::text_bytes_within(&lonlat, format, name_field, limit);
-    let text = match download {
+    // in: each feature is converted as it is written, with no converted copy of the layer. One
+    // with a place that can't be given there is written without its geometry, and said.
+    // (A system that can't be converted at all is refused in its own words, not as the file's.)
+    ds.lonlat_conversion()?;
+    let encode = |limit: &rustgis_data::capped::Limit| rustgis_data::io::text_bytes_in_lonlat_within(ds, format, name_field, limit);
+    let made = match download {
         Some(room) => room.encode(ps(p, "path").unwrap_or(&ds.name), encode)?,
         None => encode(&rustgis_data::capped::Limit::none()).map_err(|e| e.to_string())?,
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
     let mut notes = rustgis_data::export_notes([(ds, ds.lonlat_extent())], target, rustgis_data::raster::Crs::LonLat);
-    notes.extend(rustgis_data::unplaced_note(target, &ds.name, unplaced));
+    notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
-    notes.extend(rustgis_data::io::export_losses_notes(&lonlat, format, name_field, target).map_err(|e| e.to_string())?);
+    notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);
     // KML and GPX hold features with geometry only: counted in what is written, so a feature
     // whose geometry is left out above is counted as left out too.
     if let ext @ ("kml" | "gpx") = format {
-        let without = if ext == "gpx" {
-            rustgis_data::io::gpx_left_out(&lonlat)
-        } else {
-            lonlat.features.iter().filter(|f| f.geometry.is_none()).count()
-        };
+        let without = if ext == "gpx" { made.gpx_left_out } else { made.without_geometry };
         notes.extend(rustgis_data::io::left_out_note(target, ext, without));
     }
-    Ok((text, notes))
+    Ok((made.bytes, notes))
 }
 
 /// Binds the extent layer, or all full-extent layers, without computing a view or loading pixels.

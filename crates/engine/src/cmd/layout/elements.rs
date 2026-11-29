@@ -13,10 +13,17 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     let l = active(s, p)?;
     let e = l.element(id).cloned().ok_or_else(|| format!("no element {id}"))?;
     let name = numbered(&e.name, |n| l.elements.iter().any(|x| x.name == n));
+    let profile = e.kind.is_profile();
     let copy = l.add(name.clone(), (e.x + dx, e.y + dy, e.w, e.h), e.kind);
     if let Some(c) = l.element_mut(copy) {
         c.visible = e.visible;
         c.background = e.background;
+    }
+    // A profile's copy keeps beside the same frame: its box is the frame's side.
+    l.fit_profiles();
+    if profile {
+        let why = "Duplicate Element: a profile's copy is put beside its frame, over the original";
+        s.notify(format!("{why}: its box is the frame's side, so it takes no offset"), false);
     }
     crate::cmd::say_name_cut(s, "Duplicate Element", "the copy's name", &e.name, &name);
     // Its offset can take a text's ink past the page's edge, as a move does (#2703); the lines it
@@ -272,6 +279,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && p.get("exclude").is_some_and(|v| !v.is_null()) {
         return Err("only legends leave layers out".into());
     }
+    if kind != "legend" && gives(p, "layerOrder") {
+        return Err(ONLY_LEGEND_ORDER.into());
+    }
     if kind != "legend" && p.get("columns").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LEGEND_COLUMNS.into());
     }
@@ -392,6 +402,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let hide_other = b(p, "hideOther").unwrap_or(false);
             let show_no_data = b(p, "showNoData").unwrap_or(false);
             let exclude = legend_exclude(s, l, frame, p)?.unwrap_or_default();
+            let layer_order = legend_layer_order(s, l, frame, p)?.unwrap_or_default();
             let columns = legend_columns_param(p)?.unwrap_or(1);
             let labels = match legend_labels(s, l, frame, p)? {
                 Some(given) => with_labels(&BTreeMap::new(), given)?,
@@ -416,6 +427,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     hide_other,
                     show_no_data,
                     exclude,
+                    layer_order,
                     columns,
                     labels,
                     color: ink,
@@ -985,6 +997,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "hideOther",
     "showNoData",
     "exclude",
+    "layerOrder",
     "columns",
     "labels",
     "classLabels",
@@ -1476,7 +1489,7 @@ mod tests {
         let calls = [
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF"}),
-            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "color": "#112233"}),
+            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "color": "#112233"}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),

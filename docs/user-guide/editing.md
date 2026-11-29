@@ -668,7 +668,9 @@ handles or dimension controls instead. The **Editing** pane also has
 are available independently of any annotation workflow. A right-click keeps the selected object
 under the pointer; Alt-right-click cycles overlapping objects. In Explore, selection tools and
 Edit Vertices, right-clicking a polygon selects that object for the menu. Right-clicking empty
-space preserves the selection but offers no conversion target. Circle and Rotated Box instead
+space preserves the selection but offers no conversion target. Picking an editable polygon for
+class assignment also works on tilted maps and globes, inside or outside Annotate. Shape
+conversion still requires a flat Earth view with zero pitch. Circle and Rotated Box instead
 clear the selection on empty space, ready to draw another shape. Drawing and measurement tools
 keep their current selection when opening the map menu.
 

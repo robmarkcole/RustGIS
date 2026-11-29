@@ -1567,6 +1567,11 @@ fn decode_with(
 /// a fragment, so it never reaches the server, which gets a `Range` header instead.
 pub const RANGE: &str = "#rustgis-range=";
 
+/// Length of an inclusive byte range `a..=b`, or `None` when `a > b` or `b - a + 1` overflows `u64`.
+pub fn range_len(a: u64, b: u64) -> Option<u64> {
+    b.checked_sub(a)?.checked_add(1)
+}
+
 /// Splits an address into the address to fetch and the byte range it asks for, if any.
 pub fn split_range(url: &str) -> (&str, Option<(u64, u64)>) {
     match url.rsplit_once(RANGE) {
@@ -2563,6 +2568,13 @@ fn premultiply(data: &mut [u8]) {
     }
 }
 
+/// Builds a native agent with `config` whose DNS resolver rejects forbidden addresses (such as
+/// link-local and cloud metadata endpoints) while still allowing loopback and local-network hosts.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checked_local_agent(config: ureq::config::Config) -> ureq::Agent {
+    native::checked_agent(config, ureq::unversioned::resolver::DefaultResolver::default(), false)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     //! Worker threads fetching with `ureq`, newest request first, a few at a time per server.
@@ -2577,6 +2589,8 @@ mod native {
 
     use std::collections::HashMap;
     use std::sync::{Condvar, Mutex, OnceLock};
+
+    use rustgis_data::diagnostics::fetch_reason::DOWNGRADE_REDIRECT;
 
     #[cfg(test)]
     use super::DoneDetailed;
@@ -3224,7 +3238,7 @@ mod native {
                     let next = crate::template::join(&at, header("location").ok_or("a redirect with no Location")?);
                     Origin { url: at.clone(), reach: ceiling }.check(&next)?;
                     if crate::address::is_https(&at) && !crate::address::is_https(&next) {
-                        return Err(rustgis_data::diagnostics::message_with_address(&next, "a redirect from https to http").into());
+                        return Err(rustgis_data::diagnostics::message_with_address(&next, DOWNGRADE_REDIRECT).into());
                     }
                     same_origin &= crate::logins::origin(&next) == first_origin;
                     at = next;
@@ -3704,7 +3718,8 @@ mod native {
             if let Some(local) = url.strip_prefix(LOCAL) {
                 let (path, range) = super::split_range(local);
                 let (a, b) = range.ok_or("a local read without a range")?;
-                return crate::pmtiles::read_file(path, a, b - a + 1)
+                let len = super::range_len(a, b).ok_or("a local read with an overflowing range")?;
+                return crate::pmtiles::read_file(path, a, len)
                     .map(|bytes| Fetched { bytes, origin: Origin::named(url) })
                     .map_err(Failure::from);
             }
@@ -3712,6 +3727,11 @@ mod native {
             let max = limit.unwrap_or(MAX_BYTES);
             let (url, mut tail) = super::split_tail(url);
             let (url, mut range) = super::split_range(url);
+            if let Some((a, b)) = range
+                && super::range_len(a, b).is_none()
+            {
+                return Err("byte range is inverted or its length overflows".into());
+            }
             // The last bytes asked for, while the file's length is asked for instead (see below).
             let mut measuring: Option<u64> = None;
             // Explicit service logins outrank implicit S3 endpoint signing.
@@ -3849,9 +3869,9 @@ mod native {
                 // Never from HTTPS down to plain HTTP, however either scheme is written.
                 if crate::address::is_https(&at) && !crate::address::is_https(&next) {
                     return Err(if carried_login {
-                        "a redirect from https to http".into()
+                        DOWNGRADE_REDIRECT.into()
                     } else {
-                        rustgis_data::diagnostics::message_with_address(&next, "a redirect from https to http").into()
+                        rustgis_data::diagnostics::message_with_address(&next, DOWNGRADE_REDIRECT).into()
                     });
                 }
                 redirects += 1;
@@ -3915,10 +3935,11 @@ mod native {
                 return Err(format!("larger than {max} bytes").into());
             }
             if let Some((a, b)) = range.filter(|_| whole) {
-                if buf.len() as u64 > b - a + 1 {
+                let len = super::range_len(a, b).ok_or("byte range is inverted or its length overflows")?;
+                if buf.len() as u64 > len {
                     return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
                 }
-                buf.truncate(usize::try_from(b - a + 1).unwrap_or(usize::MAX));
+                buf.truncate(usize::try_from(len).unwrap_or(usize::MAX));
             }
             Ok(Fetched { bytes: buf, origin })
         };
@@ -6937,7 +6958,8 @@ Connection: close
         assert!(crate::s3::prepare(&child).is_err());
     }
 
-    /// A cached DNS refusal reaches the drawing, while ordinary missing tiles stay quiet.
+    /// A cached DNS refusal reaches the drawing, while a missing tile is said only as the server
+    /// having none of the tiles in view, not as a failure of its own.
     #[test]
     fn cached_destination_failures_reach_raster_drawing() {
         let _turn = turn();
@@ -6959,7 +6981,9 @@ Connection: close
             draw_cached_raster(&url, from.clone());
             wait(std::time::Duration::from_secs(2));
             let (image, drawn) = draw_cached_raster(&url, from.clone());
+            let missing = crate::draw::none_on_the_server(404);
             assert_eq!(drawn.error.is_some(), case == "local", "{case}: {:?}", drawn.error);
+            assert_eq!(drawn.absent, (case == "missing").then_some(missing), "{case}");
             assert_eq!(image.pixel(32, 32).unwrap().alpha() > 0, case == "public");
         }
     }
@@ -8202,5 +8226,21 @@ Connection: close
         let tile = crate::template::expand(template, crate::template::TileId { z: 0, x: 0, y: 0 }, 256, false, &[]);
         assert_eq!(ceiling_for(&tile), crate::address::Reach::Public);
         assert!(matches!(get_tile(&tile, Want::Image), State::Failed(_)));
+    }
+
+    #[test]
+    fn byte_range_overflow_is_rejected() {
+        assert_eq!(range_len(5, 5), Some(1));
+        assert_eq!(range_len(10, 5), None);
+        assert_eq!(range_len(0, u64::MAX), None);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _turn = turn();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let url = format!("https://example.invalid/data.bin{RANGE}0-{}", u64::MAX);
+            native::fetch_reached(url, crate::address::Reach::Public, Box::new(move |r| tx.send(r).unwrap()), &[]);
+            let err = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap_err();
+            assert!(err.contains("overflows"), "{err}");
+        }
     }
 }

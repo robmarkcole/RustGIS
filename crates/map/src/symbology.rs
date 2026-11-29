@@ -1033,8 +1033,55 @@ impl LegendEntry {
     }
 }
 
+/// `entries` with the classes that share their label, symbol, strokes and fills put in one row, in
+/// the first one's place, with the features of all of them counted (#3298): nothing in a legend
+/// tells them apart. `<all other values>` keeps its own row.
+fn merge_alike(entries: Vec<LegendEntry>) -> Vec<LegendEntry> {
+    let mut merged: Vec<LegendEntry> = Vec::with_capacity(entries.len());
+    // The rows kept so far under each label and symbol: an imported style can bring thousands of
+    // classes, and only rows that share these are compared (their stacked strokes and fills then).
+    let mut by_look = std::collections::HashMap::<_, Vec<usize>>::new();
+    // A float's bits, with one zero: 0.0 and -0.0 compare equal, so they must share a bucket.
+    let bits = |x: f32| if x == 0.0 { 0 } else { x.to_bits() };
+    for e in entries {
+        if !e.fallback {
+            let s = e.symbol;
+            let look = (e.label.clone(), s.fill, s.stroke, bits(s.stroke_width), bits(s.size), s.marker);
+            let kept = by_look.entry(look).or_default();
+            let alike = kept
+                .iter()
+                .copied()
+                .find(|&i| merged.get(i).is_some_and(|m| m.symbol == e.symbol && m.strokes == e.strokes && m.fills == e.fills));
+            if let Some(m) = alike.and_then(|i| merged.get_mut(i)) {
+                m.count = m.count.zip(e.count).map(|(a, b)| a.saturating_add(b));
+                continue;
+            }
+            kept.push(merged.len());
+        }
+        merged.push(e);
+    }
+    merged
+}
+
 /// Most unique-value classes created automatically.
 pub const MAX_UNIQUE: usize = 64;
+
+/// Validate a new class key shared by the attribute and its automatic colour rule.
+pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("Choose a non-empty class name.");
+    }
+    if name.trim() != name {
+        return Err("Remove leading or trailing whitespace from the class name.");
+    }
+    if name.chars().take(257).count() > 256 {
+        return Err("Class names may contain at most 256 characters.");
+    }
+    if rustgis_data::Value::is_null_marker(name) {
+        return Err("<Null> is reserved for missing values. Choose another class name.");
+    }
+    Ok(())
+}
 /// The most classes by an expression: a QGIS rule-based style's rules (one class each), kept when
 /// its classes are made again from the expression.
 pub const MAX_EXPRESSION_CLASSES: usize = 200;
@@ -1774,23 +1821,13 @@ impl Renderer {
 
     /// Classes present among the kept rows at the drawing scale and page.
     pub fn legend_with(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env) -> Vec<LegendEntry> {
-        let Renderer::Unique {
-            classes,
-            other,
-            class_labels,
-            other_label,
-            expression,
-            other_fills,
-            other_strokes,
-            class_strokes,
-            class_fills,
-            ..
-        } = self
+        let Renderer::Unique { classes, other, class_labels, other_label, other_fills, other_strokes, class_strokes, class_fills, .. } =
+            self
         else {
             return self.legend();
         };
         let visible = self.fallback_draws(ds);
-        if expression.is_some() && ds.features.len().saturating_mul(classes.len().max(1)) > MAX_LEGEND_STEPS {
+        if self.too_many_to_class(ds.features.len()) {
             let mut all = self.legend();
             all.retain(|e| visible || !e.fallback);
             return all;
@@ -1826,7 +1863,7 @@ impl Renderer {
                 count: None,
             });
         }
-        v
+        merge_alike(v)
     }
 
     /// Whether Unique Values' fallback draws something on `ds`; false for the other renderers.
@@ -1877,43 +1914,30 @@ impl Renderer {
         }
     }
 
-    /// The rows of a legend that counts features (#3237): those [`Renderer::legend_with`] lists of
-    /// the kept `rows` (with `all`, every row of [`Renderer::legend`]), each with the number of
-    /// those rows it stands for. No number for Proportional sizes, nor by an expression past
-    /// [`MAX_LEGEND_STEPS`], which is listed without classing its features.
-    pub fn legend_counted(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env, all: bool) -> Vec<LegendEntry> {
-        let listed = || if all { self.legend() } else { self.legend_with(ds, rows, env.clone()) };
+    /// Whether classing `features` features by expression takes more than [`MAX_LEGEND_STEPS`].
+    pub(crate) fn too_many_to_class(&self, features: usize) -> bool {
+        let Renderer::Unique { classes, expression, .. } = self else { return false };
+        expression.is_some() && features.saturating_mul(classes.len().max(1)) > MAX_LEGEND_STEPS
+    }
+
+    /// Adds to `counts` the kept `rows` of each class (#3237): Unique Values' in `classes` order,
+    /// then `<all other values>`; Graduated Colors' in the order of its breaks. Nothing for the
+    /// other renderers.
+    pub(crate) fn count_classes(&self, ds: &Dataset, rows: &[bool], env: rustgis_data::query::Env, counts: &mut Vec<u64>) {
         match self {
-            Renderer::Unique { classes, expression, .. } => {
-                if expression.is_some() && ds.features.len().saturating_mul(classes.len().max(1)) > MAX_LEGEND_STEPS {
-                    return listed();
-                }
-                let mut counts = vec![0u64; classes.len()];
-                let mut other = 0u64;
+            Renderer::Unique { classes, .. } => {
+                counts.resize(classes.len().saturating_add(1), 0);
                 self.visit_unique(ds, rows, env, |class| {
-                    match class.and_then(|i| counts.get_mut(i)) {
-                        Some(n) => *n += 1,
-                        None => other += 1,
+                    let slot = class.unwrap_or(classes.len()).min(classes.len());
+                    if let Some(n) = counts.get_mut(slot) {
+                        *n += 1;
                     }
                     true
                 });
-                // `legend()` lists the classes in `class_order`, then the fallback: so do the counts.
-                let counts = self.class_order().into_iter().filter_map(|i| counts.get(i).copied());
-                let mut entries: Vec<LegendEntry> = self.legend();
-                for (e, n) in entries.iter_mut().zip(counts.chain([other])) {
-                    e.count = Some(n);
-                }
-                if !all {
-                    // As `legend_with` lists them: the classes with a feature, and the fallback
-                    // when it has one and draws something.
-                    let visible = self.fallback_draws(ds);
-                    entries.retain(|e| e.count != Some(0) && (!e.fallback || visible));
-                }
-                entries
             }
             Renderer::Graduated { breaks, .. } => {
-                let classer = self.classer_with(ds, env.clone());
-                let mut counts = vec![0u64; breaks.len()];
+                counts.resize(breaks.len(), 0);
+                let classer = self.classer_with(ds, env);
                 for r in (0..ds.features.len()).filter(|r| rows.get(*r).copied().unwrap_or(true)) {
                     if let Some(Slot::Class(i)) = self.class_in(ds, r, &classer)
                         && let Some(n) = counts.get_mut(i)
@@ -1921,14 +1945,46 @@ impl Renderer {
                         *n += 1;
                     }
                 }
-                let mut entries = listed();
-                for (e, n) in entries.iter_mut().zip(counts) {
-                    e.count = Some(n);
-                }
-                entries
             }
-            Renderer::Single(_) | Renderer::Proportional { .. } => listed(),
+            Renderer::Single(_) | Renderer::Proportional { .. } => {}
         }
+    }
+
+    /// [`Renderer::legend`] with each entry's number of features, from [`Renderer::count_classes`];
+    /// without `all`, only the rows [`Renderer::legend_with`] would list. No `counts`, no numbers:
+    /// Unique Values by expression too large to class ([`Renderer::too_many_to_class`]). `ds` gives
+    /// the geometry family alone.
+    pub(crate) fn counted_entries(&self, ds: &Dataset, counts: Option<&[u64]>, all: bool) -> Vec<LegendEntry> {
+        let mut entries = self.class_entries();
+        match self {
+            Renderer::Unique { classes, .. } => {
+                if let Some(counts) = counts {
+                    // `class_entries()` lists the classes in `class_order`, then the fallback: so do these.
+                    let slots = self.class_order().into_iter().chain([classes.len()]);
+                    for (e, slot) in entries.iter_mut().zip(slots) {
+                        e.count = Some(counts.get(slot).copied().unwrap_or(0));
+                    }
+                }
+                if !all {
+                    // As `legend_with` lists them: the classes with a feature, and the fallback
+                    // when it has one and draws something.
+                    let visible = self.fallback_draws(ds);
+                    entries.retain(|e| e.count != Some(0) && (!e.fallback || visible));
+                }
+                // After the rows with no feature are out: a merged row stands where the first
+                // listed one does.
+                entries = merge_alike(entries);
+            }
+            Renderer::Graduated { .. } => {
+                if let Some(counts) = counts {
+                    for (slot, e) in entries.iter_mut().enumerate() {
+                        e.count = Some(counts.get(slot).copied().unwrap_or(0));
+                    }
+                }
+            }
+            Renderer::Single(_) | Renderer::Proportional { .. } => {}
+        }
+        entries
     }
 
     /// The order `legend()` lists the Unique Values classes in: their indices in `classes`, by
@@ -1969,8 +2025,18 @@ impl Renderer {
     }
 
     /// Every row of its legend, whatever the features: the classes, then a Unique Values'
-    /// `<all other values>`; none for a single symbol.
+    /// `<all other values>`; none for a single symbol. Unique Values classes that look alike and
+    /// share a label are one row ([`merge_alike`]).
     pub fn legend(&self) -> Vec<LegendEntry> {
+        match self {
+            Renderer::Unique { .. } => merge_alike(self.class_entries()),
+            _ => self.class_entries(),
+        }
+    }
+
+    /// [`Renderer::legend`] with a row for each class, as an editor of the classes lists them:
+    /// Unique Values' in [`Renderer::class_order`].
+    pub fn class_entries(&self) -> Vec<LegendEntry> {
         match self {
             Renderer::Single(_) => Vec::new(),
             Renderer::Unique {
@@ -2121,7 +2187,8 @@ impl Renderer {
     /// Sets one class's colour, outline colour and legend label (#314). A line class takes the
     /// colour as its line colour; a polygon class gets a matching outline unless `outline` names
     /// one. Colours include their alpha unless `preserve_fill_alpha` requests the polygon's
-    /// legacy translucency for RGB-only input. Returns the class's legend row as it now is.
+    /// legacy translucency for RGB-only input. Returns the class's row as it now is
+    /// ([`Renderer::class_entries`]: its own, whatever a legend lists it with).
     pub fn set_class_style(&mut self, class: &ClassRef, style: &ClassStyle, g: GeometryType) -> Result<LegendEntry, String> {
         let label = style.label.as_deref().map(normalize_label);
         let restyle = |s: &mut Symbol| {
@@ -2189,7 +2256,7 @@ impl Renderer {
             (Renderer::Graduated { .. }, _) => return Err("Graduated Colors classes are numbered from 0, the lowest".into()),
             _ => return Err("only Unique Values and Graduated Colors have classes to style".into()),
         };
-        self.legend().into_iter().nth(row).ok_or_else(|| "the class has no legend row".into())
+        self.class_entries().into_iter().nth(row).ok_or_else(|| "the class has no legend row".into())
     }
 
     /// Carries hand-made class edits over from `old` when the symbology is applied again (#314).
@@ -2728,7 +2795,8 @@ pub struct LabelClass {
     #[serde(default)]
     pub placement: LabelPlacement,
     /// A label taken by another tries nearby positions before it is left out (#1011):
-    /// round a point ([`LabelPlacement::alternatives`]), or along a non-repeated line.
+    /// round a point ([`LabelPlacement::alternatives`]), or along a non-repeated line. A polygon's
+    /// goes first where its shape fits best inside it (#3268).
     /// Off by default: placed
     /// elsewhere, a label may take the place another has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
@@ -3572,6 +3640,12 @@ impl LabelPlacement {
 }
 
 impl LabelClass {
+    /// Whether this class's polygon labels have a place inside to try before their own (#3268):
+    /// not those curved or along a guide, whose course is their place.
+    pub fn places_inside_polygons(&self) -> bool {
+        self.placement != LabelPlacement::Curved && self.guide.is_none()
+    }
+
     /// The Default class: on the first text field that looks like a name.
     pub fn default_for(ds: &Dataset) -> LabelClass {
         let field = ds
@@ -5155,6 +5229,124 @@ mod tests {
         };
         let keys: Vec<&str> = classes.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["2", "1000"]);
+    }
+
+    /// Polygons whose field `g` holds `values`.
+    fn valued(values: &[&str]) -> Dataset {
+        let mut d = Dataset::new("t", GeometryType::Polygon, vec![Field::new("g", FieldType::Text)]);
+        for g in values {
+            d.push(None, vec![Value::Text((*g).into())]);
+        }
+        d
+    }
+
+    /// `unique` with each class's legend label set by hand.
+    fn labelled(classes: &[(&str, Symbol, &str)], other: Symbol) -> Renderer {
+        let pairs: Vec<(&str, Symbol)> = classes.iter().map(|(k, s, _)| (*k, *s)).collect();
+        let mut r = unique(&pairs, other, Ramp::Ember);
+        if let Renderer::Unique { class_labels, .. } = &mut r {
+            class_labels.extend(classes.iter().map(|(k, _, l)| (k.to_string(), l.to_string())));
+        }
+        r
+    }
+
+    fn rows(entries: Vec<LegendEntry>) -> Vec<(String, Option<u64>)> {
+        entries.into_iter().map(|e| (e.label, e.count)).collect()
+    }
+
+    fn named(labels: &[&str]) -> Vec<(String, Option<u64>)> {
+        labels.iter().map(|l| (l.to_string(), None)).collect()
+    }
+
+    /// Classes that share their label and everything drawn are one legend row (#3298).
+    #[test]
+    fn classes_that_look_alike_and_share_a_label_are_one_legend_row() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let r = labelled(&[("c", s(0), "c or d"), ("d", s(0), "c or d")], s(3));
+        assert_eq!(rows(r.legend()), named(&["c or d", OTHER_VALUES]));
+        assert_eq!(rows(r.legend_for(&valued(&["c", "d"]), &[])), named(&["c or d"]));
+        // Only the later value has features.
+        assert_eq!(rows(r.legend_for(&valued(&["d"]), &[])), named(&["c or d"]));
+        // Its count is that of all its values, with and without every class listed.
+        let d = valued(&["c", "d", "d", "zz"]);
+        for all in [false, true] {
+            let counted = rows(r.counted_entries(&d, Some(&[1, 2, 1]), all));
+            assert_eq!(counted, [("c or d".into(), Some(3)), (OTHER_VALUES.into(), Some(1))], "all {all}");
+        }
+        assert_eq!(rows(r.counted_entries(&d, Some(&[0, 2, 0]), false)), [("c or d".into(), Some(2))]);
+        // Too large to count: still one row, with no number.
+        assert_eq!(rows(r.counted_entries(&d, None, true)), named(&["c or d", OTHER_VALUES]));
+    }
+
+    /// Any difference in label, symbol, stacked strokes or fills keeps two rows.
+    #[test]
+    fn classes_that_differ_keep_their_own_legend_rows() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let colours = labelled(&[("c", s(0), "x"), ("d", s(1), "x")], s(3));
+        assert_eq!(rows(colours.legend()), named(&["x", "x", OTHER_VALUES]));
+        let names = labelled(&[("c", s(0), "c"), ("d", s(0), "d")], s(3));
+        assert_eq!(rows(names.legend()), named(&["c", "d", OTHER_VALUES]));
+        let base = labelled(&[("c", s(0), "x"), ("d", s(0), "x")], s(3));
+        let mut stroked = base.clone();
+        if let Renderer::Unique { class_strokes, .. } = &mut stroked {
+            class_strokes.insert("d".into(), vec![LineStroke::default()]);
+        }
+        assert_eq!(rows(stroked.legend()), named(&["x", "x", OTHER_VALUES]));
+        let mut filled = base;
+        if let Renderer::Unique { class_fills, .. } = &mut filled {
+            class_fills.insert("d".into(), vec![FillLayer::default()]);
+        }
+        assert_eq!(rows(filled.legend()), named(&["x", "x", OTHER_VALUES]));
+    }
+
+    /// The row takes the first one's place, and `<all other values>` stays apart.
+    #[test]
+    fn a_merged_legend_row_keeps_the_first_place_and_leaves_other_values_apart() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let r = labelled(&[("1", s(0), "odd"), ("3", s(1), "three"), ("5", s(0), "odd")], s(2));
+        assert_eq!(rows(r.legend()), named(&["odd", "three", OTHER_VALUES]));
+        // With no feature in the first of them, the row is the next one's, in its place.
+        let r = labelled(&[("1", s(0), "odd"), ("3", s(1), "three"), ("5", s(0), "odd")], s(2));
+        let counted = rows(r.counted_entries(&valued(&[]), Some(&[0, 1, 2, 0]), false));
+        assert_eq!(counted, [("three".into(), Some(1)), ("odd".into(), Some(2))]);
+        // 0.0 and -0.0 are one width and one size.
+        let width = Symbol { stroke_width: 0.0, ..s(0) };
+        let size = Symbol { size: 0.0, ..s(0) };
+        for (a, b) in [(width, Symbol { stroke_width: -0.0, ..width }), (size, Symbol { size: -0.0, ..size })] {
+            let r = labelled(&[("c", a, "x"), ("d", b, "x")], s(3));
+            assert_eq!(rows(r.legend()), named(&["x", OTHER_VALUES]), "{b:?}");
+        }
+        let r = labelled(&[("c", s(2), OTHER_VALUES)], s(2));
+        assert_eq!(rows(r.legend()), named(&[OTHER_VALUES, OTHER_VALUES]));
+    }
+
+    /// The class editor and `layer.classStyle` still see each value on its own.
+    #[test]
+    fn every_class_of_a_merged_row_is_listed_and_styled_on_its_own() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let mut r = labelled(&[("c", s(0), "c or d"), ("d", s(0), "c or d")], s(3));
+        assert_eq!(rows(r.class_entries()), named(&["c or d", "c or d", OTHER_VALUES]));
+        let style = ClassStyle { label: Some("D".into()), ..Default::default() };
+        let row = r.set_class_style(&ClassRef::Value("d".into()), &style, GeometryType::Polygon).unwrap();
+        assert_eq!(row.label, "D");
+        assert_eq!(rows(r.legend()), named(&["c or d", "D", OTHER_VALUES]));
+        // `<all other values>` comes after every class, merged or not.
+        let mut r = labelled(&[("c", s(0), "c or d"), ("d", s(0), "c or d")], s(3));
+        let style = ClassStyle { label: Some("Rest".into()), ..Default::default() };
+        let row = r.set_class_style(&ClassRef::Other, &style, GeometryType::Polygon).unwrap();
+        assert_eq!((row.label.as_str(), row.fallback), ("Rest", true));
+    }
+
+    /// Graduated Colors' ranges are never merged.
+    #[test]
+    fn graduated_ranges_that_look_alike_keep_their_rows() {
+        let s = Symbol::default_for(GeometryType::Polygon, 0);
+        let mut r = graduated(&[5.0, 10.0], &[s, s], Ramp::Ember);
+        if let Renderer::Graduated { class_labels, .. } = &mut r {
+            class_labels.extend([(0, "x".to_string()), (1, "x".to_string())]);
+        }
+        assert_eq!(rows(r.legend()), named(&["x", "x"]));
+        assert_eq!(r.class_entries(), r.legend());
     }
 
     fn unique(classes: &[(&str, Symbol)], other: Symbol, ramp: Ramp) -> Renderer {

@@ -5,7 +5,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rustgis_ui_egui::rustgis_engine::{data::diagnostics::Capture, sources::message_with_address};
+use rustgis_ui_egui::rustgis_engine::{
+    data::diagnostics::{
+        Capture,
+        fetch_reason::{BROWSER_UNREACHABLE, LARGER_THAN, STALLED},
+    },
+    sources::message_with_address,
+};
 use rustgis_ui_egui::{FindChords, Inbox, RustGisApp, Services, Slot};
 
 use crate::parts::Notes;
@@ -292,7 +298,13 @@ pub fn start() {
             match result {
                 Ok(()) => el.remove(),
                 Err(e) => {
-                    el.set_inner_html(&format!("<p>RustGIS failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>"))
+                    el.set_text_content(None);
+                    for line in [format!("RustGIS failed to start: {e:?}"), "A browser with WebGPU or WebGL2 is required.".into()] {
+                        if let Ok(p) = document.create_element("p") {
+                            p.set_text_content(Some(&line));
+                            let _ = el.append_child(&p);
+                        }
+                    }
                 }
             }
         }
@@ -375,8 +387,12 @@ impl Embed {
             if !e.source().is_some_and(|s| js_sys::Object::is(&s, &from)) {
                 return;
             }
+            let sender = e.origin();
+            if !crate::embed::valid_origin(&sender) {
+                return;
+            }
             let mut origin = o.borrow_mut();
-            if origin.as_deref().is_some_and(|known| known != e.origin()) {
+            if origin.as_deref().is_some_and(|known| known != sender) {
                 return;
             }
             let Some(text) = js_sys::JSON::stringify(&e.data()).ok().and_then(|t| t.as_string()) else {
@@ -386,7 +402,7 @@ impl Embed {
                 return;
             };
             if crate::embed::parse(&value).is_some() {
-                origin.get_or_insert_with(|| e.origin());
+                origin.get_or_insert(sender);
                 q.borrow_mut().push(value);
                 ctx.request_repaint();
             }
@@ -761,6 +777,11 @@ async fn fetch_reached(
                 let max = limit.map(|n| n as u64).unwrap_or(64 << 20);
                 let (url, tail) = cache::split_tail(url);
                 let (url, range) = cache::split_range(url);
+                if let Some((a, b)) = range
+                    && cache::range_len(a, b).is_none()
+                {
+                    return Err("byte range is inverted or its length overflows".into());
+                }
                 // Share native GET routing: explicit service logins outrank implicit S3 endpoint signing.
                 let bound = url;
                 let prepared = cache::prepare_get(url)?;
@@ -790,7 +811,7 @@ async fn fetch_reached(
                 };
                 // A Copernicus Data Space sign-in's token goes to its data hosts only, as on the
                 // desktop; the request then refuses any redirect, so it never leaves them.
-                let copernicus = if prepared.signed || login.is_some() { None } else { copernicus::authorization(url) };
+                let copernicus = crate::request::copernicus_authorization(bare, login.is_some(), url);
                 // Only the request carries credentials: messages and cache keys keep the original address.
                 let request = arcgis.as_deref().unwrap_or(login_url);
                 // URL parsing in a browser can normalize a numeric or escaped hostname. Judge
@@ -850,7 +871,7 @@ async fn fetch_reached(
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
-        let stalled = || format!("nothing came in {} seconds", STALL_MS / 1000);
+        let stalled = || format!("{STALLED} {} seconds", STALL_MS / 1000);
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message
             // only on requests without a login: even a browser's error may repeat credentials.
@@ -867,7 +888,7 @@ async fn fetch_reached(
                         e.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message())).unwrap_or_else(|| err(e))
                     };
                     format!(
-                        "the browser couldn't reach it (offline, blocked by a browser extension or the network, or the server doesn't accept requests from web pages): {why}"
+                        "{BROWSER_UNREACHABLE} (offline, blocked by a browser extension or the network, or the server doesn't accept requests from web pages): {why}"
                     )
                 })?
                 .dyn_into()
@@ -930,7 +951,7 @@ async fn fetch_reached(
                         if whole_tail.is_some() {
                             return Err(message_with_address(&url, cache::NO_RANGES));
                         }
-                        return Err(format!("larger than {max} bytes"));
+                        return Err(format!("{LARGER_THAN} {max} bytes"));
                     }
                     let at = bytes.len();
                     bytes.resize(at + n, 0);
@@ -1020,7 +1041,7 @@ async fn post_json(
         let result = async {
             let resp: web_sys::Response = wasm_bindgen_futures::JsFuture::from(promise)
                 .await
-                .map_err(|_| "the browser couldn't reach it (offline, or the server doesn't accept requests from web pages)".to_string())?
+                .map_err(|_| format!("{BROWSER_UNREACHABLE} (offline, or the server doesn't accept requests from web pages)"))?
                 .dyn_into()
                 .map_err(err)?;
             diagnostics.answered(resp.status());
@@ -1121,7 +1142,7 @@ async fn head(
         let result = async {
             let resp: web_sys::Response = wasm_bindgen_futures::JsFuture::from(promise)
                 .await
-                .map_err(|_| "the browser couldn't reach it (offline, or the server doesn't accept requests from web pages)".to_string())?
+                .map_err(|_| format!("{BROWSER_UNREACHABLE} (offline, or the server doesn't accept requests from web pages)"))?
                 .dyn_into()
                 .map_err(err)?;
             diagnostics.answered(resp.status());
@@ -1173,13 +1194,15 @@ async fn http(
     let limit = reply_limit(&req);
     let err = |e: wasm_bindgen::JsValue| format!("{e:?}");
     if !allowed_url(&req.url) {
-        return Err(format!("{}: only HTTPS addresses, or plain HTTP on this computer or network, are allowed", req.url).into());
+        return Err(crate::request::disallowed_assistant_url_error(&req.url).into());
     }
     let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();
     init.set_method(req.method);
-    // The API key is never carried on to another address.
+    // The API key is never carried on to another address; no cookies or referrer leave with it.
     init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_credentials(web_sys::RequestCredentials::Omit);
+    init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
     let headers = web_sys::Headers::new().map_err(err)?;
     for (k, v) in &req.headers {
         headers.set(k, v).map_err(err)?;
@@ -1379,30 +1402,17 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Script"), &["txt"])
             } else if purpose == "shapefile" {
                 rfd::AsyncFileDialog::new().add_filter("Shapefile", &["shp", "dbf", "shx", "prj", "cpg", "zip"])
-            } else if purpose == "project" {
-                rfd::AsyncFileDialog::new().add_filter(
-                    rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, GeoLibre)"),
-                    &["rgis", "rgisx", "rgispkg", "geolibre", "json"],
-                )
+            } else if let Some(exts) = crate::picker::filter_extensions(purpose) {
+                let label = if purpose == "project" {
+                    rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")
+                } else if purpose == "geolibre" {
+                    rustgis_ui_egui::tl!("GeoLibre project")
+                } else {
+                    "RustGIS items"
+                };
+                rfd::AsyncFileDialog::new().add_filter(label, exts)
             } else if purpose == "qgisProject" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), &["qgs", "qgz"])
-            } else if purpose == "item" {
-                rfd::AsyncFileDialog::new().add_filter(
-                    "RustGIS items",
-                    &[
-                        "rgismap",
-                        "rgismpk",
-                        "rgispkg",
-                        "rgislyr",
-                        "rgisstyle",
-                        "rgisramp",
-                        "rgistemplate",
-                        "rgistask",
-                        "rgisbookmarks",
-                        "rgis",
-                        "rgisx",
-                    ],
-                )
             } else if purpose == "ramp" {
                 rfd::AsyncFileDialog::new().add_filter("Colour ramps", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"])
             } else if purpose == "layout" {

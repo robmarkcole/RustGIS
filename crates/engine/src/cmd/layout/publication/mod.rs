@@ -165,6 +165,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         Some(Value::String(path)) if path.trim().to_ascii_lowercase().ends_with(".png") => Some(path.trim().to_string()),
         Some(_) => return Err("coverage is the path of a .png file to write the coverage grid to".into()),
     };
+    if let Some(path) = coverage_path.as_deref().filter(|_| s.downloads_files()) {
+        return Err(format!("{path}: the web app can't write the coverage image to a path; leave out coverage, or use the desktop app"));
+    }
     // No orientation asked: the one the area's map comes out larger on, from its extents east to
     // west and north to south on the map's projection and the room the style leaves the map.
     let profile = match &auto {
@@ -602,7 +605,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                                 Broken::from(crate::render::report::wrap_with(&t, iw, width))
                             };
                             let kh = lines.lines.len() as f64 * pitch(pt) + 1.0 * k;
-                            let mut kind = pub_text(lines, pt, accent, true, TextAlign::Left);
+                            let colour = accent_ink(accent, page_colour.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF)), ink);
+                            let mut kind = pub_text(lines, pt, colour, true, TextAlign::Left);
                             // The stored text is in capitals but for its tokens, which the case
                             // covers (#3126). With nothing left to raise, no case: a saved project
                             // asks for none.
@@ -2027,6 +2031,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     hide_other: false,
                     show_no_data: false,
                     exclude: legend.left_out(&context),
+                    layer_order: Vec::new(),
                     columns: legend_cols,
                     labels: Default::default(),
                     color: None,

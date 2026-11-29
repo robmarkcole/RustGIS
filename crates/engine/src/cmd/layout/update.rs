@@ -415,6 +415,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And its layers' order (#3279).
+    let new_order = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, .. }) => legend_layer_order(s, l, *frame, p)?,
+            _ if p.get("layerOrder").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_ORDER.into()),
+            _ => None,
+        }
+    };
     // And its labels, put in over those it has.
     let new_labels = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -588,6 +597,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             hide_other,
             show_no_data,
             exclude,
+            layer_order,
             columns,
             labels,
             text_size,
@@ -605,6 +615,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(names) = new_exclude {
                 *exclude = names;
+            }
+            if let Some(names) = new_order {
+                *layer_order = names;
             }
             if let Some(v) = new_fit {
                 *fit = v;
@@ -838,6 +851,17 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some((_, Some(name))) = &new_sections {
         say_section_not_drawn(s, li, id, name);
+    }
+    // A frame moved or resized takes its profiles with it (#2863); a profile's own box is its frame's.
+    let profile = s.project.layouts.get(li).and_then(|l| l.element(id)).filter(|e| e.kind.is_profile()).map(|e| e.name.clone());
+    if let Some(l) = s.project.layouts.get_mut(li) {
+        l.fit_profiles();
+    }
+    if let Some(name) = profile.filter(|_| given(&["x", "y", "w", "h"])) {
+        s.notify(
+            format!("Element Properties: the profile '{name}' keeps beside its frame, whose side is its box: x, y, w and h are not used"),
+            false,
+        );
     }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {

@@ -1298,6 +1298,15 @@ impl SourceLayer {
         self.info().filter(|_| !database)?.count
     }
 
+    /// Whether the `n` features read from it are all its source holds: asked of the source when
+    /// its count may be wrong ([`FeatureSource::holds_more_than`], #2898), else by its exact count.
+    pub fn holds_only(&self, n: u64) -> bool {
+        match self.handle.as_ref().and_then(|h| h.holds_more_than(n)) {
+            Some(more) => !more,
+            None => self.exact_count() == Some(n),
+        }
+    }
+
     /// Whether its source tests its features against a box in its own system
     /// ([`FeatureSource::reads_own_box`]); no until it is open.
     pub fn reads_own_box(&self) -> bool {
@@ -1307,6 +1316,13 @@ impl SourceLayer {
     /// A source that can be read whole a chunk at a time, for an export.
     pub fn visit_source(&self) -> Option<Arc<dyn FeatureSource>> {
         self.handle.as_ref().filter(|h| h.visits_chunks()).cloned()
+    }
+
+    /// [`SourceLayer::visit_source`] for a legend's counts, which every drawing of the page reads
+    /// again: not a live service's, which a tool or an export may page through whole, and never
+    /// past the refusal of an incompatible schema.
+    pub fn count_source(&self) -> Option<Arc<dyn FeatureSource>> {
+        self.visit_source().filter(|h| !self.schema_refused && h.info().format != rustgis_data::source::arcgis::FORMAT)
     }
 
     /// A source that can provide all features in an extent a chunk at a time.
