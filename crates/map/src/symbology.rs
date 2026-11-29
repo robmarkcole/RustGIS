@@ -1082,6 +1082,7 @@ pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
 /// The most classes by an expression: a QGIS rule-based style's rules (one class each), kept when
 /// its classes are made again from the expression.
 pub const MAX_EXPRESSION_CLASSES: usize = 200;

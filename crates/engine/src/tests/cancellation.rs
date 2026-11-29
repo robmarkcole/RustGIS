@@ -813,17 +813,25 @@ fn synchronous_add_field_mid_loop_cancel_restores_rows_fields_and_history() {
         let depth = s.undo_depth();
         let redo = s.redo_labels().collect::<Vec<_>>();
         assert!(!redo.is_empty());
-        let probe = Arc::new(CancelAfter(AtomicU64::new(0)));
-        let guard = progress::install(Some(probe.clone()));
-        let error = s.run("edit.addField", &p).unwrap_err();
-        drop(guard);
-        assert!(error.contains("cancelled"), "{error}");
-        assert_eq!(probe.0.load(Ordering::Relaxed), 5, "cancellation happened after several row writes");
-        let after = if table { &s.project.table(id).unwrap().dataset } else { &s.map().layer(id).unwrap().dataset };
-        assert_eq!(after.fields, before.fields);
-        assert_eq!(after.features.to_vec(), before.features.to_vec());
-        assert_eq!(s.undo_depth(), depth);
-        assert_eq!(s.redo_labels().collect::<Vec<_>>(), redo);
+        for shared in [false, true] {
+            let probe = Arc::new(CancelAfter(AtomicU64::new(0)));
+            let guard = progress::install(Some(probe.clone()));
+            let error = if shared {
+                let op = s.authorize("edit.addField", &p).unwrap();
+                s.invoke(op, crate::policy::Txn::Shared)
+            } else {
+                s.run("edit.addField", &p)
+            }
+            .unwrap_err();
+            drop(guard);
+            assert!(error.contains("cancelled"), "{error}");
+            assert_eq!(probe.0.load(Ordering::Relaxed), 5, "cancellation happened after several row writes");
+            let after = if table { &s.project.table(id).unwrap().dataset } else { &s.map().layer(id).unwrap().dataset };
+            assert_eq!(after.fields, before.fields);
+            assert_eq!(after.features.to_vec(), before.features.to_vec());
+            assert_eq!(s.undo_depth(), depth);
+            assert_eq!(s.redo_labels().collect::<Vec<_>>(), redo);
+        }
         s.run("edit.addField", &p).unwrap();
         let after = if table { &s.project.table(id).unwrap().dataset } else { &s.map().layer(id).unwrap().dataset };
         assert_eq!(after.fields.len(), 2);
