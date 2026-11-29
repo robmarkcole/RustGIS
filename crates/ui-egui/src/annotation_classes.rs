@@ -201,6 +201,9 @@ fn choices(app: &RustGisApp) -> (std::collections::BTreeMap<String, Option<egui:
     {
         more = classes.len() > 64;
         for (name, symbol) in classes.iter().take(64) {
+            if rustgis_engine::map::symbology::validate_class_name(name).is_err() {
+                continue;
+            }
             let c = symbol.fill;
             choices.entry(name.clone()).or_insert(Some(egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), c.a())));
         }
@@ -232,6 +235,7 @@ pub(crate) fn menu(app: &mut RustGisApp, ui: &mut egui::Ui, layer: u32, row: usi
     }
     let name = match field(app) {
         Ok(name) => name.to_string(),
+        Err(_) if app.annotation.classes.field.is_none() && app.ui.right != Some(RightPane::Annotation) => return,
         Err(_) => {
             ui.add_enabled(false, egui::Button::new(tl!("Change class")))
                 .on_disabled_hover_text(tl!("Choose a text class field in Annotate first."));
@@ -246,9 +250,6 @@ pub(crate) fn menu(app: &mut RustGisApp, ui: &mut egui::Ui, layer: u32, row: usi
     ui.menu_button(tl!("Change class"), |ui| {
         ui.set_max_width(220.);
         for (value, color) in &choices {
-            if value.trim().is_empty() {
-                continue;
-            }
             if class_row(ui, value, *color, current.as_ref() == Some(value)).clicked() {
                 let _ = app.run("ui.annotationAssignClass", json!({"value":value}));
                 ui.close();
@@ -516,12 +517,18 @@ mod tests {
         use rustgis_engine::data::Value as Cell;
         let mut data = Dataset::new("Classes", GeometryType::Polygon, vec![Field::new("class", FieldType::Text)]);
         data.push(None, vec![Cell::Text("seed".into())]);
+        data.push(None, vec![Cell::Text(" padded ".into())]);
         let mut session = Session::new(Project::default());
         let id = session.map_mut().add_dataset(data);
         session.active_layer = Some(id);
         let mut app = RustGisApp::new(session);
         app.run("edit.enable", json!({"on":true})).unwrap();
         app.run("select.rows", json!({"rows":[0]})).unwrap();
+        app.run("layer.symbology", json!({"type":"unique","field":"class"})).unwrap();
+        sync(&mut app);
+        let (offered, _) = choices(&app);
+        assert!(offered.contains_key("seed"));
+        assert!(!offered.contains_key(" padded ") && !offered.contains_key("padded"));
         app.run("ui.annotationClass", json!({"value":"  car  "})).unwrap();
         assert_eq!(app.annotation.classes.value.as_deref(), Some("car"));
         assert!(app.session.map().layer(id).unwrap().renderer.legend().iter().any(|entry| entry.label == "car"));
@@ -544,6 +551,27 @@ mod tests {
         app.run("ui.annotationClass", json!({"value":maximum})).unwrap();
         app.run("ui.annotationAssignClass", json!({})).unwrap();
         assert_eq!(app.session.map().layer(id).unwrap().dataset.value(0, 0), &Cell::Text(maximum));
+    }
+
+    #[test]
+    fn ordinary_polygon_menu_only_offers_classes_after_choosing_a_field() {
+        use egui_kittest::kittest::Queryable;
+        let mut session = Session::new(Project::default());
+        let mut data = Dataset::new("Annotations", GeometryType::Polygon, vec![Field::new("kind", FieldType::Text)]);
+        data.push(None, vec![rustgis_engine::data::Value::Text("car".into())]);
+        let id = session.map_mut().add_dataset(data);
+        session.active_layer = Some(id);
+        let mut app = RustGisApp::new(session);
+        app.run("select.rows", json!({"rows":[0]})).unwrap();
+        let mut h = egui_kittest::Harness::builder().build_ui_state(move |ui, app| menu(app, ui, id, 0), app);
+        h.run();
+        assert!(h.query_by_label("Change class").is_none());
+        select_field(h.state_mut(), &json!({"field":"kind"})).unwrap();
+        h.step();
+        assert!(h.query_by_label("Change class").is_some());
+        select_field(h.state_mut(), &json!({"field":null})).unwrap();
+        h.step();
+        assert!(h.query_by_label("Change class").is_none());
     }
 
     #[test]

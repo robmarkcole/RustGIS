@@ -12672,6 +12672,9 @@ fn class_assignment_restores_styling_atomically_and_refusals_leave_everything_un
         let depth = s.undo_depth();
         assert!(s.run("edit.setValue", &json!({"row":0,"field":"class","value":"plane","classStyle":true})).is_err());
         assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "a refused colour rule also rolls back the attribute");
+        let op = s.authorize("edit.setValue", &json!({"row":0,"field":"class","value":"plane","classStyle":true})).unwrap();
+        assert!(s.invoke(op, crate::policy::Txn::Shared).is_err());
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "a caller may handle a failed shared step and continue");
         assert_eq!(s.undo_depth(), depth);
     }
     assert!(s.run("layer.classStyle", &json!({"field":"class","value":"TRUCK","color":"#123456"})).unwrap_err().contains("create"));
