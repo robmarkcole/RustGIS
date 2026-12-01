@@ -45,6 +45,8 @@ pub struct Workflow {
     #[cfg(not(target_arch = "wasm32"))]
     similar_next: u64,
     pub script: String,
+    /// Focus the editor when the Script pane next draws, after Command Search closes.
+    pub(crate) script_focus_requested: bool,
     pub script_out: Vec<(String, bool)>,
     /// The Script pane's last run, shown above its results.
     pub script_last: Option<ScriptRun>,
@@ -313,16 +315,15 @@ fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[Strin
         .on_hover_text(tl!(name));
 }
 
-/// Asks where a desktop conversion goes before starting its export worker. Browser downloads
-/// retain the text-returning command; that command refuses a streamed layer's partial view.
+/// Asks where a desktop conversion goes before starting its export worker; where the app
+/// downloads, the command's file is offered instead.
 fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
     let format = app.workflow.format.clone();
     let ext = if format == "wkt" { "csv" } else { &format };
     let name = format!("{}.{ext}", app.workflow.layer);
     let mut params = json!({"layer": app.workflow.layer, "format": format});
     if app.services.download.is_some() {
-        let answer = app.session.run("data.convert", &params)?;
-        app.download_bytes(&name, answer["text"].as_str().unwrap_or("").as_bytes().to_vec());
+        app.run_offering("data.convert", &name, params, None)?;
     } else if let Some(path) = crate::dialogs::pick_save(&name, &[ext], tl!("Converted data")) {
         params["path"] = json!(path);
         #[cfg(not(target_arch = "wasm32"))]
@@ -525,6 +526,8 @@ pub fn land_job(app: &mut RustGisApp) -> bool {
             // Likewise: its project was closed, so the raster it is making has nowhere to go.
             if !workflows::raster_waiting(&app.session, *id) {
                 job.control.cancel();
+                // Forgotten, so it holds no place among the runs kept waiting.
+                workflows::raster_abandon(&mut app.session, *id);
                 let name = job.name;
                 let section = job.section;
                 app.workflow.job = None;
@@ -565,7 +568,11 @@ pub fn land_job(app: &mut RustGisApp) -> bool {
                     show_job(app, job.section, result);
                 }
                 Ok(false) => dropped(app, job.section, job.name),
-                Err(e) => show_job(app, job.section, Err(e)),
+                Err(e) => {
+                    // It can't land now: forgotten, so it holds no place among the runs kept.
+                    workflows::raster_abandon(&mut app.session, id);
+                    show_job(app, job.section, Err(e));
+                }
             },
             Some(Err(e)) => {
                 workflows::raster_abandon(&mut app.session, id);
@@ -659,7 +666,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("similar", "Embeddings"),
     ("interop", "Data Interop"),
     ("environments", "Environments"),
-    ("models", "ModelBuilder"),
+    ("models", "Model Designer"),
     ("georeference", "Georeference"),
     ("change", "Change Detection"),
     ("trend", "Trend Analysis"),
@@ -1569,19 +1576,22 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             if kind == "reality" {
                 combo(ui, "wf_mesh", "Layer", &mut app.workflow.layer, &rasters);
                 if ui.button(tl!("Export Mesh (OBJ)…")).clicked() {
-                    match app.session.run("imagery.mesh", &json!({"layer": app.workflow.layer})) {
-                        Ok(v) => {
-                            let name = format!("{}.obj", app.workflow.layer);
-                            let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
-                            if app.services.download.is_some() {
-                                app.download_bytes(&name, bytes);
-                            } else if let Some(path) = crate::dialogs::pick_save(&name, &["obj"], tl!("3D mesh")) {
-                                app.workflow.error = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes)
-                                    .err()
-                                    .map(|e| e.to_string());
+                    let name = format!("{}.obj", app.workflow.layer);
+                    let params = json!({"layer": app.workflow.layer});
+                    if app.services.download.is_some() {
+                        app.workflow.error = app.run_offering("imagery.mesh", &name, params, None).err();
+                    } else {
+                        match app.session.run("imagery.mesh", &params) {
+                            Ok(v) => {
+                                let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
+                                if let Some(path) = crate::dialogs::pick_save(&name, &["obj"], tl!("3D mesh")) {
+                                    app.workflow.error = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes)
+                                        .err()
+                                        .map(|e| e.to_string());
+                                }
                             }
+                            Err(e) => app.workflow.error = Some(e),
                         }
-                        Err(e) => app.workflow.error = Some(e),
                     }
                 }
             }
@@ -1590,17 +1600,17 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             heading(ui, "Models");
             let models: Vec<(String, usize)> = app.session.project.models.iter().map(|m| (m.name.clone(), m.steps.len())).collect();
             if ui
-                .button(tl!("Open ModelBuilder"))
+                .button(tl!("Open Model Designer"))
                 .on_hover_text(tl!("Draw a model: chain tools from input layers to the results to keep"))
                 .clicked()
             {
-                let _ = app.run("ui.modelBuilder", Value::Null);
+                let _ = app.run("ui.modelDesigner", Value::Null);
             }
             for (n, steps) in models {
                 ui.horizontal(|ui| {
                     ui.label(crate::i18n::fmt("{name} ({n} steps)", &[("name", &n), ("n", &steps.to_string())]));
-                    if ui.small_button(tl!("Open")).on_hover_text(tl!("Open in ModelBuilder")).clicked() {
-                        let _ = app.run("ui.modelBuilder", json!({"name": n}));
+                    if ui.small_button(tl!("Open")).on_hover_text(tl!("Open in Model Designer")).clicked() {
+                        let _ = app.run("ui.modelDesigner", json!({"name": n}));
                     }
                     // On the desktop its tools run on a thread of their own, the status bar
                     // showing it and Cancel; its result shows here once it lands.
@@ -1624,7 +1634,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 match app.run("model.new", json!({"name": "Model", "fromHistory": true})) {
                     Ok(v) => {
                         let name = v["model"].as_str().unwrap_or_default().to_string();
-                        let _ = app.run("ui.modelBuilder", json!({"name": name}));
+                        let _ = app.run("ui.modelDesigner", json!({"name": name}));
                     }
                     Err(e) => app.workflow.error = Some(e),
                 }
@@ -2527,6 +2537,10 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
         }
         out
     });
+    if std::mem::take(&mut app.workflow.script_focus_requested) {
+        out.inner.response.request_focus();
+        ui.ctx().request_repaint();
+    }
     // The same for its error's click (see the mark's paint above).
     let stopped = stopped.filter(|_| !out.inner.response.changed());
     let clicked = crate::scriptcomplete::show(ui, box_id, &out.inner, out.inner_rect, &app.workflow.script, &app.session);

@@ -5,12 +5,42 @@ use super::*;
 /// A scale bar's keys beyond its details ([`SCALE_BAR_KEYS`]).
 pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "units", "divisions", "color", "fill", "textSize", "decimals"];
 
+/// A map frame's extent indicators with the one the object `v` names restyled, or removed with
+/// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
+fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicator>, String> {
+    let mut list = kind.extent_indicators();
+    if list.is_empty() {
+        return Err("this frame has no extent indicator: add one with layout.addElement (kind extentIndicator)".into());
+    }
+    let remove = match v.get("remove") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("remove is true or false".into()),
+    };
+    let at = match v.get("of").filter(|of| !of.is_null()) {
+        Some(of) => {
+            let of = of.as_u64().ok_or("of is the id of a frame this one outlines")?;
+            list.iter().position(|i| u64::from(i.of) == of).ok_or_else(|| format!("this frame doesn't outline {of}"))?
+        }
+        None if list.len() == 1 => 0,
+        None => return Err(format!("this frame outlines {} frames: say which with of", list.len())),
+    };
+    if let Some(i) = list.get_mut(at) {
+        // Read before a removal too: a bad colour or width is refused either way.
+        (i.color, i.width) = indicator_style(v, (i.color, i.width))?;
+    }
+    if remove {
+        list.remove(at);
+    }
+    Ok(list)
+}
+
 /// A north arrow or scale bar with the options in `p` over `kind`'s; `None` for other elements
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline } => {
-            if ["style", "fill", "outline"].iter().all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name } => {
+            if ["style", "fill", "outline", "font", "fallback"].iter().all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -18,11 +48,14 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                     .ok_or_else(|| format!("unknown north arrow style '{v}' (classic, compass, triangle or star)"))?,
                 None => *style,
             };
+            let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             Ok(Some(ElementKind::NorthArrow {
                 frame: *frame,
                 style,
                 fill: color(p, "fill", *fill)?,
                 outline: color(p, "outline", *outline)?,
+                font,
+                font_name,
             }))
         }
         ElementKind::ScaleBar {
@@ -40,8 +73,11 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             unit_label_position,
             decimals,
             fit,
+            font,
+            font_name,
         } => {
-            if SCALE_BAR_LOOK_KEYS.iter().chain(SCALE_BAR_KEYS.iter()).all(|k| p.get(k).is_none()) {
+            let keys = SCALE_BAR_LOOK_KEYS.iter().chain(SCALE_BAR_KEYS.iter()).chain(["font", "fallback"].iter());
+            if keys.into_iter().all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "alternating, stepped or line")? {
@@ -56,8 +92,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 }
                 None => *units,
             };
-            let divisions =
-                given_num(p, "divisions", "a number")?.map_or(*divisions, |n| n.round().clamp(1.0, MAX_SCALE_DIVISIONS as f64) as usize);
+            let divisions = given_count_from(p, "divisions", 1, MAX_SCALE_DIVISIONS)?.unwrap_or(*divisions);
             let (color, fill) = (color(p, "color", *c)?, color(p, "fill", *fill)?);
             let text_size = text_size_param(p, "textSize", SCALE_BAR_TEXT_PT)?.unwrap_or(*text_size);
             // Its details, each read before any is set: one part is the division whole.
@@ -70,16 +105,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             }
             // As a chart's: "auto", the decimals each label needs, or that many with the thousands
             // apart, a whole number given as the counts are; null leaves them as they are.
-            let decimals = match p.get("decimals").filter(|v| !v.is_null()) {
-                None => *decimals,
-                Some(v) if v.as_str().is_some_and(|t| t.trim().eq_ignore_ascii_case("auto")) => None,
-                Some(_) => given_count(p, "decimals", MAX_SCALE_DECIMALS)
-                    .ok()
-                    .flatten()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .map(Some)
-                    .ok_or_else(|| format!("decimals is \"auto\" or a whole number from 0 to {MAX_SCALE_DECIMALS}"))?,
-            };
+            let decimals = given_decimals(p, MAX_SCALE_DECIMALS)?.unwrap_or(*decimals);
             let label_position =
                 given_choice(p, "labelPosition", ScaleLabelPosition::from_name, "above or below")?.unwrap_or(*label_position);
             let unit_label_position =
@@ -99,6 +125,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 }
                 Some(_) => return Err("unitLabel is text, or null for the unit's abbreviation".into()),
             };
+            let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             Ok(Some(ElementKind::ScaleBar {
                 frame: *frame,
                 units,
@@ -114,6 +141,8 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 unit_label_position,
                 decimals,
                 fit,
+                font,
+                font_name,
             }))
         }
         ElementKind::Rectangle { fill, outline, width, dash, .. } | ElementKind::Ellipse { fill, outline, width, dash } => {
@@ -123,7 +152,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             let dash = element_dash(p)?.unwrap_or(*dash);
             // The outline's colour is "outline", or "color" as when adding one.
             let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", color(p, "color", *outline)?)?);
-            let width = shape_width(p, *width)?.clamp(0.0, 50.0);
+            let width = shape_width(p, *width)?.clamp(super::elements::SHAPE_WIDTH.0, super::elements::SHAPE_WIDTH.1);
             Ok(Some(match kind {
                 ElementKind::Rectangle { radius, .. } => {
                     ElementKind::Rectangle { fill, outline, width, radius: corner_radius(p, *radius)?, dash }
@@ -138,7 +167,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             let dash = element_dash(p)?.unwrap_or(*dash);
             let dir = line_dir(p, *dir)?;
             let head = line_head(p, *head)?;
-            let width = shape_width(p, *width)?.clamp(0.1, 50.0);
+            let width = shape_width(p, *width)?.clamp(super::elements::LINE_WIDTH.0, super::elements::LINE_WIDTH.1);
             Ok(Some(ElementKind::Line { color: color(p, "color", *c)?, width, dir, head, dash }))
         }
         _ => Ok(None),
@@ -147,6 +176,12 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
 
 pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let id = element_id(p)?;
+    // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
+    if let Ok(li) = index(s, p)
+        && is_profile(s, li, id)
+    {
+        return update_profile(s, p, li, id);
+    }
     // The first frame's map as it is, to say what the texts lose only when it changes (#2853).
     let map_before = index(s, p).ok().and_then(|li| first_frame_map(s, li));
     // Checked before anything changes, so a bad value leaves the element as it was.
@@ -201,6 +236,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Table { .. }) => table_rows(p)?,
         _ => None,
     };
+    // A table's fields, read against the layer it will show; its header.
+    if !matches!(current, Some(ElementKind::Table { .. })) && TABLE_ONLY_KEYS.iter().any(|k| gives(p, k)) {
+        return Err(ONLY_TABLE_LOOK.into());
+    }
+    let new_header = table_header(p)?;
+    let new_fields = table_update(s, p, li, id, checked.as_ref())?;
+    let new_sort = table_sort_update(s, p, li, id, checked.as_ref())?;
+    let new_descending = table_switch(p, "descending")?;
+    let new_selected_only = table_switch(p, "selectedOnly")?;
     // A chart's options, read over its own on the layer it will chart.
     let (new_chart, chart_field, chart_said) = match chart_update(s, p, li, id, checked.as_ref())? {
         Some((o, f, said)) => (Some(o), f, said),
@@ -212,10 +256,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         match l.element(id).map(|e| &e.kind) {
             Some(ElementKind::Colorbar { frame, .. }) => {
-                let layer = match given_name(p, "layer", "a raster layer's name")? {
-                    Some(n) if n.trim().is_empty() => Some(None),
-                    Some(n) => Some(colorbar_layer(s, l, *frame, Some(n))?),
+                // The frame's map is read only for a layer given: a colorbar whose map is gone still
+                // takes its other changes, and empty sets it back to the map's default.
+                let layer = match p.get("layer").filter(|v| !v.is_null()) {
                     None => None,
+                    Some(Value::String(n)) if n.trim().is_empty() => Some(None),
+                    Some(_) => {
+                        let named = given_layer_in(frame_map(s, l, *frame)?, p, "a raster layer's name")?;
+                        Some(colorbar_layer(s, l, *frame, named)?)
+                    }
                 };
                 Some((layer, orientation(p)?, tick_side(p)?, ticks(p)?))
             }
@@ -228,18 +277,23 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     // `true` adds the default one, an object changes the options it names, and null (not set)
     // leaves it as it is.
     let held;
-    let (restyled, new_grid, new_indicator, new_border, new_sections) = {
+    let (restyled, new_grid, new_indicator, new_numbers, new_border, new_sections) = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let kind = &l.element(id).ok_or_else(|| format!("no element {id}"))?.kind;
-        // `"extentIndicator": false` takes the frame's indicator away; an object restyles it.
+        // `"extentIndicator": false` takes the frame's indicators away; an object restyles or
+        // removes one.
         let indicator = match (kind, p.get("extentIndicator").filter(|v| !v.is_null())) {
-            (ElementKind::MapFrame { .. }, Some(Value::Bool(false))) => Some(None),
-            (ElementKind::MapFrame { extent_of: Some(_), .. }, Some(v @ Value::Object(_))) => Some(Some(indicator_style(v, Some(kind))?)),
-            (ElementKind::MapFrame { .. }, Some(Value::Object(_))) => {
-                return Err("this frame has no extent indicator: add one with layout.addElement (kind extentIndicator)".into());
-            }
-            (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentIndicator is an object of color and width, or false".into()),
+            (ElementKind::MapFrame { .. }, Some(Value::Bool(false))) => Some(Vec::new()),
+            (ElementKind::MapFrame { .. }, Some(v @ Value::Object(_))) => Some(changed_indicators(kind, v)?),
+            (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentIndicator is an object, or false".into()),
             (_, Some(_)) => return Err("only map frames have an extent indicator".into()),
+            _ => None,
+        };
+        // Whether the frame numbers its extent indicators (#3394).
+        let numbers = match (kind, p.get("extentNumbers").filter(|v| !v.is_null())) {
+            (ElementKind::MapFrame { .. }, Some(Value::Bool(on))) => Some(*on),
+            (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentNumbers is true or false".into()),
+            (_, Some(_)) => return Err("only map frames number their extent indicators".into()),
             _ => None,
         };
         // `"border": null` gives the frame the default border back; an object changes the colour
@@ -277,8 +331,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         if let (Some((_, Some(_))), Some(v)) = (&sections, p.get("section")) {
             said.extend(held_width(v, "section width", rustgis_map::layout::SECTION_WIDTHS));
         }
-        if let (ElementKind::MapFrame { .. }, Some(Some(_))) = (kind, &indicator)
-            && let Some(v) = p.get("extentIndicator")
+        if let (ElementKind::MapFrame { .. }, Some(v @ Value::Object(_))) = (kind, p.get("extentIndicator"))
+            && v.get("remove") != Some(&Value::Bool(true))
         {
             let range = (rustgis_map::layout::MIN_INDICATOR_WIDTH, rustgis_map::layout::MAX_INDICATOR_WIDTH);
             said.extend(held_width(v, "extent indicator width", range));
@@ -287,7 +341,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             said.extend(held_width(v, "border width", (0.0, rustgis_map::layout::MAX_FRAME_BORDER_WIDTH)));
         }
         held = said;
-        (restyle(kind, p)?, grid, indicator, border, sections)
+        (restyle(kind, p)?, grid, indicator, numbers, border, sections)
     };
     // A line turned to an "angle" or made a "length" long, about its centre: its new box,
     // direction and heads.
@@ -358,6 +412,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { italic, align, letter_spacing, font, font_name, .. }) => {
             Some((text_style(p, *italic, *align, *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
         }
+        // A north arrow's and a scale bar's are read with their look, by `restyle`.
+        Some(ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. }) => None,
         _ if gives_font(p) => return Err(ONLY_TEXT_FONT.into()),
         _ => None,
     };
@@ -386,12 +442,16 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { bold, .. }) => b(p, "bold").unwrap_or(*bold),
         _ => false,
     };
-    let font_told = match &new_text_style {
-        Some(((italic, _, _), (f, n))) if gives_font(p) => {
-            font_warning(*f, n.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (bold_now, *italic))
-        }
+    // The family asked for: a text's, a north arrow's, whose `N` is bold, or a scale bar's.
+    let asked = match (&new_text_style, &restyled) {
+        (Some(((italic, _, _), (f, n))), _) => Some((*f, n.as_deref(), (bold_now, *italic))),
+        (None, Some(ElementKind::NorthArrow { font, font_name, .. })) => Some((*font, font_name.as_deref(), (true, false))),
+        (None, Some(ElementKind::ScaleBar { font, font_name, .. })) => Some((*font, font_name.as_deref(), (false, false))),
         _ => None,
     };
+    let font_told = asked
+        .filter(|_| gives_font(p))
+        .and_then(|(f, n, style)| font_warning(f, n, p.get("fallback").is_some_and(|v| !v.is_null()), style));
     if p.get("radius").is_some_and(|v| !v.is_null())
         && !matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Rectangle { .. }))
     {
@@ -421,6 +481,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         match l.element(id).map(|e| &e.kind) {
             Some(ElementKind::Legend { frame, .. }) => legend_layer_order(s, l, *frame, p)?,
             _ if p.get("layerOrder").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_ORDER.into()),
+            _ => None,
+        }
+    };
+    // And the layers it starts its columns at (#3445).
+    let new_breaks = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, .. }) => legend_column_breaks(s, l, *frame, p)?,
+            _ if p.get("columnBreaks").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_BREAKS.into()),
             _ => None,
         }
     };
@@ -465,8 +534,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let new_columns = legend_columns_param(p)?;
     let new_names = legend_names_param(p)?;
     let new_counts = legend_counts_param(p)?;
+    let new_one_row = legend_one_row_param(p)?;
     let kind_of = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     let is_legend = kind_of.is_some_and(|k| matches!(k, ElementKind::Legend { .. }));
+    let is_table = kind_of.is_some_and(|k| matches!(k, ElementKind::Table { .. }));
+    let is_colorbar = kind_of.is_some_and(|k| matches!(k, ElementKind::Colorbar { .. }));
+    let new_decimals = if is_colorbar { given_decimals(p, usize::from(MAX_COLORBAR_DECIMALS))? } else { None };
     let sized = is_legend || kind_of.is_some_and(|k| matches!(k, ElementKind::ScaleBar { .. }));
     // A legend's fit; a scale bar's is read with its other options (`restyle`), by its own names.
     let new_fit = if is_legend { legend_fit_param(p)? } else { None };
@@ -479,21 +552,79 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if new_counts.is_some() && !is_legend {
         return Err(ONLY_LEGEND_COUNTS.into());
     }
-    if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized {
+    if gives(p, "subtitle") && !is_legend {
+        return Err(ONLY_LEGEND_SUBTITLE.into());
+    }
+    let new_subtitle = legend_subtitle_param(p)?;
+    if gives(p, "sizes") && !is_legend {
+        return Err(ONLY_LEGEND_SIZES.into());
+    }
+    let new_sizes = legend_sizes_param(p)?;
+    if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
     // A grid's label size is one of its options, given in "grid".
     if p.get("labelSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_GRID_LABEL_SIZE.into());
     }
-    // A legend's; a scale bar's is set with its other options.
-    let new_text_size = if is_legend { text_size_param(p, "textSize", rustgis_map::layout::LEGEND_TEXT_PT)? } else { None };
+    // A legend's, a table's or a colorbar's; a scale bar's is set with its other options.
+    let new_text_size = if is_legend {
+        text_size_param(p, "textSize", rustgis_map::layout::LEGEND_TEXT_PT)?
+    } else if is_table {
+        text_size_param(p, "textSize", TABLE_TEXT_PT)?
+    } else if is_colorbar {
+        text_size_param(p, "textSize", COLORBAR_TEXT_PT)?
+    } else {
+        None
+    };
     if p.get("showNoData").is_some_and(|v| !v.is_null()) && !is_legend {
         return Err(ONLY_LEGEND_NO_DATA.into());
     }
     if new_columns.is_some() && !is_legend {
         return Err(ONLY_LEGEND_COLUMNS.into());
     }
+    if new_one_row.is_some() && !is_legend {
+        return Err(ONLY_LEGEND_ONE_ROW.into());
+    }
+    if let Some(ElementKind::Legend { column_breaks, one_row, columns, fit, .. }) = kind_of {
+        columns_set_elsewhere(
+            new_one_row.unwrap_or(*one_row),
+            (new_breaks.as_deref().unwrap_or(column_breaks), new_breaks.is_some()),
+            (new_columns.unwrap_or(*columns), new_columns.is_some()),
+            (new_fit.unwrap_or(*fit), new_fit.is_some()),
+        )?;
+    }
+    // A picture's new image, or its file read again, before anything changes; refused before any
+    // file is read on another element.
+    let new_picture = match kind_now {
+        Some(ElementKind::Picture { .. }) => picture_given(p)?,
+        _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
+        _ => None,
+    };
+    let unremembered = new_picture.as_ref().is_some_and(|g| g.unremembered);
+    // Given an image, a picture that remembered its file forgets it, which is said.
+    let forgotten =
+        matches!(kind_now, Some(ElementKind::Picture { source: Some(_), .. })) && new_picture.as_ref().is_some_and(|g| g.given_image);
+    // Given another layer and no fields of it, a table that had chosen some drops them, which is
+    // said.
+    let moved = checked.as_ref().map(|(to, _)| to);
+    let fields_dropped = match (s.project.layouts.get(li).and_then(|l| l.element(id)), moved) {
+        (Some(rustgis_map::layout::Element { name, kind: ElementKind::Table { layer, fields, .. }, .. }), Some(to))
+            if new_fields.is_none() && !fields.is_empty() && !to.eq_ignore_ascii_case(layer) =>
+        {
+            Some(format!("Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) were {layer}'s", fields.len()))
+        }
+        _ => None,
+    };
+    // And one that was sorted is no longer, unless a field of the new layer comes.
+    let sort_dropped = match (s.project.layouts.get(li).and_then(|l| l.element(id)), moved) {
+        (Some(rustgis_map::layout::Element { name, kind: ElementKind::Table { layer, sort: Some(sort), .. }, .. }), Some(to))
+            if new_sort.is_none() && !to.eq_ignore_ascii_case(layer) =>
+        {
+            Some(format!("Update Element: {name} ({id}) is no longer sorted: {sort} was a field of {layer}"))
+        }
+        _ => None,
+    };
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
@@ -549,6 +680,14 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             (*dir, *head) = (d, hd);
         }
     }
+    if let Some(indicators) = new_indicator {
+        e.kind.set_extent_indicators(indicators);
+    }
+    if let Some(on) = new_numbers
+        && let ElementKind::MapFrame { extent_numbers, .. } = &mut e.kind
+    {
+        *extent_numbers = on;
+    }
     match &mut e.kind {
         ElementKind::Text {
             text,
@@ -598,6 +737,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             show_no_data,
             exclude,
             layer_order,
+            column_breaks,
+            one_row,
             columns,
             labels,
             text_size,
@@ -605,8 +746,16 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             show_layer_names,
             class_labels,
             show_counts,
+            subtitle,
+            sizes,
             ..
         } => {
+            if let Some(new) = new_sizes {
+                *sizes = new;
+            }
+            if let Some(text) = new_subtitle {
+                *subtitle = text;
+            }
             if let Some(shown) = new_counts {
                 *show_counts = FeatureCounts::from_shown(shown);
             }
@@ -619,8 +768,14 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(names) = new_order {
                 *layer_order = names;
             }
+            if let Some(names) = new_breaks {
+                *column_breaks = names;
+            }
             if let Some(v) = new_fit {
                 *fit = v;
+            }
+            if let Some(one) = new_one_row {
+                *one_row = one;
             }
             if let Some(shown) = new_names {
                 *show_layer_names = LayerNames::from_shown(shown);
@@ -647,7 +802,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *show_no_data = v;
             }
         }
-        ElementKind::Colorbar { layer, title, orientation, ticks: n, tick_side, reverse, .. } => {
+        ElementKind::Colorbar { layer, title, orientation, ticks: n, tick_side, reverse, text_size, decimals, .. } => {
+            if let Some(v) = new_text_size {
+                *text_size = v;
+            }
+            if let Some(v) = new_decimals {
+                *decimals = v;
+            }
             if let Some(t) = new_title {
                 *title = t;
             }
@@ -669,28 +830,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *reverse = v;
             }
         }
-        ElementKind::MapFrame {
-            map,
-            center,
-            scale,
-            grid,
-            bearing,
-            pitch,
-            extent_of,
-            extent_color,
-            extent_width,
-            border_color,
-            border_width,
-            sections,
-            ..
-        } => {
+        ElementKind::MapFrame { map, center, scale, grid, bearing, pitch, border_color, border_width, sections, .. } => {
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
-            }
-            match new_indicator {
-                Some(None) => *extent_of = None,
-                Some(Some((c, w))) => (*extent_color, *extent_width) = (c, w),
-                None => {}
             }
             if let Some((c, w)) = new_border {
                 (*border_color, *border_width) = (c, w);
@@ -714,12 +856,35 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *center = c;
             }
         }
-        ElementKind::Table { rows, layer, .. } => {
+        ElementKind::Table { rows, layer, fields, text_size, header, sort, descending, selected_only, .. } => {
             if let Some(v) = new_rows {
                 *rows = v;
             }
             if let Some((l, _)) = &checked {
+                // Another layer's fields aren't this one's: they go unless new ones come.
+                if !l.eq_ignore_ascii_case(layer) {
+                    fields.clear();
+                    *sort = None;
+                }
                 *layer = l.clone();
+            }
+            if let Some(v) = new_fields {
+                *fields = v;
+            }
+            if let Some(v) = new_text_size {
+                *text_size = v;
+            }
+            if let Some(v) = new_header {
+                *header = v;
+            }
+            if let Some(v) = new_sort {
+                *sort = v;
+            }
+            if let Some(v) = new_descending {
+                *descending = v;
+            }
+            if let Some(v) = new_selected_only {
+                *selected_only = v;
             }
         }
         ElementKind::Chart {
@@ -762,6 +927,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *field = f;
             }
         }
+        ElementKind::Picture { image, source } => {
+            if let Some(g) = new_picture {
+                (*image, *source) = (g.image, g.source);
+            }
+        }
         _ => {}
     }
     // Told what it leaves out, or whether it lists every class, it says again which rasters it
@@ -769,11 +939,25 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
+    // `null` included: it gives a text size or the header back.
+    let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
+    if unremembered {
+        s.notify(picture_unremembered(), false);
+    }
+    if forgotten {
+        s.notify(PICTURE_FORGOTTEN, false);
+    }
+    for said in [fields_dropped, sort_dropped].into_iter().flatten() {
+        s.notify(said, false);
+    }
     if fit {
         say_legend_fit(s, li, id);
     }
     if excluding {
         say_raster_keys(s, li, id);
+    }
+    if tells_table_fit {
+        say_table_cut(s, li, id);
     }
     // A chart told what to draw, or coloured by classes, says what it leaves out of it.
     // Given a maximum, it says the bars past it.
@@ -843,8 +1027,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A centre the frame's map can't place (a pole on Web Mercator) is said (#2684).
     if new_center.is_some() || given(&["map"]) {
-        let said =
-            s.project.layouts.get(li).and_then(|l| unplaced_notice(&l.name, &unplaced_center(s, l, id).into_iter().collect::<Vec<_>>()));
+        let said = s.project.layouts.get(li).and_then(|l| {
+            unplaced_notice(
+                std::slice::from_ref(&l.name),
+                &unplaced_center(&s.project.maps, l, id).map(|(n, lat)| (None, n, lat)).into_iter().collect::<Vec<_>>(),
+            )
+        });
         if let Some(said) = said {
             s.notify(said, false);
         }
@@ -852,22 +1040,57 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Some((_, Some(name))) = &new_sections {
         say_section_not_drawn(s, li, id, name);
     }
-    // A frame moved or resized takes its profiles with it (#2863); a profile's own box is its frame's.
-    let profile = s.project.layouts.get(li).and_then(|l| l.element(id)).filter(|e| e.kind.is_profile()).map(|e| e.name.clone());
+    // A frame moved or resized takes its profiles with it, and a section line renamed its
+    // profiles (#2863).
     if let Some(l) = s.project.layouts.get_mut(li) {
+        if let (Some((_, Some(new))), Some(old)) = (&new_sections, p.get("section").and_then(|v| ps(v, "name"))) {
+            profiles_follow_section(l, id, old.trim(), new);
+        }
         l.fit_profiles();
-    }
-    if let Some(name) = profile.filter(|_| given(&["x", "y", "w", "h"])) {
-        s.notify(
-            format!("Element Properties: the profile '{name}' keeps beside its frame, whose side is its box: x, y, w and h are not used"),
-            false,
-        );
     }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));
     }
     Ok(Value::Null)
+}
+
+/// The fields a table is given, read against the layer it will show (`checked`'s, which
+/// [`checked_update`] gives whenever fields come); `None` for another element or when none come.
+fn table_update(
+    s: &Session,
+    p: &Value,
+    li: usize,
+    id: u32,
+    checked: Option<&(String, Option<String>)>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(l) = s.project.layouts.get(li) else { return Ok(None) };
+    let Some(ElementKind::Table { frame, layer: shown, fields, .. }) = l.element(id).map(|e| &e.kind) else { return Ok(None) };
+    let Some(names) = table_fields(p)? else { return Ok(None) };
+    let Some((layer, _)) = checked else { return Err("fields need the table's layer".into()) };
+    // Another layer's fields aren't held for this one.
+    let held: &[String] = if layer.eq_ignore_ascii_case(shown) { fields } else { &[] };
+    Ok(Some(table_columns(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, &names, held)?))
+}
+
+/// The sort a table is given, read against the layer it will show: `Some(None)` takes it away.
+fn table_sort_update(
+    s: &Session,
+    p: &Value,
+    li: usize,
+    id: u32,
+    checked: Option<&(String, Option<String>)>,
+) -> Result<Option<Option<String>>, String> {
+    let Some(l) = s.project.layouts.get(li) else { return Ok(None) };
+    let Some(ElementKind::Table { frame, layer: shown, sort, .. }) = l.element(id).map(|e| &e.kind) else { return Ok(None) };
+    if p.get("sort").is_some_and(Value::is_null) {
+        return Ok(Some(None));
+    }
+    let Some(name) = given_name(p, "sort", "a field's name")? else { return Ok(None) };
+    let Some((layer, _)) = checked else { return Err("sort needs the table's layer".into()) };
+    // Another layer's sort field isn't held for this one.
+    let held = sort.as_deref().filter(|_| layer.eq_ignore_ascii_case(shown));
+    Ok(Some(Some(table_sort(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, name, held)?)))
 }
 
 /// Validates a table/chart's effective layer and field before mutation; input binding uses this same choice.
@@ -883,20 +1106,25 @@ pub(in crate::cmd::layout) fn checked_update(
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let e = l.element(id).ok_or_else(|| format!("no element {id}"))?;
         let new_layer = match &e.kind {
-            ElementKind::Table { .. } | ElementKind::Chart { .. } => given_name(p, "layer", "a feature layer's name")?,
-            _ => None,
+            ElementKind::Table { .. } | ElementKind::Chart { .. } => p.get("layer").is_some_and(|v| !v.is_null()),
+            _ => false,
         };
         let new_field = match &e.kind {
             ElementKind::Chart { .. } => given_name(p, "field", "a field's name")?,
             _ => ps(p, "field"),
         };
+        // A table's fields and sort are read against its layer, so they bind it too.
+        let columns = matches!(e.kind, ElementKind::Table { .. }) && (gives(p, "fields") || gives(p, "sort"));
         match (&e.kind, new_layer, new_field) {
-            (ElementKind::Table { frame, layer, .. } | ElementKind::Chart { frame, layer, .. }, nl, nf) if nl.is_some() || nf.is_some() => {
+            (ElementKind::Table { frame, layer, .. } | ElementKind::Chart { frame, layer, .. }, nl, nf)
+                if nl || nf.is_some() || columns =>
+            {
                 let map = match l.element(*frame).map(|f| &f.kind) {
                     Some(ElementKind::MapFrame { map, .. }) => map.clone(),
                     _ => return Err("the element's map frame is gone".into()),
                 };
                 let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&map)).ok_or_else(|| format!("no map '{map}'"))?;
+                let nl = if nl { given_layer_in(m, p, "a feature layer's name")? } else { None };
                 let target = m
                     .layer_by_name(nl.unwrap_or(layer))
                     .filter(|l| !l.is_raster())

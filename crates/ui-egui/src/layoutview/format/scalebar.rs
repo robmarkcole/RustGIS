@@ -5,8 +5,8 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::Ui;
 use rustgis_engine::map::layout::{
-    Element, ElementKind, Layout, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS, ScaleBarFit,
-    ScaleBarStyle, ScaleLabelPosition, ScaleUnits, UnitLabelPosition,
+    Element, ElementKind, Layout, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS,
+    MAX_UNIT_LABEL_CHARS, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, UnitLabelPosition,
 };
 use serde_json::{Value, json};
 
@@ -33,6 +33,8 @@ pub(super) fn scale_bar_rows(
         unit_label_position,
         decimals,
         fit,
+        font,
+        font_name,
         ..
     } = &e.kind
     else {
@@ -83,6 +85,16 @@ pub(super) fn scale_bar_rows(
     // Its labels' points; their room follows, the bar keeping its size (#2581).
     if let Some(pt) = text_size_row(ui, tl!("Text size"), drag_key("textSize"), *text_size) {
         update(app, json!({"textSize": pt}));
+    }
+    // The numbers' and unit's font, chosen as a text's is.
+    let (mut family, mut named) = (*font, font_name.clone());
+    if crate::textform::font_rows(ui, egui::Id::unique(("scale_font", id)), &mut family, &mut named, true) {
+        // A named family with its fallback, else the generic one.
+        let change = match &named {
+            Some(n) => json!({"font": n, "fallback": family.code()}),
+            None => json!({"font": family.code()}),
+        };
+        update(app, change);
     }
     // Each division split into parts, and divisions left of zero.
     for (label, key, current, max) in [
@@ -155,8 +167,15 @@ pub(super) fn scale_bar_rows(
         // gets this one's text; a renamed layout forgets it.
         let kept = egui::Id::unique(("scale_unit_label_kept", app.session.opened, li, layout.name.as_str(), id));
         // The label being typed is dropped, so the field losing its focus
-        // doesn't write it back; hidden, it is the text kept.
-        let draft = app.layout.typing.remove(&(li, id, "unitLabel"));
+        // doesn't write it back; hidden, it is the text kept, unless the command
+        // would refuse it: that one is sent, to say why (once).
+        let key = (li, id, Field::Own("unitLabel"));
+        let mut dropped = app.layout.typing.remove(&key);
+        if let Some(long) = dropped.take_if(|t| t.chars().count() > MAX_UNIT_LABEL_CHARS)
+            && let Some(long) = send(app, &key, unit_label.as_deref().unwrap_or(""), long)
+        {
+            update(app, json!({"unitLabel": long}));
+        }
         if on {
             // Read, not taken: a show that is undone can be shown again.
             let typed = ui.ctx().data(|d| d.get_temp::<String>(kept)).filter(|t| !t.is_empty());
@@ -164,7 +183,7 @@ pub(super) fn scale_bar_rows(
         } else {
             // Every hide keeps the text hidden now, and forgets an older one
             // once the label is back to the abbreviation.
-            match draft.or_else(|| unit_label.clone()).filter(|t| !t.is_empty()) {
+            match dropped.or_else(|| unit_label.clone()).filter(|t| !t.is_empty()) {
                 Some(text) => {
                     ui.ctx().data_mut(|d| d.insert_temp(kept, text));
                 }

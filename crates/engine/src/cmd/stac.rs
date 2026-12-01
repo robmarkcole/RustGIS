@@ -13,17 +13,17 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("stac.collections", "List STAC Collections", "Home › Add › Web Data › STAC Search", collections).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .view()
-            .params(r#"{"url"?: "a STAC API (default: Earth Search, https://earth-search.aws.element84.com/v1; Planetary Computer: https://planetarycomputer.microsoft.com/api/stac/v1), or a static catalog's catalog.json or collection.json (its child catalogs and collections are listed)", "connection"?: "as service.add: the saved web-service connection whose login the request uses"}"#),
+            .params(r#"{"url"?: "a STAC API (default: Earth Search, https://earth-search.aws.element84.com/v1; Planetary Computer: https://planetarycomputer.microsoft.com/api/stac/v1), or a static catalog's catalog.json or collection.json (its child catalogs and collections are listed)", "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#),
         C::new("stac.search", "STAC Search", "Home › Add › Web Data › STAC Search", search).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url"?: "a STAC API (default: Earth Search), or a static catalog's catalog.json or collection.json (walked from there, at most 400 documents)", "collections"?: id | [ids] (APIs), "bbox"?: [west, south, east, north] | "view" (the map's extent), "intersects"?: GeoJSON (a geometry, a feature or a collection of features, as stac.area returns) | "selection" (the selected features of "layer"): the search area, which replaces bbox; only the highest dimension present is kept (polygons, then lines, then points) and what is left out is reported, "layer"?: the layer (name or id) whose selection "selection" uses (default the active layer), "buffer"?: the distance to widen an intersects point or line into a polygon (default 0), "unit"?: "Meters" | "Feet" | "Kilometers" | "Miles" (the buffer's unit, default Meters), "datetime"?: "2024-06-01" | "2024-06-01/2024-06-30", "limit"?: 1–200 (default 10), "maxCloud"?: percent, "sortby"?: "eo:cloud_cover" | "-datetime" (APIs that sort), "phase"?: "pre" | "post" (static catalogs of events), "properties"?: bool (every property of each item, not only its date and cloud cover; default false), "footprints"?: bool (adds the items' footprints as a layer, default true), "connection"?: "as service.add: the saved web-service connection whose login the request uses"}"#,
+            r#"{"url"?: "a STAC API (default: Earth Search), or a static catalog's catalog.json or collection.json (walked from there, at most 400 documents)", "collections"?: id | [ids] (APIs), "bbox"?: [west, south, east, north] | "view" (the map's extent), "intersects"?: GeoJSON (a geometry, a feature or a collection of features, as stac.area returns) | "selection" (the selected features of "layer"): the search area, which replaces bbox; only the highest dimension present is kept (polygons, then lines, then points) and what is left out is reported, "layer"?: the layer (name or id) whose selection "selection" uses (default the active layer), "buffer"?: the distance to widen an intersects point or line into a polygon (default 0), "unit"?: "Meters" | "Feet" | "Kilometers" | "Miles" (the buffer's unit, default Meters), "datetime"?: "2024-06-01" | "2024-06-01/2024-06-30", "limit"?: 1–200 (default 10), "maxCloud"?: percent, "sortby"?: "eo:cloud_cover" | "-datetime" (APIs that sort), "phase"?: "pre" | "post" (static catalogs of events), "properties"?: bool (every property of each item, not only its date and cloud cover; default false), "footprints"?: bool (adds the items' footprints as a layer, default true), "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
         C::new("stac.addFootprints", "Add STAC Footprints", "Home › Add › Web Data › STAC Search", add_footprints_cmd).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"footprints": GeoJSON FeatureCollection (items' footprints, as STAC Search finds them), "name"?: text}"#),
         C::new("stac.addCube", "Add STAC Data Cube", "Home › Add › Web Data › STAC Search", add_cube).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url"?: a STAC API (default: Earth Search), or the collection.json of a static collection laid out by date (JAXA Earth's), "collection": id, "asset": key (a band, such as NDVI), "bbox"?: [west, south, east, north] | "view" (default: the map's extent), "start", "end": dates, "maxCloud"?: percent, "range"?: [low, high] (the values shown from black to white, in the asset's own units after its raster:bands scale and offset, the same for every date and tile; default: each file's 2nd–98th percentile) | "auto" (one range for every date and tile, the 2nd–98th percentiles of a sample: the newest file of up to four tiles, read at an overview), "name"?: text, "attribution"?: text, at most 500 characters (the credit its tile layers show, as in tiles.add), "connection"?: "as service.add: the saved web-service connection whose login the request uses"} → a tile layer per tile of the grid the items cover, each a file per date following the time slider, which turns on over their dates when it is off (desktop)"#,
+            r#"{"url"?: a STAC API (default: Earth Search), or the collection.json of a static collection laid out by date (JAXA Earth's), "collection": id, "asset": key (a band, such as NDVI), "bbox"?: [west, south, east, north] | "view" (default: the map's extent), "start", "end": dates, "maxCloud"?: percent, "range"?: [low, high] (the values shown from black to white, in the asset's own units after its raster:bands scale and offset, the same for every date and tile; default: each file's 2nd–98th percentile) | "auto" (one range for every date and tile, the 2nd–98th percentiles of a sample: the newest file of up to four tiles, read at an overview), "name"?: text, "attribution"?: text, at most 500 characters (the credit its tile layers show, as in tiles.add), "connection"?: "as service.add: the saved web-service connection whose login the request uses", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → a tile layer per tile of the grid the items cover, each a file per date following the time slider, which turns on over their dates when it is off (desktop)"#,
         ),
         C::new("stac.addAsset", "Add STAC Asset", "Home › Add › Web Data › STAC Search", add_asset).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"item": a STAC item (as stac.search returns it) | "url": an item's address (Planetary Computer assets are signed), "asset"?: key (default: visual, else the first GeoTIFF, else the first data asset), "name"?: text, "connection"?: "as service.add"}"#,
+            r#"{"item": a STAC item (as stac.search returns it) | "url": an item's address (Planetary Computer assets are signed), "asset"?: key (default: visual, else the first GeoTIFF, else the first data asset), "name"?: text, "connection"?: "as service.add", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
         ),
     ]
 }
@@ -129,8 +129,9 @@ pub(super) fn collections(s: &mut Session, p: &Value) -> CmdResult {
         } else {
             stac::collections_url(&api)
         };
-        let fetched = crate::render::rustgis_tiles::cache::download_blocking_with_origin(&url)?;
-        collections_json_from_origin(s, &api, &fetched.bytes, &fetched.origin)
+        let fetch_url = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true), &url);
+        let fetched = crate::render::rustgis_tiles::cache::download_blocking_with_origin(&fetch_url)?;
+        collections_json_from_origin(s, &api, &fetched.bytes, &fetched.origin.without_anonymous())
     }
 }
 
@@ -209,24 +210,26 @@ fn search(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         // A shape goes in the body of a POST, which has no limit that matters; a server that
         // refuses it is asked again in the query, when the shape is short enough for one.
         let (fetched, posted) = if search.intersects.is_some() {
-            let post = stac::search_post_url(&api);
+            let post = crate::service_logins::fetch_url(anonymous, &stac::search_post_url(&api));
             let body = stac::search_body(&search)?.to_string();
             match crate::render::rustgis_tiles::cache::post_json_named_blocking_with_origin(&post, &body) {
                 Ok(fetched) => (fetched, true),
                 Err(e) => {
-                    let url = stac::search_url(&api, &search).map_err(|_| e.clone())?;
+                    let url = crate::service_logins::fetch_url(anonymous, &stac::search_url(&api, &search).map_err(|_| e.clone())?);
                     (crate::render::rustgis_tiles::cache::download_blocking_with_origin(&url).map_err(|_| e)?, false)
                 }
             }
         } else {
-            let url = stac::search_url(&api, &search)?;
+            let url = crate::service_logins::fetch_url(anonymous, &stac::search_url(&api, &search)?);
             (crate::render::rustgis_tiles::cache::download_blocking_with_origin(&url)?, false)
         };
         let bytes = fetched.bytes;
-        let origin = fetched.origin;
+        // Read anonymously, its links resolve against the plain address.
+        let origin = fetched.origin.without_anonymous();
         let (items, next) = stac::parse_items_from_origin(&bytes, &origin)?;
         // A POST's next link is a request with a body, which is not an address to give back.
         let next = if posted {
@@ -319,7 +322,8 @@ fn search_static(s: &mut Session, p: &Value, root: &str) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let walk = stac::catalog::walk_blocking(root, filter, search.limit);
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        let walk = stac::catalog::walk_blocking_with(root, filter, search.limit, anonymous);
         let complete = walk.complete();
         let (read, failed) = (walk.reads, walk.failed);
         let (refused, skipped) = (walk.refused(), walk.skipped());
@@ -349,7 +353,7 @@ fn search_static(s: &mut Session, p: &Value, root: &str) -> CmdResult {
 }
 
 /// The item a command names: given whole, or by its address.
-fn item(p: &Value) -> Result<Item, String> {
+fn item(p: &Value, anonymous: bool) -> Result<Item, String> {
     if let Some(v) = p.get("item").filter(|v| v.is_object()) {
         // Given whole (by the assistant or a plugin, maybe from another answer): it came from no
         // address, so its assets may only be public web addresses.
@@ -358,19 +362,21 @@ fn item(p: &Value) -> Result<Item, String> {
     let url = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()).ok_or("give item (a STAC item) or url (an item's address)")?;
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = url;
+        let _ = (url, anonymous);
         Err("in the web app, add STAC assets with Home › Add › Web Data › STAC Search".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        item_downloaded(crate::render::rustgis_tiles::cache::download_blocking_fetched(url)?, url)
+        let fetch_url = crate::service_logins::fetch_url(anonymous, url);
+        item_downloaded(crate::render::rustgis_tiles::cache::download_blocking_fetched(&fetch_url)?, url)
     }
 }
 
 /// Revalidates the item at its fresh transport-observed origin, including any redirects.
 #[cfg(not(target_arch = "wasm32"))]
 fn item_downloaded(fetched: crate::render::rustgis_tiles::cache::Fetched, requested: &str) -> Result<Item, String> {
-    let mut item = stac::parse_item_from_origin(&fetched.bytes, &fetched.origin)?;
+    // Read anonymously, its assets resolve against the plain address.
+    let mut item = stac::parse_item_from_origin(&fetched.bytes, &fetched.origin.clone().without_anonymous())?;
     item.url.get_or_insert_with(|| requested.to_string());
     Ok(item)
 }
@@ -378,7 +384,7 @@ fn item_downloaded(fetched: crate::render::rustgis_tiles::cache::Fetched, reques
 fn add_asset(s: &mut Session, p: &Value) -> CmdResult {
     let bound = crate::service_logins::request_params(s, p)?;
     let p = bound.as_ref();
-    let i = item(p)?;
+    let i = item(p, s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true))?;
     let (key, href) = i.asset_href(ps(p, "asset"))?;
     // Codes for a failed retrieval (JAXA Earth's `dn.error`), which a data cube skips but a
     // single file draws as values: of the asset `asset_href` picked, by the same selector.
@@ -394,6 +400,9 @@ fn add_asset(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(connection) = p.get("connection") {
         add["connection"] = connection.clone();
+    }
+    if b(p, "anonymous") == Some(true) {
+        add["anonymous"] = json!(true);
     }
     let added = super::layer::add_url(s, &add)?;
     match codes {
@@ -531,7 +540,8 @@ pub fn cube_files(s: &mut Session, p: &Value, max_items: usize, mask: Option<&st
         // A static collection has no search: read by its layout, and no pages follow.
         crate::render::rustgis_tiles::address::check(&api, None)?;
         let filter = stac::catalog::Filter::from_search(&search, None)?;
-        let found = stac::dated::search_blocking(&api, &filter, (&day(start), &day(end)), max_items)?;
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        let found = stac::dated::search_blocking_with(&api, &filter, (&day(start), &day(end)), max_items, anonymous)?;
         // Its items say which collection it is; another name given is a mistake.
         if let Some(other) = found.items.iter().map(|i| i.collection.as_str()).find(|c| !c.is_empty() && *c != collection) {
             return Err(format!("{api} holds {other}, not {collection}"));
@@ -570,7 +580,8 @@ pub fn cube_files(s: &mut Session, p: &Value, max_items: usize, mask: Option<&st
         if read.len() >= MAX_CUBE_PAGES {
             return Err(format!("more than {MAX_CUBE_PAGES} pages of results: take a shorter period or a smaller area"));
         }
-        let bytes = crate::render::rustgis_tiles::cache::download_blocking(&url)?;
+        let fetch_url = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true), &url);
+        let bytes = crate::render::rustgis_tiles::cache::download_blocking(&fetch_url)?;
         let (page, more) = stac::parse_items(&bytes, &url)?;
         read.push(url);
         if page.is_empty() {
@@ -882,7 +893,8 @@ pub fn piece_rows(width: u32, height: u32, dates: usize, tile_height: u32, max: 
 }
 
 /// Prepares a STAC collection's band as a cube: the search (as `stac.addCube` makes it), the
-/// overview level for `cellSize`, the area's grid, and the pieces it is read in.
+/// overview level for `cellSize`, the area's grid, and the pieces it is read in. Reading the
+/// first file's header (and up to [`COVER_PROBES`] more) is a step Cancel doesn't interrupt.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     use crate::render::rustgis_tiles::cog;
@@ -950,7 +962,7 @@ pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     }
     // The first file's header gives the coordinate system, the grid and its overviews.
     let first = by_day.values().flatten().next().map(|(h, ..)| h.clone()).ok_or("no file to read")?;
-    let info = cog::info_blocking(&first)?;
+    let info = values_header(&first, &uncancelled())?;
     let layout = &info.layout;
     if layout.transform.pixel_height > 0.0 {
         return Err(crate::sources::message_with_address(&first, "stored bottom up, which a trend doesn't read yet"));
@@ -959,9 +971,30 @@ pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     // overview, not its 463 m one); the full images by default.
     let level = size.map_or(0, |size| level_near(layout, size));
     let lv = layout.levels.get(level).ok_or("the file has no image")?;
-    let lt = layout.transform_of(lv);
+    let mut lt = layout.transform_of(lv);
     let full = layout.levels.first().ok_or("the file has no image")?;
-    let (read, factor) = if average && level > 0 {
+    // A file in strips with no overview near the size (#2592): its full image's blocks of `f` ×
+    // `f` pixels are the cells, averaged; nearest would read every pixel to keep one in each, so
+    // it is refused, saying what to take.
+    let blocks = size.map(|size| (size / lt.pixel_width.abs()).round()).filter(|f| layout.strips && level == 0 && *f >= 2.0);
+    if let Some(f) = blocks {
+        if !average {
+            return Err(crate::sources::message_with_address(
+                &first,
+                "a GeoTIFF in strips with no overview near that cellSize: take \"resampling\": \"average\" (each cell the mean of its pixels)",
+            ));
+        }
+        if f > 64.0 {
+            return Err(crate::sources::message_with_address(
+                &first,
+                &format!("a cellSize of {f} of its cells; averaging takes 64 at most"),
+            ));
+        }
+        lt = rustgis_data::raster::GeoTransform { pixel_width: lt.pixel_width * f, pixel_height: lt.pixel_height * f, ..lt };
+    }
+    let (read, factor) = if let Some(f) = blocks {
+        (0, f as u32)
+    } else if average && level > 0 {
         let f = (f64::from(full.width) / f64::from(lv.width.max(1))).round();
         // Averaging takes `f` × `f` full pixels a cell: the overview has to be exactly the full
         // image's size divided by `f` (rounded up), or its cells aren't those blocks.
@@ -979,6 +1012,15 @@ pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     } else {
         (level, 1)
     };
+    // The cells read, said when they aren't the size asked (the overview nearest it, or a whole
+    // number of a file in strips' cells): the cube is that much finer or coarser.
+    if let Some(size) = size {
+        let got = lt.pixel_width.abs();
+        if (got - size).abs() > size * 1e-6 {
+            let show = |v: f64| format!("{v:.9}").trim_end_matches('0').trim_end_matches('.').to_string();
+            s.notify(format!("cellSize {} is read as {}: the files' cells nearest it", show(size), show(got)), false);
+        }
+    }
     let read_tile_rows = layout.levels.get(read).map_or(1, |l| l.tile_height).div_ceil(factor).max(1);
     // The area, in the files' coordinates: the box's edges, each at 32 points, as a curved grid
     // (MODIS's sinusoidal) bends them. A point the system refuses (one it can't bring back,
@@ -1030,7 +1072,7 @@ pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
     let mut probed = 0;
     while !covered && probed < COVER_PROBES {
         let Some(h) = others.next() else { break };
-        covered = covers(&*cog::info_blocking(h)?);
+        covered = covers(&*values_header(h, &uncancelled())?);
         probed += 1;
     }
     // Tiles beyond the probes are left to the reading, which leaves what none covers empty.
@@ -1139,6 +1181,26 @@ fn mask_values(
     Ok(values)
 }
 
+/// A file's header for reading its values (a cube's windows, its range's sample): a GeoTIFF in
+/// strips too, whose windows are read strip by strip (#2592). Cached per address, as
+/// [`info_blocking`](crate::render::rustgis_tiles::cog::info_blocking) caches it. A wait for the
+/// header stops when `cancel` is set; a caller with no Cancel to hand passes a fresh flag and says
+/// so in its doc comment.
+#[cfg(not(target_arch = "wasm32"))]
+fn values_header(
+    href: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, String> {
+    crate::render::rustgis_tiles::cog::window_info_until(href, cancel)
+}
+
+/// The flag given [`values_header`] by a caller with no Cancel to hand: the first read of a
+/// file's header is one step Cancel doesn't interrupt there.
+#[cfg(not(target_arch = "wasm32"))]
+fn uncancelled() -> std::sync::atomic::AtomicBool {
+    std::sync::atomic::AtomicBool::new(false)
+}
+
 /// The level of a file whose pixels are nearest `size` across, by ratio.
 #[cfg(not(target_arch = "wasm32"))]
 fn level_near(layout: &rustgis_data::raster::cog::Layout, size: f64) -> usize {
@@ -1150,7 +1212,8 @@ fn level_near(layout: &rustgis_data::raster::cog::Layout, size: f64) -> usize {
 impl StacCube {
     /// Where a band window's pixels (as [`mask_window`](Self::mask_window) takes them) fall in
     /// the mask file `href`: its header, the level read, and each column's and row's pixel of it
-    /// (`None` off the file). Only the header is read, cached per address.
+    /// (`None` off the file). Only the header is read, cached per address; its first read is a
+    /// step Cancel doesn't interrupt.
     fn mask_place(
         &self,
         href: &str,
@@ -1159,8 +1222,7 @@ impl StacCube {
         rows: (u32, u32),
     ) -> Result<MaskPlace, String> {
         use super::cube_mask::nearest;
-        use crate::render::rustgis_tiles::cog;
-        let info = cog::info_blocking(href)?;
+        let info = values_header(href, &uncancelled())?;
         if info.layout.crs != self.crs {
             return Err(crate::sources::message_with_address(href, "a mask in another coordinate system than its band"));
         }
@@ -1280,7 +1342,6 @@ impl super::cube::TimeCube for StacCube {
     /// as not clear.
     fn clear_share(&self, i: usize, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<f64>, String> {
         use super::cube_mask::{nearest, span};
-        use crate::render::rustgis_tiles::cog;
         use std::sync::atomic::Ordering::Relaxed;
         let Some(test) = &self.mask else { return Ok(None) };
         let files = self.files.get(i).ok_or_else(|| format!("no date {i}"))?;
@@ -1294,7 +1355,10 @@ impl super::cube::TimeCube for StacCube {
         let (sx, sy) = ((x1 - x0) / f64::from(gw), (y1 - y0).abs() / f64::from(gh));
         let mut clear = vec![false; gw as usize * gh as usize];
         for (href, stored) in files.iter().filter_map(|f| f.3.as_ref()) {
-            let info = cog::info_blocking(href)?;
+            let info = match values_header(href, cancel) {
+                Err(_) if cancel.load(Relaxed) => return Err("cancelled".into()),
+                header => header?,
+            };
             if info.layout.crs != self.crs {
                 return Err(crate::sources::message_with_address(href, "a mask in another coordinate system than its band"));
             }
@@ -1362,7 +1426,8 @@ impl super::cube::TimeCube for StacCube {
 #[cfg(not(target_arch = "wasm32"))]
 impl StacCube {
     /// [`TimeCube::slice_of`](super::cube::TimeCube::slice_of), or with `decided`
-    /// [`TimeCube::first_slice_of`](super::cube::TimeCube::first_slice_of).
+    /// [`TimeCube::first_slice_of`](super::cube::TimeCube::first_slice_of). The first read of a
+    /// file's header is a step Cancel doesn't interrupt.
     fn read_slice(
         &self,
         i: usize,
@@ -1390,7 +1455,7 @@ impl StacCube {
         for (href, scale, fill, mask, more) in files {
             // Cached per address for the process (`with_info`, a failure too, for a while), so a
             // file's header is fetched once however many pieces and dates read it.
-            let info = cog::info_blocking(href)?;
+            let info = values_header(href, &uncancelled())?;
             if info.layout.crs != self.crs {
                 return Err(crate::sources::message_with_address(href, "in another coordinate system than the first file"));
             }
@@ -1402,9 +1467,11 @@ impl StacCube {
             let lt = info.layout.transform_of(lv);
             let (dx, dy) = offset_in(&grid, &lt)
                 .ok_or_else(|| crate::sources::message_with_address(href, "on another grid of pixels than the first file"))?;
-            // Averaged, a cell is a block of `f` × `f` of the file's pixels: the file's corner
-            // has to fall on a block's, or the blocks would straddle cells.
-            if dx.rem_euclid(i64::from(f)) != 0 || dy.rem_euclid(i64::from(f)) != 0 {
+            // Averaged, a cell is a block of `f` × `f` of the file's pixels: a tiled file's corner
+            // has to fall on a block's, or the blocks would straddle cells ("nearest" reads its
+            // overview instead). A file in strips has none to take (#2592): a block its corner
+            // cuts takes its pixels from the files on both sides, each counted in the cell's mean.
+            if !info.layout.strips && (dx.rem_euclid(i64::from(f)) != 0 || dy.rem_euclid(i64::from(f)) != 0) {
                 return Err(crate::sources::message_with_address(
                     href,
                     "its pixels don't fall in whole cells of the area: take \"resampling\": \"nearest\"",
@@ -1475,7 +1542,7 @@ impl StacCube {
                 let read = if b == 0 {
                     cog::read_values_blocking(&info, href, self.level, 0, cols, rows)?
                 } else {
-                    let bi = cog::info_blocking(bh)?;
+                    let bi = values_header(bh, &uncancelled())?;
                     let same = bi.layout.crs == self.crs
                         && bi.layout.levels.get(self.level).is_some_and(|l| {
                             (l.width, l.height) == (lv.width, lv.height) && offset_in(&grid, &bi.layout.transform_of(l)) == Some((dx, dy))
@@ -1670,6 +1737,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 ));
             }
         }
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         // A range from the files themselves: one for every date and tile, as a range given is.
         let mut sampled = None;
         let range = if !auto {
@@ -1685,7 +1753,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             ));
             None
         } else {
-            match sample_range(&tiles, &scales, scale, &nodata) {
+            match sample_range(&tiles, &scales, scale, &nodata, anonymous) {
                 Ok(Sample::Range(r)) => {
                     sampled = Some(r);
                     Some((r[0], r[1]))
@@ -1743,10 +1811,24 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             m.layers.retain(|l| layers_before.contains(&l.id));
         };
         for (tile, by_day) in &tiles {
-            let urls: Vec<(f64, String)> = by_day.iter().map(|(d, u)| (*d as f64 * 86_400_000.0, format!("{u}{look}"))).collect();
+            // Each date's file keeps the cube's look, and says it is a data cube's: the map draws
+            // it in place in strips too (#2592), at every date the slider shows.
+            let urls: Vec<(f64, String)> = by_day
+                .iter()
+                .map(|(d, u)| {
+                    let file = format!("{u}{look}");
+                    let mut cube = crate::render::rustgis_tiles::cog::split(&file).1;
+                    cube.cube = true;
+                    (*d as f64 * 86_400_000.0, crate::render::rustgis_tiles::cog::with_look(&file, &cube))
+                })
+                .collect();
             let Some((_, first)) = urls.first() else { continue };
             let name = if many { format!("{base} {tile}") } else { base.clone() };
-            let r = match super::layer::add_url(s, &json!({"url": first, "name": name, "cube": true, "connection": p.get("connection")})) {
+            let mut add = json!({"url": first, "name": name, "cube": true, "connection": p.get("connection")});
+            if anonymous {
+                add["anonymous"] = json!(true);
+            }
+            let r = match super::layer::add_url(s, &add) {
                 Ok(r) => r,
                 Err(e) => {
                     undo(s);
@@ -1883,13 +1965,15 @@ const SAMPLE_SIDE: u32 = 512;
 /// panel sets one: the newest file of up to four of its tiles (spread over them), each read at its
 /// finest overview no larger than 512 pixels a side (the middle of its coarsest one otherwise),
 /// its values scaled as its metadata says, its codes for no value left out, and the 2nd to 98th
-/// percentiles of them all ([`cubes::percentile_range`]).
+/// percentiles of them all ([`cubes::percentile_range`]). The first read of a file's header is a
+/// step Cancel doesn't interrupt.
 #[cfg(not(target_arch = "wasm32"))]
 fn sample_range(
     tiles: &std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
     scales: &std::collections::HashMap<String, (f64, f64)>,
     scale: Option<(f64, f64)>,
     nodata: &std::collections::HashMap<String, Vec<f64>>,
+    anonymous: bool,
 ) -> Result<Sample, String> {
     use crate::render::rustgis_tiles::{cog, cubes};
     let newest: Vec<&String> = tiles.values().filter_map(|by_day| by_day.values().next_back()).collect();
@@ -1897,7 +1981,8 @@ fn sample_range(
     let picked: Vec<&String> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
     let mut values = Vec::new();
     for href in picked {
-        let info = cog::info_blocking(href)?;
+        let fetch_href = crate::service_logins::fetch_url(anonymous, href);
+        let info = values_header(&fetch_href, &uncancelled())?;
         let l = &info.layout;
         if l.palette.is_some() {
             return Ok(Sample::Classes);
@@ -1908,7 +1993,7 @@ fn sample_range(
         };
         let (w, h) = (lv.width.min(SAMPLE_SIDE), lv.height.min(SAMPLE_SIDE));
         let (c0, r0) = ((lv.width - w) / 2, (lv.height - h) / 2);
-        let read = cog::read_values_blocking(&info, href, level, 0, (c0, c0 + w), (r0, r0 + h))?;
+        let read = cog::read_values_blocking(&info, &fetch_href, level, 0, (c0, c0 + w), (r0, r0 + h))?;
         let (k, o) = scales.get(href).copied().or(scale).unwrap_or((1.0, 0.0));
         let fill: Vec<f32> = nodata.get(href).map(|f| f.iter().map(|v| *v as f32).collect()).unwrap_or_default();
         values.extend(read.into_iter().filter(|v| v.is_finite() && !fill.contains(v)).map(|v| f64::from(v) * k + o));
@@ -2065,6 +2150,23 @@ mod deferred_asset_tests {
         let public = Origin::connected("https://redirected.example/item.json", "93.184.216.34".parse().unwrap()).unwrap();
         let item = item_downloaded(Fetched { bytes, origin: public }, requested).unwrap();
         assert!(item.asset_href(Some("data")).is_err());
+    }
+
+    /// An item read anonymously comes back from an address wrapped for it: its relative assets
+    /// still resolve, against the plain address.
+    #[test]
+    fn an_anonymous_item_resolves_relative_assets() {
+        use crate::render::rustgis_tiles::{address::Origin, cache::Fetched, s3};
+        let requested = "https://catalog.example/a/item.json";
+        let bytes = json!({"type":"Feature","id":"scene","geometry":null,"properties":{},
+            "assets":{"data":{"href":"./scene.tif","roles":["data"]}},"links":[]})
+        .to_string()
+        .into_bytes();
+        let origin =
+            Origin::connected(requested, "93.184.216.34".parse().unwrap()).unwrap().retain_binding(&s3::anonymous(requested)).unwrap();
+        assert!(s3::split_anonymous(origin.url()).1, "the origin is wrapped as the transport gives it");
+        let item = item_downloaded(Fetched { bytes, origin }, requested).unwrap();
+        assert_eq!(item.asset_href(Some("data")).unwrap().1, "https://catalog.example/a/scene.tif");
     }
 
     #[test]

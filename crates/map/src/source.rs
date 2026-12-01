@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::projection::Flat;
-use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo};
+use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo, WindowRowOrder};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
@@ -182,6 +182,12 @@ pub struct SourceLayer {
     read_note_kinds: Vec<String>,
     #[serde(skip)]
     window: Option<Window>,
+    /// How positions in the current window relate to positions in the layer.
+    #[serde(skip)]
+    pub(crate) row_order: Option<WindowRowOrder>,
+    /// The window's numbering refusal outlives a temporary read or traversal error.
+    #[serde(skip)]
+    row_order_refused: bool,
     /// Whole-source thinning decisions shared by render snapshots, independent of view rows.
     #[serde(skip)]
     render_lod: Arc<Mutex<render_lod::Decisions>>,
@@ -715,6 +721,8 @@ pub struct Window {
     pub extent: Extent,
     /// Whether every feature in it was read.
     pub complete: bool,
+    /// Whether the read holds the entire source, including features outside the view.
+    pub whole: bool,
     /// How many features matched it.
     pub matched: u64,
     /// How many were read.
@@ -822,7 +830,7 @@ impl From<&Window> for WindowKey {
 struct Tally {
     windows: Vec<(WindowKey, Vec<usize>)>,
     /// Counts of windows past [`WINDOWS_COUNTED`], added up as they come.
-    // ponytail: past 64 windows between two notice passes a window read again adds up as before;
+    // Known limit: past 64 windows between two notice passes a window read again adds up as before;
     // keep rows' identity in `Batch` to count exactly.
     rest: Vec<usize>,
 }
@@ -909,6 +917,8 @@ impl SourceLayer {
             byte_budget: _,
             estimated_row_bytes: _,
             full_read: _,
+            row_order: _,
+            row_order_refused: _,
             saved_selection: _,
             grids: _,
             window_fields: _,
@@ -1109,11 +1119,18 @@ impl SourceLayer {
         })
     }
 
-    /// Clears a recovered failure and its notice marker, even between notice passes.
+    /// Clears a recovered failure, retaining any unresolved window-numbering refusal.
     pub fn clear_error(&mut self) {
         self.schema_refused = false;
-        self.error = None;
+        self.error = self.row_order_refused.then(|| window::ROW_ORDER_REFUSAL.to_string());
         self.error_said = None;
+    }
+
+    /// A whole-source draw can succeed while the window still cannot number its rows.
+    pub fn clear_whole_draw_error(&mut self) {
+        if !self.row_order_refused || self.error.as_deref() != Some(window::ROW_ORDER_REFUSAL) {
+            self.clear_error();
+        }
     }
 
     /// Takes each persistent read failure once, so redraws do not repeat its notice. A successful
@@ -1129,6 +1146,11 @@ impl SourceLayer {
 
     /// Opens a replacement with fresh handles, windows, caches and selection.
     pub fn relinked(&self, path: &str, table: Option<&str>) -> Result<SourceLayer, String> {
+        self.relinked_for_fields(path, table, &[])
+    }
+
+    /// Opens a replacement, decoding linked GeoJSON properties in the layer's saved order.
+    pub fn relinked_for_fields(&self, path: &str, table: Option<&str>, fields: &[rustgis_data::Field]) -> Result<SourceLayer, String> {
         use rustgis_data::loss::{Counted, Finder, Note, Tally};
         if self.embedded.is_some() || self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some() {
             return Err("the layer reads a database or data kept in the project: there's no file to repair".into());
@@ -1239,7 +1261,7 @@ impl SourceLayer {
                     rustgis_data::source::open_path(std::path::Path::new(path), new.table.as_deref()).map_err(|e| named(&e.to_string()))?,
                 ));
             } else {
-                new.open().map_err(|e| named(&e))?;
+                new.open_for_fields(fields).map_err(|e| named(&e))?;
             }
         }
         // Opening a header alone doesn't establish that its payload is readable. Probe the
@@ -1301,10 +1323,7 @@ impl SourceLayer {
     /// Whether the `n` features read from it are all its source holds: asked of the source when
     /// its count may be wrong ([`FeatureSource::holds_more_than`], #2898), else by its exact count.
     pub fn holds_only(&self, n: u64) -> bool {
-        match self.handle.as_ref().and_then(|h| h.holds_more_than(n)) {
-            Some(more) => !more,
-            None => self.exact_count() == Some(n),
-        }
+        self.handle.as_ref().map_or(self.exact_count() == Some(n), |h| source_holds_only(h.as_ref(), self.exact_count(), n))
     }
 
     /// Whether its source tests its features against a box in its own system
@@ -1521,9 +1540,14 @@ impl SourceLayer {
         }
     }
 
-    /// Opens the source again (after a project loads). Web addresses and native FlatGeobuf date
-    /// scans open off the frame: `Ok` while pending, open once a later call installs the result.
+    /// Opens a standalone source in its inferred or declared field order. Web addresses and
+    /// native FlatGeobuf date scans open off the frame and return `Ok` while pending.
     pub fn open(&mut self) -> Result<(), String> {
+        self.open_for_fields(&[])
+    }
+
+    /// Opens a linked layer with its saved field order where the file supports name-based reads.
+    pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
         if self.reconnect_required {
             self.error = Some(RECONNECT_REQUIRED.into());
@@ -1625,10 +1649,10 @@ impl SourceLayer {
                     rustgis_data::source::shp::ShpSource::open_path_in(std::path::Path::new(p), name, Some(crs))
                         .map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else {
-                    rustgis_data::source::open_path(std::path::Path::new(p), self.table.as_deref())
+                    rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
                 }
                 #[cfg(target_arch = "wasm32")]
-                rustgis_data::source::open_path(std::path::Path::new(p), self.table.as_deref())
+                rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
             };
             match (opened, &self.duckdb) {
                 // Queries and server origins retain their existing restoration restrictions.
@@ -1974,8 +1998,9 @@ impl SourceLayer {
 
     /// Opens the source afresh, forgetting a failed or never-started open (and the window read
     /// from the old one): a source by its web address read again once what signs it has changed
-    /// (its address, or the login behind it). Its symbology and place in the project stay.
-    pub fn reopen(&mut self) -> Result<(), String> {
+    /// (its address, or the login behind it). Pass the owning layer's current fields so a
+    /// name-based reader keeps their order, even after the layer's schema has changed.
+    pub fn reopen(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         self.handle = None;
         self.opening = None;
         self.pending = None;
@@ -1993,7 +2018,7 @@ impl SourceLayer {
         self.not_utf8_said = false;
         self.forget_read_notes();
         self.reset();
-        self.open()
+        self.open_for_fields(fields)
     }
 
     /// Leaves a read under way to the layer this one was copied from, which takes it when it
@@ -2047,13 +2072,15 @@ impl SourceLayer {
         let text = text.map(str::trim).filter(|t| !t.is_empty());
         let page = env.page.as_ref().filter(|_| text.is_some_and(rustgis_data::query::reads_series_page));
         if self.query.as_ref().map(|q| (q.text.as_str(), q.fields.as_slice(), q.env.page.as_ref())) != text.map(|t| (t, fields, page)) {
+            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks())
+                || [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
             self.query = text.map(|t| Query {
                 text: t.to_string(),
                 fields: fields.to_vec(),
                 env: rustgis_data::query::Env { page: page.cloned(), ..Default::default() },
             });
-            // A source that can't be walked reads the same rows whatever the query.
-            if self.handle.as_ref().is_some_and(|h| h.visits_chunks()) {
+            // Row numbering also needs a fresh window to verify its order or report a refusal.
+            if reread {
                 self.reread();
             }
         }
@@ -2061,6 +2088,11 @@ impl SourceLayer {
 
     /// Drops disposable view rows while retaining decisions about the unchanged full source.
     pub(crate) fn reset_window(&mut self) {
+        self.row_order = None;
+        self.row_order_refused = false;
+        if self.error.as_deref() == Some(window::ROW_ORDER_REFUSAL) {
+            self.clear_error();
+        }
         self.window = None;
         self.pending = None;
         self.ready_cache = None;
@@ -2153,6 +2185,14 @@ impl SourceLayer {
         let full_read = self.full_read;
         let fields = self.window_fields;
         let query = self.query.clone();
+        let count = self.exact_count();
+        let read = move |source: &dyn FeatureSource| {
+            let (batch, mut cache) = window::read_mode(source, &req, budget, &projection, estimate, full_read, fields, query.as_ref())?;
+            // A complete window can still cover just one part of the source. Ask on the worker:
+            // a GeoPackage may need to step over its rows to verify its stored count.
+            cache.whole = batch.complete && source_holds_only(source, count, batch.features.len() as u64);
+            Ok::<_, rustgis_data::DataError>((batch, cache))
+        };
         let still = rustgis_data::source::remote::current_still();
         let pending = Arc::new(Pending { extent, own, result: Mutex::new(None), still: still.clone() });
         let p = pending.clone();
@@ -2161,10 +2201,7 @@ impl SourceLayer {
         if let Some(file) = h.remote() {
             let (h2, p2) = (h.clone(), p.clone());
             let work = Arc::new(move || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    window::read_mode(h2.as_ref(), &req, budget, &projection, estimate, full_read, fields, query.as_ref())
-                }))
-                .unwrap_or_else(|payload| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(h2.as_ref()))).unwrap_or_else(|payload| {
                     let incident = rustgis_data::incident::caught(payload.as_ref());
                     Err(rustgis_data::DataError::Format(rustgis_data::incident::message("The read", false, &incident.id)))
                 })
@@ -2187,14 +2224,12 @@ impl SourceLayer {
             rustgis_data::source::remote::with_optional_still(still.clone(), || {
                 let r = rustgis_data::source::remote::check_still(&still)
                     .and_then(|()| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            window::read_mode(h.as_ref(), &req, budget, &projection, estimate, full_read, fields, query.as_ref())
-                        }))
-                        .unwrap_or_else(|payload| {
-                            let incident = rustgis_data::incident::caught(payload.as_ref());
-                            Err(rustgis_data::DataError::Format(rustgis_data::incident::message("The read", false, &incident.id)))
-                        })
-                        .map_err(|e| e.to_string())
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(h.as_ref())))
+                            .unwrap_or_else(|payload| {
+                                let incident = rustgis_data::incident::caught(payload.as_ref());
+                                Err(rustgis_data::DataError::Format(rustgis_data::incident::message("The read", false, &incident.id)))
+                            })
+                            .map_err(|e| e.to_string())
                     })
                     .and_then(|r| rustgis_data::source::remote::check_still(&still).map(|()| r));
                 if let Ok(mut slot) = p.result.lock() {
@@ -2221,7 +2256,7 @@ impl SourceLayer {
                 Err(e) => {
                     self.saved_selection.clear();
                     self.error = Some(format!("couldn't start reading the layer: {e}"));
-                    self.window = Some(Window { extent, complete: true, matched: 0, kept: 0, filtered: false, own });
+                    self.window = Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own });
                 }
             }
             return;
@@ -2241,21 +2276,29 @@ impl SourceLayer {
                 Some(Ok((b, cache))) => {
                     self.pending = None;
                     self.estimated_row_bytes = cache.mean_bytes;
-                    let filtered = cache.filtered;
+                    let (extent, own) = (p.extent, p.own);
+                    let (kept, filtered, whole) = (b.features.len(), cache.filtered, cache.whole);
+                    let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, own };
+                    self.row_order = cache.row_order;
+                    self.row_order_refused = cache.row_order_refused;
                     self.ready_cache = Some(cache);
-                    let w =
-                        Window { extent: p.extent, complete: b.complete, matched: b.matched, kept: b.features.len(), filtered, own: p.own };
                     self.window = Some(w);
-                    self.clear_error();
+                    if self.row_order_refused {
+                        self.error = Some(window::ROW_ORDER_REFUSAL.into());
+                    } else {
+                        self.clear_error();
+                    }
                     return Polled::Done(w, Box::new(b));
                 }
                 Some(Err(e)) => {
                     self.pending = None;
                     self.ready_cache = None;
+                    self.row_order = None;
                     self.saved_selection.clear();
                     self.error = Some(e.clone());
                     // Not read again until the view moves past it.
-                    self.window = Some(Window { extent: p.extent, complete: true, matched: 0, kept: 0, filtered: false, own: p.own });
+                    let (extent, own) = (p.extent, p.own);
+                    self.window = Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own });
                     return Polled::Failed(e);
                 }
                 None if block && cfg!(not(target_arch = "wasm32")) && start.elapsed() < web_time::Duration::from_secs(60) => {
@@ -2284,6 +2327,11 @@ impl SourceLayer {
     pub fn sampled_matches(&self) -> bool {
         self.window.as_ref().is_some_and(|w| w.filtered)
     }
+}
+
+/// Checks a count that a provider can independently verify before trusting its metadata.
+fn source_holds_only(source: &dyn FeatureSource, count: Option<u64>, n: u64) -> bool {
+    source.holds_more_than(n).map_or(count == Some(n), |more| !more)
 }
 
 fn area(e: &Extent) -> f64 {
@@ -2400,6 +2448,8 @@ impl SourceLayer {
             byte_budget: _,
             estimated_row_bytes: _,
             full_read: _,
+            row_order: _,
+            row_order_refused: _,
             saved_selection: _,
             grids: _,
             window_fields: _,
@@ -2491,6 +2541,52 @@ impl SourceLayer {
 
 #[cfg(test)]
 mod tests {
+    /// A failed window read followed by successful whole drawing cannot erase its numbering refusal.
+    #[test]
+    fn row_number_refusal_survives_a_failed_read_and_recovered_draw() {
+        use super::{Pending, Polled, SourceLayer, window};
+        use rustgis_data::source::Request;
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        use rustgis_geom::Coord;
+        use std::sync::{Arc, Mutex};
+
+        let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+        for x in [-20.0, 20.0] {
+            ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), Vec::new());
+        }
+        let bytes = Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let all = handle.read(&Request { extent: None, own: None, limit: 2 }).unwrap();
+        let first = all.features.first().unwrap().geometry.as_ref().unwrap().extent().padded(0.0, 0.1);
+        let second = all.features.last().unwrap().geometry.as_ref().unwrap().extent().padded(0.0, 0.1);
+        let mut source = SourceLayer::from_bytes("sites.fgb", bytes, None, handle);
+        source.set_query(Some("@row_number = 1"), &[], &Default::default());
+        source.start(second, true);
+        assert!(matches!(source.poll(true), Polled::Done(..)));
+        assert_eq!(source.error_unsaid().as_deref(), Some(window::ROW_ORDER_REFUSAL));
+
+        // Land a worker's I/O failure through the same poll path as a real failed read.
+        source.pending = Some(Arc::new(Pending {
+            extent: second,
+            own: None,
+            result: Mutex::new(Some(Err("temporary source failure".into()))),
+            still: None,
+        }));
+        assert!(matches!(source.poll(true), Polled::Failed(_)));
+        assert_eq!(source.error_unsaid().as_deref(), Some("temporary source failure"));
+        source.clear_whole_draw_error();
+        assert_eq!(source.error_unsaid().as_deref(), Some(window::ROW_ORDER_REFUSAL));
+        source.clear_whole_draw_error();
+        assert_eq!(source.error_unsaid(), None, "a repeated draw must not repeat the refusal notice");
+
+        source.start(first, true);
+        assert!(matches!(source.poll(true), Polled::Done(..)));
+        assert!(source.read_error().is_none(), "a proven window recovers the refusal");
+        source.error = Some("ordinary traversal failure".into());
+        source.clear_whole_draw_error();
+        assert!(source.read_error().is_none(), "ordinary recovered failures still clear");
+    }
+
     #[test]
     fn whole_layer_report_keeps_effective_conversion_notes_and_dimensions() {
         use rustgis_data::{Dataset, GeometryType};
@@ -2602,8 +2698,8 @@ mod tests {
         // take their boxes back) are told apart by their boxes: the second's clean read leaves the
         // first's counts.
         let mut apart = Tally::default();
-        let first =
-            super::Window { extent: a, complete: true, matched: 1, kept: 1, filtered: false, own: Some(Extent::new(0.0, 0.0, 1.0, 1.0)) };
+        let own = Some(Extent::new(0.0, 0.0, 1.0, 1.0));
+        let first = super::Window { extent: a, complete: true, whole: true, matched: 1, kept: 1, filtered: false, own };
         let second = super::Window { own: Some(Extent::new(5.0, 5.0, 6.0, 6.0)), ..first };
         apart.saw(&first, &[1]);
         apart.saw(&second, &[0]);

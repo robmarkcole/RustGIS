@@ -30,7 +30,7 @@ impl PartialOrd for State {
 }
 impl Ord for State {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        o.0.partial_cmp(&self.0).unwrap_or(std::cmp::Ordering::Equal)
+        o.0.total_cmp(&self.0)
     }
 }
 
@@ -845,6 +845,19 @@ impl Search {
 pub const MAX_POINTS: usize = 1_000_000;
 const MAX_TRIES: usize = 50_000_000;
 
+/// Whether `e` is a finite, positive-area bounding box that [`random_points`] can sample inside.
+pub fn usable_polygon_extent(e: rustgis_geom::Extent) -> bool {
+    !e.is_empty()
+        && e.min_x.is_finite()
+        && e.max_x.is_finite()
+        && e.min_y.is_finite()
+        && e.max_y.is_finite()
+        && e.width().is_finite()
+        && e.height().is_finite()
+        && e.width() > 0.0
+        && e.height() > 0.0
+}
+
 /// Points spread at random (but reproducibly, from `seed`) inside polygons: `per` in each, up to
 /// [`MAX_POINTS`] in all; thin polygons may get fewer (tries are bounded too).
 pub fn random_points(ds: &Dataset, rows: &[usize], per: usize, seed: u64) -> Vec<(usize, Coord)> {
@@ -858,17 +871,23 @@ pub fn random_points(ds: &Dataset, rows: &[usize], per: usize, seed: u64) -> Vec
     };
     let mut out = Vec::new();
     crate::control::begin(rows.len());
-    for (i, r) in rows.iter().enumerate() {
+    'rows: for (i, r) in rows.iter().enumerate() {
         if crate::control::cancelled() {
             break;
         }
         crate::control::reached(i);
         let Some(Geometry::Polygon(polys)) = ds.features.get(*r).and_then(|f| f.geometry.as_ref()) else { continue };
         let e = ds.features.get(*r).and_then(|f| f.geometry.as_ref()).map(|g| g.extent()).unwrap_or_default();
+        if !usable_polygon_extent(e) {
+            continue;
+        }
         let mut placed = 0;
         let mut tries = 0usize;
         while placed < per && tries < per.saturating_mul(200) && budget > 0 && out.len() < MAX_POINTS {
             tries += 1;
+            if tries & 1023 == 0 && crate::control::cancelled() {
+                break 'rows;
+            }
             budget -= 1;
             let c = Coord::new(e.min_x + rnd() * e.width(), e.min_y + rnd() * e.height());
             if polys.iter().any(|rings| rustgis_data::geometry::polygon_contains(rings, c)) {
@@ -958,9 +977,10 @@ pub struct Similarity {
 
 /// Rows ranked by how close their numeric attributes are to a row's (z-scored Euclidean
 /// distance over `fields`), nearest first, excluding the row itself. Counts progress and checks
-/// Cancel between rows and within wide vectors. The stable library sort is one indivisible step,
-/// checked immediately before and after; equal-distance rows keep their original order.
-/// Non-finite standardization statistics are refused before ranking any candidates.
+/// Cancel between rows and within wide vectors. Only the `n` nearest so far are kept (a heap of
+/// `n` entries however many rows the layer has; `data.similar` takes `n` up to 1,000); sorting
+/// those at the end is one indivisible step, checked immediately before and after. Equal-distance rows keep their original
+/// order. Non-finite standardization statistics are refused before ranking any candidates.
 pub fn similar(ds: &Dataset, row: usize, fields: &[usize], n: usize) -> Result<Similarity, String> {
     use crate::control;
     control::begin(ds.features.len().saturating_mul(fields.len().saturating_mul(3).saturating_add(1)));
@@ -1017,7 +1037,8 @@ pub fn similar(ds: &Dataset, row: usize, fields: &[usize], n: usize) -> Result<S
         return Err("the reference row needs a finite numeric value in every compared field".into());
     };
     let mut distance_pace = control::Pace::default();
-    let mut out = Vec::new();
+    // The `n` nearest so far, the farthest of them on top: by distance (`total_cmp`), then row.
+    let mut nearest = std::collections::BinaryHeap::<Ranked>::with_capacity(n.min(ds.features.len()).saturating_add(1));
     let mut skipped = 0;
     for r in 0..ds.features.len() {
         control::check()?;
@@ -1038,16 +1059,50 @@ pub fn similar(ds: &Dataset, row: usize, fields: &[usize], n: usize) -> Result<S
                 })
                 .sum::<Result<f64, control::Cancelled>>()?
                 .sqrt();
-            out.push((r, distance));
+            let ranked = Ranked { distance, row: r };
+            if nearest.len() < n {
+                nearest.push(ranked);
+            } else if let Some(mut top) = nearest.peek_mut()
+                && ranked < *top
+            {
+                *top = ranked;
+            }
         }
     }
     control::check()?;
-    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let out: Vec<(usize, f64)> = nearest.into_sorted_vec().into_iter().map(|r| (r.row, r.distance)).collect();
     control::check()?;
-    out.truncate(n);
     control::finish();
     Ok(Similarity { matches: out, skipped })
 }
+
+/// A candidate of [`similar`], ordered by distance (`total_cmp`), then by row, as a stable sort by
+/// distance of rows taken in order leaves them.
+#[derive(Clone, Copy, Debug)]
+struct Ranked {
+    distance: f64,
+    row: usize,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.distance.total_cmp(&other.distance).then(self.row.cmp(&other.row))
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Ranked {}
 
 fn radius_scale(at: Coord) -> f64 {
     1.0 / at.y.to_radians().cos().max(0.01)
@@ -1197,7 +1252,7 @@ pub fn within_report(ds: &Dataset, rows: &[usize], at: Coord, radius_m: f64) -> 
             (d.is_finite() && d <= radius_m).then_some((*r, d))
         })
         .collect();
-    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
     WithinReport { rows: out, bounded, invalid_latitudes, missing_coordinates }
 }
 
@@ -1751,6 +1806,28 @@ mod tests {
         assert!(control.looked() > 0);
     }
 
+    /// The bounded ranking keeps exactly what a full stable sort by distance, cut to `n`, keeps:
+    /// the same rows, in the same order (ties by row), with the same distance bits.
+    #[test]
+    fn similar_keeps_the_n_nearest_as_a_full_sort_would() {
+        let mut ds = Dataset::new("v", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        // Values 0..5 repeated: many candidates at each distance from row 0.
+        for i in 0..40 {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Value::Int(i % 5)]);
+        }
+        let all = similar(&ds, 0, &[0], usize::MAX).unwrap_or_else(|e| panic!("{e}")).matches;
+        assert_eq!(all.len(), 39);
+        let mut reference = all.clone();
+        reference.sort_by_key(|(row, _)| *row);
+        reference.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let bits = |v: &[(usize, f64)]| v.iter().map(|(r, d)| (*r, d.to_bits())).collect::<Vec<_>>();
+        assert_eq!(bits(&all), bits(&reference));
+        for n in [0, 1, 5, 8, 12, 39, 100] {
+            let got = similar(&ds, 0, &[0], n).unwrap_or_else(|e| panic!("{e}")).matches;
+            assert_eq!(bits(&got), bits(&reference[..n.min(reference.len())]), "n = {n}");
+        }
+    }
+
     #[test]
     fn routes_points_profiles_and_similarity() {
         // A square of roads with a slow diagonal.
@@ -2028,6 +2105,48 @@ mod tests {
         let empty_graph = Network::build(&empty_ds, &[], None).unwrap();
         let empty_err = route_on(&empty_graph, &empty_ds, stops[0], stops[1], 50.0).unwrap_err();
         assert!(empty_err.contains("the layer has no lines"), "{empty_err}");
+    }
+
+    #[test]
+    fn random_points_skips_empty_extents_and_checks_cancel_inside_loop() {
+        // 1,000 empty polygons (each would burn 250 * 200 = 50,000 tries = 50,000,000 total)
+        // followed by one valid unit square: the empty polygons must not exhaust the try budget.
+        let mut ds = Dataset::new("p", GeometryType::Polygon, vec![]);
+        for _ in 0..1000 {
+            ds.push(Some(Geometry::Polygon(vec![])), vec![]);
+        }
+        ds.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(0.0, 1.0),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![],
+        );
+        let rows: Vec<usize> = (0..ds.features.len()).collect();
+        let pts = random_points(&ds, &rows, 250, 7);
+        assert_eq!(pts.len(), 250);
+        assert!(pts.iter().all(|(r, _)| *r == 1000));
+
+        // A very thin diagonal sliver polygon forces many rejection tries; cancellation must be
+        // observed inside the rejection loop rather than only between features.
+        let mut sliver = Dataset::new("sliver", GeometryType::Polygon, vec![]);
+        sliver.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(0.0, 0.0),
+                Coord::new(1.0, 1.0),
+                Coord::new(1.0, 1.0 - 1e-6),
+                Coord::new(0.0, 0.0),
+            ]]])),
+            vec![],
+        );
+        let ctrl = crate::control::Control::cancelled_at_look(2);
+        let _installed = crate::control::install(Some(ctrl.clone()));
+        let got = random_points(&sliver, &[0], 10_000, 7);
+        assert!(ctrl.looked() >= 2, "expected cancel check inside rejection loop, looked {}", ctrl.looked());
+        assert!(got.len() < 10_000);
     }
 
     #[test]

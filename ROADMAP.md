@@ -1,6 +1,6 @@
 # Roadmap
 
-_Last reviewed: 2026-11-22 (v0.8.0). Reviewed at each release; if this date is old, trust the
+_Last reviewed: 2026-11-30 (v0.9.0). Reviewed at each release; if this date is old, trust the
 linked issues over this page._
 
 This page lists the work planned for RustGIS and where help is most useful; details of each item
@@ -69,11 +69,8 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses: DXF polyface faces with missing vertices and unreadable supplied Z outside 3D POLYLINE vertices; and the text
-  reader loss listed as `Silent` in `crates/engine/tests/integration/never_silent_reading.rs`:
-  attribute fields/values in XLSB short-cell workbooks (the original SheetJS 0.18.5 clean
-  workbook retains its point but no attributes, without a notice). A fix makes
-  its case `Said` or `Imported` _(open)_.
+- Known silent losses still to cover: DXF unreadable extrusion Z (group 230); XLSB cached formula errors (`BrtFmlaError`) and
+  rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
@@ -85,9 +82,6 @@ A result is right, or RustGIS says what it lost or assumed
   error-cell losses for XLSX and invalid-date losses for standalone DBF; other loss kinds remain.
   XLSM shares the XLSX parser; macros are untested.
   Exports are checked by `never_silent_roundtrip.rs` _(open)_.
-- The remaining loss notices classified by code (the engine carries codes through reader and
-  tool results today), so `rustgis-cli run --strict`, Python's warnings and MCP's `losses` see
-  them ([#2371](https://github.com/opengeos/RustGIS/issues/2371)).
 - NTv2 grid shifts named in a file's own definition (a WKT or PROJ string that binds NAD27 to
   WGS 84 through a `.gsb` grid), which are said but not applied today (the grids PROJ's
   operations use are applied when present and downloaded on request). _Coordinate first_ (needs
@@ -208,8 +202,9 @@ On top of the expression language:
 
 And alongside it:
 - Label placement: candidate positions, conflicts, obstacles and fitting
-  ([#995](https://github.com/opengeos/RustGIS/issues/995)); line labels that try other places
-  along the line (an offset above or below it is done) ([#1187](https://github.com/opengeos/RustGIS/issues/1187)).
+  ([#995](https://github.com/opengeos/RustGIS/issues/995)) (a weight and clearance per label
+  class, duplicate labels removed, a polygon's label where its text fits best, and line labels
+  that try the other side or stretch along the line are done).
 - Kernel density (heat map) as a renderer; point clustering.
 - QGIS SVG markers from QGIS's own SVG library, brought in by the style importer (PNG, JPEG and
   SVG marker images are done, an SVG in its style's colours,
@@ -263,8 +258,6 @@ attributes kept.
   reference cases _(open)_.
 
 ### Lay out and share
-- Layout legends: entries reordered and renamed, several values grouped into one unique-value
-  class (a label per layer and a classified raster's classes are done).
 - Map series at a fixed scale, and the current feature's attributes in the page's text (the
   page's feature, name and number drive styles through expressions today).
 

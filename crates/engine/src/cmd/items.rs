@@ -23,6 +23,12 @@ fn max_file() -> u64 {
     crate::project::max_bytes()
 }
 
+/// Save Layer File saves the active layer, or a group (#2870) with none active: only a map with
+/// neither has nothing to save. Saving a layer without one active is refused by its own step.
+fn need_layer_or_group(s: &Session) -> Option<&'static str> {
+    if s.map().groups.is_empty() { need_layer(s) } else { None }
+}
+
 /// The most steps a task takes (`task.new`).
 const MAX_TASK_STEPS: usize = 200;
 
@@ -72,14 +78,21 @@ pub fn commands() -> Vec<C> {
         C::new("map.import", "Import", "Command Search", import_maps).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Map) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": "*.rgismap|*.rgis|*.rgispkg" | "text": map file JSON | "data": base64 file}"#),
         C::new("layer.save", "Save Layer File", "Publish › Save As", |s, p| save_item(s, "layer.save", "layer", p)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
-        .when(need_layer)
-        .params(r#"{"layer"?, "path": "*.rgislyr"}"#),
+        .when(need_layer_or_group)
+        .params(r#"{"layer"?, "group"?: name|id (the group with its subgroups and their layers, in place of a layer), "path": "*.rgislyr"}"#),
         C::new("layer.addLayerFile", "Add Layer File", "Home › Add", |s, p| {
             let text = read_text(p)?;
             let reach = s.file_reach(p);
+            // A file holding a group places it as Paste Layers does (#2870).
+            if super::group_file::holds_group(&text) {
+                return super::group_file::add_within(s, &text, reach, p);
+            }
+            if ["group", "to"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+                return Err("group and to place the layers of a layer file that holds a group; this one holds one layer".into());
+            }
             super::layer::add_layer_text_within(s, &text, reach)
         }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-        .params(r#"{"path"?: "*.rgislyr", "text"?: layer file JSON, "data"?: base64 file}"#),
+        .params(r#"{"path"?: "*.rgislyr", "text"?: layer file JSON, "data"?: base64 file, "group"?: name|id (a file holding a group: into that group, at its top), "to"?: position (a file holding a group: 0 = top, the default)}"#),
         // Styles.
         C::new("style.new", "New Style", "Style › Styles", |s, p| {
             let id = s.layer_id(p)?;
@@ -243,7 +256,7 @@ pub fn commands() -> Vec<C> {
             super::connections::resolve_project(s);
             super::connections::note_waiting(s);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files))
+        }).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Project) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files))
         .view()
         .params(r#"{"path"?: "*.rgistemplate", "text"?: template JSON, "data"?: base64 file, "name"?: new project name}"#),
         // Packages.
@@ -484,11 +497,11 @@ pub fn package_text(bytes: &[u8]) -> Result<String, String> {
 /// Most raster bytes embedded in one map, layer or package file, all rasters together. They're
 /// base64'd into JSON (a third larger), which must stay within what packages can be read back
 /// with (`zip::MAX_TOTAL`).
-const MAX_EMBED: u64 = rustgis_data::zip::MAX_TOTAL as u64 / 2;
+pub(crate) const MAX_EMBED: u64 = rustgis_data::zip::MAX_TOTAL as u64 / 2;
 
 /// A raster layer with its file embedded (so the copy stands alone), within what's left of
 /// `budget`. A file that doesn't fit stays linked by its path.
-fn embed_layer(mut l: Layer, budget: &mut u64) -> Layer {
+pub(crate) fn embed_layer(mut l: Layer, budget: &mut u64) -> Layer {
     if let Some(rl) = &mut l.raster
         && rl.embedded.is_none()
         && let Some(path) = rl.path.clone()
@@ -518,24 +531,48 @@ const MAX_LINKED_NAMED: usize = 5;
 /// package is delivered: the desktop app builds it before its Save dialog, the browser before its
 /// download.
 fn left_linked<'a>(what: &str, maps: impl IntoIterator<Item = &'a Map>) -> Option<String> {
-    let names: Vec<&str> = maps
-        .into_iter()
-        .flat_map(|m| {
-            let layers = m.layers.iter().filter(|l| l.linked_file().is_some()).map(|l| l.name.as_str());
-            layers.chain(m.tiles.iter().filter(|t| t.archive_file().is_some()).map(|t| t.name.as_str()))
-        })
-        .collect();
-    if names.is_empty() {
-        return None;
+    let (mut names, mut edited) = (Vec::new(), Vec::new());
+    for m in maps {
+        names.extend(m.layers.iter().filter(|l| l.linked_file().is_some()).map(|l| l.name.as_str()));
+        names.extend(m.tiles.iter().filter(|t| t.archive_file().is_some()).map(|t| t.name.as_str()));
+        edited.extend(m.layers.iter().filter(|l| l.edits_saved_outside()).map(|l| l.name.as_str()));
     }
+    linked_said(what, "the package", &names, &edited)
+}
+
+/// `names`, at most [`MAX_LINKED_NAMED`] of them listed and the rest counted.
+fn listed(names: &[&str]) -> String {
     let mut listed = names[..names.len().min(MAX_LINKED_NAMED)].join(", ");
     if names.len() > MAX_LINKED_NAMED {
         listed.push_str(&format!(" and {} more", names.len() - MAX_LINKED_NAMED));
     }
-    Some(format!(
-        "{what}: {} layer(s) stay linked to files outside the package, so it opens without them on another computer: {listed}",
-        names.len()
-    ))
+    listed
+}
+
+/// What [`left_linked`] says of the layers `names` left linked to files outside `holder` (the
+/// package, or a layer file holding a group, #2870), and of those `edited` that hold their
+/// features but save their edits to a GeoPackage outside it ([`rustgis_map::Layer::edits_saved_outside`]);
+/// `None` when there are none.
+pub(crate) fn linked_said(what: &str, holder: &str, names: &[&str], edited: &[&str]) -> Option<String> {
+    let linked = (!names.is_empty()).then(|| {
+        format!(
+            "{} layer(s) stay linked to files outside {holder}, so it opens without them on another computer: {}",
+            names.len(),
+            listed(names)
+        )
+    });
+    let saved = (!edited.is_empty()).then(|| {
+        format!(
+            "{} layer(s) edited from a GeoPackage keep their features but save their edits to a file outside {holder}, so Save Edits needs that file on another computer: {}",
+            edited.len(),
+            listed(edited)
+        )
+    });
+    match (linked, saved) {
+        (None, None) => None,
+        (Some(one), None) | (None, Some(one)) => Some(format!("{what}: {one}")),
+        (Some(linked), Some(saved)) => Some(format!("{what}: {linked}; {saved}")),
+    }
 }
 
 /// The most maps one `map.import` adds.
@@ -650,6 +687,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
+    super::raster::say_generalize_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()
         && let Some(i) = s.project.maps.iter().position(|m| &m.name == n)
@@ -718,7 +756,9 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
 fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     let text = read_text(p)?;
     crate::project::check_format(&text, "layer file, map file or project")?;
-    let layers: Vec<Layer> = if let Ok(l) = serde_json::from_str::<Layer>(&text) {
+    let layers: Vec<Layer> = if super::group_file::holds_group(&text) {
+        super::group_file::layers_for_styles(s, &text)?
+    } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
         for notice in crate::project::label_losses::layer_notices(&text, &l, false) {
             s.notify(notice, false);
         }
@@ -1067,10 +1107,11 @@ pub(super) fn layer_template(s: &mut Session, p: &Value) -> CmdResult {
     };
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(title);
     let mut ds = Dataset::new(name, gt, fields);
-    // Held in the project's coordinate system, when it has one (#2032 C3a).
+    // Held in the project's coordinate system, when it has one (#2032 C3a), named as its own
+    // unless that is longitude/latitude, which a dataset names as none (`Dataset::crs`).
     // One that doesn't convert to longitude/latitude, which the map draws through, is said.
     if let Some(crs) = s.project.coordinate_system
-        && let Err(e) = ds.hold_as(crs, Some(crs))
+        && let Err(e) = ds.hold_as(crs, (crs != rustgis_data::raster::Crs::LonLat).then_some(crs))
     {
         s.notify(format!("Layer '{name}' is held in longitude/latitude, not the project's coordinate system: {e}"), false);
     }
@@ -1921,9 +1962,12 @@ pub fn item_bytes(s: &mut Session, kind: &str, p: &Value) -> Result<(String, Vec
     Ok((name, bytes))
 }
 
-/// Builds an item and returns construction-loss notes for publication only after delivery.
+/// Builds an item and returns construction-loss notes for publication only after delivery. In the
+/// browser, where it is downloaded, it is stopped as it passes the room a download has.
 pub fn item_output(s: &mut Session, kind: &str, p: &Value) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
-    item_output_within(s, kind, p, Output::UNLIMITED)
+    let what = ITEMS.iter().find(|i| i.0 == kind).map_or("the file", |i| i.2);
+    let out = Output::here(s, what)?;
+    item_output_within(s, kind, p, out)
 }
 
 /// [`item_output`] for the file `out` describes: a downloaded one is stopped as it passes its room.
@@ -1938,6 +1982,7 @@ fn item_output_within(
             let m = saved_map(s, p)?;
             s.constructions.output_notes(m.layers.iter().map(|l| (m.instance_id(), l)))?
         }
+        "layer" if super::group_file::saves_group(p) => super::group_file::construction_notes(s, p)?,
         "layer" => {
             let id = s.layer_id(p)?;
             s.constructions.export_notes(s.map().instance_id(), s.map().layer(id).ok_or("no such layer")?)?
@@ -1959,6 +2004,11 @@ fn item_output_within(
             let map = embedded_map(map, &mut MAX_EMBED.clone());
             let name = map.name.clone();
             (name, durable_bytes_with(s, map, |map| crate::project::map_file_within(map, out))?)
+        }
+        "layer" if super::group_file::saves_group(p) => {
+            let (name, bytes, linked) = super::group_file::output_within(s, p, out)?;
+            construction_notes.extend(linked);
+            (name, bytes)
         }
         "layer" => {
             let id = s.layer_id(p)?;
@@ -2006,7 +2056,7 @@ fn item_output_within(
         }
         "projectPackage" => (s.project.name.clone(), package_project(s, &mut construction_notes, out)?),
         "fieldPackage" => {
-            let (name, bytes, notes) = super::field::package_output(s, p)?;
+            let (name, bytes, notes) = super::field::package_output_within(s, p, out)?;
             construction_notes.extend(notes);
             (name, bytes)
         }
@@ -2060,7 +2110,7 @@ fn item_output_within(
             (name.clone(), super::deeplearning::package_within(s, &json!({"model": name}), out)?)
         }
         "hostedImagery" => {
-            let name = ps(p, "layer").unwrap_or("tiles").to_string();
+            let name = super::given_layer_name(s.map(), p, "layer")?.unwrap_or("tiles").to_string();
             (format!("{name}_tiles"), super::deeplearning::hosted_within(s, p, out)?.0)
         }
         k if super::sharing::KINDS.iter().any(|x| x.0 == k) => {
@@ -2072,6 +2122,8 @@ fn item_output_within(
         }
         k => return Err(format!("unknown item '{k}'")),
     };
+    // A small file's writer, such as the bookmarks', takes no limit.
+    out.check(bytes.len())?;
     let ext = ITEMS.iter().find(|i| i.0 == kind).map_or("json", |i| i.1);
     Ok((format!("{}.{ext}", safe(&name)), bytes, construction_notes))
 }
@@ -2086,7 +2138,7 @@ pub(crate) fn save_item(s: &mut Session, command: &str, kind: &str, p: &Value) -
 }
 
 /// Serializes an item through its document writer, after the same durable-field transaction.
-fn durable_bytes_with<T: crate::durable::Durable>(
+pub(crate) fn durable_bytes_with<T: crate::durable::Durable>(
     s: &mut Session,
     value: T,
     write: impl FnOnce(&T) -> Result<Vec<u8>, String>,

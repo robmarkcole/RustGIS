@@ -32,7 +32,7 @@ pub const SOFT_EDGE_MIN: f64 = 0.5;
 pub const SOFT_EDGE_MAX: f64 = 15.0;
 
 /// The half disc a layer's shadow softness `setting` gives, in degrees: [`SOFT_EDGE`] with none
-/// (or one that isn't a number), and within [`SOFT_EDGE_MIN`] to [`SOFT_EDGE_MAX`] whatever a
+/// (or one that isn't a finite number), and within [`SOFT_EDGE_MIN`] to [`SOFT_EDGE_MAX`] whatever a
 /// file holds (`raster.symbology` refuses a value outside them).
 pub fn soft_edge(setting: Option<f64>) -> f64 {
     setting.filter(|v| v.is_finite()).map_or(SOFT_EDGE, |v| v.clamp(SOFT_EDGE_MIN, SOFT_EDGE_MAX))
@@ -54,6 +54,13 @@ pub enum Unlit {
     NoMemory,
     /// A thread working it out failed (panicked).
     Failed,
+    /// A generalised relief's smoothing would hold `bytes`, past the `limit` it plans for (#3145,
+    /// see [`crate::generalize::smoothed`]).
+    TooLarge { bytes: usize, limit: usize },
+    /// A trace over another grid's smoothed heights doesn't fit beside the others: the smoothing
+    /// and the `traces` reading it (each one's copy of the heights and its grid) would hold `bytes`,
+    /// past the `limit` planned (see [`crate::generalize::traces_fit`]).
+    TraceTooLarge { traces: usize, bytes: usize, limit: usize },
 }
 
 /// The light left by cast shadows on each cell of `band` (`0` in shadow to `255` lit), row by row
@@ -505,7 +512,7 @@ mod tests {
         assert!(edges[0] < edges[1] && edges[1] < edges[2], "{edges:?}");
     }
 
-    /// No setting, or one that isn't a number, is the default; a file's value outside the range
+    /// No setting, or one that isn't a finite number, is the default; a file's value outside the range
     /// traces at its nearest bound, never a disc of no size or one past the zenith.
     #[test]
     fn a_softness_outside_the_range_traces_at_its_bound() {

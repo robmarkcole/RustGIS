@@ -709,8 +709,8 @@ fn field(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, field:
         let id = format!("assistant:setting:{}", state.entries);
         state.entries += 1;
         let (label, kind) = match field {
-            Field::Model => (tl!("The model's name"), TextKind::Plain),
-            Field::Address => (tl!("The provider's address"), TextKind::Plain),
+            Field::Model => (tl!("The model's name"), TextKind::Verbatim),
+            Field::Address => (tl!("The provider's address"), TextKind::Verbatim),
             _ => (tl!("The provider's API key"), TextKind::Secret),
         };
         let provider = app.assistant.config().map(|c| c.provider.clone()).unwrap_or_default();
@@ -851,8 +851,8 @@ mod tests {
         held.touch(&[corner]);
         assert_eq!(sheet(&held.ctx), Sheet::None);
         assert_eq!(held.app.session.map().camera, camera);
-        // ModelBuilder in the map's place has its own buttons there: Layers is on the bar then.
-        crate::run(&mut held.app, "ui.modelBuilder", json!({}));
+        // Model Designer in the map's place has its own buttons there: Layers is on the bar then.
+        crate::run(&mut held.app, "ui.modelDesigner", json!({}));
         assert_eq!(bar(&mut held), ["Layers", "Add Data", "Capture", "Assistant", "More"]);
         let back = held.find("Back to the map").unwrap().center();
         held.touch(&[back]);
@@ -1032,8 +1032,8 @@ mod tests {
         assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
     }
 
-    /// In a right-to-left language the words of a tool call are put in display form once, with the
-    /// line they go into: twice would turn the Latin in them back round.
+    /// In a right-to-left language the words of a tool call stay logical, to be put in display
+    /// form with the line they go into; words already in display form come out the same there.
     #[test]
     fn the_words_of_a_tool_call_are_put_in_display_form_once() {
         let mut held = Held::new();
@@ -1047,7 +1047,8 @@ mod tests {
         i18n::set_current(before);
         assert_eq!(words, logical);
         assert!(!words.is_ascii() && words.contains("PostGIS"), "{words}");
-        assert_ne!(once, twice, "the test can tell");
+        assert_ne!(i18n::display(&words), words, "the words are rewritten for display");
+        assert_eq!(once, twice);
     }
 
     /// The Layers button isn't on a strip of map too short for it, and is back as the sheet lowers.
@@ -1212,6 +1213,13 @@ mod tests {
         raise(&held.ctx, Height::Full);
         held.frame(Vec::new());
         assert!(held.find("Enter an API key.").is_some());
+        // The model's name and the address are what the provider knows them by: kept as typed.
+        for value in ["gpt-test", provider::preset("openai").map(|p| p.base_url).unwrap()] {
+            let place = held.find(value).unwrap().center();
+            held.touch(&[place]);
+            let entry = asked.borrow().last().cloned().expect("the system's text field");
+            assert_eq!((entry.kind, entry.value.as_str()), (TextKind::Verbatim, value));
+        }
         let key = held.find("paste the provider's key here").unwrap().center();
         held.touch(&[key]);
         let entry = asked.borrow().last().cloned().expect("the system's text field");

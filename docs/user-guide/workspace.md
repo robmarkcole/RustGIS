@@ -11,6 +11,11 @@ streamed layers reopen their sources, and file-backed rasters reopen their files
 sources accessible when moving a project. See [Project items](data.md#project-items) for
 templates, packages and files for individual items.
 
+A project saved while a layout is open opens on that layout, also from a package, from a
+recovery copy and in the web app; saved on a map, it opens on the map view. Opening another
+layout isn't an unsaved change: save the project to keep which one is open. An older RustGIS
+refuses a project saved with a layout open; save it on the map view for it to open there.
+
 A project file holds the features of every layer loaded whole (GeoJSON, KML/KMZ, GPX, and
 Shapefiles of up to 100,000 features), so a project of many such layers grows large. How large a
 project can be saved and opened follows the computer's memory: on the desktop, as much as a
@@ -421,6 +426,28 @@ does a line of several strokes. They apply to every feature, so a layer whose cl
 ones (or one with a class switched off) leaves them out, noted. One using a
 function or variable it lacks, or a field the layer hasn't, is noted and left out.
 
+The project's print layouts come in as [layouts](layouts.md) of the project, each page a layout of
+its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered when the project has
+a layout of that name). Their items are placed where QGIS draws them, from any of QGIS's units, in
+QGIS's drawing order: map items as map frames showing the map the import makes, at the extent and
+turn each shows; labels as text, with their font, size, colour, alignment, margins and turn, and
+`[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, the layout's
+name as written, the project's title as `{map}`, the map's name, or as written on a page without a
+map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as `{scale}`,
+`@project_crs` as `{crs}`, the map's coordinate system by its name, nothing on a page without a
+map); braces in a label's own words become parentheses, noted, so they don't print as tokens;
+older QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from
+their PNG or JPEG files, or kept in the project as written (a picture kept inside a `.qgz`
+isn't read, noted: save it as a file beside the project and point the item at it); rectangles
+and ellipses with their fill, outline and rounded corners; and lines and polygons as straight
+lines along their edges, with arrowheads. Labels' and pictures' backgrounds and frames, a map's
+frame, hidden items and locked ones carry over. What a layout can't hold is
+noted: scale bars, legends, north arrows, tables, HTML and other items, map grids, overviews and
+the atlas, SVG pictures, groups (their items kept on their own), turned maps, shapes and pictures
+(drawn upright), stretched or clipped pictures, a polygon's fill, a map's background colour, label
+styling RustGIS's text lacks (underlines, buffers, shadows), blending, and settings set by
+expressions.
+
 QGIS filter expressions (a layer's filter, label and renderer rules) carry over: those that are
 SQL (fields compared with values, `LIKE`, `IN`, `IS NULL`, joined by `AND`, `OR` and `NOT`) as
 before, the rest (functions, arithmetic, `CASE`, `@map_scale`) as they are, for the
@@ -454,7 +481,7 @@ alone, events lasting a fixed time shown at their date, a layer accumulating its
 settings, draw effects, label callouts, contours and other raster
 renderers RustGIS has no match for, PostGIS and SQL Server tables, WFS and other sources
 RustGIS doesn't read, virtual layers with other queries, histogram, stacked bar and text diagrams, joins, virtual fields, a layer's other styles,
-time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, and the project's print layouts, QGIS 3's older annotation balloons, map themes,
+time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, the print layout items above, QGIS 2's print composers, QGIS 3's older annotation balloons, map themes,
 bookmark groups and bookmarks the map's projection doesn't reach, polymorphic relations and its time span and steps). A database
 password in a project never reaches the notes.
 
@@ -528,17 +555,23 @@ to open it in the editor. If saved preferences are unreadable or exceed the supp
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
 replaces the saved shortcuts with the defaults.
 
+The macOS native menu keeps some keys, such as ⌘Q. Its forwarded ⌘A remains available for
+Select All, but cannot be assigned to another command.
+
 Use **Import…** and **Export…** in the editor to back up shortcuts or share them between desktop,
-macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences
-from the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
+macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences from
+the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
 Import merges with your current shortcuts: review the counts of bindings, conflicts and unknown
-commands, then choose **Import** or **Cancel**. The file wins on conflicting keys; unrelated
-bindings stay unchanged. Unknown command ids are retained and become usable when their plugin is
-installed. Import only files you trust: pressing an imported key runs its command with the supplied
-parameters, which can include file writes or preference changes. Inspect shared JSON before importing.
-Invalid files are rejected without changing shortcuts. Files are limited to 100,100
-bytes (including version metadata) and 1,000 records. Merged preference data must fit 100,000 bytes. If saved preferences
-are unreadable, use **Reset All** before importing so they are not silently overwritten.
+commands, plus any skipped native menu bindings and their keys, then choose **Import** or
+**Cancel**. Bindings that conflict with native menu keys are left out, preserving current bindings
+on those keys; the preview and confirmation report their count and keys. The file wins on other
+conflicting keys; unrelated bindings stay unchanged. Unknown command ids are retained and become
+usable when their plugin is installed. Import only files you trust: pressing an imported key runs
+its command with the supplied parameters, which can include file writes or preference changes.
+Inspect shared JSON before importing. Invalid files are rejected without changing shortcuts. Files
+are limited to 100,100 bytes (including version metadata) and 1,000 records. Merged preference data
+must fit 100,000 bytes. If saved preferences are unreadable, use **Reset All** before importing so
+they are not silently overwritten.
 
 The version 1 file format is:
 

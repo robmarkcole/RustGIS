@@ -73,7 +73,7 @@ with the Pan tool, to turn the map about the centre of the view (to the right tu
 and to tilt it (up tilts it further), as in MapLibre; or hold ++shift++ and press ++arrow-left++ or ++arrow-right++ to turn it, ++arrow-up++ or ++arrow-down++
 to tilt it (after a click or a scroll in the
 [attribute table](analysis.md#the-attribute-table), the arrow keys move between its cells
-instead). The north arrow turns with the map to point north and leans back as it tilts; click
+instead, and ++shift++ with an arrow does nothing there). The north arrow turns with the map to point north and leans back as it tilts; click
 it to face north and look straight down again. The bearing (the compass direction the top of the
 view faces, in degrees clockwise from north) and the pitch (the tilt from looking straight down,
 0 to 85 degrees) work as in MapLibre. They are saved with the project, its bookmarks and bookmark
@@ -424,18 +424,18 @@ and longitude. Scripts set the format with `ui.coordinateFormat={"format":"utm"}
 doesn't know, say from a newer RustGIS, reads in map coordinates with a notice, and stays saved
 until you pick a format.
 
-`map.convertPosition` gives a place in all of these forms at once, without moving the map, for
-scripts, Python and the AI Assistant. It takes the place as `map.goToXY` does: `lon` and `lat`
-(numbers, or degrees, minutes and seconds), or a `position` written in any form the search box
-reads, and says what it assumed the same way. It answers with `lon` and `lat`, `decimal` and
-`dms` as the readout writes them, `grid` (`utm`, or `ups` in the polar areas), the reference in
-`utm` or `ups` (whichever `grid` names; the other is `null`), the UTM `zone` and latitude `band`
-(`null` in UPS), `hemisphere`, `easting` and `northing` in meters, and `mgrs` spaced as the
-readout writes it and `mgrsCompact` in one word. `digits` (0 to 5, 5 by default) sets the MGRS
-precision, from 100 km to 1 m. As in the readouts, the `utm` and `ups` text round to the meter
-while MGRS truncates, so the two can differ by a meter; `easting` and `northing` give the place
-to the millimeter (truncated). Every key is always there, `null` where it has no value; on
-another body's map the grids are `null`, and `note` says why.
+`map.convertPosition` gives a place in all of these forms but map and layer coordinates at once,
+without moving the map, for scripts, Python and the AI Assistant. It takes the place as `map.goToXY`
+does: `lon` and `lat` (numbers, or degrees, minutes and seconds), or a `position` written in any
+form the search box reads, and says what it assumed the same way. It answers with `lon` and `lat`,
+`decimal` and `dms` as the readout writes them, `grid` (`utm`, or `ups` in the polar areas), the
+reference in `utm` or `ups` (whichever `grid` names; the other is `null`), the UTM `zone` and
+latitude `band` (`null` in UPS), `hemisphere`, `easting` and `northing` in meters, and `mgrs` spaced
+as the readout writes it and `mgrsCompact` in one word. `digits` (0 to 5, 5 by default) sets the
+MGRS precision, from 100 km to 1 m. As in the readouts, the `utm` and `ups` text round to the meter
+while MGRS truncates, so the two can differ by a meter; `easting` and `northing` give the place to
+the millimeter (truncated). Every key is always there, `null` where it has no value; on another
+body's map the grids are `null`, and `note` says why.
 
 ```
 rustgis-cli run --cmd 'map.convertPosition={"position":"18TWL8395907350"}'
@@ -847,6 +847,9 @@ grids, not the server's other files such as deformation models):
   keeps its places until it is opened again.
 - Each download is said, with its size, and so is each that fails (not tried again until the
   setting is turned off and on). An answer that isn't a grid file is refused.
+- While downloads run, the setting shows settled grids out of the total and received bytes.
+  The desktop counts bytes as they arrive; the browser updates the size when each grid finishes.
+  A final notice counts successfully downloaded grids and their total retained size.
 - Turned off, grids already downloaded stay in use, and downloads already under way finish. On a
   computer, delete the `datum-grids` folder and start RustGIS again to stop using them (grids
   installed for PROJ are still used). The web app keeps a grid for the session only.
@@ -959,10 +962,11 @@ coordinates, so outputs and exports stay in longitude/latitude in it.
 layer added from data (**Home › Add**: a file, a URL, a service, a database; or a map imported, an
 offline map opened, layers pasted) that says what system
 it is in (a raster's, or a file's such as a GeoPackage's or a Shapefile's `.prj`), and says so; Undo
-takes it back with the layer. A tool's output gives none. A layer that names no system, taken for
-longitude/latitude, gives none, nor does a raster read as WGS 84 because its coordinates look like
-degrees; one that names WGS 84 or another system in degrees gives that, and new maps then stay in
-Web Mercator. A raster read in place gives its system once its pixels have arrived, at the next
+takes it back with the layer. A tool's output gives none. A feature layer in WGS 84 gives none,
+whether its file names it or names no system and it is taken for longitude/latitude, so a later
+layer in a projected system gives its own; nor does a raster read as WGS 84 because its coordinates
+look like degrees. A raster that names WGS 84 or another system in degrees gives that, and new maps
+then stay in Web Mercator. A raster read in place gives its system once its pixels have arrived, at the next
 change to the project. The setting and the option are saved with the project;
 an older RustGIS refuses a project that has them (it needs `project-crs`) rather than saving it
 again without them.

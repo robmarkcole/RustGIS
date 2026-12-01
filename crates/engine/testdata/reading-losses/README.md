@@ -115,24 +115,24 @@ headers, WKT and numeric ID. This check uses a parser independent of RustGIS.
 No macros, formulas or external links are included.
 
 The original SheetJS 0.18.5 short-cell worksheet, retained in `book-short.xlsb`,
-pins a known reader gap: native
-`sheets::read` retains `POINT(1 2)` but returns no attribute fields or values,
-including the source `id=7`, with zero skipped rows and no messages. Its short
-cell records are paired with the full-record `book-clean.xlsb`; both native and
-command imports must retain exactly the point with no attribute fields/values or notices.
+pins an unsupported record layout. Previously its point survived but all attributes disappeared.
+The workbook is now refused before import, column discovery or sheet-name listing, with a
+message to save it as XLSX. The full-record `book-clean.xlsb` still imports without a notice.
 
 | Files (`.xls` and `.xlsb` unless stated) | WKT | Current loss classification |
 | --- | --- | --- |
 | `book-clean` | `POINT(1 2)` | None; no native or command notice |
 | `book-z` | `POINT Z(1 2 3)` | Imports with a Z/M-loss notice |
 | `book-collection` | `GEOMETRYCOLLECTION(POINT(1 2),POINT(3 4))` | Imported: one WKT value loses later non-empty members; the first remains |
-| `book-short.xlsb` (paired with `book-clean.xlsb`) | `POINT(1 2)` | Silent: all attribute fields and values are lost |
+| `book-short.xlsb` (paired with `book-clean.xlsb`) | `POINT(1 2)` | Refused: unsupported XLSB short-cell records |
 
 The height/member pairs must retain exactly one point at (1, 2), integer `id=7`,
 text `note=Null` and both field names/types, through `sheets::read` and `layer.addData`.
 Native checks require zero skipped rows, the expected height flag and exactly one
 Z/M message for the height variant (none otherwise). Valid lossy fixtures must import.
 Dates, error cells, other sheets and broader type/encoding fidelity are not certified.
+Known XLSB losses beyond the short-cell refusal are cached formula errors (`BrtFmlaError`)
+and rich inline strings (`BrtCellRString`), which the workbook reader currently skips silently.
 
 ## Feature-service PBF
 
@@ -148,6 +148,12 @@ OID `id=7` and string `name=Place`. `feature-xy.pbf` (100 bytes) is clean.
 `feature-xyz.pbf` and `feature-xym.pbf` (121 bytes each) add respectively `hasZ` or
 `hasM`, a third coordinate 37, and that component's unit scale/zero translation.
 The clean file serves both pairs. This tests separate dimension flags, not renamed files.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `feature-xy.pbf` | 100 | `c02aea6cf56166128686f1a6c8034844739965a64a823f60b04e2464b9e8744f` |
+| `feature-xyz.pbf` | 121 | `f0fec1f171e722353b82905c467a3371d98e32e807f4a073ac1018bdd393e463` |
+| `feature-xym.pbf` | 121 | `bf2bb92583b29a78993694e108260d86b9bebcb00b474c4a175e8a8524fe437e` |
 
 The corpus checks exact geometry, feature ID, field names/types and attributes through
 `esripbf::read` and `layer.addData`, with no skipped features. The native and command
@@ -190,7 +196,7 @@ but not covered here, not necessarily a known bug. CRS assumptions remain separa
 
 | Reader dispatch | Paired corpus coverage | Remaining applicable families |
 | --- | --- | --- |
-| GeoJSON | Z, unreadable geometry | M, members/holes, attributes |
+| GeoJSON | Z, M (null-Z measure, later vertex), unreadable geometry | Members/holes, attributes |
 | TopoJSON | Z, missing arcs, bad quantized positions, nested members | M, other parts, attributes |
 | Delimited text (CSV/TSV/TXT/DAT, gzip wrapper) | CSV WKT Z, bad WKT/XY, later WKT members, extra cells | M, holes/curves, types/names/encoding, wrapper parity |
 | Shapefile | Point Z/M, line Z/ZM | Other shapes/parts, attributes; DBF encoding tracked in #2325 |
@@ -209,7 +215,7 @@ but not covered here, not necessarily a known bug. CRS assumptions remain separa
 | LAS/LAZ | None in this paired corpus | Sampling, dimensions/attributes; geometry members/holes inapplicable |
 | XLSX | WKT Z/members, error-valued attribute | M, other geometry, dates/formulas/names/encoding |
 | ODS / XLS (distinct workbook parsers) | WKT Z/members in each | M, other geometry, dates/errors/names/encoding |
-| XLSB | WKT Z/members with full cell records; short-cell attribute loss | Pinned silent short-cell loss; M, other geometry, dates/errors/names/encoding remain gaps |
+| XLSB | WKT Z/members with full cell records; short-cell attribute loss | Pinned short-cell refusal; M, other geometry, dates/errors/names/encoding remain gaps |
 | XLSM | Shared XLSX OOXML implementation only | No distinct fixture; macros and macro fidelity untested |
 | Generic ZIP | Delegates to inner readers; KMZ covered above | Other wrapper parity |
 

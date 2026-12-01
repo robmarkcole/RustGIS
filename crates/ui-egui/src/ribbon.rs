@@ -4,6 +4,7 @@
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rustgis_engine::Tool;
 use rustgis_engine::data::GeometryType;
+use rustgis_engine::map::effects::ValueMask;
 use rustgis_engine::map::planets::EARTH_BASEMAP;
 use rustgis_engine::map::view::Weather;
 use rustgis_engine::map::{Basemap, RasterRenderer, Renderer, Resampling, Stretch};
@@ -539,32 +540,32 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
             "Add data from another source or use a data-adding option.",
             true,
             |ui, app| {
-                menu_item(ui, app, "", "Delimited Text…", "ui.addDelimited", Value::Null);
-                menu_item(ui, app, "", "DXF…", "ui.addDxf", Value::Null);
-                menu_item(ui, app, "", "Geocode Addresses…", "ui.dialog", json!({"name": "geocode"}));
-                menu_item(ui, app, "", "From URL…", "ui.addUrl", Value::Null);
-                menu_item(ui, app, "", "From Service…", "ui.addService", Value::Null);
-                menu_item(ui, app, "", "Zarr…", "ui.dialog", json!({"name": "zarr"}));
+                menu_item(ui, app, "table", "Delimited Text…", "ui.addDelimited", Value::Null);
+                menu_item(ui, app, "drawing", "DXF…", "ui.addDxf", Value::Null);
+                menu_item(ui, app, "locate", "Geocode Addresses…", "ui.dialog", json!({"name": "geocode"}));
+                menu_item(ui, app, "link", "From URL…", "ui.addUrl", Value::Null);
+                menu_item(ui, app, "globe_view", "From Service…", "ui.addService", Value::Null);
+                menu_item(ui, app, "cube", "Zarr…", "ui.dialog", json!({"name": "zarr"}));
                 // Databases are read through DuckDB, a program the browser can't run. A phone keeps
                 // the row: its PostGIS, MySQL and SQL Server connections need no program, and a
                 // DuckDB database refused there says why (#1902).
                 #[cfg(not(target_arch = "wasm32"))]
-                menu_item(ui, app, "", "Database…", "ui.dialog", json!({"name": "addDatabase"}));
+                menu_item(ui, app, "database", "Database…", "ui.dialog", json!({"name": "addDatabase"}));
                 #[cfg(not(target_arch = "wasm32"))]
-                menu_item(ui, app, "", "Edit GeoPackage Table…", "ui.dialog", json!({"name": "gpkgAddLayer"}));
-                menu_item(ui, app, "", "S3…", "ui.dialog", json!({"name": "s3"}));
-                submenu_row(ui, "", tl!("New Connection"), |ui| {
+                menu_item(ui, app, "table_edit", "Edit GeoPackage Table…", "ui.dialog", json!({"name": "gpkgAddLayer"}));
+                menu_item(ui, app, "bucket", "S3…", "ui.dialog", json!({"name": "s3"}));
+                submenu_row(ui, "connection", tl!("New Connection"), |ui| {
                     for (kind, label) in crate::connectionui::KINDS {
                         // Database drivers aren't built for the browser.
                         if cfg!(target_arch = "wasm32") && rustgis_engine::connections::DATABASE_KINDS.contains(&kind) {
                             continue;
                         }
-                        menu_item(ui, app, "", label, "ui.connection", json!({"kind": kind}));
+                        menu_item(ui, app, crate::connectionui::icon(kind), label, "ui.connection", json!({"kind": kind}));
                         // An Esri enterprise geodatabase is a SQL Server connection, entered as
                         // ArcGIS Pro asks for it or from its .sde file.
                         if kind == "sqlserver" {
                             let form = json!({"kind": "sqlserver", "form": true});
-                            menu_item(ui, app, "", "Enterprise Geodatabase…", "ui.connection", form);
+                            menu_item(ui, app, "database", "Enterprise Geodatabase…", "ui.connection", form);
                         }
                     }
                 });
@@ -743,12 +744,23 @@ fn web_data_menu(ui: &mut Ui, app: &mut RustGisApp) {
     });
 }
 
+/// The icon of sample layer `name`: its geometry's.
+pub(crate) fn sample_icon(name: &str) -> &'static str {
+    match name {
+        "countries" | "lakes" => "polygon_layer",
+        "cities" => "point_layer",
+        "rivers" => "line_layer",
+        _ => "map",
+    }
+}
+
+/// The sample layers, each with its geometry's icon: in the Add Data menu and the Add Sample dialog.
 pub(crate) fn sample_data_gallery(ui: &mut Ui, app: &mut RustGisApp) {
     ui.label(egui::RichText::new(tl!("Sample data (Natural Earth)")).small().weak());
     for (name, label) in
         [("countries", "World Countries"), ("cities", "Populated Places"), ("rivers", "Major Rivers"), ("lakes", "Major Lakes")]
     {
-        menu_item(ui, app, "", label, "layer.addSample", json!({"name": name}));
+        menu_item(ui, app, sample_icon(name), label, "layer.addSample", json!({"name": name}));
     }
 }
 
@@ -1581,17 +1593,18 @@ fn layer_templates_group(app: &mut RustGisApp, ui: &mut Ui) {
     });
 }
 
+/// The layer templates, each with its geometry's icon: in the Layer Templates menu and its dialog.
 pub(crate) fn layer_templates_gallery(ui: &mut Ui, app: &mut RustGisApp) {
-    for (id, label) in [
-        ("points", "Points"),
-        ("lines", "Lines"),
-        ("polygons", "Polygons"),
-        ("places", "Places (name, category, address, rating)"),
-        ("routes", "Routes (name, surface, length)"),
-        ("areas", "Areas (name, land use, area)"),
-        ("observations", "Observations (observer, date, species, count)"),
+    for (id, icon, label) in [
+        ("points", "point_layer", "Points"),
+        ("lines", "line_layer", "Lines"),
+        ("polygons", "polygon_layer", "Polygons"),
+        ("places", "point_layer", "Places (name, category, address, rating)"),
+        ("routes", "line_layer", "Routes (name, surface, length)"),
+        ("areas", "polygon_layer", "Areas (name, land use, area)"),
+        ("observations", "observation", "Observations (observer, date, species, count)"),
     ] {
-        menu_item(ui, app, "add_data", label, "layer.template", json!({"template": id}));
+        menu_item(ui, app, icon, label, "layer.template", json!({"template": id}));
     }
 }
 
@@ -1754,6 +1767,7 @@ pub fn quick_icon(id: &str) -> &'static str {
         "map.zoomFull" => "zoom_full",
         "select.clear" => "clear_sel",
         "ui.pane.geoprocessing" => "toolbox",
+        "ui.modelDesigner" => "modelbuilder",
         _ => "search",
     }
 }
@@ -1804,9 +1818,9 @@ fn analysis_groups(app: &mut RustGisApp, ui: &mut Ui) {
             ui,
             app,
             "modelbuilder",
-            "Model\nBuilder",
+            "Model\nDesigner",
             "Draw a model: chain tools from input layers to the results to keep.",
-            "ui.modelBuilder",
+            "ui.modelDesigner",
             Value::Null,
             app.mb.shown(),
             false,
@@ -3335,7 +3349,7 @@ fn share_groups(app: &mut RustGisApp, ui: &mut Ui) {
         });
     });
     group(ui, "Layout", |ui| {
-        big(ui, app, "export", "Export\nLayout", "Export the open layout as PDF or PNG.", "ui.exportLayout", Value::Null, false, false);
+        export_layout_button(ui, app, "Export\nLayout", "Export the open layout as PDF, PNG or SVG.");
         big(
             ui,
             app,
@@ -3425,7 +3439,9 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
     let frame = layout_frame(app);
     let add = |app: &mut RustGisApp, mut p: Value| {
         p["layout"] = json!(li);
-        if let Some(f) = frame {
+        // Only to a kind that reads it: the others refuse a frame.
+        let kind = p["kind"].as_str().unwrap_or_default();
+        if let Some(f) = frame.filter(|_| rustgis_engine::cmd::layout::add_element_reads_frame(kind)) {
             p["frame"] = json!(f);
         }
         match app.run("layout.addElement", p) {
@@ -3531,8 +3547,20 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 if others.is_empty() {
                     ui.label(egui::RichText::new(tl!("Add a second map frame first")).weak());
                 }
+                let outlined = frame.and_then(|f| layout.element(f)).map(|e| e.kind.extent_indicators()).unwrap_or_default();
                 for (id, name) in &others {
-                    if ui.button(format!("{name} ({id})")).clicked() {
+                    let label = format!("{name} ({id})");
+                    if outlined.iter().any(|i| i.of == *id) {
+                        // Ticked, and changed or removed in the Format pane.
+                        ui.add_enabled(false, egui::Checkbox::new(&mut true, label));
+                    } else if ui
+                        .add_enabled(outlined.len() < rustgis_engine::map::layout::MAX_EXTENT_INDICATORS, egui::Button::new(label))
+                        .on_disabled_hover_text(crate::i18n::fmt(
+                            "A map frame outlines at most {max} other frames",
+                            &[("max", &rustgis_engine::map::layout::MAX_EXTENT_INDICATORS.to_string())],
+                        ))
+                        .clicked()
+                    {
                         add(app, json!({"kind": "extentIndicator", "of": id}));
                         ui.close();
                     }
@@ -3626,6 +3654,12 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 }
             });
         });
+        col(ui, |ui| {
+            let desc = "Add a raster's profile beside the map frame, along one of its section lines.";
+            if small(ui, app, "layout_profile", "Profile", desc, "ui.menu", Value::Null, false).clicked() {
+                add(app, json!({"kind": "profile"}));
+            }
+        });
     });
     group(ui, "Shapes", |ui| {
         // In the middle of the page, ready to be moved and sized.
@@ -3687,7 +3721,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
         {}
     });
     group(ui, "Export", |ui| {
-        big(ui, app, "export", "Export", "Export the layout as PDF or PNG.", "ui.exportLayout", Value::Null, false, false);
+        export_layout_button(ui, app, "Export", "Export the layout as PDF, PNG or SVG.");
         big(ui, app, "print", "Print", "Print the layout.", "ui.printLayout", Value::Null, false, false);
         col(ui, |ui| {
             small(
@@ -3713,6 +3747,29 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 app.ui.pdf_georeference = !on;
             }
         });
+    });
+}
+
+/// Export Layout. Where files are downloaded there is no save dialog to pick a format in, so the
+/// button opens a menu of the resolution and the formats (#3461); elsewhere it opens that dialog.
+fn export_layout_button(ui: &mut Ui, app: &mut RustGisApp, label: &str, desc: &str) {
+    if app.services.download.is_none() {
+        big(ui, app, "export", label, desc, "ui.exportLayout", Value::Null, false, false);
+        return;
+    }
+    big_form_menu(ui, app, "export", label, desc, |ui, app| {
+        ui.label(tl!("Resolution"));
+        ui.horizontal(|ui| {
+            for dpi in [96, 150, 300] {
+                let text = crate::i18n::fmt("{dpi} dpi", &[("dpi", &dpi.to_string())]);
+                ui.radio_value(&mut app.ui.layout_export_dpi, dpi, text);
+            }
+        });
+        ui.separator();
+        for (format, label) in [("pdf", "PDF"), ("png", "PNG"), ("svg", "SVG")] {
+            let params = json!({"format": format, "dpi": app.ui.layout_export_dpi});
+            menu_item(ui, app, "", label, "ui.exportLayout", params);
+        }
     });
 }
 
@@ -4082,9 +4139,19 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 }
             }
         });
-        big(ui, app, "command", "Keyboard\nShortcuts", "Customize keyboard shortcuts.", "ui.customizeShortcuts", Value::Null, false, false);
+        big(
+            ui,
+            app,
+            "keyboard",
+            "Keyboard\nShortcuts",
+            "Customize keyboard shortcuts.",
+            "ui.customizeShortcuts",
+            Value::Null,
+            false,
+            false,
+        );
         let qa = app.ui.quick_access.clone();
-        big_form_menu(ui, app, "command", "Quick\nAccess", "Choose extra buttons for the Quick Access Toolbar.", move |ui, app| {
+        big_form_menu(ui, app, "quick_access", "Quick\nAccess", "Choose extra buttons for the Quick Access Toolbar.", move |ui, app| {
             for (id, label) in QUICK {
                 let mut on = qa.iter().any(|c| c == id);
                 if ui.checkbox(&mut on, tl!(*label)).clicked() {
@@ -4099,21 +4166,31 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Start-up", |ui| start_project_menu(app, ui));
     group(ui, "Datum Grids", |ui| {
-        let mut on = app.ui.download_grids;
-        // The browser keeps what it downloads for the session; a computer, in a folder.
-        let tip = if cfg!(target_arch = "wasm32") {
-            tl!(
-                "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use for this session when this is off."
-            )
-        } else {
-            tl!(
-                "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use when this is off: to stop using them, delete the datum-grids folder in RustGIS's app data and start RustGIS again (grids installed for PROJ are still used)."
-            )
-        };
-        let resp = ui.checkbox(&mut on, tl!("Download Datum Grids")).on_hover_text(tip);
-        if resp.clicked() {
-            let _ = app.run("ui.datumGrids", json!({"on": on}));
-        }
+        col(ui, |ui| {
+            let mut on = app.ui.download_grids;
+            // The browser keeps what it downloads for the session; a computer, in a folder.
+            let tip = if cfg!(target_arch = "wasm32") {
+                tl!(
+                    "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use for this session when this is off."
+                )
+            } else {
+                tl!(
+                    "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use when this is off: to stop using them, delete the datum-grids folder in RustGIS's app data and start RustGIS again (grids installed for PROJ are still used)."
+                )
+            };
+            let resp = ui.checkbox(&mut on, tl!("Download Datum Grids")).on_hover_text(tip);
+            if resp.clicked() {
+                let _ = app.run("ui.datumGrids", json!({"on": on}));
+            }
+            let (done, total, bytes, active) = rustgis_engine::grids::progress();
+            if active {
+                ui.small(crate::i18n::fmt(
+                    "{done} of {total} · {size}",
+                    &[("done", &done.to_string()), ("total", &total.to_string()), ("size", &rustgis_engine::grids::size_text(bytes))],
+                ));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        });
     });
     group(ui, "Map Tiles", |ui| {
         let mut on = app.ui.sharp_tiles;
@@ -4468,8 +4545,8 @@ fn help_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 false,
             );
         }
-        big(ui, app, "command", "Command\nSearch", "Find any command by name (Ctrl+K).", "ui.commandSearch", Value::Null, false, false);
-        big(ui, app, "settings", "Shortcuts", "Keyboard shortcuts.", "ui.shortcuts", Value::Null, false, false);
+        big(ui, app, "search", "Command\nSearch", "Find any command by name (Ctrl+K).", "ui.commandSearch", Value::Null, false, false);
+        big(ui, app, "keyboard", "Shortcuts", "Keyboard shortcuts.", "ui.shortcuts", Value::Null, false, false);
     });
 }
 
@@ -4518,12 +4595,14 @@ pub(crate) fn mask_choices(app: &RustGisApp, layer: &rustgis_engine::map::Layer)
         .collect()
 }
 
-/// The polygon layers that could mask `layer`.
+/// The polygon layers that could mask `layer`, and a raster's values (#3147).
 fn mask_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
     let polys = mask_choices(app, layer);
     let cur = layer.mask.clone();
-    small_menu(ui, app, "polygon_layer", "Masking", "Show the layer only inside another layer's polygons.", move |ui, app| {
-        if ui.radio(cur.is_none(), tl!("No mask")).clicked() {
+    let unmasked = cur.is_none() && layer.raster_mask.is_none();
+    let desc = "Show the layer only inside another layer's polygons, or where a raster's values are in a range.";
+    small_form_menu(ui, app, "polygon_layer", "Masking", desc, |ui, app| {
+        if ui.radio(unmasked, tl!("No mask")).clicked() {
             let _ = app.run("layer.mask", json!({"mask": null}));
             ui.close();
         }
@@ -4533,7 +4612,102 @@ fn mask_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Lay
                 ui.close();
             }
         }
+        ui.separator();
+        raster_mask_form(ui, app, layer);
     });
+}
+
+/// The raster mask being set in [`raster_mask_form`]: the raster, the ends (blank for an open
+/// one) and the feather as typed, and whether the layer shows outside the range.
+#[derive(Clone, Default)]
+struct RasterMaskForm {
+    raster: String,
+    min: String,
+    max: String,
+    feather: String,
+    outside: bool,
+}
+
+impl RasterMaskForm {
+    /// The form for a layer's raster mask `mask`, or for a new one on `raster`.
+    fn of(mask: Option<&ValueMask>, raster: &str) -> RasterMaskForm {
+        match mask {
+            Some(m) => RasterMaskForm {
+                raster: m.raster.clone(),
+                min: m.min.map(|v| v.to_string()).unwrap_or_default(),
+                max: m.max.map(|v| v.to_string()).unwrap_or_default(),
+                feather: m.feather.to_string(),
+                outside: !m.inside,
+            },
+            None => RasterMaskForm { raster: raster.to_string(), feather: "0".into(), ..RasterMaskForm::default() },
+        }
+    }
+}
+
+/// Where [`raster_mask_form`] keeps the draft of layer `layer` on map `map` (each by its
+/// `instance_id`): a layer's map-local id is reused after a removal, so a layer added later never
+/// picks up a removed one's draft, and another map's layer has its own.
+fn raster_mask_form_id(map: u64, layer: u64) -> egui::Id {
+    egui::Id::unique(("raster_mask_form", map, layer))
+}
+
+/// The form [`raster_mask_form`] shows, with the layer's mask it started from: the one `kept`
+/// from the last frame while the layer's raster mask `mask` is still that one, else one from
+/// `mask` (or a new one on `raster`), so an undo or another command shows in it.
+fn raster_mask_draft(
+    kept: Option<(RasterMaskForm, Option<ValueMask>)>,
+    mask: Option<&ValueMask>,
+    raster: &str,
+) -> (RasterMaskForm, Option<ValueMask>) {
+    match kept {
+        Some((form, started)) if started.as_ref() == mask => (form, started),
+        _ => (RasterMaskForm::of(mask, raster), mask.cloned()),
+    }
+}
+
+/// Masks `layer` by a raster's values (`layer.mask` with a range, #3147): the raster, the range
+/// (either end left blank), the feather in the raster's units and whether it shows outside. It
+/// starts from the layer's raster mask; the command says what it refuses. The ribbon's Masking
+/// menu and the Layer Properties pane show the same form.
+pub(crate) fn raster_mask_form(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
+    let rasters: Vec<String> =
+        app.session.map().layers.iter().filter(|l| l.id != layer.id && l.is_raster()).map(|l| l.name.clone()).collect();
+    if rasters.is_empty() {
+        ui.label(egui::RichText::new(tl!("Add a raster to mask by its values.")).small().weak());
+        return;
+    }
+    let id = raster_mask_form_id(app.session.map().instance_id(), layer.instance_id());
+    let kept = ui.data(|d| d.get_temp::<(RasterMaskForm, Option<ValueMask>)>(id));
+    let (mut f, started) = raster_mask_draft(kept, layer.raster_mask.as_ref(), &rasters[0]);
+    ui.label(egui::RichText::new(tl!("Where a raster's values are in a range:")).small().weak());
+    egui::Grid::new(("raster_mask_grid", layer.id)).num_columns(2).show(ui, |ui| {
+        let label = ui.label(tl!("Raster"));
+        egui::ComboBox::from_id_salt(("raster_mask_raster", layer.id))
+            .selected_text(f.raster.as_str())
+            .show_ui(ui, |ui| {
+                for r in &rasters {
+                    ui.selectable_value(&mut f.raster, r.clone(), r.as_str());
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        ui.end_row();
+        for (name, text, hint) in [("Min", &mut f.min, "open"), ("Max", &mut f.max, "open"), ("Feather", &mut f.feather, "0")] {
+            let label = ui.label(tl!(name));
+            ui.add(egui::TextEdit::singleline(text).hint_text(tl!(hint)).desired_width(80.0)).labelled_by(label.id);
+            ui.end_row();
+        }
+    });
+    ui.checkbox(&mut f.outside, tl!("Show it outside the range"))
+        .on_hover_text(tl!("Past an end, the layer fades in or out over the feather, in the raster's units."));
+    if ui.button(tl!("Mask by Values")).clicked() {
+        let end = |t: &str| if t.trim().is_empty() { Value::Null } else { json!(t.trim()) };
+        let range = json!({"raster": f.raster, "min": end(&f.min), "max": end(&f.max), "inside": !f.outside, "feather": end(&f.feather)});
+        if app.run("layer.mask", json!({"layer": layer.id, "mask": range})).is_ok() {
+            ui.close();
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (f, started)));
 }
 
 /// Masking, display filters, aggregation and extrusion for feature layers.
@@ -5878,6 +6052,23 @@ fn language_menu(app: &mut RustGisApp, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    /// The raster mask form keeps what is typed while the layer's mask stays as it was, and starts
+    /// again from the mask when an undo or another command changes it (#3147).
+    #[test]
+    fn the_raster_mask_form_starts_again_when_the_layers_mask_changes() {
+        // Layer ids are a map's own: the same id on two maps keeps two drafts.
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(2, 7));
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(1, 8));
+        let m = |min| ValueMask { raster: "Slope".into(), min: Some(min), max: None, inside: true, feather: 5.0 };
+        let (mut typed, started) = raster_mask_draft(None, Some(&m(25.0)), "Slope");
+        assert_eq!((typed.min.as_str(), typed.feather.as_str()), ("25", "5"));
+        typed.min = "40".into();
+        let kept = Some((typed, started));
+        assert_eq!(raster_mask_draft(kept.clone(), Some(&m(25.0)), "Slope").0.min, "40");
+        assert_eq!(raster_mask_draft(kept.clone(), Some(&m(30.0)), "Slope").0.min, "30");
+        assert_eq!(raster_mask_draft(kept, None, "Slope").0.min, "");
+    }
+
     use super::*;
     use egui_kittest::kittest::Queryable;
 
@@ -7037,6 +7228,43 @@ mod tests {
         h.run();
         assert!(h.query_by_label_contains("Map scale").is_some(), "the menu is open");
         assert!(h.query_by_label("Layer statistic").is_none(), "no frame, no layers");
+    }
+
+    /// Publish › Map Frames › Extent Indicator ticks the frames outlined already, and at the
+    /// limit takes no other (#3394).
+    #[test]
+    fn the_extent_indicator_menu_ticks_outlined_frames_and_stops_at_the_limit() {
+        use egui_kittest::kittest::NodeT;
+        use rustgis_engine::map::layout::MAX_EXTENT_INDICATORS;
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name": "Key"})).unwrap();
+        let li = app.session.active_layout.unwrap();
+        let overview = app.session.project.layouts[li].first_frame().unwrap();
+        let frames: Vec<u64> = (0..=MAX_EXTENT_INDICATORS)
+            .map(|_| app.run("layout.addFrame", json!({"x": 20, "y": 20, "w": 40, "h": 30})).unwrap()["element"].as_u64().unwrap())
+            .collect();
+        for of in &frames[..MAX_EXTENT_INDICATORS - 1] {
+            app.run("layout.addElement", json!({"kind": "extentIndicator", "frame": overview, "of": of})).unwrap();
+        }
+        app.layout.selected = Some(overview);
+        let label = |app: &RustGisApp, id: u64| format!("{} ({id})", app.session.project.layouts[li].element(id as u32).unwrap().name);
+        let outlined = label(&app, frames[0]);
+        let spare = [label(&app, frames[MAX_EXTENT_INDICATORS - 1]), label(&app, frames[MAX_EXTENT_INDICATORS])];
+        let mut h = tab_harness(app, layout_groups);
+        // Room for the whole menu: a click outside the window doesn't reach its item.
+        h.set_size(vec2(2400.0, 1400.0));
+        h.run();
+        h.get_by_label("Extent Indicator").click();
+        h.run();
+        assert!(h.get_by_label(&outlined).accesskit_node().is_disabled(), "outlined already");
+        assert!(!h.get_by_label(&spare[1]).accesskit_node().is_disabled(), "room for one more");
+        h.get_by_label(&spare[0]).click();
+        h.run();
+        h.get_by_label("Extent Indicator").click();
+        h.run();
+        let kind = &h.state().session.project.layouts[li].element(overview).unwrap().kind;
+        assert_eq!(kind.extent_indicators().len(), MAX_EXTENT_INDICATORS);
+        assert!(h.get_by_label(&spare[1]).accesskit_node().is_disabled(), "at the limit");
     }
 
     /// New Layout › Publication Layout › a sheet › a style makes that sheet in that style, titled

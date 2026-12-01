@@ -201,9 +201,13 @@ cargo build --release --target wasm32-unknown-unknown
 - `tools[].toolbox`: where the tool sits in the **Tools** pane, under **Plugins**. Separate levels
   with ` › `: `1. Grid and isolines › Variograms` makes a **1. Grid and isolines** group with a
   **Variograms** group in it, up to eight levels counting **Plugins**. A tool with no toolbox sits
-  in a group named after the plugin. Groups are listed alphabetically, in whatever order the tools
-  come in `plugin.json`; empty levels are skipped. Numbered groups sort as text, so write the
-  numbers with leading zeros (`01.`, `02.`, … `10.`) to keep their order.
+  in a group named after the plugin. Groups are sorted by their toolbox text as written in
+  `plugin.json`, with spaces at either end of a level trimmed, in whatever order the tools come
+  (a level shown translated, as command search shows it, still sorts by that text); empty levels
+  are skipped. The order is by character code: ASCII capitals
+  come before lowercase letters, and accented or other non-ASCII letters after both. Numbered
+  groups sort as text, so write the numbers with leading zeros (`01.`, `02.`, … `10.`) to keep
+  their order.
 - `commands[].icon`: the name of one of RustGIS's own icons (`stats`, `zoom_full`, `bookmark`,
   `buffer`…), or a puzzle piece when it isn't one.
 - `commands[].form` (optional) gives the command a dialog of its own: its ribbon button (tab
@@ -789,13 +793,16 @@ that needs it left out.
   address taken from the one before, runs once per step, up to 64 times. The browser follows
   redirects itself, and the server must allow requests from web pages (CORS).
 
-The commands a plugin runs follow the same rule. A web address it gives one that connects (the
-`url` of `stac.search`, `portal.add`, `layer.addUrl`, `map.addTiles` or `osm.download`, a portal's
-address, a service or catalogue to discover) must be on the internet, or the command is refused
-before anything is read. Every request such a command makes connects only to the internet,
+The commands a plugin runs follow the same rule. A web address it gives one as a parameter that
+connects (the `url` of `stac.search`, `portal.add`, `layer.addUrl`, `map.addTiles` or
+`osm.download`, a portal's address, a service or catalogue to discover) must be on the internet,
+or the command is refused before anything is read; an address inside another parameter is refused
+when it is read, naming it, as every request such a command makes connects only to the internet,
 wherever its name resolves: the address itself, the requests made from it (a listing, a search,
 the next page), those a saved connection sends, and the documents read from it, any `text` the
-plugin supplies and everything they name.
+plugin supplies and everything they name. A catalogue's answer is the exception to naming: its
+links to this computer or the local network (in a document read from the internet, or `text` the
+plugin supplies) are left out of the records and counted in the answer's `notes`, not named.
 
 Use `host::call("host.fetch", json!({"url": url}))` in the Rust SDK, or
 `host::call("host.fetch", json!({"url": url, "json": false}))` for the text only.

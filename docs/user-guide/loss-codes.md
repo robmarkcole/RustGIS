@@ -1,8 +1,8 @@
 # Data loss codes
 
 RustGIS never drops or changes data silently. A notice says what happened, how much and where.
-A notice that reports a loss also carries one of the codes on this page. Each notice links to its
-entry here, which says what the code means and what to do about it.
+A notice that reports a loss with a code carries one of the codes on this page. Each such notice
+links to its entry here, which says what the code means and what to do about it.
 
 A code is never translated, renamed or reused, so a script can match on it.
 [`rustgis-cli run --strict`](../cli.md#strict-runs) stops at a code that no `--allow` accepts,
@@ -28,7 +28,7 @@ A map service offered legend pictures that RustGIS does not show, so they were l
 
 A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.
 
-**Where you see it:** reading GeoRSS, GML or MapInfo data, or feature service answers in PBF; exporting polygons to GPX (their holes are left out).
+**Where you see it:** reading GeoRSS, GML, DXF or MapInfo data, or feature service answers in PBF; exporting polygons to GPX (their holes are left out).
 
 **What to do:** Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.
 
@@ -48,13 +48,29 @@ A date-time was written to a date field, which keeps only the day, so the time o
 
 **What to do:** Write to a date-time field to keep the time of day.
 
+### `dropped.column` { #dropped.column }
+
+A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.
+
+**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table.
+
+**What to do:** Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.
+
+### `dropped.copyright` { #dropped.copyright }
+
+Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic.
+
+**Where you see it:** reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters.
+
+**What to do:** Keep the source credits and include the required attribution when sharing the raster.
+
 ### `dropped.value` { #dropped.value }
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
 **Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field.
 
-**What to do:** Correct the value or use a destination field that can hold it.
+**What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
@@ -62,15 +78,23 @@ A calculation gave no result for some rows, so the field was left empty there. T
 
 **Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Profile Along Selected Lines.
 
-**What to do:** Correct the expression or check the input rows named in the notice.
+**What to do:** Check the rows the notice names (or its expression, for a calculated field).
 
 ### `dropped.zm` { #dropped.zm }
 
 Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.
 
-**Where you see it:** reading KML, CSV or WKT, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read.
+**Where you see it:** reading KML, CSV, WKT or DXF, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read.
 
 **What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only.
+
+### `dropped.unreadable-z` { #dropped.unreadable-z }
+
+A supplied height could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates.
+
+**Where you see it:** reading DXF.
+
+**What to do:** Correct the unreadable height in the source drawing, or remove it if zero is intended.
 
 ### `dropped.crs-name` { #dropped.crs-name }
 
@@ -78,7 +102,15 @@ A coordinate system's name or definition could not be written with the data, so 
 
 **Where you see it:** exporting to a Shapefile (no .prj file) or to CSV; exporting layers on another body than the Earth; reading Zarr stores.
 
-**What to do:** Keep the source file's coordinate system definition with the export, or export in WGS 84, which every format can name.
+**What to do:** On reading, give the coordinate system in a form RustGIS reads ("crs" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name.
+
+### `dropped.epoch` { #dropped.epoch }
+
+The date the coordinates are valid at (the coordinate epoch) was not kept, so positions are read as if the coordinate system did not change over time.
+
+**Where you see it:** adding a GeoParquet file that gives an epoch. Reading one for a catalog search or as embeddings is refused instead.
+
+**What to do:** Keep the source file where the epoch matters, or convert the coordinates to a system that does not move with the ground before adding them.
 
 ### `dropped.feature` { #dropped.feature }
 
@@ -94,19 +126,27 @@ A feature's geometry could not be read or written. The feature was kept without 
 
 **Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; Repair Geometry.
 
-**What to do:** Correct the geometry in the source, or give the coordinate system its coordinates are in.
+**What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
 ### `dropped.over-limit` { #dropped.over-limit }
 
 RustGIS read only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, KML or photo data, or a raster with a very long list of class names.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, or a raster with a very long list of class names.
 
-**What to do:** Read less at once, such as by filtering or clipping the source first.
+**What to do:** Read less at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
+
+### `changed.csv-guard` { #changed.csv-guard }
+
+CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.
+
+**Where you see it:** exporting CSV or WKT CSV. The CSV contains the prefix; RustGIS removes a recognized formula guard when reading the text back.
+
+**What to do:** Keep the protective prefix when opening CSV in a spreadsheet; use GeoPackage when exact text must be stored without a prefix.
 
 ### `changed.truncated` { #changed.truncated }
 
@@ -118,11 +158,11 @@ A number lost its fractional part because the field holds whole numbers.
 
 ### `changed.field-name` { #changed.field-name }
 
-A field name was changed to fit the format it was written to.
+A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.
 
-**Where you see it:** exporting to Shapefile or GeoPackage.
+**Where you see it:** exporting to Shapefile, GeoPackage, CSV or WKT CSV.
 
-**What to do:** Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage.
+**What to do:** Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection.
 
 ### `changed.cut` { #changed.cut }
 
@@ -130,7 +170,7 @@ Text was cut short to fit a format or a limit.
 
 **Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names.
 
-**What to do:** Shorten the text to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
+**What to do:** Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
 ### `changed.body` { #changed.body }
 
@@ -142,11 +182,11 @@ Longitude and latitude on a body other than the Earth were written as Earth coor
 
 ### `changed.encoding` { #changed.encoding }
 
-Text that is not valid in the encoding it was read with was read with a replacement character in its place.
+Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.
 
-**Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF.
+**Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF; exporting copyright text in a GeoTIFF or COG.
 
-**What to do:** Put a .cpg file naming the file's own encoding beside it.
+**What to do:** Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8. TIFF copyright tags hold ASCII only; keep the original credits with the exported file.
 
 ### `changed.rounded` { #changed.rounded }
 
@@ -174,13 +214,13 @@ A datum RustGIS does not shift was treated as WGS 84, so places may be a little 
 
 **Where you see it:** reading DTED rasters; exporting a layer that is not in WGS 84 to a format that holds only longitude and latitude.
 
-**What to do:** Export in the layer's own coordinate system, or give that system with a known transformation to WGS 84.
+**What to do:** On reading, give the coordinate system with a known transformation to WGS 84; on export, export in the layer's own coordinate system.
 
 ### `approximated.curve` { #approximated.curve }
 
-Curves, circles or rotated boxes were drawn or written as straight segments.
+Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.
 
-**Where you see it:** reading GML or File Geodatabase data; the Buffer tool; exporting circles and rotated boxes drawn in the session.
+**Where you see it:** reading GML or File Geodatabase data, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
@@ -202,7 +242,7 @@ data.
 
 The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).
 
-**Where you see it:** reading a Shapefile with an unusable .prj file, GeoPackage, PostGIS or SQL Server data, Zarr stores and point-cloud files.
+**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 

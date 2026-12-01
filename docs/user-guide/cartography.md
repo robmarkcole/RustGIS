@@ -267,6 +267,35 @@ layer.classStyle={"layer":"Countries","field":"income_grp","value":"New category
 edit.setValue={"layer":"Annotations","row":0,"field":"class","value":"truck","classStyle":true}
 ```
 
+To list several Unique Values classes as one legend entry, tick two or more of them in the list,
+type the entry's label (their values joined, to start with) and press **Group**. They take the
+symbol (colour, outline, size and marker), strokes and fills of the first of the ticked classes in
+the list's order, and the group's label in place of their own. Notices say how many had another
+symbol, a legend label, or strokes or fills of their own that were replaced, and how much of a
+label longer than 200 characters was cut. Each value stays
+its own class, so changing one's colour or label afterwards lists it apart again; to rename a
+group, tick its classes and group them with the new label. By command:
+
+```text
+layer.groupClasses={"layer":"Countries","values":["1. High income: OECD","2. High income: nonOECD"],"label":"High income"}
+```
+
+Unique Values classes are listed by value when the values are numbers, otherwise by name. Classes
+that are ordinal words (High, Medium, Low) can keep the order you give them instead. In the class
+list, **Order** switches between **By name** and **As listed**; as listed, ▲ and ▼ move a class one
+place, each move one undo step. By command, the values named come first, in that order, and the
+other classes follow. Values with no class are named in a notice and skipped; when none of them is a
+class, nothing changes. Classifying the same field again keeps the classes that remain in their
+places and adds the new values at the end; classifying another field sorts the classes by name or
+number again, as does **By name** (`"by": "name"`). A new colour scheme colours the classes by their
+place by value, as classifying does. A style sets the same order with `"keep_order": true` next to
+its `classes`. By command:
+
+```text
+layer.orderClasses={"layer":"Hazard","values":["High","Medium","Low"]}
+layer.orderClasses={"layer":"Hazard","by":"name"}
+```
+
 `value` names a Unique Values class, `index` a Graduated Colors class (0 is the lowest) and
 `other` the `<all other values>` class; `outline` sets a class's outline colour.
 `#RRGGBBAA` sets the fill opacity exactly for every geometry type: `FF` is fully opaque for
@@ -625,9 +654,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   out is kept).
 - **Offset**: a label moved from where its position puts it, right and down in points
   (Labeling pane › Position › **Offset right**, **Offset down**, −200 to 200; negative moves it
-  left or up), growing with the labels at a reference scale. A label along a line isn't moved
-  (`labels.placement={"layer": "Cities", "position": "aboveRight", "offset": [5.7, -2.8]}`; an
-  offset can be given without a position).
+  left or up), growing with the labels at a reference scale. Position and offset are the screen's
+  on a turned or tilted map too; a label square to a line takes its offset along and across that
+  direction instead. A label along a line isn't moved
+  (`labels.placement={"layer": "Cities", "position": "aboveRight", "offset": [5.7, -2.8]}`;
+  an offset can be given without a position).
 - **Wrapping**: a label's text broken into lines (Labeling pane › Symbol): **Wrap at** a
   character (or a few, up to 8), a line break wherever it occurs, left out (a space puts each
   word on its own line, `/` breaks `Zürich/Winterthur`), and **Wrap length**, the longest line in characters, broken
@@ -697,6 +728,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   anything else pans the map; Esc leaves the tool
   (`labels.move={"layer": "Cities", "feature": 12, "to": [2.5, 49.1]}`; `"to": null` puts it back;
   `labels.resetMoved={"layer": "Cities", "all": true}`).
+  The command names the feature by its id (`_id` in the assistant's `read_features`) or by its
+  row (`"row": 230`, the `_row` it gives), not both, and answers with the id and the label's text
+  (`{"feature": 231, "label": "Bogota"}`), so a wrong feature shows at once; a feature the
+  definition query or the class's `where` leaves out is said to have a label that won't show.
   Deleting a feature removes its saved move; Undo restores it. Service refresh and Repair Data Source reset saved
   moves and old label locks because replacement data can reuse feature ids, with a counted notice
   and undo restoration. Opening a project, importing a map or styles, or adding a layer file
@@ -771,14 +806,29 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
-  another label takes that place, it goes where it goes without this setting, and is left out if
-  that is taken too (Labeling pane › Position › **Try other places inside the polygon**, for polygon
-  layers). With that point out of view, the label stays where it goes without this. On a polygon
-  more than 64 times longer than wide on screen, once narrowed to the text's shape, only its first
-  64 widths are searched. Curved labels and labels along a guide don't use it: the box is hidden for
-  them, the command refuses to turn it on, and a setting already on has no effect. Off by default,
-  as round points; the class's position and offset apply from each of the two places (Above sets the
-  name above that point), and Lock keeps the place each label took
+  another label takes that place, it goes where it goes without this setting. With that taken too,
+  a name wider or taller than the polygon on the screen (a small country, an island) goes round it:
+  just off the box round it, in the order round points (above right, above left, below right,
+  below left, right, left, above, below), at the places in view (on the globe, those on it). A name
+  that fits that box stays on its polygon, so it never reads as a neighbour's: it tries up to 16
+  more places inside, in the same order, a text box (and the class's clearance) away from the
+  first place and then two, only where the whole name is inside the polygon, holes kept out, and
+  in view. It is left out if every place is taken (Labeling pane › Position › **Try other places
+  inside and around the polygon**, for polygon layers). A label turned by an angle expression
+  tries neither the places further inside nor those round the polygon. With
+  the first place inside out of view, the label starts where it goes without this. With both
+  places inside out of view, it goes where its shape fits best inside the part of the polygon in
+  view, the view's edges counting as the polygon's own: it follows that part as the map moves (Lock
+  holds it), and if another label takes its place it goes further inside that part, or round the
+  polygon, as above. On a multipolygon this is the part its label is for;
+  other parts in view don't take it. On the globe only the part on this side of the horizon counts:
+  the shape is fitted to it, and what is behind the horizon is out of view. On a polygon more than
+  64 times longer than wide on screen, once narrowed to the text's shape, only its first 64 widths
+  are searched. Curved labels and labels along a guide don't use it: the box is hidden for them,
+  the command refuses to turn it on, and a setting already on has no effect. Off by default,
+  as round points; the class's position and offset apply from each of the two places inside (Above
+  sets the name above that point, and the same from each place further inside), the offset alone
+  to those round it, and Lock keeps the place each label took
   (`labels.placement={"layer": "Lakes", "otherPositions": true}`).
 - **Other places along lines**: a Parallel or Curved label whose place at the middle is taken, or
   (curved) where the line bends too sharply, tries up to seven others along the same stretch,
@@ -960,6 +1010,15 @@ that isn't extruded yet refuses the whole list and changes none; the message nam
 For a raster layer, the **Style** tab also has **Layer Blend** (multiply, screen, overlay,
 darken, lighten, difference), **Swipe** (the layer shows only left of a divider you slide, to
 compare it with what's beneath), **Masking** and **Rotation**.
+
+**Masking** can also show a layer only where a raster's values are in a range, such as a rock
+texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope
+or height raster made by a tool, or any other), a **Min** and a **Max** (leave either blank for an
+open end) and a **Feather** in the raster's units: past an end the layer fades out over that width
+instead of being cut, so a feather of 5 on a minimum of 25° fades it in from 20°. **Show it outside
+the range** turns it round. Where the raster has no value, the layer is hidden. The raster is read
+as the map draws it, and it may be hidden itself. The Layer Properties pane's Display tab has the
+same choices (`layer.mask` with `{"raster", "min", "max", "inside", "feather"}`).
 
 ## Graphics
 

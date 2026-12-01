@@ -193,6 +193,20 @@ pub const PRESETS: &[Preset] = &[
         key_url: "https://console.mistral.ai/api-keys",
         login: false,
     },
+    Preset {
+        id: "ollama-cloud",
+        description: "Open models that Ollama runs in its cloud, mainly in the United States and at times in Europe. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata.",
+        label: "Ollama Cloud",
+        api: Api::OpenAi,
+        base_url: "https://ollama.com/v1",
+        // In the cloud catalog with tools; direct requests use the catalog's names, without `-cloud`.
+        model: "gpt-oss:120b",
+        key_env: &["OLLAMA_API_KEY"],
+        url_env: "",
+        keyless: false,
+        key_url: "https://ollama.com/settings/keys",
+        login: false,
+    },
 ];
 
 /// The preset with this id.
@@ -335,9 +349,23 @@ pub fn saved_provider(prefs: &Map<String, Value>) -> Option<&'static str> {
 }
 
 /// The first key-using provider whose API key `config` finds (the environment's, for
-/// `Config::from_env`). A sign-in is chosen, not assumed.
+/// `Config::from_env`). A sign-in is chosen, not assumed, and so is Ollama Cloud: its
+/// `OLLAMA_API_KEY` is often set where only a local Ollama server runs, and alone it must not send
+/// requests to ollama.com instead.
 pub fn first_keyed(config: impl Fn(&str) -> Config) -> Option<&'static str> {
-    PRESETS.iter().find(|p| !p.login && !config(p.id).key.is_empty()).map(|p| p.id)
+    PRESETS.iter().find(|p| !p.login && p.id != "ollama-cloud" && !config(p.id).key.is_empty()).map(|p| p.id)
+}
+
+/// Whether the web app can use the provider: a sign-in needs a server on this computer, and
+/// ollama.com refuses requests from web pages (its CORS preflight).
+pub fn works_in_browser(p: &Preset) -> bool {
+    !p.login && p.id != "ollama-cloud"
+}
+
+/// Whether a saved or environment choice of provider can be used: one that exists and, in the web
+/// app (`web`), [`works_in_browser`]. A choice that can't falls back to the default.
+pub fn usable_choice(id: &str, web: bool) -> bool {
+    preset(id).is_some_and(|p| !web || works_in_browser(p))
 }
 
 /// The provider a command-line run uses: the explicit choice, then the environment's choice, then
@@ -711,6 +739,7 @@ impl Note {
 /// Every [`Note`] template RustGIS writes (the interface's catalogs translate each).
 pub const NOTE_TEMPLATES: &[&str] = &[
     "The reply contains {count} content parts of type {kind} that aren't displayed.",
+    "The reply contains {count} content parts of {types} further type(s) that aren't displayed.",
     "OpenRouter found no endpoint matching your data policy. Check Private routing in the Assistant settings or your OpenRouter privacy settings.",
     "The reply reached its length limit.",
     "The provider's content filter stopped the reply.",
@@ -947,7 +976,9 @@ fn openai_assembled(events: &[Value]) -> Value {
             }
         }
     }
-    if content.as_str() == Some("") {
+    // Empty-text deltas are never stored, but an all-empty array (`"content": []`) is: it is no
+    // content, and replayed as `[]` it would ride along in every later request.
+    if content.as_str() == Some("") || content.as_array().is_some_and(Vec::is_empty) {
         content = Value::Null;
     }
     let mut message = json!({"role": "assistant", "content": content});
@@ -1090,7 +1121,7 @@ impl StreamPreview {
             self.text.push_str(&self.delta(&v));
             // Previews stay small: the whole reply is read separately.
             if self.text.len() > MAX_RESPONSE {
-                let cut = (0..=MAX_RESPONSE).rev().find(|i| self.text.is_char_boundary(*i)).unwrap_or(0);
+                let cut = self.text.floor_char_boundary(MAX_RESPONSE);
                 self.text.truncate(cut);
             }
         }
@@ -1303,24 +1334,49 @@ fn openai_content_text(content: Option<&Value>) -> String {
 /// Counts unsupported display parts once per type. Thinking is native replay metadata;
 /// other non-text parts remain native too, but their omission from the answer must be visible.
 fn openai_content_notes(content: Option<&Value>) -> Vec<Note> {
-    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for part in content.and_then(Value::as_array).into_iter().flatten() {
         let kind = part.get("type").and_then(Value::as_str).unwrap_or("unknown");
         if kind == "thinking" || (kind == "text" && part.get("text").is_some_and(Value::is_string)) {
             continue;
         }
-        *counts.entry(kind).or_default() += 1;
+        *counts.entry(kind.to_string()).or_default() += 1;
     }
-    counts
-        .into_iter()
+    // The server names the type: shown with control characters as spaces, and cut when long, so
+    // a note stays a line. Types are counted as sent, so two that look alike stay two.
+    let shown = |kind: &str| {
+        let kind: String = kind.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if kind.chars().nth(MAX_KIND_CHARS).is_some() {
+            format!("{}…", kind.chars().take(MAX_KIND_CHARS).collect::<String>())
+        } else {
+            kind
+        }
+    };
+    let mut notes: Vec<Note> = counts
+        .iter()
+        .take(MAX_KIND_NOTES)
         .map(|(kind, count)| {
             Note::with(
                 "The reply contains {count} content parts of type {kind} that aren't displayed.",
-                [("count", count.to_string()), ("kind", kind.to_string())],
+                [("count", count.to_string()), ("kind", shown(kind))],
             )
         })
-        .collect()
+        .collect();
+    // Past a few types, the rest share one note, so a server can't fill the transcript.
+    let others: Vec<usize> = counts.values().skip(MAX_KIND_NOTES).copied().collect();
+    if !others.is_empty() {
+        notes.push(Note::with(
+            "The reply contains {count} content parts of {types} further type(s) that aren't displayed.",
+            [("count", others.iter().sum::<usize>().to_string()), ("types", others.len().to_string())],
+        ));
+    }
+    notes
 }
+
+/// The most characters of a server's content-part type a note names.
+const MAX_KIND_CHARS: usize = 40;
+/// The most content-part types named in a note each; the rest share one note.
+const MAX_KIND_NOTES: usize = 5;
 
 /// Reads Chat Completions, retaining native typed content for the next request.
 fn openai_reply(v: &Value) -> Result<Reply, String> {

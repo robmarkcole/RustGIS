@@ -143,9 +143,22 @@ impl Room {
     }
 }
 
+/// What `make` makes of a file held to the limit it is given. Where the file is downloaded
+/// (`download`: the room it has, and its name) that is the room, and a file stopped as it passed
+/// it is refused as such; where it is written, there is no limit but memory.
+pub(crate) fn held_to<T, E: std::fmt::Display>(
+    download: Option<(Room, &str)>,
+    make: impl FnOnce(&Limit) -> Result<T, E>,
+) -> Result<T, String> {
+    let limit = download.map_or_else(Limit::none, |(room, _)| Limit::new(room.bytes));
+    make(&limit).map_err(|why| match download {
+        Some((room, path)) if limit.passed() => room.refusal(path),
+        _ => why.to_string(),
+    })
+}
+
 /// What to do about a file too large to download.
-pub(crate) const SMALLER: &str =
-    "make a smaller file (fewer features or layers, a smaller size or fewer pages), use the ribbon's buttons, or use the desktop app";
+pub(crate) const SMALLER: &str = "make a smaller file (fewer features or layers, a smaller size or fewer pages), or use the desktop app";
 
 /// The file a command makes at once ([`file_command`]): the path it is for, and, where it is
 /// downloaded, the room it has. A file that is written has no limit here but memory.
@@ -159,9 +172,26 @@ impl<'a> Output<'a> {
     /// A file that is written, or kept in the session: nothing limits it here.
     pub(crate) const UNLIMITED: Output<'static> = Output { path: "", room: None };
 
+    /// A file the front end gets from the session itself, held to the room a download has where
+    /// files are downloaded. Its name isn't known until it is made, so a refusal calls it `path`,
+    /// what kind of file it is.
+    pub(crate) fn here(s: &Session, path: &'a str) -> Result<Output<'a>, String> {
+        Ok(Output { path, room: s.download_room()? })
+    }
+
+    /// Whether it is held to a limit: downloaded, to a front end that has one.
+    pub(crate) fn limited(self) -> bool {
+        self.most() != NO_DOWNLOAD_LIMIT
+    }
+
     /// Whether it is made to be downloaded.
     pub(crate) fn downloads(self) -> bool {
         self.room.is_some()
+    }
+
+    /// [`held_to`] for this file.
+    pub(crate) fn held_to<T, E: std::fmt::Display>(self, make: impl FnOnce(&Limit) -> Result<T, E>) -> Result<T, String> {
+        held_to(self.room.map(|room| (room, self.path)), make)
     }
 
     /// The most bytes it may come to.
@@ -282,13 +312,17 @@ pub(crate) fn mib(bytes: usize) -> usize {
 /// most the files waiting for download may hold. The features and the file are held at once, in
 /// the browser's memory. A fixed figure: the browser can't say what memory it has free, so
 /// `rustgis_data::memory::planned` would give its floor there.
-pub(crate) const MAX_DOWNLOAD_BYTES: usize = 256 << 20;
+pub const MAX_DOWNLOAD_BYTES: usize = 256 << 20;
+
+/// What [`Session::offer_files`] is given for files that nothing limits but memory.
+pub const NO_DOWNLOAD_LIMIT: usize = usize::MAX;
 
 /// Every feature of layer `l`, read in place, for a file made in memory to be downloaded: refused
 /// past [`MAX_DOWNLOAD_BYTES`] of features, before any is read when the source's count alone says
-/// so. A definition query is applied after the read, so it doesn't make the read smaller.
-pub(super) fn read_for_download(l: &rustgis_map::Layer) -> Result<(Dataset, rustgis_map::Unreadable), String> {
-    read_for_download_after(l, 0)
+/// so. A definition query is applied after the read, so it doesn't make the read smaller. Where
+/// the file has no limit, neither has the read.
+pub(super) fn read_for_download(l: &rustgis_map::Layer, room: Room) -> Result<(Dataset, rustgis_map::Unreadable), String> {
+    if room.bytes == NO_DOWNLOAD_LIMIT { l.load_all_counted() } else { read_for_download_after(l, 0) }
 }
 
 /// [`read_for_download`] for a file made of several layers, `held` bytes of whose features were
@@ -354,6 +388,13 @@ const CJK_PENDING: &str = "CJK font folder scan is still running; try exporting 
 /// What is said of an export during which that scan started.
 const CJK_STARTED: &str = "CJK font folder scan started during this export; re-run it once the scan finishes if CJK text is missing.";
 
+/// `build`'s result, and whether a CJK font folder scan started while it ran: watched only for a
+/// `command` that draws with installed fonts ([`uses_fonts`]). The caller says [`CJK_STARTED`]
+/// when one did.
+fn built_with_fonts<T>(command: &str, build: impl FnOnce() -> T) -> (T, bool) {
+    if uses_fonts(command) { rustgis_render::fonts::track_pending_cjk(build) } else { (build(), false) }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CJK_SCAN_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -387,12 +428,8 @@ pub(crate) fn write_here(s: &mut Session, p: &Value, command: &str) -> CmdResult
     let control = if s.stoppable { rustgis_analysis::control::Control::stoppable() } else { rustgis_analysis::control::Control::new() };
     let (mut wrote, pending_cjk) = crate::render::rustgis_tiles::cache::with_still(still, || {
         let work = start(s, &p)?;
-        if uses_fonts(command) {
-            let (res, hit) = rustgis_render::fonts::track_pending_cjk(|| written_under(name, &control, work));
-            Ok::<_, String>((res?, hit))
-        } else {
-            Ok((written_under(name, &control, work)?, false))
-        }
+        let (res, hit) = built_with_fonts(command, || written_under(name, &control, work));
+        Ok::<_, String>((res?, hit))
     })?;
     if pending_cjk {
         wrote.diagnostics.push((rustgis_data::diagnostics::Severity::Warning, CJK_STARTED.into()));
@@ -450,8 +487,7 @@ pub(crate) fn file_command(
     let mark = s.notice_mark();
     let path = super::ps(p, "path").ok_or("path is required")?;
     let out = Output { path, room: None };
-    let (made, pending_cjk) =
-        if uses_fonts(command) { rustgis_render::fonts::track_pending_cjk(|| build(s, out)) } else { (build(s, out), false) };
+    let (made, pending_cjk) = built_with_fonts(command, || build(s, out));
     let made = made?;
     rustgis_data::io::write_atomic(std::path::Path::new(path), &made.bytes).map_err(|e| format!("{path}: {e}"))?;
     for note in made.notes {
@@ -489,8 +525,7 @@ pub(crate) fn download_command(
     let out = Output { path: &name, room: s.download_room()? };
     // What making the file says waits with it.
     let (made, held) = s.holding_notices(|s| {
-        let (made, pending_cjk) =
-            if uses_fonts(command) { rustgis_render::fonts::track_pending_cjk(|| build(s, out)) } else { (build(s, out), false) };
+        let (made, pending_cjk) = built_with_fonts(command, || build(s, out));
         let mut made = made?;
         for note in std::mem::take(&mut made.notes) {
             s.say(note);
@@ -514,12 +549,15 @@ pub(crate) fn download_command(
     // Said if the queue refuses the file, as when it isn't made.
     let unsent = held.clone();
     let Made { bytes, answer, done, taken, .. } = made;
-    let done = done.unwrap_or_else(|| format!("Download offered: {name}"));
+    // A front end that offers the file says so itself.
+    let done = (!s.offers_files()).then(|| done.unwrap_or_else(|| format!("Download offered: {name}")));
     let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
         if let Some(taken) = taken {
             taken(s);
         }
-        s.notify_written(done);
+        if let Some(done) = done {
+            s.notify_written(done);
+        }
         let mark = s.notice_mark();
         for notice in held {
             s.relay_notice(notice);
@@ -732,7 +770,10 @@ pub(crate) fn drawn(
         // already reported above retain their screen markers, so this cannot duplicate them.
         s.notice_landed_pixels();
         written?;
-        s.notify_written(format!("Exported {path}"));
+        // A front end that offers the file says so itself.
+        if !s.offers_files() {
+            s.notify_written(format!("Exported {path}"));
+        }
         Ok(())
     });
     Ok(Wrote {

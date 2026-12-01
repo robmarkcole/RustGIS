@@ -13,7 +13,7 @@
 //! rustgis-cli run … --strict [--allow dropped.ring]   # exit 3 when a command loses data (see the guide's loss codes)
 //! rustgis-cli run … --threads 4                    # the most threads one piece of work uses (default: the cores, up to 16)
 //! rustgis-cli ask [--sample | --project p.rgis | --data f.geojson …] "Which cities have over 10 million people?" \
-//!     [--provider anthropic|openai|chatgpt|gemini|openrouter|ollama|custom|requesty|trustedrouter|opper|mistral] [--model M] [--base-url URL] [--yes] [--save out.rgis] [--trace log.txt]
+//!     [--provider anthropic|openai|chatgpt|gemini|openrouter|ollama|custom|requesty|trustedrouter|opper|mistral|ollama-cloud] [--model M] [--base-url URL] [--yes] [--save out.rgis] [--trace log.txt]
 //! rustgis-cli ask --sample "Style the countries like this map" --image reference.png   # pictures go with the request (up to 4)
 //! rustgis-cli ask --models [--provider P]                # list the provider's models
 //! rustgis-cli ask --accounts | --account CLIENT_ID       # list or select a saved registration
@@ -213,20 +213,42 @@ impl Strict {
     }
 }
 
+/// Why [`run_strict`] stops the run: the message, and the result of the command when it ran but
+/// [`Strict::check`] stopped the run after it (its effect happened, so a `--cmd` prints it).
+struct Stop {
+    /// The result of a command that succeeded before the run was stopped.
+    kept: Option<Value>,
+    message: String,
+}
+
+impl From<String> for Stop {
+    /// A failure with no result kept.
+    fn from(message: String) -> Self {
+        Stop { kept: None, message }
+    }
+}
+
+impl From<Stop> for String {
+    /// The message alone, where the result isn't printed (a load, `--save`).
+    fn from(stop: Stop) -> Self {
+        stop.message
+    }
+}
+
 /// [`run`], then [`Strict::check`] when the run is strict: after a failure too, as a failed
 /// command still reports the losses that outlive its rollback (a counted omission).
-fn run_strict(s: &mut Session, strict: Option<&Strict>, id: &str, p: Value) -> Result<Value, String> {
+fn run_strict(s: &mut Session, strict: Option<&Strict>, id: &str, p: Value) -> Result<Value, Stop> {
     let before = strict.map(|_| s.losses_given().to_vec());
     let out = run(s, id, p);
     if let (Some(strict), Some(before)) = (strict, before)
         && let Err(said) = strict.check(s, &before, id)
     {
         return Err(match out {
-            Err(e) => format!("{e}\n{said}"),
-            Ok(_) => said,
+            Err(e) => Stop::from(format!("{e}\n{said}")),
+            Ok(kept) => Stop { kept: Some(kept), message: said },
         });
     }
-    out
+    Ok(out?)
 }
 
 fn is_project(path: &str) -> bool {
@@ -1168,16 +1190,7 @@ fn cli() -> ExitCode {
             Ok(())
         }
         "explain" => {
-            // The common options (`--threads 2`, `--use-saved-secrets`) are taken, and their values.
-            let mut words = Vec::new();
-            let mut rest = args.iter().skip(1);
-            while let Some(arg) = rest.next() {
-                if VALUE_FLAGS.contains(&arg.as_str()) {
-                    rest.next();
-                } else if !arg.starts_with("--") {
-                    words.push(arg.as_str());
-                }
-            }
+            let words = explain_words(&args)?;
             match words.as_slice() {
                 [] => explain(None),
                 [code] => explain(Some(code)),
@@ -1293,9 +1306,17 @@ fn cli() -> ExitCode {
                         Some((id, json)) => (id, serde_json::from_str(json).map_err(|e| format!("{id}: bad JSON: {e}"))?),
                         None => (c.as_str(), Value::Null),
                     };
-                    let out = run_strict(&mut s, strict, id, p)?;
-                    if !out.is_null() {
+                    // A command that ran before a strict stop has its result printed too: its
+                    // effect (a file written) happened.
+                    let (out, stop) = match run_strict(&mut s, strict, id, p) {
+                        Ok(out) => (Some(out), None),
+                        Err(stop) => (stop.kept, Some(stop.message)),
+                    };
+                    if let Some(out) = out.filter(|out| !out.is_null()) {
                         print(&out);
+                    }
+                    if let Some(stop) = stop {
+                        return Err(stop);
                     }
                 }
             }
@@ -1315,9 +1336,37 @@ fn cli() -> ExitCode {
     }
 }
 
+/// The words `explain` is given (`args` from the subcommand on): the common options
+/// (`--threads 2`, `--threads=2`, `--use-saved-secrets`, `--no-plugins`) are taken, and their
+/// values; any other option is refused, so a typo isn't passed over without a word.
+fn explain_words(args: &[String]) -> Result<Vec<&str>, String> {
+    const COMMON: &[&str] = &["--use-saved-secrets", "--no-plugins"];
+    let mut words = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        let joined = arg.split_once('=').is_some_and(|(flag, _)| VALUE_FLAGS.contains(&flag));
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            rest.next();
+        } else if !arg.starts_with("--") {
+            words.push(arg.as_str());
+        } else if !joined && !COMMON.contains(&arg.as_str()) {
+            return Err(format!("explain: unknown option {arg}"));
+        }
+    }
+    Ok(words)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explain_refuses_an_unknown_option_and_takes_the_common_ones() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(explain_words(&args(&["explain", "--strcit", "dropped.value"])), Err("explain: unknown option --strcit".into()));
+        assert_eq!(explain_words(&args(&["explain", "--threads", "2", "dropped.value"])), Ok(vec!["dropped.value"]));
+        assert_eq!(explain_words(&args(&["explain", "--threads=2", "--use-saved-secrets", "--no-plugins"])), Ok(vec![]));
+    }
 
     #[test]
     fn ask_takes_up_to_four_pictures_and_says_what_it_refuses() {
@@ -1426,10 +1475,10 @@ mod tests {
     }
 
     #[test]
-    fn every_option_read_with_opt_is_checked_by_check_values() {
+    fn every_option_read_with_opt_num_or_side_is_checked_by_check_values() {
         let source = include_str!("main.rs");
         let mut missing = Vec::new();
-        for call in ["opt(&args, \"", "opt(args, \""] {
+        for call in ["opt(&args, \"", "opt(args, \"", "num(&args, \"", "num(args, \"", "side(&mut s, &args, \""] {
             for part in source.split(call).skip(1) {
                 let flag = format!("--{}", part.trim_start_matches('-').split('"').next().unwrap_or(""));
                 if !VALUE_FLAGS.contains(&flag.as_str()) {
@@ -1437,7 +1486,7 @@ mod tests {
                 }
             }
         }
-        assert!(missing.is_empty(), "read with opt but not in VALUE_FLAGS: {missing:?}");
+        assert!(missing.is_empty(), "read with opt, num or side but not in VALUE_FLAGS: {missing:?}");
     }
 
     /// An environment with no keys.

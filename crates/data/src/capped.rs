@@ -48,12 +48,18 @@ impl Limit {
     }
 
     /// Whether there is a limit to pass: false for [`Limit::none`].
-    pub(crate) fn bounded(&self) -> bool {
+    pub fn bounded(&self) -> bool {
         self.max != usize::MAX
     }
 
+    /// The most bytes the limit holds.
+    pub fn most(&self) -> usize {
+        self.max
+    }
+
     /// Refuses, and notes the limit passed, when files that come to `bytes` can't be held: for a
-    /// writer to ask before it builds a large piece of them that would then be refused.
+    /// writer to ask before it builds a large piece of them that would then be refused, or as it
+    /// makes a file somewhere else than a buffer of this limit.
     pub fn fits(&self, bytes: usize) -> Result<()> {
         if bytes <= self.max {
             return Ok(());
@@ -65,11 +71,6 @@ impl Limit {
     /// Refuses as [`Limit::fits`] does when `more` bytes can't be held beside what is counted now.
     pub(crate) fn fits_more(&self, more: usize) -> Result<()> {
         self.fits(self.held.load(Ordering::Relaxed).saturating_add(more))
-    }
-
-    /// The most bytes it holds.
-    pub(crate) fn max(&self) -> usize {
-        self.max
     }
 
     /// An empty buffer counted against this limit.
@@ -159,12 +160,13 @@ impl Buffer<'_> {
         Ok(())
     }
 
-    /// The file made, its spare room given back, no longer counted against the limit.
+    /// The file made, no longer counted against the limit; a file held to a limit gives back its
+    /// spare room, one to be written keeps it until dropped (up to about twice its length).
     pub fn into_inner(mut self) -> Vec<u8> {
         let mut file = std::mem::take(&mut self.file);
         // Only a file held to a limit (a download, which waits counted by what it holds) gives
         // back its spare room: a file to be written isn't reallocated for it.
-        if self.limit.max != usize::MAX {
+        if self.limit.bounded() {
             file.shrink_to_fit();
         }
         self.release();

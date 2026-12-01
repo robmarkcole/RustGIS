@@ -74,8 +74,8 @@ const BYTE_COUNT_CHUNK: usize = 1 << 20;
 fn byte_stats(cells: &[f32]) -> Result<Option<BandStats>, String> {
     let chunks: Vec<&[f32]> = cells.chunks(BYTE_COUNT_CHUNK).collect();
     crate::control::begin(chunks.len());
-    // Two chunks, two million cells, before threads pay off; each thread takes one at a time, as
-    // there are few of them.
+    // Two chunks (more than a million cells) before threads pay off; each thread takes one at a
+    // time, as there are few of them.
     let threads = crate::parallel::threads_for_each(chunks.len(), 2, 0);
     let counted = crate::parallel::try_map_each_on(
         &chunks,
@@ -433,20 +433,54 @@ pub fn hillshade_on(r: &Raster, b: usize, azimuth: f64, altitude: f64, zf: f64, 
     terrain_reported(r, b, zf, ground, None, TerrainFunction::Hillshade { azimuth, altitude }).map(|(pixels, _, _)| pixels)
 }
 
-/// A band arithmetic expression over `b1`, `b2`… (+ - * / and parentheses, numbers).
+/// What a result says of its `n` cells whose value is finite but past the range of 32-bit floats,
+/// which are stored as no-data: none when there are none.
+pub fn past_f32_note(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 cell past the range of 32-bit floats (±3.4 × 10^38) has no value".into()),
+        n => Some(format!("{n} cells past the range of 32-bit floats (±3.4 × 10^38) have no value")),
+    }
+}
+
+/// `v` as a cell: no-data when it is not finite, and when it is finite but past the range of
+/// 32-bit floats, which is counted in `past` for [`past_f32_note`].
+pub(crate) fn stored_counting(v: f64, past: &std::sync::atomic::AtomicUsize) -> f32 {
+    if !v.is_finite() {
+        return NODATA;
+    }
+    let out = v as f32;
+    if out.is_finite() {
+        out
+    } else {
+        past.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        NODATA
+    }
+}
+
+/// A band arithmetic expression over `b1`, `b2`… (+ - * / and parentheses, numbers). Discards how
+/// many cells were stored as no-data past the f32 range: a caller that reports losses uses
+/// [`band_math_reported`].
 pub fn band_math(r: &Raster, expr: &str) -> Result<Vec<f32>, String> {
+    band_math_reported(r, expr).map(|(cells, _)| cells)
+}
+
+/// [`band_math`], with how many cells came out finite but past the range of 32-bit floats and
+/// were stored as no-data ([`past_f32_note`]).
+pub fn band_math_reported(r: &Raster, expr: &str) -> Result<(Vec<f32>, usize), String> {
     band_math_on(None, r, expr)
 }
 
-/// [`band_math`] on `threads` threads (none: as many as pay off): each cell on its own, so rows go
-/// on several threads (#1252), each with its own band values.
-fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<Vec<f32>, String> {
+/// [`band_math_reported`] on `threads` threads (none: as many as pay off): each cell on its own,
+/// so rows go on several threads (#1252), each with its own band values.
+fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<(Vec<f32>, usize), String> {
     let e = Expr::parse(expr, r.band_count())?;
     let (w, h) = (r.width as usize, r.height as usize);
     let mut out = new_band(w, h, NODATA)?;
     if w == 0 {
-        return Ok(out);
+        return Ok((out, 0));
     }
+    let past = std::sync::atomic::AtomicUsize::new(0);
     // A cell reads every band and evaluates the expression: about a unit a band.
     let work = w.saturating_mul(h).saturating_mul(r.band_count().max(1));
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(h, work, 0));
@@ -458,29 +492,26 @@ fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<Vec<f3
         |vals, row, line: &mut [f32]| {
             for (col, slot) in line.iter_mut().enumerate() {
                 let i = row * w + col;
-                let mut ok = true;
                 for (bi, b) in r.bands.iter().enumerate() {
                     let v = b.data.get(i).copied().unwrap_or(NODATA);
-                    if !r.is_valid(v) {
-                        ok = false;
-                        break;
-                    }
-                    if let Some(slot) = vals.get_mut(bi) {
-                        *slot = v as f64;
+                    if let Some(val) = vals.get_mut(bi) {
+                        *val = if r.is_valid(v) { f64::from(v) } else { f64::NAN };
                     }
                 }
-                let v = if ok { e.eval(vals) } else { f64::NAN };
-                *slot = if v.is_finite() { v as f32 } else { NODATA };
+                *slot = stored_counting(e.eval(vals), &past);
             }
         },
     )?;
-    Ok(out)
+    Ok((out, past.into_inner()))
 }
 
-/// A remap's cells, and its ranges whose low end isn't below the high end, which match nothing.
+/// A remap's cells, its ranges whose low end isn't below the high end, which match nothing, and
+/// how many cells took a new value past the range of 32-bit floats and were left without a value
+/// ([`past_f32_note`]).
 pub struct Remap {
     pub cells: Vec<f32>,
     pub empty: Vec<(f64, f64)>,
+    pub past_f32: usize,
 }
 
 /// Remaps value ranges `[lo, hi)` to new values; other values become no-data unless `keep`.
@@ -489,6 +520,7 @@ pub struct Remap {
 pub fn remap(r: &Raster, b: usize, ranges: &[(f64, f64, f64)], keep: bool) -> Result<Remap, String> {
     let d = band(r, b)?;
     let n = r.width as usize * r.height as usize;
+    let past = std::sync::atomic::AtomicUsize::new(0);
     // A lookup in the ranges: about a unit a cell.
     let cells = per_index(
         n,
@@ -499,14 +531,14 @@ pub fn remap(r: &Raster, b: usize, ranges: &[(f64, f64, f64)], keep: bool) -> Re
             let Some(v) = d.get(i).copied().filter(|v| r.is_valid(*v)) else { return NODATA };
             let x = v as f64;
             match ranges.iter().find(|(lo, hi, _)| x >= *lo && x < *hi) {
-                Some((_, _, new)) => *new as f32,
+                Some((_, _, new)) => stored_counting(*new, &past),
                 None if keep => v,
                 None => NODATA,
             }
         },
     )?;
     let empty = ranges.iter().filter(|(lo, hi, _)| lo >= hi).map(|(lo, hi, _)| (*lo, *hi)).collect();
-    Ok(Remap { cells, empty })
+    Ok(Remap { cells, empty, past_f32: past.into_inner() })
 }
 
 /// The one notice for remap ranges that match nothing, each with the raster it was given for,
@@ -617,8 +649,14 @@ pub fn elevation_at(r: &Raster, b: usize, ll: Coord) -> Option<f64> {
 }
 
 /// An elevation profile along a path: (distance from the start in metres, point, elevation).
+/// Each leg runs the short way round the globe, so one crossing the antimeridian stays near it.
+/// A leg whose ends are under 180° apart keeps the path's own longitudes (a path given in
+/// 0..360 is sampled there); a longer one, which goes round the other way, is given in -180..180.
 pub fn profile(r: &Raster, b: usize, path: &[Coord], samples: usize) -> Vec<(f64, Coord, Option<f64>)> {
     let samples = samples.clamp(2, 10_000);
+    if path.iter().any(|p| !p.is_finite()) {
+        return Vec::new();
+    }
     let legs: Vec<f64> = path
         .windows(2)
         .map(|w| match w {
@@ -627,7 +665,7 @@ pub fn profile(r: &Raster, b: usize, path: &[Coord], samples: usize) -> Vec<(f64
         })
         .collect();
     let total: f64 = legs.iter().sum();
-    if total <= 0.0 {
+    if !(total.is_finite() && total > 0.0) {
         return path.first().map(|p| vec![(0.0, *p, elevation_at(r, b, *p))]).unwrap_or_default();
     }
     // Samples are in order along the path, so the legs are walked once.
@@ -642,7 +680,17 @@ pub fn profile(r: &Raster, b: usize, path: &[Coord], samples: usize) -> Vec<(f64
         let len = legs.get(li).copied().unwrap_or(0.0);
         let t = if len > 0.0 { ((d - acc) / len).clamp(0.0, 1.0) } else { 0.0 };
         let at = match (path.get(li), path.get(li + 1)) {
-            (Some(a), Some(c)) => Coord::new(a.x + (c.x - a.x) * t, a.y + (c.y - a.y) * t),
+            (Some(a), Some(c)) => {
+                // A leg already running the short way keeps the path's own longitudes (a sight
+                // line from 190° to 195° stays there); a longer one goes the short way round,
+                // however many turns apart its ends are given, in -180..180.
+                let x = if (c.x - a.x).abs() <= 180.0 {
+                    a.x + (c.x - a.x) * t
+                } else {
+                    rustgis_geom::fold_lon(a.x + rustgis_geom::fold_lon(c.x - a.x) * t)
+                };
+                Coord::new(x, a.y + (c.y - a.y) * t)
+            }
             _ => path.last().copied().unwrap_or_default(),
         };
         out.push((d, at, elevation_at(r, b, at)));
@@ -838,9 +886,13 @@ fn viewshed_on(
     radius_m: f64,
     heights: Heights,
 ) -> Result<Viewshed, String> {
+    if !height.is_finite() {
+        return Err("the observer height must be a finite number".into());
+    }
     let (oc, or) = r.pixel_at(observer).ok_or("the observer is outside the raster")?;
     let z0 = r.value(b, oc, or).ok_or("the observer stands on no-data")? as f64 + height;
-    let (cx, cy) = r.cell_size_m();
+    // The radius and the Earth's curvature are metres: so are the cells, in a system in feet too.
+    let (cx, cy) = r.cell_size_ground_m();
     if !(cx > 0.0 && cy > 0.0 && radius_m.is_finite() && radius_m > 0.0) {
         return Err("the raster's cells or the radius have no size".into());
     }
@@ -1200,7 +1252,8 @@ fn idw_on(
     let every = every_point.then(|| IdwColumns::new(points));
     let mut data = new_band(w, h, NODATA)?;
     crate::control::begin(h);
-    let stored = |v: f64| if v.is_finite() { v as f32 } else { NODATA };
+    let past = std::sync::atomic::AtomicUsize::new(0);
+    let stored = |v: f64| stored_counting(v, &past);
     crate::parallel::for_each_row(
         data.chunks_mut(w),
         threads,
@@ -1241,7 +1294,7 @@ fn idw_on(
                     near.extend(points.iter().map(|(p, v)| (d2(c, kx, p.x, p.y).sqrt(), *v)));
                 }
                 if k < near.len() {
-                    near.select_nth_unstable_by(k - 1, |a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    near.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
                     near.truncate(k);
                 }
                 let v = if let Some(on) = near.iter().find(|(d, _)| *d < exact) {
@@ -1261,7 +1314,12 @@ fn idw_on(
         },
     )?;
     let gt = GeoTransform { origin_x: extent.min_x, origin_y: extent.max_y, pixel_width: cell, pixel_height: -cell };
-    Raster::new(name, w as u32, h as u32, vec![data], gt, crs, Some(NODATA as f64), ColorHint::Gray, "Float32").map_err(|e| e.to_string())
+    let mut r = Raster::new(name, w as u32, h as u32, vec![data], gt, crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
+        .map_err(|e| e.to_string())?;
+    if let Some(note) = past_f32_note(past.into_inner()) {
+        r.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, note));
+    }
+    Ok(r)
 }
 
 /// Unsupervised k-means classes (1..=k) of the pixels over the given bands.
@@ -1312,7 +1370,7 @@ fn kmeans_on(threads: Option<usize>, r: &Raster, bands: &[usize], k: usize, iter
         cs.iter()
             .enumerate()
             .map(|(i, c)| (i, c.iter().zip(p).map(|(a, b)| (a - b).powi(2)).sum::<f64>()))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(0, |x| x.0)
     };
     let mut sums = vec![vec![0.0; data.len()]; centres.len()];
@@ -1345,7 +1403,9 @@ fn kmeans_on(threads: Option<usize>, r: &Raster, bands: &[usize], k: usize, iter
     // Classes numbered by the first band's centre, low to high.
     let mut order: Vec<usize> = (0..centres.len()).collect();
     order.sort_by(|a, b| {
-        centres.get(*a).and_then(|c| c.first()).partial_cmp(&centres.get(*b).and_then(|c| c.first())).unwrap_or(std::cmp::Ordering::Equal)
+        let fa = centres.get(*a).and_then(|c| c.first().copied()).unwrap_or(f64::NAN);
+        let fb = centres.get(*b).and_then(|c| c.first().copied()).unwrap_or(f64::NAN);
+        fa.total_cmp(&fb)
     });
     let rank: Vec<usize> = (0..centres.len()).map(|c| order.iter().position(|o| *o == c).unwrap_or(0)).collect();
     let (w, h) = (r.width as usize, r.height as usize);
@@ -1398,7 +1458,7 @@ pub fn classify_min_distance(r: &Raster, bands: &[usize], means: &[(f32, Vec<f64
             means
                 .iter()
                 .map(|(c, m)| (*c, m.iter().zip(p.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f64>()))
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map_or(NODATA, |x| x.0)
         },
     )
@@ -2968,9 +3028,9 @@ mod tests {
                 .unwrap();
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for expr in ["(b1 - b2) / (b1 + b2)", "b3 * 2 + 1 / b1"] {
-            let one = band_math_on(Some(1), &r, expr).unwrap();
+            let one = band_math_on(Some(1), &r, expr).unwrap().0;
             for threads in [2, 7, 16] {
-                assert_eq!(bits(&band_math_on(Some(threads), &r, expr).unwrap()), bits(&one), "{expr}, {threads} threads");
+                assert_eq!(bits(&band_math_on(Some(threads), &r, expr).unwrap().0), bits(&one), "{expr}, {threads} threads");
             }
         }
         let f = |c: i64, row: i64| (c % 5 != 0).then(|| r.value(1, c, row).map(|v| f64::from(v) / ((c - row) as f64))).flatten();
@@ -3985,5 +4045,172 @@ mod tests {
             let got = zonal_means_in(&r, polar, &[0], &[vec![ring]]).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(got, Some((vec![1.0], inside)), "{x0} {x1} {y0} {y1}");
         }
+    }
+
+    #[test]
+    fn band_math_ignores_nodata_in_unreferenced_band() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let b1 = vec![10.0, NODATA, 30.0, 40.0];
+        let b2 = vec![NODATA, 2.0, NODATA, 4.0];
+        let r = Raster::new("m", 2, 2, vec![b1, b2], gt, Crs::LonLat, Some(NODATA as f64), ColorHint::Gray, "Float32").unwrap();
+        let out = band_math(&r, "b1 * 2").unwrap();
+        assert_eq!(out, vec![20.0, NODATA, 60.0, 80.0]);
+        let both = band_math(&r, "b1 + b2").unwrap();
+        assert_eq!(both, vec![NODATA, NODATA, NODATA, 44.0]);
+    }
+
+    #[test]
+    fn raster_ops_turn_f64_to_f32_overflow_into_nodata() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new(
+            "big",
+            2,
+            1,
+            vec![vec![1e20f32, 2.0], vec![1e20f32, 3.0]],
+            gt,
+            Crs::LonLat,
+            Some(NODATA as f64),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        // Each cell past the range is counted, and said; a clean result says nothing.
+        assert_eq!(band_math_reported(&r, "b1 * b2").unwrap(), (vec![NODATA, 6.0], 1));
+        assert_eq!(band_math_reported(&r, "b1 + b2").unwrap(), (vec![2e20, 5.0], 0));
+        assert_eq!(past_f32_note(1).as_deref(), Some("1 cell past the range of 32-bit floats (±3.4 × 10^38) has no value"));
+        assert_eq!(past_f32_note(0), None);
+
+        let remapped = remap(&r, 0, &[(0.0, 10.0, 1e40)], true).unwrap();
+        assert_eq!((remapped.cells[1], remapped.past_f32), (NODATA, 1));
+        assert_eq!(remap(&r, 0, &[(0.0, 10.0, 1e30)], true).unwrap().past_f32, 0);
+
+        let past =
+            |r: &Raster| r.lost.texts().filter(|t| t.contains("past the range of 32-bit floats")).map(String::from).collect::<Vec<_>>();
+        let pts = vec![(Coord::new(0.0, 0.0), 1e40), (Coord::new(1.0, 1.0), 1e40)];
+        let ext = Extent::new(0.0, 0.0, 1.0, 1.0);
+        let idw_r = idw(&pts, &ext, 0.5, 2.0, 0, "idw", Crs::LonLat).unwrap();
+        assert!(idw_r.bands[0].data.iter().all(|&v| v == NODATA), "{:?}", idw_r.bands[0].data);
+        assert_eq!(past(&idw_r), vec!["4 cells past the range of 32-bit floats (±3.4 × 10^38) have no value".to_string()]);
+
+        let vp = crate::kriging::auto_variogram(&pts, &ext, crate::kriging::VariogramModel::Spherical);
+        let krig_r = crate::kriging::kriging(&pts, &ext, 0.5, &vp, 2, "krig", Crs::LonLat).unwrap();
+        assert!(krig_r.bands[0].data.iter().all(|&v| v == NODATA), "{:?}", krig_r.bands[0].data);
+        // Each note names the output that lost the values: here the prediction.
+        assert_eq!(past(&krig_r), vec!["krig: 4 cells past the range of 32-bit floats (±3.4 × 10^38) have no value".to_string()]);
+        // Values that fit but spread past it: the prediction keeps them, the variance can't.
+        let spread = vec![(Coord::new(0.0, 0.0), 0.0), (Coord::new(1.0, 1.0), 1e30)];
+        let vp = crate::kriging::auto_variogram(&spread, &ext, crate::kriging::VariogramModel::Spherical);
+        let spread_r = crate::kriging::kriging(&spread, &ext, 0.5, &vp, 2, "krig", Crs::LonLat).unwrap();
+        let notes = past(&spread_r);
+        assert!(!notes.is_empty() && notes.iter().all(|n| n.starts_with("krig_variance: ")), "{notes:?}");
+
+        let clean = vec![(Coord::new(0.0, 0.0), 1.0), (Coord::new(1.0, 1.0), 3.0)];
+        assert!(past(&idw(&clean, &ext, 0.5, 2.0, 0, "idw", Crs::LonLat).unwrap()).is_empty());
+        let vp = crate::kriging::auto_variogram(&clean, &ext, crate::kriging::VariogramModel::Spherical);
+        assert!(past(&crate::kriging::kriging(&clean, &ext, 0.5, &vp, 2, "krig", Crs::LonLat).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn viewshed_rejects_non_finite_observer_height() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 0.003, pixel_width: 0.001, pixel_height: -0.001 };
+        let r = Raster::new("dem", 3, 3, vec![vec![100.0; 9]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let obs = Coord::new(0.0015, 0.0015);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(viewshed(&r, 0, obs, bad, 1_000.0, Heights::Nearest).is_err(), "height={bad}");
+        }
+    }
+
+    #[test]
+    fn profile_guards_nan_and_interpolates_across_antimeridian() {
+        // Global 1-degree LonLat raster: elevation 100 near +/-180 deg, 0 elsewhere.
+        let (w, h) = (360u32, 10u32);
+        let mut data = vec![0.0f32; (w * h) as usize];
+        for row in 0..h {
+            for col in 0..w {
+                let lon = -180.0 + col as f64 + 0.5;
+                if lon.abs() >= 178.0 {
+                    data[(row * w + col) as usize] = 100.0;
+                }
+            }
+        }
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 5.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("dem", w, h, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+
+        // A path with a NaN coordinate must not emit NaN samples.
+        let nan_prof = profile(&r, 0, &[Coord::new(0.0, 0.0), Coord::new(f64::NAN, 0.0)], 500);
+        assert!(nan_prof.is_empty(), "expected empty profile for NaN path, got {} samples", nan_prof.len());
+
+        // Crossing the antimeridian from 179 to -179 must interpolate along the 2-degree arc
+        // across +/-180 rather than sweeping across longitude 0.
+        let prof = profile(&r, 0, &[Coord::new(179.0, 0.0), Coord::new(-179.0, 0.0)], 20);
+        assert_eq!(prof.len(), 20);
+        for &(d, c, z) in &prof {
+            assert!(d.is_finite() && c.is_finite());
+            assert!(c.x.abs() >= 178.999 && c.x.abs() <= 180.0, "sample swept away from antimeridian: {c:?}");
+            assert_eq!(z, Some(100.0), "expected antimeridian elevation at {c:?}");
+        }
+        // Westbound across the antimeridian (-179 to 179) also stays on the short arc.
+        let prof_west = profile(&r, 0, &[Coord::new(-179.0, 0.0), Coord::new(179.0, 0.0)], 21);
+        assert_eq!(prof_west.len(), 21);
+        for &(d, c, _) in &prof_west {
+            assert!(d.is_finite() && c.is_finite());
+            assert!(c.x.abs() >= 178.999 && c.x.abs() <= 180.0, "westbound sample swept away: {c:?}");
+        }
+
+        // Regional raster spanning 179..183 deg: wrapped samples past 180 (e.g. -179.5) must still
+        // resolve onto the raster's columns via its longitude wrap.
+        let reg_gt = GeoTransform { origin_x: 179.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let reg = Raster::new("regional", 4, 4, vec![vec![250.0; 16]], reg_gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let prof_reg = profile(&reg, 0, &[Coord::new(179.5, 0.0), Coord::new(-177.5, 0.0)], 13);
+        assert_eq!(prof_reg.len(), 13);
+        for &(d, c, z) in &prof_reg {
+            assert!(d.is_finite() && c.is_finite());
+            assert_eq!(z, Some(250.0), "regional antimeridian raster missed elevation at {c:?}");
+        }
+
+        // Longitudes given more than 540 degrees apart (359 and -359, i.e. -1 and 1) still run
+        // the short way, through 0, not round the far side through 180.
+        let prof_turns = profile(&r, 0, &[Coord::new(359.0, 0.0), Coord::new(-359.0, 0.0)], 11);
+        assert_eq!(prof_turns.len(), 11);
+        for &(_, c, z) in &prof_turns {
+            assert!(c.x.abs() <= 1.0 + 1e-9, "sample left the short arc: {c:?}");
+            assert_eq!(z, Some(0.0), "{c:?}");
+        }
+        let mid = prof_turns.get(5).map(|s| s.1.x);
+        assert!(mid.is_some_and(|x| x.abs() < 1e-9), "{mid:?}");
+
+        // A leg already the short way keeps the path's own longitudes: 190..195 stays there (not
+        // -170..-165) and still reads the raster, which runs -180..180, at its wrapped columns.
+        let prof_east = profile(&r, 0, &[Coord::new(178.5, 0.0), Coord::new(181.5, 0.0)], 6);
+        assert_eq!(prof_east.len(), 6);
+        for &(_, c, z) in &prof_east {
+            assert!((178.5..=181.5).contains(&c.x), "sample left the path's frame: {c:?}");
+            assert_eq!(z, Some(100.0), "{c:?}");
+        }
+        let prof_frame = profile(&r, 0, &[Coord::new(190.0, 0.0), Coord::new(195.0, 0.0)], 6);
+        assert!(prof_frame.iter().all(|s| (190.0..=195.0).contains(&s.1.x) && s.2 == Some(0.0)), "{prof_frame:?}");
+    }
+
+    /// A DEM in feet sees as far as the same ground in metres: its radius is metres, not feet
+    /// (#3346). 200 × 200 flat cells of 10 US survey feet (3.048 m), seen 1.7 m up from the
+    /// middle, 300 m around: π · 98.4² cells, in either system.
+    #[test]
+    fn a_viewshed_on_a_dem_in_feet_takes_its_radius_in_metres() {
+        let seen = |crs: Crs, cell: f64, x0: f64, y0: f64| {
+            let transform = GeoTransform { origin_x: x0, origin_y: y0, pixel_width: cell, pixel_height: -cell };
+            let flat = Raster::new("flat", 200, 200, vec![vec![0.0; 40_000]], transform, crs, None, ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}"));
+            let eye = flat.transformer().to_lonlat(transform.to_world(100.5, 100.5)).unwrap_or_else(|| panic!("no eye"));
+            let vs = viewshed(&flat, 0, eye, 1.7, 300.0, Heights::Nearest).unwrap_or_else(|e| panic!("{e}"));
+            vs.cells.iter().filter(|v| **v == 1.0).count()
+        };
+        let feet = Crs::Epsg(2263);
+        let metre = feet.metres_per_unit();
+        assert!((metre - 1200.0 / 3937.0).abs() < 1e-12, "{metre}");
+        let in_feet = seen(feet, 10.0, 980_000.0, 200_000.0);
+        let in_metres = seen(Crs::Epsg(32618), 10.0 * metre, 585_000.0, 4_510_000.0);
+        assert_eq!(in_feet, in_metres);
+        let circle = std::f64::consts::PI * (300.0 / (10.0 * metre)).powi(2);
+        assert!((in_feet as f64 / circle - 1.0).abs() < 0.02, "{in_feet} cells, {circle} in the circle");
     }
 }

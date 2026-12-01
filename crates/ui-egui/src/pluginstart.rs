@@ -206,6 +206,8 @@ mod tests {
     }
 
     /// Queued plugins leave owned URL requests to the app; string zoom options survive delivery.
+    // The engine's hook letting plugins reach the test server exists only in debug test builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn queued_plugin_downloads_keep_their_claim_and_zoom() {
         // The plugin's downloads come from this computer (a test server or address).
@@ -272,6 +274,22 @@ mod tests {
             assert!(!app.session.notices_since(mark).iter().any(|n| n.error), "{:?}", app.session.notices_since(mark));
         }
         plugins::unload("ui-queued-url");
+    }
+
+    /// A queued plugin command's parameters lose the display marks, as any command's do.
+    #[test]
+    fn a_queued_command_keeps_no_display_mark() {
+        let mut h = launch("ui-pinned-marks");
+        // No Persian font is needed to read the layer's name.
+        h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        let shown = crate::i18n::display("رود Streams");
+        h.state_mut().run_by_user("plugin:ui-pinned-marks/f", rename("Rivers", &shown)).unwrap();
+        h.run();
+        // Kept as painted, without the marks: storing names in logical order is #3329.
+        let kept = shown.replace(rustgis_engine::data::display_marks::MARKS, "");
+        assert_ne!(kept, shown);
+        assert!(h.state().session.map().layer_by_name(&kept).is_some());
+        plugins::unload("ui-pinned-marks");
     }
 
     /// The delay never transfers an admitted command to another load with the same plugin id.

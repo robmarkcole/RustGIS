@@ -575,7 +575,7 @@
       "type": "object"
     },
     "Model": {
-      "description": "A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer\nof step n (1-based). A model drawn in ModelBuilder keeps its `graph` too, which is what runs;\n`steps` then holds the same tools in run order, for older versions and web tools.",
+      "description": "A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer\nof step n (1-based). A model drawn in Model Designer keeps its `graph` too, which is what runs;\n`steps` then holds the same tools in run order, for older versions and web tools.",
       "properties": {
         "graph": {
           "anyOf": [
@@ -628,7 +628,7 @@
       "type": "object"
     },
     "ModelGraph": {
-      "description": "A model as ModelBuilder draws it: input, tool and output nodes joined by edges from an output\nport to an input port (see `crate::model`).",
+      "description": "A model as Model Designer draws it: input, tool and output nodes joined by edges from an output\nport to an input port (see `crate::model`).",
       "properties": {
         "edges": {
           "default": [],
@@ -1204,6 +1204,16 @@
       },
       "type": "array"
     },
+    "open_layout": {
+      "description": "The layout shown when the project was saved, an index into `layouts`; none is the map\nview. Kept as the session's open layout after each command, and opened with the project.",
+      "format": "uint",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "origin_id": {
       "description": "Persistent home-project identity for offline returns; legacy projects acquire it when packaged.",
       "type": "string"
@@ -1256,9 +1266,11 @@
           "layout-element-background",
           "classified-point-size",
           "picture-markers",
+          "layer-group",
           "graticule-mgrs",
           "graticule-on-top",
           "graticule-color",
+          "raster-shared-files",
           "layout-element-ink",
           "layout-element-wrap",
           "layout-text-block",
@@ -1268,6 +1280,11 @@
           "layout-chart-stack",
           "layout-chart-facing",
           "layout-chart-outline",
+          "layout-table-look",
+          "layout-table-rows",
+          "layout-colorbar-labels",
+          "layout-north-arrow-font",
+          "layout-scale-bar-font",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1283,7 +1300,14 @@
           "layout-legend-fit",
           "layout-legend-class-labels",
           "layout-legend-counts",
+          "layout-legend-subtitle",
+          "layout-legend-nested-sizes",
+          "layout-extent-indicators",
+          "layout-extent-numbers",
           "layout-legend-order",
+          "layout-legend-column-breaks",
+          "layout-legend-one-row",
+          "layout-picture-source",
           "layout-scale-bar-details",
           "label-guide",
           "label-weight",
@@ -1292,6 +1316,8 @@
           "label-clearance",
           "svg-markers",
           "label-duplicates",
+          "layer-raster-mask",
+          "unique-keep-order",
           "tile-resampling",
           "layout-page-color",
           "layout-text-statistics",
@@ -1299,7 +1325,11 @@
           "layout-publication-legend",
           "shaded-relief-shadow-softness",
           "shaded-relief-aerial",
-          "shaded-relief-terrain-type"
+          "shaded-relief-terrain-type",
+          "shaded-relief-flats",
+          "layout-publication-crs",
+          "shaded-relief-generalize",
+          "project-open-layout"
         ],
         "type": "string"
       },
@@ -1384,9 +1414,11 @@
     "layout-element-background",
     "classified-point-size",
     "picture-markers",
+    "layer-group",
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "raster-shared-files",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -1396,6 +1428,11 @@
     "layout-chart-stack",
     "layout-chart-facing",
     "layout-chart-outline",
+    "layout-table-look",
+    "layout-table-rows",
+    "layout-colorbar-labels",
+    "layout-north-arrow-font",
+    "layout-scale-bar-font",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1411,7 +1448,14 @@
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-counts",
+    "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
+    "layout-extent-indicators",
+    "layout-extent-numbers",
     "layout-legend-order",
+    "layout-legend-column-breaks",
+    "layout-legend-one-row",
+    "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -1420,6 +1464,8 @@
     "label-clearance",
     "svg-markers",
     "label-duplicates",
+    "layer-raster-mask",
+    "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
     "layout-text-statistics",
@@ -1427,7 +1473,11 @@
     "layout-publication-legend",
     "shaded-relief-shadow-softness",
     "shaded-relief-aerial",
-    "shaded-relief-terrain-type"
+    "shaded-relief-terrain-type",
+    "shaded-relief-flats",
+    "layout-publication-crs",
+    "shaded-relief-generalize",
+    "project-open-layout"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

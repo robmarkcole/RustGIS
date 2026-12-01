@@ -448,13 +448,15 @@ impl GpkgSource {
         cols.join(", ")
     }
 
-    /// The order a scan of the table gives, written out (` ORDER BY …`) so that SQLite can't read
-    /// it another way, such as down a covering index: the order a view read through the R-tree
-    /// fetches in.
+    /// The order a scan of the table gives, written out (` ORDER BY …`) by its key or rowid so
+    /// that SQLite can't read it another way, such as down a covering index: the order a view read
+    /// through the R-tree fetches in. A table read by a scan (no usable rowid, or no key) writes no
+    /// ORDER BY, so it keeps SQLite's own scan order, the same for the whole read and a view read.
     fn order_by(&self) -> String {
         match (self.row_order, &self.pk) {
-            // The rowid itself, or a name of it no column has taken: no sort.
+            // The key, which is the rowid: written out so SQLite reads the table in this order too.
             (RowOrder::Key, Some(pk)) => format!(" ORDER BY {}", quote(pk)),
+            // The rowid itself, or a name of it no column has taken, where the key is apart.
             (RowOrder::Rowid(rowid), _) => format!(" ORDER BY {rowid}"),
             // Without a key no view is read through the R-tree, so there's no order to match.
             (RowOrder::Key, None) | (RowOrder::Scan, _) => String::new(),
@@ -837,7 +839,7 @@ pub fn write_table_in(ds: &crate::Dataset, path: &Path, crs: Crs, target: &GpkgT
     let conn = Connection::open(&tmp).map_err(err)?;
     let table = build(&conn, ds, name, crs, pinned)?;
     install(conn, tmp, path)?;
-    Ok(GpkgWritten { table, replaced: false, dependents: Vec::new() })
+    Ok(GpkgWritten { table, replaced: false, dependents: Vec::new(), declaration_changes: Default::default() })
 }
 
 /// The kind of geometry a GeoPackage table of `ds` is made for: its type or, for a layer that
@@ -905,7 +907,12 @@ pub(crate) fn write_features_in(
             Ok((layout, extent)) => {
                 finish(&conn, &layout, extent, pinned)?;
                 install(conn, tmp, path)?;
-                return Ok(GpkgWritten { table: layout.table, replaced: false, dependents: Vec::new() });
+                return Ok(GpkgWritten {
+                    table: layout.table,
+                    replaced: false,
+                    dependents: Vec::new(),
+                    declaration_changes: Default::default(),
+                });
             }
         }
     }

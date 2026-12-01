@@ -433,7 +433,6 @@ impl SessionLogins {
     /// login not open is refused with that reason. Dropping it ends none of the logins it borrowed,
     /// which stay this session's; one logged out here meanwhile is no longer active, and its
     /// requests are refused.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn borrowing(&self, origins: &BTreeSet<String>, refused: BTreeMap<String, String>) -> Self {
         let mut copy = Self::new();
         copy.active = self.active.iter().filter(|(_, a)| origins.contains(&a.origin)).map(|(id, a)| (id.clone(), a.clone())).collect();
@@ -441,6 +440,13 @@ impl SessionLogins {
         copy.logged_out.clone_from(&self.logged_out);
         copy.borrowed = Some(refused);
         copy
+    }
+
+    /// A borrowing copy of every login open here, for a copy of this session that draws what it
+    /// has (a publication preview, #3475): it opens none of its own.
+    pub(crate) fn borrowing_open(&self) -> Self {
+        let origins = self.active.values().map(|a| a.origin.clone()).collect();
+        self.borrowing(&origins, BTreeMap::new())
     }
 
     /// Starts or ends [`SessionLogins::anonymous`] reads, saying what it was.
@@ -939,6 +945,14 @@ pub fn open_connection(s: &mut Session, c: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Marks an outbound fetch address anonymous when `anonymous` is set, preventing implicit S3
+/// signing and Earthdata/Copernicus/ArcGIS sign-in tokens on that request without altering the
+/// plain URL kept in layers or parameters.
+#[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "blocking fetches are desktop only"))]
+pub(crate) fn fetch_url(anonymous: bool, url: &str) -> String {
+    if anonymous { crate::render::rustgis_tiles::s3::anonymous_once(url) } else { url.to_string() }
+}
+
 pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::Cow<'a, Value>, String> {
     let Some(url) = p.get("url").and_then(Value::as_str) else { return Ok(std::borrow::Cow::Borrowed(p)) };
     let id = match p.get("connection") {
@@ -948,8 +962,15 @@ pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::
         Some(_) => return Err(CONNECTION_TEXT.into()),
     };
     if id.is_none() && (s.web_logins.anonymous || p.get("anonymous").and_then(Value::as_bool) == Some(true)) {
-        // An address bound to a login is no authority for it here either.
-        let plain = logins::inner(url);
+        // An address bound to a web login or saved S3 connection is no authority for it here either.
+        let mut plain = url;
+        for _ in 0..8 {
+            let next = rustgis_data::s3_address::inner(logins::inner(plain));
+            if next == plain {
+                break;
+            }
+            plain = next;
+        }
         if plain == url {
             return Ok(std::borrow::Cow::Borrowed(p));
         }
@@ -1059,7 +1080,7 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
                 // is); one not open yet, or whose open failed, opens on the next sync.
                 if changed {
                     if source.is_open() {
-                        let _ = source.reopen();
+                        let _ = source.reopen(&l.dataset.fields);
                     } else {
                         source.clear_error();
                     }
@@ -1193,12 +1214,17 @@ fn reads(s: &Session) -> BTreeMap<(String, String), Reads> {
 /// layers record, the one chosen this session, or the only one. Several, a missing login, or a
 /// recorded connection this computer doesn't have are asked about ([`LoginRequest`]), never
 /// guessed.
+///
+/// Under a scope that may not use saved logins by itself (a peer's text, an agent's import), a
+/// connection with a login is never logged in to here: its layers ask for the login instead
+/// ([`LoginReason::Password`]), which the user gives explicitly.
 pub(crate) fn resolve(s: &mut Session, only: Option<&BTreeSet<String>>) {
     // Imports and nested commands a plugin runs must not adopt a login before their additions
     // have been marked anonymous at the plugin boundary.
     if s.web_logins.is_anonymous() {
         return;
     }
+    let may_login = s.policy_allows_reserved();
     let mut pending = Vec::new();
     let mut touched = BTreeSet::new();
     let mut rebind_failures = BTreeMap::new();
@@ -1255,6 +1281,10 @@ pub(crate) fn resolve(s: &mut Session, only: Option<&BTreeSet<String>>) {
             }
             continue;
         };
+        if !may_login && !c.auth.is_empty() {
+            pending.push(request(LoginReason::Password, vec![c.id.clone()]));
+            continue;
+        }
         if recorded_id != c.id {
             record_choice(s, &origin, &recorded_id, &c);
         }
@@ -1487,6 +1517,9 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
             added.insert(l.id);
             if anonymous || l.anonymous {
                 l.anonymous = true;
+                if let Some(rl) = l.raster.as_mut() {
+                    rl.anonymous = true;
+                }
                 l.connection.clear();
                 continue;
             }

@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// A label's line height, as a multiple of its size.
+const LABEL_LINE: f32 = 1.2;
+/// A tick's length past the bar, in pixels at 96 dpi.
+const TICK_PX: f32 = 2.5;
+/// The gap between a tick and its label, in pixels at 96 dpi.
+pub(super) const GAP_PX: f32 = 1.5;
+/// The thinnest horizontal bar drawn with its labels, in pixels at 96 dpi.
+const MIN_BAR_PX: f32 = 3.0;
+
 /// How a colorbar is laid out.
 pub(super) struct Bar<'a> {
     pub(super) title: &'a str,
@@ -13,6 +22,9 @@ pub(super) struct Bar<'a> {
     pub(super) comma: bool,
     /// Its title, outline, ticks and labels (#2257).
     pub(super) ink: Rgba,
+    /// Its labels' size in points, and the decimals chosen for them (#3437).
+    pub(super) text_pt: f64,
+    pub(super) decimals: Option<u8>,
 }
 
 /// `n` values from `lo` to `hi`, the ends included, with the fewest decimals that keep each within
@@ -53,17 +65,21 @@ pub(super) struct ColorbarPlan {
     /// The labels drawn: each one's text, its tick's two ends, where it is drawn, and whether
     /// centred on it (else from its left).
     pub(super) labels: Vec<(String, [(f32, f32); 2], (f32, f32), bool)>,
-    /// Labels left out because they would spill out of the element (#2638), not those thinned
-    /// for clearing the one before: a short or narrow element, or one with no room for a bar.
+    /// How many labels a short or narrow element leaves out that the page's cut-off check says:
+    /// those that would spill out of it, or all of them with no room for a bar (#2638), and the
+    /// last one where the first and last would touch (#3501). Labels thinned between the two
+    /// aren't counted.
     pub(super) spilled: usize,
 }
 
 /// A colorbar in `r` at `ppp` (#2638): its title's lines that fit over the bar's own room
 /// ([`colorbar_title_drawn`]), the bar, leaving room for the labels on their side and for the end
-/// labels to stand past its ends, and each label drawn only if it clears the one before and stays
-/// inside the element.
+/// labels to stand past its ends, and the labels that stay inside the element, thinned evenly where
+/// they would touch, as a scale bar's are ([`scale_bar_kept`], #3501): the first and last of those
+/// always, unless the two would touch, and then only the first along the bar, the last counted
+/// in `spilled`.
 pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) -> ColorbarPlan {
-    let px = 8.0 * 1.33 * ppp;
+    let px = label_px(bar.text_pt, ppp);
     let width = |s: &str| text::measure(s, px / 1.33, false);
     let (mut top, bottom) = (r.y(), r.y() + r.height());
     let mut title = Vec::new();
@@ -71,31 +87,40 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
         let tpx = COLORBAR_TITLE_PT as f32 * 1.33 * ppp;
         // Wrapped to the element's width (#2493).
         let lines = colorbar_title_lines(bar.title, f64::from(r.width()) / (f64::from(ppp) * PT_PER_MM));
-        let drawn = colorbar_title_drawn(lines.len(), top, bottom - colorbar_bar_room(ppp, bar.orientation), tpx);
+        let drawn = colorbar_title_drawn(lines.len(), top, bottom - colorbar_bar_room(ppp, bar.orientation, bar.text_pt), tpx);
         title = lines.into_iter().take(drawn).enumerate().map(|(i, line)| (line, top + tpx * (0.6 + 1.25 * i as f32))).collect();
         // A title held back whole takes no room: the bar starts at the element's top.
         if drawn > 0 {
             top += tpx * (1.4 + 1.25 * (drawn - 1) as f32);
         }
     }
+    // A label as chosen: with its decimals, or as the scale writes it. The comma is put in below.
+    let written = |v: f64, auto: String| match bar.decimals {
+        Some(d) => fixed_number(v, usize::from(d.min(rustgis_map::layout::MAX_COLORBAR_DECIMALS)), false),
+        None => auto,
+    };
     // Where each block or sample sits along the bar (0 low to 1 high), and the labels with theirs.
     let (blocks, labels): (Vec<Rgba>, Vec<(f32, String)>) = match scale {
         ColorScale::Ramp { lo, hi, colors } => {
             let span = hi - lo;
             let labels = tick_labels(*lo, *hi, bar.ticks)
                 .into_iter()
-                .map(|(v, s)| ((if span > 0.0 { (v - lo) / span } else { 0.5 }) as f32, s))
+                .map(|(v, s)| ((if span > 0.0 { (v - lo) / span } else { 0.5 }) as f32, written(v, s)))
                 .collect();
             (colors.clone(), labels)
         }
         ColorScale::Steps { edges, colors } => {
             let n = colors.len().max(1) as f32;
-            let labels = edges.iter().enumerate().map(|(i, v)| (i as f32 / n, rustgis_map::symbology::fmt_num(*v))).collect();
+            let labels = edges.iter().enumerate().map(|(i, v)| (i as f32 / n, written(*v, rustgis_map::symbology::fmt_num(*v)))).collect();
             (colors.clone(), labels)
         }
         ColorScale::Values(v) => {
             let n = v.len().max(1) as f32;
-            let labels = v.iter().enumerate().map(|(i, (val, _))| ((i as f32 + 0.5) / n, rustgis_map::symbology::fmt_num(*val))).collect();
+            let labels = v
+                .iter()
+                .enumerate()
+                .map(|(i, (val, _))| ((i as f32 + 0.5) / n, written(*val, rustgis_map::symbology::fmt_num(*val))))
+                .collect();
             (v.iter().map(|(_, c)| *c).collect(), labels)
         }
     };
@@ -111,8 +136,8 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
         return plan;
     }
     let labels: Vec<(f32, String)> = labels.into_iter().map(|(at, s)| (at, decimal(s, bar.comma))).collect();
-    let tick = 2.5 * ppp;
-    let gap = 1.5 * ppp;
+    let tick = TICK_PX * ppp;
+    let gap = GAP_PX * ppp;
     let (bx, by, bw, bh) = if vertical {
         let label_w = labels.iter().map(|(_, s)| width(s)).fold(0.0f32, f32::max);
         let bw = (r.width() - label_w - tick - gap).clamp(2.0 * ppp, (r.width() * 0.45).max(2.0 * ppp)).min(r.width());
@@ -123,8 +148,8 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
         let ends = labels.first().map(|(_, s)| width(s)).unwrap_or(0.0).max(labels.last().map(|(_, s)| width(s)).unwrap_or(0.0));
         let inset = (ends / 2.0).min(r.width() * 0.25);
         // Too short for its labels (left out below, and said), the bar fills the element.
-        let bh = match bottom - top - px * 1.2 - tick - gap {
-            h if h >= 3.0 * ppp => h,
+        let bh = match bottom - top - px * LABEL_LINE - tick - gap {
+            h if h >= MIN_BAR_PX * ppp => h,
             _ => bottom - top,
         };
         let by = if bar.side == TickSide::Start { bottom - bh } else { top };
@@ -137,16 +162,14 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
     // A label (and its tick) is left out where it would spill out of a short or narrow element.
     let inside =
         |x: f32, y: f32, w: f32, h: f32| x >= r.x() - 1.0 && y >= r.y() - 1.0 && x + w <= r.right() + 1.0 && y + h <= r.bottom() + 1.0;
-    // Labels in order along the bar, each drawn only if it clears the one before.
-    let mut last_end = f32::NEG_INFINITY;
     let mut ordered: Vec<(f32, String)> = labels.into_iter().map(|(t, s)| (along(t.clamp(0.0, 1.0)), s)).collect();
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Each label that stays inside the element, with the room it takes along the bar. One left out
+    // takes none, so it doesn't thin the others.
+    let (mut spans, mut placed) = (Vec::new(), Vec::new());
     for (d, label) in ordered {
         let lw = width(&label);
         let extent = if vertical { px } else { lw };
-        if d - extent / 2.0 < last_end + gap {
-            continue;
-        }
         let (tick_ends, at, centred, fits) = if vertical {
             let (y, x0) = (by + d, if bar.side == TickSide::Start { bx } else { bx + bw });
             let x1 = if bar.side == TickSide::Start { x0 - tick } else { x0 + tick };
@@ -158,14 +181,23 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
             let ly = if bar.side == TickSide::Start { y1 - gap - px * 0.5 } else { y1 + gap + px * 0.5 };
             ([(x, y0), (x, y1)], (x, ly), true, inside(x - lw / 2.0, ly - px / 2.0, lw, px))
         };
-        // Only a label drawn takes room: one left out doesn't thin the next.
         if fits {
-            last_end = d + extent / 2.0;
-            plan.labels.push((label, tick_ends, at, centred));
+            spans.push((d - extent / 2.0, d + extent / 2.0));
+            placed.push((label, tick_ends, at, centred));
         } else {
             plan.spilled += 1;
         }
     }
+    // Where even the first and last would touch, only the first is drawn, never one label over
+    // another, and the last is said with the labels that don't fit.
+    let ends_touch = matches!((spans.first(), spans.last()), (Some(a), Some(b)) if spans.len() > 1 && a.1 + gap > b.0);
+    let kept = if ends_touch {
+        plan.spilled += 1;
+        vec![0]
+    } else {
+        scale_bar_kept(&spans, 0, gap)
+    };
+    plan.labels = placed.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, l)| l).collect();
     plan
 }
 
@@ -175,7 +207,7 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
 pub(super) fn colorbar(pm: &mut Canvas, r: Rect, scale: &ColorScale, bar: &Bar, ppp: f64) {
     let ppp = ppp as f32;
     let dark = bar.ink;
-    let px = 8.0 * 1.33 * ppp;
+    let px = label_px(bar.text_pt, ppp);
     let plan = colorbar_plan(r, scale, bar, ppp);
     let tpx = COLORBAR_TITLE_PT as f32 * 1.33 * ppp;
     for (line, y) in &plan.title {
@@ -262,14 +294,20 @@ pub(super) fn colorbar_title_drawn(lines: usize, top: f32, limit: f32, px: f32) 
     (0..lines.min(200)).take_while(|i| top + px * (1.4 + 1.25 * *i as f32) <= limit).count()
 }
 
+/// A colorbar's labels' size in pixels at `ppp`, `pt` points brought into range as a file's is.
+pub(super) fn label_px(pt: f64, ppp: f32) -> f32 {
+    layout_text_in_range(pt, COLORBAR_TEXT_PT) as f32 * 1.33 * ppp
+}
+
 /// The least room a colorbar's bar takes under its title, in pixels at `ppp` (#2638), as
-/// [`colorbar`] lays it out: a horizontal bar 3 pixels thick (at 96 dpi) with its ticks and
-/// 8-point labels under it; a vertical one, whose labels are at its side, two labels' height, so
-/// its end labels, centred on the bar's ends, stay inside the element. A title stops short of it,
-/// so its lines never leave the bar without its labels.
-pub(super) fn colorbar_bar_room(ppp: f32, orientation: Orientation) -> f32 {
+/// [`colorbar`] lays it out: a horizontal bar 3 pixels thick (at 96 dpi) with its ticks and its
+/// labels, of `pt` points, under it; a vertical one, whose labels are at its side, two labels'
+/// height, so its end labels, centred on the bar's ends, stay inside the element. A title stops
+/// short of it, so its lines never leave the bar without its labels.
+pub(super) fn colorbar_bar_room(ppp: f32, orientation: Orientation, pt: f64) -> f32 {
+    let px = label_px(pt, ppp);
     match orientation {
-        Orientation::Horizontal => (8.0 * 1.33 * 1.2 + 2.5 + 1.5 + 3.0) * ppp,
-        Orientation::Vertical => 2.0 * 8.0 * 1.33 * ppp,
+        Orientation::Horizontal => px * LABEL_LINE + (TICK_PX + GAP_PX + MIN_BAR_PX) * ppp,
+        Orientation::Vertical => 2.0 * px,
     }
 }

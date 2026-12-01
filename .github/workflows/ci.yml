@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           # Pinned Trunk release, checksum-verified, as web-deploy.yml installs it.
-          curl -sSfL -o "$RUNNER_TEMP/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
           echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/bin" && tar xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$RUNNER_TEMP/bin" trunk
           # The page names the release profile (`web`, fat LTO: a quarter of an hour), which would
@@ -106,7 +106,7 @@ jobs:
           if grep -q 'data-cargo-profile=' apps/rustgis-web/index.html; then echo "::error::apps/rustgis-web/index.html still names a Cargo profile" >&2; exit 1; fi
           (cd apps/rustgis-web && "$RUNNER_TEMP/bin/trunk" build --locked --cargo-profile dev)
           cargo xtask web-pwa dist/web
-          node apps/rustgis-web/smoke/run.mjs --dist dist/web --chrome "$(command -v google-chrome)"
+          node apps/rustgis-web/smoke/run.mjs --dist dist/web --chrome google-chrome
 
   # The iOS app (apps/rustgis-mobile, #1902): linted for devices and built for the Simulator,
   # where macOS is tested (pushes to main, a manual run on every platform, a pull request labelled

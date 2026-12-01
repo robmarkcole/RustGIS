@@ -2209,7 +2209,7 @@ dependencies = [
  "float_next_after 2.0.0",
  "geo-types",
  "geographiclib-rs",
- "i_overlay",
+ "i_overlay 4.5.2",
  "log",
  "num-traits",
  "rand 0.10.3",
@@ -2769,6 +2769,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "i_float"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ecaff1ce29bcacd72cdf581ba6fce636ef4c4e0b2da7e7846dd0137d98141e2"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "i_key_sort"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2778,16 +2787,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "i_key_sort"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14269ee362009550495e20650ff3c2bca14a8147fe251e216760381ffed90b6f"
+
+[[package]]
 name = "i_overlay"
 version = "4.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
 dependencies = [
- "i_float",
- "i_key_sort",
- "i_shape",
- "i_tree",
+ "i_float 1.16.0",
+ "i_key_sort 0.10.3",
+ "i_shape 1.18.0",
+ "i_tree 0.18.0",
  "rayon",
+]
+
+[[package]]
+name = "i_overlay"
+version = "9.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c72f9301c5ab9d2c207a4bdfefbc0b22b7a9750816e49585d4e44904b76390c9"
+dependencies = [
+ "i_float 5.0.0",
+ "i_key_sort 0.12.0",
+ "i_shape 5.0.0",
+ "i_tree 0.20.0",
 ]
 
 [[package]]
@@ -2796,7 +2823,16 @@ version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfa9eac533d7509a8ab87672b60ac610c17240f9ea4851d26227689fdfe349c8"
 dependencies = [
- "i_float",
+ "i_float 1.16.0",
+]
+
+[[package]]
+name = "i_shape"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa1878f91ef7921feaf1b2346253ebc5e661878b22d5715195c1d5dcf0f20ae5"
+dependencies = [
+ "i_float 5.0.0",
 ]
 
 [[package]]
@@ -2804,6 +2840,12 @@ name = "i_tree"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4804bdc1dc124eb7e1aa9e144ecc04096bcf787a10a15fa44af682b51f0f6cce"
+
+[[package]]
+name = "i_tree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048af31de955890c62a8506fec511335a5089e91e1c516537add16f96c507d84"
 
 [[package]]
 name = "iana-time-zone"
@@ -4639,6 +4681,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a65843dfefbafd3c879c683306959a6de478443ffe9c9adf02f5976432402d7"
 
 [[package]]
+name = "primal-check"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0d895b311e3af9902528fbb8f928688abbd95872819320517cc24ca6b2bd08"
+dependencies = [
+ "num-integer",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5152,8 +5203,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustfft"
+version = "6.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21db5f9893e91f41798c88680037dba611ca6674703c1a18601b01a72c8adb89"
+dependencies = [
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "primal-check",
+ "strength_reduce",
+ "transpose",
+]
+
+[[package]]
 name = "rustgis"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "egui",
@@ -5174,13 +5239,14 @@ dependencies = [
 
 [[package]]
 name = "rustgis-analysis"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "a5",
  "geo",
  "h3o",
  "log",
  "proptest",
+ "rustfft",
  "rustgis-data",
  "rustgis-geom",
  "s2",
@@ -5190,7 +5256,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-assistant"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -5209,7 +5275,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rustgis-assistant",
  "rustgis-engine",
@@ -5219,7 +5285,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-data"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5234,6 +5300,7 @@ dependencies = [
  "geo",
  "geozero",
  "hayro",
+ "i_overlay 9.2.1",
  "image",
  "laz",
  "lerc-core",
@@ -5278,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-engine"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -5310,7 +5377,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geolibre"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "flate2",
  "log",
@@ -5327,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-geom"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "geographiclib-rs",
  "proptest",
@@ -5337,7 +5404,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-keychain"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
@@ -5348,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-map"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "roxmltree",
@@ -5362,7 +5429,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-mobile"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "android_logger",
  "base64 0.23.1",
@@ -5387,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-plugins"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "log",
@@ -5406,7 +5473,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-python"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "pyo3",
  "pyo3-build-config",
@@ -5417,7 +5484,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-render"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ab_glyph",
  "base64 0.23.1",
@@ -5446,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-tiles"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "brotli 9.0.0",
@@ -5469,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-egui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
@@ -5496,7 +5563,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-ui-touch"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "egui",
  "rustgis-ui-egui",
@@ -5506,7 +5573,7 @@ dependencies = [
 
 [[package]]
 name = "rustgis-web"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eframe",
  "egui",
@@ -6194,6 +6261,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "strength_reduce"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
+
+[[package]]
 name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6740,6 +6813,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "transpose"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad61aed86bc3faea4300c7aee358b4c6d0c8d6ccc36524c96e4c92ccf26e77e"
+dependencies = [
+ "num-integer",
+ "strength_reduce",
 ]
 
 [[package]]
@@ -8165,7 +8248,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde_json",
 ]

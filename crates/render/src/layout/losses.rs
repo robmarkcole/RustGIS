@@ -27,7 +27,9 @@ pub struct TextLoss {
     /// text draws them. For a scale bar, its box is too small for its labels and bar
     /// ([`BarLayout::cramped`]): its bar drawn below it, or its end label past its side or over
     /// its first label. For a colorbar, also set, with no line counted, when its labels would
-    /// spill out of its box ([`colorbar_plan`]).
+    /// spill out of its box, or an end is left out for touching the other ([`colorbar_plan`]). For
+    /// a profile, also set, with no line counted, when its title is shortened or left out between
+    /// its section's names ([`profile_title_cut`]).
     pub below_box: bool,
     /// Some of them come past the 200 lines a text draws, whatever its box: only splitting the
     /// text draws them.
@@ -62,8 +64,9 @@ pub fn text_loss(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, id: u
 /// Whether a scale bar `e` drawn in `r` puts a label's ink past the page's `size` in pixels, and
 /// whether its box is too small for its labels and bar ([`BarLayout::cramped`]), its labels placed
 /// by [`bar_layout`] as the drawing places them: their line's middle at `label_y`, each centred on
-/// its advance as `text_at` draws it, and its unit label where it is drawn; and whether that unit
-/// label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None` when it draws no bar.
+/// its advance in the bar's face as the drawing writes it, and its unit label where it is drawn;
+/// and whether that unit label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None`
+/// when it draws no bar.
 pub(super) fn bar_labels_cut(
     layout: &Layout,
     maps: &[Map],
@@ -76,14 +79,16 @@ pub(super) fn bar_labels_cut(
     let ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } = &layout.element(*frame)?.kind else { return None };
     let m = maps.get(map_index(maps, map)?)?;
     let ground = m.ground_res_at(&frame_camera(m, *center, *scale, *bearing, *pitch));
-    let bar = bar_layout(r, ground, &BarOptions::of(&e.kind)?, f64::from(ppp), layout.decimal_comma)?;
+    let options = BarOptions::of(&e.kind)?;
+    let bar = bar_layout(r, ground, &options, f64::from(ppp), layout.decimal_comma)?;
+    let face = options.face;
     let (w, h) = size;
     // Its labels, centred on their divisions, and its unit label where it is drawn.
     let unit = bar.unit.as_ref().map(|u| (u.x, u.y, u.text.as_str(), matches!(u.align, text::Align::Center)));
     let drawn = bar.labels.iter().map(|(x, s)| (*x, bar.label_y, s.as_str(), true)).chain(unit);
     let off_page = drawn.into_iter().any(|(x, y, s, centred)| {
-        let pen = if centred { x - text::measure(s, bar.px / 1.33, false) / 2.0 } else { x };
-        text::styled_bounds(s, bar.px, text::Face::default(), 0.0)
+        let pen = if centred { x - text::measure_in(s, bar.px / 1.33, face) / 2.0 } else { x };
+        text::styled_bounds(s, bar.px, face, 0.0)
             .is_some_and(|ink| pen + ink.left() < 0.0 || y + ink.top() < 0.0 || pen + ink.right() > w || y + ink.bottom() > h)
     });
     Some((off_page, bar.cramped, bar.unit_cut))
@@ -125,6 +130,20 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     past_limit: false,
                     off_page,
                     unit_label,
+                });
+            }
+            // A horizontal profile's title shortened, or left out, between its section's names
+            // (#3316).
+            if let ElementKind::Profile(p) = &e.kind {
+                return profile_title_cut(layout, maps, p, r, ppp).then(|| TextLoss {
+                    id: e.id,
+                    name: e.name.clone(),
+                    left_out: 0,
+                    at_least: false,
+                    below_box: true,
+                    past_limit: false,
+                    off_page: false,
+                    unit_label: None,
                 });
             }
             // A colorbar's labels left out for want of height, said with its title (#2638).
@@ -187,7 +206,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 // frame's map has a raster with a colour scale (else it draws a placeholder).
                 // Its labels, too, when they would spill out of the element (#2638), as the colorbar
                 // lays them out ([`colorbar_plan`]).
-                ElementKind::Colorbar { frame, layer, title, orientation, ticks, tick_side, reverse, .. } => {
+                ElementKind::Colorbar { frame, layer, title, orientation, ticks, tick_side, reverse, text_size, decimals, .. } => {
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     let m = maps.get(map_index(maps, map)?)?;
                     let scale = rustgis_map::layout::colorbar_layer(m, layer.as_deref())
@@ -201,6 +220,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         reverse: *reverse,
                         comma: layout.decimal_comma,
                         ink: INK,
+                        text_pt: *text_size,
+                        decimals: *decimals,
                     };
                     let plan = colorbar_plan(r, &scale, &bar, ppp);
                     let lines = if title.is_empty() { Vec::new() } else { colorbar_title_lines(title, e.w) };
@@ -274,6 +295,18 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 });
                 cy += px * 1.25 * block.1;
             }
+            // A legend's subtitle, one line under its title, can run off the page too (#3324).
+            if let ElementKind::Legend { title, subtitle, text_size, .. } = &e.kind
+                && !subtitle.is_empty()
+            {
+                let size = legend_size(*text_size);
+                let row = LEGEND_ROW * size * ppp;
+                let cy = r.y() + if title.is_empty() { 0.0 } else { row * LEGEND_TITLE_ROWS } + row / 2.0;
+                let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, text::Face::default(), 0.0);
+                off_page |= ink.is_some_and(|ink| {
+                    r.x() + ink.left() < 0.0 || r.x() + ink.right() > w as f32 || cy + ink.top() < 0.0 || cy + ink.bottom() > h as f32
+                });
+            }
             // A wrapped text ends at the line past the 200 drawn ([`wrapped`]): it may go on.
             let at_least = broken && s.lines().nth(200).is_some();
             below_box |= labels_cut;
@@ -319,12 +352,16 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     // Colorbars alone: their titles already wrap, and a tick label isn't fixed by a line break
     // (#2638).
     let colorbars = clipped.iter().all(|(id, _)| matches!(layout.element(*id).map(|e| &e.kind), Some(ElementKind::Colorbar { .. })));
+    // Profiles alone: their titles are shortened to the room between their section's names (#3316).
+    let profiles = clipped.iter().all(|(id, _)| matches!(layout.element(*id).map(|e| &e.kind), Some(ElementKind::Profile(_))));
     let advice = if bars && clipped.len() == 1 {
         "move it inside the page or make its box larger, or reduce its text size"
     } else if bars {
         "move them inside the page or make their boxes larger, or reduce their text size"
     } else if colorbars {
         "make the colorbar larger or its title shorter, so its title lines and tick labels fit"
+    } else if profiles {
+        "make the profile longer or its title shorter, so its title fits between its section's names"
     } else if wraps.contains(&Some(false)) {
         "resize or move the text, reduce its size, add line breaks, or turn on Wrap to the box"
     } else if wraps.iter().all(|w| *w == Some(true)) {
@@ -347,11 +384,11 @@ pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
         match (n, small) {
             (0, _) => None,
             (1, true) => Some(format!(
-                "Scale bar {names}: its box is too small for its labels at their size, so they or its bar run past it; make it larger or reduce its text size"
+                "Scale bar {names}: its box is too small for its labels at their size, so they crowd each other, run past it, or leave its bar below it; make it larger or reduce its text size"
             )),
             (1, false) => Some(format!("Scale bar {names}: a label runs off the page; move it inside the page or reduce its text size")),
             (_, true) => Some(format!(
-                "{n} scale bars ({names}): their boxes are too small for their labels at their size, so they or their bars run past them; make them larger or reduce their text size"
+                "{n} scale bars ({names}): their boxes are too small for their labels at their size, so they crowd each other, run past them, or leave their bars below them; make them larger or reduce their text size"
             )),
             (_, false) => {
                 Some(format!("{n} scale bars ({names}): a label runs off the page; move them inside the page or reduce their text size"))

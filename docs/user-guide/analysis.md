@@ -4,8 +4,8 @@
 
 **Home › Select** picks features by clicking or dragging a box. Open **Select options** to choose
 **Select by Polygon** (click vertices; click the first vertex or double-click to finish), **Select by
-Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance and click
-its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
+Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance (up to
+5,000 km) and click its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
 centre to reuse that distance or edit the box to correct it. Bare numbers use metres or feet,
 following the measurement setting; `m`, `km`, `ft` and `mi` suffixes select units explicitly.
 Use a decimal point and no thousands separators. Shift adds to the selection; Ctrl/Cmd removes;
@@ -124,8 +124,10 @@ that it cannot keep.
 Text that doesn't match becomes empty, and a notice counts those rows and shows the first
 few; undo brings the text back. Digits past the microsecond are rounded to it, and a notice
 counts those. A field with text and none of it a date is refused and stays text. A field with
-a domain, subtypes or contingent values, or one a definition query or display filter would no
-longer read as dates (comparing it with a number), is refused.
+a domain, subtypes, a subtype default, contingent values or a calculation rule, or one a
+definition query or display filter would no longer read as dates (comparing it with a number),
+is refused. Design names its field ignoring case, so with two fields named the same but for case
+it belongs to the first of them.
 
 #### Editing a standalone table
 
@@ -475,6 +477,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
 | Check DEM | `checkDem` | Analysis › Terrain |
+| Texture Shading | `textureShading` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
@@ -552,10 +555,11 @@ east–west), and the tool says how many features reach that far. For a layer in
 (see above), the tolerance is a length in that system, the same everywhere. A feature without
 geometry is left out, and the tool says how many. A tolerance of 0 leaves every line and polygon as
 it is. Otherwise a line or polygon with a coordinate missing, or a longitude too far out to place,
-is left as it was; a latitude past ±90° is taken as the pole; a line part of fewer than 2 vertices
-beside a longer one is left out; and, in a run that can't be canceled, a feature too intricate to
-simplify whole within the work allowed keeps more vertices than asked in part of it (a run you can
-cancel takes no limit, looking at Cancel within each feature). The tool says how many of each.
+is left as it was; in longitude/latitude, a latitude past ±90° is taken as the pole; a line part of
+fewer than 2 vertices beside a longer one is left out; and, in a run that can't be canceled, a
+feature too intricate to simplify whole within the work allowed keeps more vertices than asked in
+part of it (a run you can cancel takes no limit, looking at Cancel within each feature). The tool
+says how many of each.
 
 **Kernel Density** (`kernelDensity`) calculates a continuous magnitude-per-unit-area raster
 surface from point features using a Quartic (biweight, default) or Gaussian kernel (truncated at 3σ and
@@ -770,7 +774,10 @@ gp.run={"tool":"pointsAlongLines","params":{"input":"Rivers","distance":500,"uni
 cell by 1/distanceᴾ, where P is the distance coefficient (2 by default). Lines and polygons
 contribute their vertices. Leave the extent empty to use the input's, or give it as
 `xmin,ymin,xmax,ymax`. `pixelSize` sets the cell size; when omitted it starts at 300 cells
-across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. The
+across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. Features
+with no geometry, or whose field isn't a finite number, and coordinates that aren't finite numbers,
+are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
+when fewer than two points are left, the error says how many were left out. The
 **Geostatistical Wizard** is a separate IDW workflow, with its coordinate system from Environments
 (below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point.
 
@@ -796,8 +803,10 @@ override the defaults: zero nugget, the sample variance (1 for near-constant val
 third of the extent's diagonal. `range`, `extent` and `pixelSize` are in the units of `crs`, or
 in degrees without it (see above). Points at the same location are averaged; multipoints
 contribute their points, while lines and polygons contribute their bounding-box centres. At least
-two distinct locations with numeric values are needed. It adds **two separate Float32 GeoTIFF
-layers**: the prediction, named by `output`, and `<output>_variance`.
+two distinct locations with numeric values are needed. Features with no geometry or no numeric
+value, and coordinates that aren't finite numbers, are left out and said, as for IDW
+Interpolation. It adds **two separate Float32 GeoTIFF layers**: the prediction, named by
+`output`, and `<output>_variance`.
 
 **Clip** (`clip`) keeps the parts of `input` inside the `clip` polygons. It gives one notice with
 the count of output polygon features whose total area is less than one millionth (`1e-6`) of
@@ -877,12 +886,14 @@ gp.run={"tool":"split","params":{"input":"roads","split":"districts","field":"na
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
-are), or an empty polygon. Clip also leaves out a mask whose polygons, unioned, have no area, and
-the others a feature of several parts that, unioned, come to nothing (Update writes it as it is),
-saying how many. Clip also says how many input features it leaves out for having no geometry, or
-an empty one. When none of the features of that layer is left, Clip, Intersect and Split, whose
-result would be empty, stop with an error. In all of them, a feature selected twice in that layer is
-used once.
+are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
+whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
+to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
+isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
+broken at one; each is said, with how many. Clip also says how many input features it leaves out
+for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
+Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
+selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,
@@ -1017,7 +1028,7 @@ In the Tools pane, use **Add statistic** to pick each field and statistic. The s
 offers the operations supported by that field's type, including percentiles `P1` through `P99`
 for numeric fields. Use **Add field** under **Case Fields** to group by several fields. Move
 entries up or down to choose their output order, or remove them. Leaving Statistics empty keeps
-the single **Statistics Field** shortcut. These lists are also available in ModelBuilder; for an
+the single **Statistics Field** shortcut. These lists are also available in Model Designer; for an
 input produced by another tool, type its field names before running the model.
 
 | Statistic | What it is |
@@ -1131,7 +1142,7 @@ gp.run={"tool":"pivotTable","params":{"input":"incomes","fields":"county","pivot
 | A | 10 | 11 | |
 | B | 20 | | 22 |
 
-Use **Add field** under **Row Fields** in the Tools pane or ModelBuilder to choose several row
+Use **Add field** under **Row Fields** in the Tools pane or Model Designer to choose several row
 fields and order them with **Move up** and **Move down**.
 
 Without `statistic`, each row and pivot value can have one record at most; the tool names the
@@ -1529,7 +1540,11 @@ version RustGIS works with, and only then installs it in its data folder
 (by default `~/.local/share/rustgis/geolibre` on Linux, `~/Library/Application Support/RustGIS/geolibre`
 on macOS, `%LOCALAPPDATA%\RustGIS\geolibre` on Windows). `RUSTGIS_APP_DATA_DIR` overrides the
 data folder; Linux also honours `XDG_DATA_HOME`. From the command line, `gp.installGeolibre`
-does the same.
+installs the same runner synchronously. The desktop install card shows download progress and
+**Cancel**, then **Cancelling…** while a cancelled read unwinds. Cancellation is checked
+between network reads and before the runner replaces an installed copy; a blocked read must end
+or time out first. A notice reports success with the tool count, or failure, even if the Tools
+pane was closed while the installation ran.
 
 To remove it, click **Uninstall** beside *GeoLibre* at the top of the Tools pane, then
 **Confirm uninstall** (`gp.uninstallGeolibre` from the command line): RustGIS deletes the runner
@@ -1539,7 +1554,10 @@ You can install the tools again at any time. In the browser,
 **Remove** unloads the tools and stops loading them when RustGIS starts.
 
 An existing desktop runner is kept when RustGIS updates. To update a runner installed by RustGIS
-in place, run `gp.installGeolibre` from the command line in the updated RustGIS build. It downloads
+in place, run `gp.installGeolibre` from the command line in the updated RustGIS build, as the
+same user as the desktop app and with the same `RUSTGIS_APP_DATA_DIR` (and on Linux
+`XDG_DATA_HOME`), or none when the app uses the default folder; another folder installs a second
+runner the app doesn't use. It downloads
 and checks the replacement before changing the installed program, so a download or verification
 failure leaves the installed runner in place. Restart the desktop app afterwards to reload its
 tools. For a runner you located yourself, download the new release and use **Locate…**.
@@ -1888,9 +1906,14 @@ moves to is read with a short form of its help.
 Accepting a command on a line of its own adds its braces: with its required keys ready for their
 values, the cursor at the first (`map.goToXY {"lon": , "lat": }`), or empty with the cursor inside
 when every key may be left out; a command with no parameters gets none, and a line that has
-parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same help stays by the cursor;
-Escape closes it. A quote that starts a key in a command's braces opens the list of its keys not
-given yet, beside the highlighted key's description; accepting one closes it with its colon
+parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same
+help shows beside the Script pane, level with the line, so the script stays in view. With no room on
+either side it shows by the cursor, short: the signature, cut off past two lines, and the parameter
+the cursor is in, with **More** for the whole help and **Less** to go back (Ctrl+Shift+Space does
+either; on macOS too it is the Ctrl key); a command with no parameters keeps its whole help, with
+no button. Escape closes it. A quote that starts a key in a command's
+braces opens the list of its keys not given yet, beside the highlighted key's description; accepting
+one closes it with its colon
 (`"size": `). The same goes in a key's own object, or in each object of its list, for the keys the
 command's description gives it (`topology.rules {"add": {"rule": …}}`). In a `gp.run` line, a
 quote after `"tool": ` opens the list of the tools, beside the highlighted tool's help; accepting
@@ -1960,14 +1983,16 @@ the box. Escape in the bar, or the close button, closes it and leaves the curren
 the box. Escape in the box closes it too, once no list or help is open over the box, and the cursor
 stays where it is.
 
-## ModelBuilder
+<a id="modelbuilder"></a>
+
+## Model Designer
 
 <figure markdown="span">
-  ![ModelBuilder after a run: Cities buffered by 300 km clip the Rivers into "Rivers near cities", and Countries are dissolved by continent; every node is ticked and the results are on the map](https://assets.rustgis.app/images/modelbuilder.webp)
+  ![Model Designer after a run: Cities buffered by 300 km clip the Rivers into "Rivers near cities", and Countries are dissolved by continent; every node is ticked and the results are on the map](https://assets.rustgis.app/images/modelbuilder.webp)
   <figcaption>A model after its run: each node is ticked, and its outputs are layers on the map.</figcaption>
 </figure>
 
-**Analyze › Model Builder** opens a model in a view of its own, a tab beside the maps and
+**Analyze › Model Designer** opens a model in a view of its own, a tab beside the maps and
 layouts. A model is a graph of three kinds of node: **inputs** (blue) name layers of the map,
 **tools** (amber) are geoprocessing tools, and **outputs** (green) keep a result as a layer of
 their name.
@@ -2024,7 +2049,7 @@ canvas bounds, are refused before they can be changed. Repeated inputs stay inta
 model is saved or renamed. If import must trim, shorten or replace a model name, or make it unique,
 it reports the change with a notice.
 
-Step files keep the existing 2,000-step limit. Converting steps to a ModelBuilder graph has a
+Step files keep the existing 2,000-step limit. Converting steps to a Model Designer graph has a
 1,000-step limit: opening, exporting or checking (`model.validate`) a larger model as a graph
 gives an error and leaves the
 original steps intact. References to a step that is not earlier in the model, or has no layer
@@ -2033,7 +2058,7 @@ steps or be shared as a web tool.
 
 The Workflows pane's Models section lists the project's models, and New Model From History turns
 the geoprocessing you've run into one. Models made as steps (`model.new` with `steps`, where `%1`
-stands for step 1's output) run as they always have until they are saved from ModelBuilder, which
+stands for step 1's output) run as they always have until they are saved from Model Designer, which
 shows them as a graph and saves them as one. The `model.*` commands build, check (`model.validate`),
 save and run models without the canvas:
 
@@ -2163,7 +2188,11 @@ commands described here aren't on the tab or part of the extension, and run whet
     value (of those tied, the one that reaches the top count first, the pixels taken row by row, as
     in GDAL), which is what a coarser grid of elevation or land-cover classes should hold. A
     cell no pixel centre falls in, on a grid finer than the raster, takes the pixel under its
-    centre. Classes take `nearest` or `mode`, continuous values `bilinear` or `cubic`, or `average`
+    centre. A cell across the antimeridian of a source that spans -180° to 180° takes the pixels on
+    both sides of it (in an output whose x grows eastward; a cell over half the globe wide in one
+    that runs east to west can't be told from one across it). A source that runs from 0° to 360°
+    is not wrapped, and `bilinear` and `cubic` still clamp at the seam instead of reading across
+    it. Classes take `nearest` or `mode`, continuous values `bilinear` or `cubic`, or `average`
     going coarser. A whole-number pixel type keeps its type, so its mean is rounded. On a colour
     image the colours count as much as their pixels are opaque, and `mode` is taken band by band
     (each channel's most frequent value among the pixels that show). Class names are kept with
@@ -2510,6 +2539,26 @@ counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the ste
 of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
 pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
 no spikes or pits. On the desktop it runs in the background with progress and Cancel.
+
+## Texture shading
+
+**Texture Shading** (`textureShading`) draws the drainage network and the ridges between the
+valleys at every scale at once, with no light direction: Leland Brown's texture shading, the
+fractional Laplacian of the elevation model. In frequency it multiplies the elevations by `|k|^α`,
+with `alpha` (default 0.5) more than 0 and at most 1: 0.8 sharpens the small valleys, lower values
+keep more of the large ones. Ridges come out light and valleys dark. The result is stretched to 0–1
+between the `lowPercent` and `highPercent` percentiles of its cells (defaults 0.5 and 99.5), and
+written as a 32-bit raster on the model's grid, to draw in grey, multiply with a hillshade or
+classify. The model's mean is removed and its edges are mirrored 64 cells out before the filter,
+so one edge doesn't bleed onto the other. Cells are measured in metres, a geographic model at its
+middle's latitude, as the hillshade does, and the tool says so. A cell with no value stays without
+one; the texture around it takes it as level ground at the model's mean, and the tool says how many
+there are. A no-data value near Float32's limit that the model doesn't declare overflows the
+texture and is refused: set it as the file's no-data value first. Percentiles that both fall on
+one value of a texture that isn't flat are refused too: widen them. At its peak it holds two
+working grids of 16 bytes for each cell of the model and its margins, about 8 times a Float32 model
+and more by its margins; the stretch after them holds 8 bytes a cell. On the desktop it runs in the
+background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 

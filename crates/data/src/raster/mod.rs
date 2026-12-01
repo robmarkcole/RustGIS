@@ -185,6 +185,61 @@ pub fn is_pdf_name(name: &str) -> bool {
 /// Whether this build reads PDF pages (the `pdf` feature, #2336).
 pub const PDF_PAGES: bool = cfg!(feature = "pdf");
 
+/// What a PDF layer's subdataset puts between its page and its PDF layer's name ("1#Mapa / Rios");
+/// nothing follows it for the content in no layer (#3442).
+pub const PDF_LAYER_MARK: char = '#';
+/// The name of the layer holding what a PDF page draws whatever its PDF layers.
+pub const PDF_OUTSIDE: &str = "Not in a PDF layer";
+
+/// One of a PDF page's layers (optional content groups, #3442), drawn alone.
+pub struct PdfLayer {
+    /// Its group's name, after the names of those it is nested in ("Mapa / Rios").
+    pub name: String,
+    /// Whether the PDF shows it when opened.
+    pub visible: bool,
+    /// The page and layer that read it again, as a PDF's subdataset ("1#Mapa / Rios").
+    pub subdataset: String,
+    /// Its drawing: red, green, blue and alpha, transparent where it has nothing.
+    pub raster: Raster,
+}
+
+/// A PDF page's layers, the top first, and what is said of them all.
+#[derive(Default)]
+pub struct PdfLayers {
+    pub layers: Vec<PdfLayer>,
+    pub lost: crate::loss::Notes,
+    /// The page as one picture, drawn from the same read of the file, when it has no layers or
+    /// none could be drawn.
+    pub picture: Option<Raster>,
+}
+
+/// Page `page` of the PDF at `path` as its PDF layers, placed by its coordinates: none when it
+/// has none, and in a build without the `pdf` feature, where it isn't read as a picture either.
+pub fn read_pdf_layers(path: &Path, page: Option<&str>) -> Result<PdfLayers> {
+    #[cfg(feature = "pdf")]
+    return pdf::read_layers_file(path, page);
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = (path, page);
+        Ok(PdfLayers::default())
+    }
+}
+
+/// [`read_pdf_layers`] for a PDF's contents (an upload, a download) named `file_name`, shared
+/// with the layers read from them.
+pub fn read_shared_pdf_layers(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>) -> Result<PdfLayers> {
+    #[cfg(feature = "pdf")]
+    {
+        let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+        pdf::read_layers(name, bytes, page, true)
+    }
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = (file_name, bytes, page);
+        Ok(PdfLayers::default())
+    }
+}
+
 /// Why a PDF isn't read in a build without the `pdf` feature (the browser, phones).
 pub const PDF_ELSEWHERE: &str = "PDFs are read in the desktop app, the command line and Python, not here: open it there";
 
@@ -887,6 +942,14 @@ pub fn tag_text_note(s: &str) -> Option<String> {
     (!parts.is_empty()).then(|| format!("the Copyright tag holds ASCII only, so it is written with {}", parts.join(", ")))
 }
 
+/// The export's copyright notice with its loss code: an omitted tag differs from text
+/// represented with substitutions in ASCII. The text-only API remains [`tag_text_note`].
+pub fn tag_text_loss(s: &str) -> Option<crate::loss::Note> {
+    let text = tag_text_note(s)?;
+    let code = if tag_text(s).is_empty() { crate::loss::LossCode::DroppedCopyright } else { crate::loss::LossCode::ChangedEncoding };
+    Some(crate::loss::Note::loss(code, text))
+}
+
 /// How many of the names [`gdal_metadata_of`] writes for `bands` hold a character XML can't (a
 /// control character), which is written as a space: for a writer to say.
 pub fn gdal_metadata_changed(r: &Raster, bands: &[usize]) -> usize {
@@ -1350,18 +1413,34 @@ impl Raster {
         if wrapped < w { wrapped } else { c }
     }
 
+    /// The width in columns of a geographic grid spanning exactly one turn of 360°, whose columns
+    /// go round (its last is next to its first); `None` for any other grid. Its span is compared,
+    /// rather than truncating `360 / pixel_width`: a regional grid can end partway through that
+    /// column. The map's relief and [`Raster::bilinear`] both read across the seam by it.
+    pub fn full_turn_width(&self) -> Option<i64> {
+        let span = f64::from(self.width) * self.transform.pixel_width.abs();
+        (self.transformer.is_geographic() && (span - 360.0).abs() <= 360.0 * 16.0 * f64::EPSILON).then_some(i64::from(self.width))
+    }
+
     /// The value of `band` at a longitude/latitude point, read bilinearly between the four cell
     /// centres around it, in the raster's own system: the nearest cell's where one of the four is
     /// no-data or off the grid, and `None` where that one is too. A grid stored from 0 to 360° is
-    /// read at a western longitude in its columns past 180° ([`Raster::wrap_col`]). The elevation profiles read
-    /// this (`profile.*`, and a layout's profiles beside a map frame, #2863).
+    /// read at a western longitude in its columns past 180° ([`Raster::wrap_col`]); a geographic
+    /// grid spanning exactly one turn is read across its seam, between its last column and its
+    /// first, as the map draws it. The elevation profiles read this (`profile.*`, and a layout's
+    /// profiles beside a map frame, #2863).
     pub fn bilinear(&self, band: usize, lonlat: Coord) -> Option<f64> {
         let w = self.transformer.from_lonlat(lonlat)?;
         let (x, y) = self.transform.to_pixel(w);
         let (x, y) = (self.wrap_col(x) - 0.5, y - 0.5);
         let (c0, r0) = (x.floor() as i64, y.floor() as i64);
         let (fx, fy) = (x - c0 as f64, y - r0 as f64);
-        let v = |c: i64, r: i64| self.value(band, c, r).map(f64::from);
+        // One turn wide: its columns go round.
+        let turn = self.full_turn_width();
+        let v = |c: i64, r: i64| {
+            let c = turn.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
+            self.value(band, c, r).map(f64::from)
+        };
         match (v(c0, r0), v(c0 + 1, r0), v(c0, r0 + 1), v(c0 + 1, r0 + 1)) {
             (Some(a), Some(b), Some(c), Some(d)) => {
                 Some(a * (1.0 - fx) * (1.0 - fy) + b * fx * (1.0 - fy) + c * (1.0 - fx) * fy + d * fx * fy)
@@ -1378,6 +1457,16 @@ impl Raster {
     /// Ground size of a pixel in metres (approximate for geographic rasters).
     pub fn cell_size_m(&self) -> (f64, f64) {
         self.cell_size_m_on(&self.extent)
+    }
+
+    /// Ground size of a pixel in metres whatever the system's unit: [`Raster::cell_size_m`] with
+    /// a projected system's unit (a foot, a US survey foot) turned into metres, for lengths and
+    /// areas given in metres (#3346). `cell_size_m` keeps that unit: slope, aspect and hillshade
+    /// take heights in the coordinates' unit.
+    pub fn cell_size_ground_m(&self) -> (f64, f64) {
+        let (x, y) = self.cell_size_m();
+        let unit = if self.crs.is_geographic() { 1.0 } else { self.crs.metres_per_unit() };
+        (x * unit, y * unit)
     }
 
     /// [`Raster::cell_size_m`] as on `ground` (longitude/latitude): a cell of a geographic raster
@@ -1680,7 +1769,7 @@ pub fn apply_world_file(path: &Path, mut r: Raster) -> Raster {
     };
     match r.placed_by_world_file(&wf, crs) {
         Ok(mut r) => {
-            r.lost.extend(note.map(|n| format!("the .prj file: {n}")));
+            r.lost.extend(note.map(|n| wkt::approximated_note(format!("the .prj file: {n}"))));
             r
         }
         Err((r, why)) => {
@@ -2118,7 +2207,7 @@ fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>) -> Resul
     // missing. A readable system keeps its other notes, without repeating the planetary body.
     let mut r = ascii::read_with_nodata(text, name, crs, nodata, note.as_deref().filter(|_| crs.is_none()))?;
     if crs.is_some() {
-        r.lost.extend(note);
+        r.lost.extend(note.map(wkt::approximated_note));
     }
     Ok(r)
 }
@@ -2800,6 +2889,31 @@ pub(crate) mod tests {
         assert!(at(-100.1).is_some_and(|v| (v - 519.8).abs() < 1e-6), "259.9°: {:?}", at(-100.1));
     }
 
+    /// A grid one turn wide is read across its seam: between its last column's centre and 360°
+    /// (or its first column's centre and 0°), the blend of its last and first columns, not the
+    /// nearest cell's value.
+    #[test]
+    fn a_grid_one_turn_wide_is_read_bilinearly_across_its_seam() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 90.0, pixel_width: 90.0, pixel_height: -90.0 };
+        let row = [10.0, 20.0, 30.0, 40.0];
+        let data = row.iter().chain(&row).copied().collect();
+        let r = Raster::new("g", 4, 2, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let at = |lon: f64| r.bilinear(0, Coord::new(lon, 0.0));
+        // A quarter of a cell past the last column's centre (315°), and a quarter short of the
+        // first's (45°).
+        for (lon, blend) in [(-22.5, 32.5), (337.5, 32.5), (22.5, 17.5)] {
+            assert!(at(lon).is_some_and(|v| (v - blend).abs() < 1e-9), "{lon}: {:?}", at(lon));
+        }
+        // Inside, as before.
+        assert!(at(90.0).is_some_and(|v| (v - 15.0).abs() < 1e-9), "{:?}", at(90.0));
+        // A grid short of a turn keeps the nearest cell there.
+        let gt = GeoTransform { pixel_width: 80.0, ..gt };
+        let short =
+            Raster::new("s", 4, 2, vec![row.iter().chain(&row).copied().collect()], gt, Crs::LonLat, None, ColorHint::Gray, "Float32")
+                .unwrap();
+        assert_eq!(short.bilinear(0, Coord::new(5.0, 0.0)), Some(10.0));
+    }
+
     #[test]
     fn geographic_extent_uses_greenwich_not_the_native_prime_meridian() {
         let crs = Crs::parse("+proj=longlat +datum=WGS84 +pm=paris +no_defs").unwrap();
@@ -2930,6 +3044,12 @@ pub(crate) mod tests {
         std::fs::write(dir.join("g.prj"), wkt::to_wkt(Crs::LonLat).unwrap()).unwrap();
         let r = read_path(&asc).unwrap();
         assert!(r.lost.is_empty(), "{:?}", r.lost);
+        // A datum with no shift to WGS 84 is read as it, and said with its code.
+        let unshifted = r#"GEOGCS["g",DATUM["Somewhere",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        std::fs::write(dir.join("g.prj"), unshifted).unwrap();
+        let r = read_path(&asc).unwrap();
+        let datum: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::ApproximatedDatum)).collect();
+        assert!(datum.len() == 1 && datum[0].contains("has no conversion to WGS 84"), "{:?}", r.lost);
         std::fs::write(dir.join("g.prj"), "not a coordinate system").unwrap();
         let r = read_path(&asc).unwrap();
         assert_eq!(r.lost.len(), 1, "{:?}", r.lost);

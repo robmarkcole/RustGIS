@@ -762,6 +762,24 @@ fn geoprocessing_and_reading_data() {
         run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
     let v: Value = serde_json::from_str(&latest).unwrap_or(Value::Null);
     assert_eq!(v["rows"][0]["_row"], json!(1), "{latest}");
+    // Its id too, which labels.move takes (#3391).
+    let fid = s.map().layer_by_name("Cities").unwrap().dataset.features[1].id;
+    assert_eq!(v["rows"][0]["_id"], json!(fid), "{latest}");
+    // A field named like one of those keys doesn't replace it: it is given as field:<name>.
+    for f in ["_id", "_row"] {
+        s.run("edit.addField", &json!({"layer": "Cities", "name": f, "type": "integer"})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "Cities", "row": 1, "field": f, "value": 999})).unwrap();
+    }
+    let named =
+        run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&named).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["_row"], &v["rows"][0]["_id"]), (&json!(1), &json!(fid)), "{named}");
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:_row"]), (&json!(999), &json!(999)), "{named}");
+    // Nor does one take the key of a field literally named field:<name>: each value is kept.
+    s.run("layer.addDataText", &json!({"fileName": "clash.csv", "text": "_id,field:_id\na,b\n"})).unwrap();
+    let both = run_tool_call(&mut s, &t("read_features", json!({"table": "clash"}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&both).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:field:_id"]), (&json!("b"), &json!("a")), "{both}");
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": ["nope"]}))).is_err());
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": [1, null]}))).is_err());
     let cmds = run_tool_call(&mut s, &t("search_commands", json!({"query": "basemap"}))).unwrap_or_default();
@@ -5587,6 +5605,81 @@ fn mistral_lists_models_with_a_bearer_key() {
 }
 
 #[test]
+fn ollama_cloud_needs_a_key_from_ollama_api_key_and_is_never_chosen_by_it_alone() {
+    let p = preset("ollama-cloud").expect("the Ollama Cloud preset");
+    assert_eq!((p.api, p.base_url, p.key_env, p.url_env), (Api::OpenAi, "https://ollama.com/v1", &["OLLAMA_API_KEY"][..], ""));
+    assert!(!p.keyless && !p.login && p.key_url.starts_with("https://ollama.com/"));
+    let mut c = cfg("ollama-cloud");
+    c.key.clear();
+    assert_eq!(c.missing(), Some("Enter an API key."));
+    // The local server stays keyless, and an Ollama Cloud key never takes another provider's place.
+    assert!(preset("ollama").is_some_and(|p| p.keyless && p.key_env.is_empty()));
+    let keyed = |ids: &'static [&'static str]| {
+        move |id: &str| Config { key: if ids.contains(&id) { "k".into() } else { String::new() }, ..cfg(id) }
+    };
+    assert_eq!(first_keyed(keyed(&["ollama-cloud", "mistral"])), Some("mistral"));
+    // `OLLAMA_API_KEY` is often set where only a local server runs: on its own it must not move
+    // requests to ollama.com, so the command line keeps the local default.
+    assert_eq!(first_keyed(keyed(&["ollama-cloud"])), None);
+    assert_eq!(choose(None, None, first_keyed(keyed(&["ollama-cloud"])), None), "ollama");
+    assert_eq!(choose(Some("ollama-cloud"), None, None, None), "ollama-cloud");
+}
+
+#[test]
+fn ollama_cloud_sends_chat_and_model_requests_to_ollama_com_with_a_bearer_key() {
+    let s = sample();
+    let mut a = Agent::new(cfg("ollama-cloud"), &s);
+    let Step::Send(req) = a.ask("what layers?", &s) else { panic!("expected a request") };
+    assert_eq!(req.url, "https://ollama.com/v1/chat/completions");
+    assert!(req.headers.contains(&("Authorization".into(), "Bearer k".into())));
+    let b = body(&req);
+    assert_eq!(b["model"], "gpt-oss:120b");
+    assert!(b["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "list_layers")));
+    let models = models_request(&cfg("ollama-cloud"));
+    assert_eq!(models.url, "https://ollama.com/v1/models");
+    assert!(models.headers.contains(&("Authorization".into(), "Bearer k".into())));
+    // ollama.com lists its catalog in OpenAI's format.
+    let listed =
+        ok(json!({"object": "list", "data": [{"id": "gpt-oss:120b", "object": "model"}, {"id": "gemma4:31b", "object": "model"}]}));
+    assert_eq!(parse_models(Api::OpenAi, &listed.unwrap()), Ok(vec!["gemma4:31b".to_string(), "gpt-oss:120b".to_string()]));
+}
+
+#[test]
+fn the_web_app_offers_only_providers_a_web_page_can_reach() {
+    // ollama.com refuses the browser's CORS preflight, and a ChatGPT sign-in needs the desktop.
+    let offered: Vec<&str> = PRESETS.iter().filter(|p| works_in_browser(p)).map(|p| p.id).collect();
+    assert!(!offered.contains(&"ollama-cloud") && !offered.contains(&"chatgpt"), "{offered:?}");
+    assert!(["anthropic", "openai", "gemini", "openrouter", "ollama", "custom", "mistral"].iter().all(|id| offered.contains(id)));
+}
+
+#[test]
+fn a_saved_choice_the_web_app_cannot_use_is_not_restored_there() {
+    // Saved before the web app stopped listing it: the web app falls back instead.
+    assert!(!usable_choice("ollama-cloud", true) && !usable_choice("chatgpt", true));
+    assert!(usable_choice("ollama-cloud", false) && usable_choice("chatgpt", false));
+    assert!(usable_choice("mistral", true) && usable_choice("ollama", true));
+    assert!(!usable_choice("retired", false) && !usable_choice("retired", true));
+}
+
+#[test]
+fn ollama_cloud_runs_a_tool_call_and_answers() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("ollama-cloud"), &s);
+    let Step::Send(_) = a.ask("what layers?", &s) else { panic!("expected a request") };
+    // A reply as ollama.com sends it: empty content, reasoning beside the call.
+    let mut reply = call("call_1", "list_layers", json!({}));
+    reply["choices"][0]["message"]["content"] = json!("");
+    reply["choices"][0]["message"]["reasoning"] = json!("List them.");
+    let Step::Send(req) = a.receive(a.generation(), ok(reply), &mut s) else { panic!("expected a follow-up") };
+    assert_eq!(req.url, "https://ollama.com/v1/chat/completions");
+    let msgs = body(&req)["messages"].as_array().cloned().unwrap_or_default();
+    let result = msgs.iter().find(|m| m["role"] == "tool").expect("the tool result is sent back");
+    assert_eq!(result["tool_call_id"], "call_1");
+    assert!(result["content"].to_string().contains("Cities"));
+    assert_eq!(a.receive(a.generation(), ok(say("Two layers.")), &mut s), Step::Done);
+}
+
+#[test]
 fn mistral_typed_stream_preserves_visible_text_thinking_and_signatures_for_replay() {
     let thinking = json!({"type":"thinking", "thinking":[{"type":"text","text":"private thought"}], "signature":"signed"});
     let chunks = [
@@ -5655,4 +5748,58 @@ fn typed_reply_notices_count_unsupported_parts_and_keep_the_native_content() {
         };
         assert_eq!(native["content"], content);
     }
+}
+
+#[test]
+fn a_streamed_empty_content_array_is_no_content() {
+    let reply = parse_reply(
+        Api::OpenAi,
+        &streamed(&[
+            json!({"choices":[{"delta":{"role":"assistant", "content":[]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0, "id":"c1", "type":"function", "function":{"name":"list_layers", "arguments":"{}"}}]}, "finish_reason":"tool_calls"}]}),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(reply.native["content"], Value::Null);
+    // Content that has parts keeps them.
+    let reply = parse_reply(
+        Api::OpenAi,
+        &streamed(&[json!({"choices":[{"delta":{"content":[{"type":"text","text":"Hi"}]}, "finish_reason":"stop"}]})]),
+    )
+    .unwrap();
+    assert_eq!(reply.native["content"], json!([{"type":"text","text":"Hi"}]));
+}
+
+#[test]
+fn content_part_notes_are_bounded() {
+    let notes_for = |content: Value| {
+        let whole = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: json!({"choices":[{"message":{"role":"assistant", "content":content}, "finish_reason":"stop"}]}).to_string().into_bytes(),
+        };
+        parse_reply(Api::OpenAi, &whole).unwrap().notes
+    };
+    // A 500-character type is cut.
+    let notes = notes_for(json!([{"type":"text", "text":"Answer"}, {"type":"k".repeat(500)}]));
+    assert_eq!(notes.len(), 1);
+    let kind = &notes[0].args[1].1;
+    assert_eq!(kind.chars().count(), 41, "{kind}");
+    assert!(kind.ends_with('…'));
+    // Twenty distinct types give five notes and one for the rest.
+    let parts: Vec<Value> = (0..20).map(|i| json!({"type": format!("kind{i:02}")})).collect();
+    let notes = notes_for(json!(parts));
+    assert_eq!(notes.len(), 6);
+    let last = &notes[5];
+    assert_eq!(last.template, "The reply contains {count} content parts of {types} further type(s) that aren't displayed.");
+    assert_eq!(last.args, [("count", "15".to_string()), ("types", "15".to_string())]);
+    // Types that look alike once shown are still counted apart; a line break shows as a space.
+    let parts: Vec<Value> = ["a", "b", "c", "d", "e", "z\n", "z "].iter().map(|t| json!({"type": t})).collect();
+    let notes = notes_for(json!(parts));
+    assert_eq!(notes[5].args, [("count", "2".to_string()), ("types", "2".to_string())]);
+    let notes = notes_for(json!([{"type":"x\ny"}]));
+    assert_eq!(notes[0].args[1].1, "x y");
+    // A few types give a note each and no fold.
+    let notes = notes_for(json!([{"type":"a"}, {"type":"b"}]));
+    assert_eq!(notes.len(), 2);
 }

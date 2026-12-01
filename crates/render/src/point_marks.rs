@@ -64,6 +64,56 @@ fn marks(sym: &Symbol, strokes: &[LineStroke]) -> Vec<Mark> {
         .collect()
 }
 
+/// The line a mark is outlined with, `width` wide: a hash mark's ends are flat.
+fn pen(width: f32, hash: bool) -> Stroke {
+    let line_cap = if hash { LineCap::Butt } else { LineCap::Round };
+    Stroke { width, line_join: LineJoin::Round, line_cap, ..Stroke::default() }
+}
+
+/// How far the ink of a point of symbol `sym` reaches above and below it (points), unturned, by
+/// the paths [`draw`] draws: `strokes`' marks, else its marker. `None` when no mark has ink.
+pub(crate) fn ink_reach(sym: &Symbol, strokes: &[LineStroke]) -> Option<(f32, f32)> {
+    marks(sym, strokes)
+        .iter()
+        .filter_map(|m| {
+            let (sin, cos) = m.angle.to_radians().sin_cos();
+            let (ox, oy) = m.offset;
+            let t = Transform::from_rotate(m.angle).post_translate(ox * cos - oy * sin, ox * sin + oy * cos);
+            let hash = matches!(m.shape, LineMark::Hash);
+            let picture = match m.shape {
+                LineMark::Marker(rustgis_map::Marker::Picture(p)) => crate::picture_marker_height(p),
+                _ => None,
+            };
+            let path = match (m.shape, picture) {
+                // An image as tall as its width makes it, whatever its fill.
+                (_, Some(aspect)) => {
+                    let w = m.size.max(1.0);
+                    tiny_skia::Rect::from_xywh(-w / 2.0, -w * aspect / 2.0, w, w * aspect).map(PathBuilder::from_rect)
+                }
+                (LineMark::Marker(shape), None) => marker_path(0.0, 0.0, m.size.max(1.0) / 2.0, shape),
+                (LineMark::Hash, None) => {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(0.0, -m.size / 2.0);
+                    pb.line_to(0.0, m.size / 2.0);
+                    pb.finish()
+                }
+            };
+            let path = path?;
+            let filled = picture.is_some() || (!hash && m.fill.a() > 0);
+            // The outline's own ink, as it is stroked: a hash's flat ends stop at its length. One
+            // of no width is drawn as a hairline.
+            let outline =
+                m.outline.filter(|(c, _)| picture.is_none() && c.a() > 0).and_then(|(_, w)| path.stroke(&pen(w.max(0.01), hash), 1.0));
+            [filled.then_some(path), outline]
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.transform(t)?.compute_tight_bounds())
+                .map(|b| (-b.top(), b.bottom()))
+                .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+        })
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+}
+
 /// Draws a point of symbol `sym` at (`x`, `y`) device pixels: `strokes`' marks, else its marker,
 /// turned `turn` degrees clockwise about the point; with `halo`, a selection halo round each.
 pub(crate) fn draw(pm: &mut Canvas, x: f32, y: f32, sym: &Symbol, strokes: &[LineStroke], turn: f32, halo: Option<Rgba>, ppp: f32) {
@@ -113,9 +163,7 @@ pub(crate) fn draw(pm: &mut Canvas, x: f32, y: f32, sym: &Symbol, strokes: &[Lin
             pm.fill_path(&path, &paint(m.fill, 1.0), FillRule::Winding, t, None);
         }
         if let Some((c, w)) = m.outline {
-            let cap = if hash { LineCap::Butt } else { LineCap::Round };
-            let st = Stroke { width: (w * ppp).max(0.5), line_join: LineJoin::Round, line_cap: cap, ..Stroke::default() };
-            pm.stroke_path(&path, &paint(c, 1.0), &st, t, None);
+            pm.stroke_path(&path, &paint(c, 1.0), &pen((w * ppp).max(0.5), hash), t, None);
         }
     }
 }

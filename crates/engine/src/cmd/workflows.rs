@@ -26,7 +26,7 @@ pub fn commands() -> Vec<C> {
             r#"{"threads"?: the most threads one piece of work uses, 1–1024, for the whole process and not saved with the project (null: the default, the cores up to 16); without it, the setting is only said}"#,
         ),
         C::new("gp.gallery", "Tool Gallery", "Analyze › Portal", gallery).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"kind": "ready"|"feature"|"raster"}"#),
-        C::new("model.new", "ModelBuilder", "Analyze › Geoprocessing", new_model).roles(&[crate::ParamRole { key: "steps", role: crate::Role::ModelSteps }, crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files)).params(
+        C::new("model.new", "Model Designer", "Analyze › Geoprocessing", new_model).roles(&[crate::ParamRole { key: "steps", role: crate::Role::ModelSteps }, crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files)).params(
             r#"{"name"?: string, "graph"?: {"nodes": [{"id", "kind": "input"|"tool"|"output", "x", "y" (optional), an input's "layer", a tool's "tool" and "params", an output's "name"}], "edges": [{"from", "fromPort": "out", "to", "toPort": a tool's layer parameter | "in" (output)}]}, "steps"?: [{"tool": id, "params": {…, "%1" for step 1's output}}], "fromHistory"?: bool, "imported"?: bool (from a file: its tools may not touch files)}"#,
         ),
         C::new("model.save", "Save Model", "Analyze › Geoprocessing", save_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved))
@@ -57,17 +57,17 @@ pub fn commands() -> Vec<C> {
         C::new("script.run", "Run Script", "Analyze › Geoprocessing", run_script).roles(&[crate::ParamRole { key: "script", role: crate::Role::Script }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Automation))
             .params(r#"{"script": "one command per line: id {json}; # comments"}"#),
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": raster, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)", "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)", "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"layer": raster, "steps": [{"function", … (as raster.function; slope units: "degrees" (default) or "percent")}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "steps": [{"function", … (as raster.function; slope units: "degrees" (default) or "percent")}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("analysis.suitability", "Suitability Modeler", "Analyze › Workflows", suitability).inputs(suitability_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"criteria": [{"layer": raster, "band"?: 1-based, "ranges": [[lo, hi, score]] (lo inclusive, hi exclusive; [21, 22, 1] scores integer class 21 as 1), "weight": number}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"criteria": [{"layer": raster name|id, "band"?: 1-based, "ranges": [[lo, hi, score]] (lo inclusive, hi exclusive; [21, 22, 1] scores integer class 21 as 1), "weight": number}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("analysis.viewshed", "Visibility Analysis", "Analyze › Workflows", viewshed).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"layer": elevation raster, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
+            .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
         C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": elevation raster, "from": [lon, lat], "to": [lon, lat], "band"?: 1-based, "observerHeight"?: m, "targetHeight"?: m, "name"?: output}"#,
+            r#"{"layer": elevation raster name|id, "from": [lon, lat], "to": [lon, lat], "band"?: 1-based, "observerHeight"?: m, "targetHeight"?: m, "name"?: output}"#,
         ),
         C::new("analysis.interpolate", "Geostatistical Wizard", "Analyze › Workflows", interpolate).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 2, "neighbors"?: 12, "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
@@ -126,8 +126,9 @@ fn raster_of(s: &Session, name: &str) -> Result<Input, String> {
 #[derive(Clone)]
 pub(crate) struct Input {
     held: std::sync::Arc<Raster>,
-    /// The layer's name and its file, for one read in place from a file on this computer.
-    file: Option<(String, String)>,
+    layer_name: String,
+    /// The local file, for a raster read in place.
+    file: Option<String>,
 }
 
 impl Input {
@@ -137,8 +138,8 @@ impl Input {
         let rl = context.map().layer_by_name(name).and_then(|l| Some((l, l.raster.as_ref()?)));
         let (l, rl) = rl.ok_or_else(|| format!("no raster layer '{name}'"))?;
         let held = rl.data.clone().ok_or_else(|| format!("no raster layer '{name}'"))?;
-        let file = rl.path.clone().filter(|_| rl.tiled).map(|path| (l.name.clone(), path));
-        Ok(Input { held, file })
+        let file = rl.path.clone().filter(|_| rl.tiled);
+        Ok(Input { held, layer_name: l.name.clone(), file })
     }
 
     /// The raster the layer holds: for one read in place from a file, its overview, with the
@@ -150,7 +151,7 @@ impl Input {
     /// The layer's name and its file, for a layer read in place from a file on this computer.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn file(&self) -> Option<(&str, &str)> {
-        self.file.as_ref().map(|(name, path)| (name.as_str(), path.as_str()))
+        self.file.as_deref().map(|path| (self.layer_name.as_str(), path))
     }
 
     /// The raster the work reads: within a run ([`reading_files`]), a layer read in place from a
@@ -159,11 +160,11 @@ impl Input {
     /// any other layer, the raster the layer holds.
     pub(crate) fn read(&self) -> Result<Read, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((name, path)) = &self.file
+        if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
         {
             let kept = RUN_READS.with(|r| {
-                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_ref() == Some(path)).and_then(|k| k.kept.clone()))
+                r.borrow().as_ref().and_then(|read| read.iter().find(|k| k.path.as_deref() == Some(path)).and_then(|k| k.kept.clone()))
             });
             let (raster, count) = match kept {
                 Some(k) => k,
@@ -172,7 +173,7 @@ impl Input {
                     let note = super::gp::ReadNote::of(name, &raster);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
-                            read.push(RunRead { path: Some(path.clone()), kept: Some((raster.clone(), count.clone())), note });
+                            read.push(RunRead { path: Some(path.to_owned()), kept: Some((raster.clone(), count.clone())), note });
                         }
                     });
                     (raster, count)
@@ -201,7 +202,7 @@ impl Input {
     /// other layer, give [`Input::read`].
     pub(crate) fn read_part(&self, part: rustgis_data::raster::Part, share: usize) -> Result<Read, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((name, path)) = &self.file
+        if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
             && let Some((read, count)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
         {
@@ -316,8 +317,8 @@ impl Drop for RunReads {
 }
 
 /// Runs `work` (command `name`'s) so the raster layers read in place it reads are read from their
-/// file ([`Input::read`]), each file read once for the run, and adds to what is said once its
-/// raster is added each that was read from an overview, or with values rounded.
+/// file ([`Input::read`]), each file read once for the run, and, once its raster is added, says
+/// which of them were read from an overview or with values rounded.
 pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, String>) -> Result<Made, String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -423,6 +424,38 @@ pub(crate) fn made_then(raster: Raster, extra: Option<Value>, then: Option<Then>
     Ok(m)
 }
 
+/// What to say of a made layer once it is added: each note, by the layer's name on the map
+/// (`name` when the answer names no layer).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn noted(name: String, notes: Vec<rustgis_data::loss::Note>) -> Then {
+    Box::new(move |s: &mut Session, v: &mut Value| {
+        let id = v.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok());
+        let added = id.and_then(|id| s.map().layer(id)).map_or(name, |l| l.name.clone());
+        for note in notes {
+            s.say(note.prefixed(&added));
+        }
+    })
+}
+
+/// The made raster, kept as a GeoTIFF and styled by `style`, with what to say of it once it is
+/// added ([`noted`]) and what the command answers besides (`extra`). The encode is one step with
+/// no look inside it: Cancel is looked at before it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn made_noted(
+    raster: Raster,
+    notes: Vec<rustgis_data::loss::Note>,
+    extra: Value,
+    style: impl FnOnce(&mut rustgis_map::RasterLayer),
+) -> Result<Made, String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let bytes = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
+    let name = raster.name.clone();
+    let mut layer = rustgis_map::RasterLayer::from_written(raster, format!("{name}.tif"), bytes);
+    style(&mut layer);
+    let then = noted(name.clone(), notes);
+    Ok(made_layer(name, layer, Some(extra), Some(then)))
+}
+
 /// A layer made (styled, say), to be added as `name`.
 pub(crate) fn made_layer(name: String, layer: rustgis_map::RasterLayer, extra: Option<Value>, then: Option<Then>) -> Made {
     Made { name, layer, extra, then, ran: None, continuation: None, inputs: Vec::new(), staged: None }
@@ -476,6 +509,9 @@ struct Remaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
+    /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
+    /// whether that count may include a block's margin cells counted again in the next block.
+    past_f32: Vec<(String, usize, bool)>,
 }
 
 impl Remaps {
@@ -484,6 +520,23 @@ impl Remaps {
     fn then(self) -> Then {
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&self.empty).into_iter().collect();
         notes.extend(self.emptied.map(|name| format!("{name}: the remap left no cells with values")));
+        // One notice for the kind, over every step that lost cells.
+        let mut past = (Vec::<String>::new(), 0usize, false);
+        for (name, n, at_most) in self.past_f32.into_iter().filter(|(_, n, _)| *n > 0) {
+            if !past.0.contains(&name) {
+                past.0.push(name);
+            }
+            past.1 = past.1.saturating_add(n);
+            past.2 |= at_most;
+        }
+        if let Some(note) = rasterops::past_f32_note(past.1) {
+            let names = past.0.join(", ");
+            notes.push(if past.2 {
+                format!("{names}: at most {note}; counts include repeated intermediate tile margins")
+            } else {
+                format!("{names}: {note}")
+            });
+        }
         for (stage, (name, edges)) in self.terrain.into_iter().enumerate() {
             if edges.clamped > 0 || edges.filled > 0 {
                 let limit = if edges.at_most { "at most " } else { "" };
@@ -496,7 +549,7 @@ impl Remaps {
 }
 
 /// Says `notes` when the result is added.
-fn notices(notes: Vec<String>) -> Then {
+pub(crate) fn notices(notes: Vec<String>) -> Then {
     Box::new(move |s, _| {
         for note in notes {
             s.notify(note, false);
@@ -566,8 +619,9 @@ pub(crate) fn made_or_ran(s: &mut Session, p: &Value, command: &str) -> CmdResul
 
 #[cfg(not(target_arch = "wasm32"))]
 /// A command that makes a raster ([`IN_BACKGROUND`]), started to make it on another thread
-/// ([`RasterRun::run`]) while the session goes on: its inputs are read now (cheaply: the pixels
-/// are shared), and [`raster_land`] hands the raster to the command, which adds it with undo and
+/// ([`RasterRun::run`]) while the session goes on: its inputs are taken now (cheaply: the pixels
+/// are shared), and a layer read in place from a file is read on the run's thread as the work
+/// runs ([`reading_files`]); [`raster_land`] hands the raster to the command, which adds it with undo and
 /// history when run again with `ran` (#1291 step 3).
 pub struct RasterRun {
     pub id: u64,
@@ -617,6 +671,10 @@ pub fn raster_start(s: &mut Session, command: &str, p: &Value) -> Result<RasterR
     s.start_raster(command, p)
 }
 
+/// The most runs from [`raster_start`] waiting to land at once.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RASTER_RUNS: usize = 8;
+
 /// Raw preparation requires the engine's admission token and retains its initiating scope.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<crate::policy::RasterOp>) -> Result<RasterRun, String> {
@@ -626,16 +684,18 @@ pub(crate) fn raster_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
     let &(_, name, start) =
         IN_BACKGROUND.iter().find(|(c, ..)| *c == command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
     continuation.check()?;
+    // One runs at a time from the app; a few are kept, apart from the downloads' list, so no
+    // number of downloads meanwhile pushes a run out. Past them a new run is refused before any
+    // work is made for it, rather than forgetting an older one, whose landing would then be told
+    // its project was closed.
+    if s.raster_runs.len() >= MAX_RASTER_RUNS {
+        return Err("too many Analysis runs are under way: wait for one to finish".into());
+    }
     let current = continuation.clone();
     let still = std::sync::Arc::new(move || current.check().is_ok());
     let work = crate::render::rustgis_tiles::cache::with_still(still, || start(s, p))?;
     s.next_pending = s.next_pending.wrapping_add(1);
     let id = s.next_pending;
-    // One runs at a time from the app; a few are kept, apart from the downloads' list, so no
-    // number of downloads meanwhile pushes a run out.
-    if s.raster_runs.len() >= 8 {
-        s.raster_runs.remove(0);
-    }
     s.raster_runs.push((id, continuation.clone()));
     Ok(RasterRun { id, name, work, map: s.map().instance_id(), continuation, capture_inputs: s.log.on() })
 }
@@ -1050,7 +1110,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     }
-    // Steps stay steps (ModelBuilder shows them as a graph, and saves one).
+    // Steps stay steps (Model Designer shows them as a graph, and saves one).
     let mut name = base.clone();
     let mut i = 1;
     while s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
@@ -1071,7 +1131,7 @@ fn new_model(s: &mut Session, p: &Value) -> CmdResult {
     let cut = kept < length;
     if cut {
         s.notify(
-            format!("ModelBuilder: a model has that name already, so the name given is cut to {kept} characters to fit \" {i}\""),
+            format!("Model Designer: a model has that name already, so the name given is cut to {kept} characters to fit \" {i}\""),
             false,
         );
     }
@@ -1395,13 +1455,13 @@ fn model_file(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Re
 }
 
 /// Runs a model saved as steps (no graph) in order, putting each step's output layer name in place
-/// of `%n` anywhere in the parameters, as models always ran before ModelBuilder drew graphs.
+/// of `%n` anywhere in the parameters, as models always ran before Model Designer drew graphs.
 fn run_steps(s: &mut Session, model: Model) -> CmdResult {
     if model.steps.is_empty() {
         return Err(format!("{} has no steps", model.name));
     }
     // A model that came in a file (an opened project, or an imported tool) may not touch files.
-    // Each step is checked as the `gp.run` it is, tool and all, as ModelBuilder's graphs are.
+    // Each step is checked as the `gp.run` it is, tool and all, as Model Designer's graphs are.
     if !s.item_trusted("model", &model.name)
         && let Some((i, st)) = model
             .steps
@@ -1629,6 +1689,10 @@ fn apply_function(
     let band = band_of(p, r)?;
     let zf = f(p, "zFactor").unwrap_or(1.0).clamp(0.0001, 100_000.0);
     let function = ps(p, "function").ok_or("function is required")?;
+    // Whether this input holds cells outside its block's own (margins its neighbours read too,
+    // for this step or a later one): a count over all of it is then at most so many.
+    let whole = [0, 0, r.width as usize, r.height as usize];
+    let at_most = core.is_some_and(|(kept, later)| later || kept != whole);
     let terrain = match function {
         "slope" => Some(match p.get("units") {
             None => rasterops::TerrainFunction::Slope,
@@ -1657,9 +1721,16 @@ fn apply_function(
     match function {
         "ndvi" => {
             let (nir, red) = (p.get("nir").and_then(Value::as_u64).unwrap_or(4), p.get("red").and_then(Value::as_u64).unwrap_or(3));
-            rasterops::band_math(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))
+            let (cells, past) = rasterops::band_math_reported(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))?;
+            remaps.past_f32.push((r.name.clone(), past, at_most));
+            Ok(cells)
         }
-        "bandMath" => rasterops::band_math(r, ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?),
+        "bandMath" => {
+            let (cells, past) =
+                rasterops::band_math_reported(r, ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?)?;
+            remaps.past_f32.push((r.name.clone(), past, at_most));
+            Ok(cells)
+        }
         "remap" | "threshold" => {
             let ranges: Vec<(f64, f64, f64)> = if ps(p, "function") == Some("threshold") {
                 let v = f(p, "value").ok_or("value is required")?;
@@ -1681,6 +1752,7 @@ fn apply_function(
             };
             let remap = rasterops::remap(r, band, &ranges, b(p, "keep").unwrap_or(false))?;
             remaps.empty.extend(remap.empty.into_iter().map(|(lo, hi)| (r.name.clone(), lo, hi)));
+            remaps.past_f32.push((r.name.clone(), remap.past_f32, at_most));
             if !rasterops::has_values(&remap.cells, r.width as usize)? {
                 remaps.emptied.get_or_insert_with(|| r.name.clone());
             }
@@ -1716,9 +1788,9 @@ fn raster_function(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What a raster function reads of the session, and the work that applies it.
 fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let src = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?;
+    let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let target = resample_target(s, p)?;
-    let name = out_name(p, format!("{}_{}", src.held().name, ps(p, "function").unwrap_or("")))?;
+    let name = out_name(p, format!("{}_{}", src.layer_name, ps(p, "function").unwrap_or("")))?;
     let defaults = s.raster_defaults.clone();
     let mut p = p.clone();
     // Read here, on the command's thread, where an unreadable value is said (#1600); only a remap
@@ -1843,6 +1915,8 @@ struct BlockRemaps {
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
     emptied: Option<Option<String>>,
+    /// Cells past the range of 32-bit floats, by step, added up over the blocks.
+    past_f32: Vec<(String, usize, bool)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1856,6 +1930,14 @@ impl BlockRemaps {
                 total.at_most |= edges.at_most;
             } else {
                 self.terrain.push((name, edges));
+            }
+        }
+        for (i, (name, n, at_most)) in r.past_f32.into_iter().enumerate() {
+            if let Some((_, total, any_at_most)) = self.past_f32.get_mut(i) {
+                *total = total.saturating_add(n);
+                *any_at_most |= at_most;
+            } else {
+                self.past_f32.push((name, n, at_most));
             }
         }
         self.empty = Some(match self.empty.take() {
@@ -1876,7 +1958,7 @@ impl BlockRemaps {
 
     /// What every block's remaps met together.
     fn met(self) -> Remaps {
-        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten() }
+        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten(), past_f32: self.past_f32 }
     }
 }
 
@@ -1888,7 +1970,7 @@ fn function_chain(s: &mut Session, p: &Value) -> CmdResult {
 /// What a chain of raster functions reads of the session (its raster, and each resample's
 /// target), and the work that applies them.
 fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let src = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?;
+    let src = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let mut steps = p.get("steps").and_then(Value::as_array).ok_or("steps is required")?.clone();
     if steps.is_empty() || steps.len() > 20 {
         return Err("give 1 to 20 steps".into());
@@ -1903,60 +1985,58 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
         .enumerate()
         .map(|(i, st)| resample_target(s, st).map_err(|e| format!("step {} ({}): {e}", i + 1, func(st))))
         .collect::<Result<_, _>>()?;
-    let named = Some(out_name(p, String::new())?).filter(|n| !n.is_empty());
+    let names: Vec<_> = steps.iter().map(func).collect();
+    let out = out_name(p, format!("{}_{}", src.layer_name, names.join("_")))?;
     let defaults = s.raster_defaults.clone();
     // A file too large to read whole at its full size: a block at a time (#2865), with the cells
     // around each that its steps over a cell's neighbours read, one each; a chain that can't be
     // made so ([`super::in_blocks::chain_halo`]) reads the file as before.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(halo) = super::in_blocks::chain_halo(&steps) {
-        let names: Vec<String> = steps.iter().map(func).collect();
-        let out = named.clone().unwrap_or_else(|| format!("{}_{}", src.held().name, names.join("_")));
-        if let Some(blocks) = super::in_blocks::plan(s, &src, &out)? {
-            let last = steps.last().cloned().unwrap_or_default();
-            let shape = function_shape(&last);
-            return Ok(Box::new(move || {
-                let met = std::cell::RefCell::new(BlockRemaps::default());
-                let made = blocks.with_halo(halo).run_window(
-                    |block, ground, core| {
-                        let mut remaps = Remaps::default();
-                        let mut cur: Option<Raster> = None;
-                        for (i, st) in steps.iter().enumerate() {
-                            let input = cur.as_ref().unwrap_or(block);
-                            // Earlier outputs in the remaining halo feed later terrain steps.
-                            let halo: usize = steps
-                                .iter()
-                                .skip(i + 1)
-                                .filter_map(|st| ps(st, "function").and_then(super::in_blocks::function_halo))
-                                .map(|v| v as usize)
-                                .sum();
-                            let kept = [
-                                core[0].saturating_sub(halo),
-                                core[1].saturating_sub(halo),
-                                core[2].saturating_add(halo).min(input.width as usize),
-                                core[3].saturating_add(halo).min(input.height as usize),
-                            ];
-                            let pixels = apply_function(input, st, None, &mut remaps, Some(ground), Some((kept, halo > 0)))
-                                .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
-                            cur = Some(derive_function(input, &input.name, st, pixels)?);
-                        }
-                        met.borrow_mut().add(remaps);
-                        let cur = cur.ok_or("the chain made no raster")?;
-                        Ok(cur.bands.into_iter().next().map(|b| b.data).unwrap_or_default())
-                    },
-                    shape,
-                )?;
-                let made = also(made, met.into_inner().met().then());
-                Ok(if is_hillshade(&last) { hillshade_look(made, &defaults) } else { made })
-            }));
-        }
+    if let Some(halo) = super::in_blocks::chain_halo(&steps)
+        && let Some(blocks) = super::in_blocks::plan(s, &src, &out)?
+    {
+        let last = steps.last().cloned().unwrap_or_default();
+        let shape = function_shape(&last);
+        return Ok(Box::new(move || {
+            let met = std::cell::RefCell::new(BlockRemaps::default());
+            let made = blocks.with_halo(halo).run_window(
+                |block, ground, core| {
+                    let mut remaps = Remaps::default();
+                    let mut cur: Option<Raster> = None;
+                    for (i, st) in steps.iter().enumerate() {
+                        let input = cur.as_ref().unwrap_or(block);
+                        // Earlier outputs in the remaining halo feed later terrain steps.
+                        let halo: usize = steps
+                            .iter()
+                            .skip(i + 1)
+                            .filter_map(|st| ps(st, "function").and_then(super::in_blocks::function_halo))
+                            .map(|v| v as usize)
+                            .sum();
+                        let kept = [
+                            core[0].saturating_sub(halo),
+                            core[1].saturating_sub(halo),
+                            core[2].saturating_add(halo).min(input.width as usize),
+                            core[3].saturating_add(halo).min(input.height as usize),
+                        ];
+                        let pixels = apply_function(input, st, None, &mut remaps, Some(ground), Some((kept, halo > 0)))
+                            .map_err(|e| format!("step {} ({}): {e}", i + 1, func(st)))?;
+                        cur = Some(derive_function(input, &input.name, st, pixels)?);
+                    }
+                    met.borrow_mut().add(remaps);
+                    let cur = cur.ok_or("the chain made no raster")?;
+                    Ok(cur.bands.into_iter().next().map(|b| b.data).unwrap_or_default())
+                },
+                shape,
+            )?;
+            let made = also(made, met.into_inner().met().then());
+            Ok(if is_hillshade(&last) { hillshade_look(made, &defaults) } else { made })
+        }));
     }
     Ok(Box::new(move || {
         let src = src.read()?;
         // Each step's output, the next step's input; the first step reads the raster itself, not
         // a copy of it.
         let mut cur: Option<Raster> = None;
-        let mut names = Vec::new();
         let mut remaps = Remaps::default();
         for (i, (st, target)) in steps.iter().zip(&targets).enumerate() {
             let f = func(st);
@@ -1967,10 +2047,9 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
             // Only a resample takes another raster's grid; otherwise the grid is the current one.
             let next = derive_function(target.as_deref().unwrap_or(input), &input.name, st, pixels)?;
             cur = Some(next);
-            names.push(f);
         }
         let mut cur = cur.ok_or("the chain made no raster")?;
-        cur.name = named.unwrap_or_else(|| format!("{}_{}", cur.name, names.join("_")));
+        cur.name = out;
         // A chain that ends in a hillshade is drawn as one.
         let mut m = match steps.last() {
             Some(last) if is_hillshade(last) => made_hillshade(cur, &defaults)?,
@@ -1992,10 +2071,10 @@ fn suitability_work(s: &Session, p: &Value) -> Result<Work, String> {
     if crit.is_empty() || crit.len() > 20 {
         return Err("give 1 to 20 criteria".into());
     }
-    let first = raster_of(s, criterion_layer(crit.first().ok_or("give 1 to 20 criteria")?)?)?;
+    let first = raster_of(s, criterion_layer(s.map(), crit.first().ok_or("give 1 to 20 criteria")?)?)?;
     let mut criteria = Vec::new();
     for c in crit {
-        let r = raster_of(s, criterion_layer(c)?)?;
+        let r = raster_of(s, criterion_layer(s.map(), c)?)?;
         let band = band_of(c, r.held())?;
         let ranges: Vec<(f64, f64, f64)> = c
             .get("ranges")
@@ -2017,17 +2096,26 @@ fn suitability_work(s: &Session, p: &Value) -> Result<Work, String> {
         let first = first.read()?;
         let mut scored = Vec::new();
         let mut empty = Vec::new();
+        // One notice for cells past the range of 32-bit floats, over every criterion that lost some.
+        let (mut past_names, mut past_f32) = (Vec::<String>::new(), 0usize);
         for (r, band, ranges, weight) in &criteria {
             let r = r.read()?;
             let on_grid = rasterops::resample_to(&r, *band, &first)?;
             let remap = rasterops::remap(&rasterops::derive(&first, &r.name, vec![on_grid])?, 0, ranges, false)?;
             empty.extend(remap.empty.into_iter().map(|(lo, hi)| (r.name.clone(), lo, hi)));
+            if remap.past_f32 > 0 {
+                past_f32 = past_f32.saturating_add(remap.past_f32);
+                if !past_names.contains(&r.name) {
+                    past_names.push(r.name.clone());
+                }
+            }
             scored.push((remap.cells, *weight));
         }
         let out = rasterops::weighted_overlay(&scored)?;
         // A cell is scored only where every criterion scores it.
         let none = !rasterops::has_values(&out, first.width as usize)?;
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&empty).into_iter().collect();
+        notes.extend(rasterops::past_f32_note(past_f32).map(|note| format!("{}: {note}", past_names.join(", "))));
         if none {
             notes.push(format!("{name}: no cell is scored by every criterion, so the result has no cells with values"));
         }
@@ -2041,7 +2129,7 @@ fn viewshed(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What a viewshed reads of the session, and the work that makes it.
 fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let dem = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?;
+    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let at = Coord::new(f(p, "lon").ok_or("lon is required")?, f(p, "lat").ok_or("lat is required")?);
     let band = band_of(p, dem.held())?;
     // A radius given is checked here; the raster's own reach is taken as the work reads it.
@@ -2064,11 +2152,11 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         Some(other) => return Err(format!("heights must be \"nearest\" or \"bilinear\", not {other}")),
     };
-    let name = out_name(p, format!("{}_viewshed", dem.held().name))?;
-    let dem_name = dem.held().name.clone();
+    let name = out_name(p, format!("{}_viewshed", dem.layer_name))?;
+    let dem_name = dem.layer_name.clone();
     Ok(Box::new(move || {
         let dem = dem.read()?;
-        let (cx, cy) = dem.cell_size_m();
+        let (cx, cy) = dem.cell_size_ground_m();
         // The whole raster by default, however large: its diagonal reaches every cell from any
         // observer, and only the raster's cells are worked out. A radius given past the diagonal
         // covers the same cells, so it is taken as the diagonal: nothing is left out.
@@ -2146,7 +2234,7 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
 /// in place from a file is read from the overview it holds.
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
-    let dem = raster_of(s, ps(p, "layer").ok_or("layer is required")?)?.held;
+    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?.held;
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
     let band = band_of(p, &dem)?;
@@ -2190,7 +2278,9 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let ds = feature_ds(s, p)?;
     let field = ps(p, "field").ok_or("field is required")?;
-    let fi = ds.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+    // Read once, not kept by name: the field named exactly, else the only one so named ignoring
+    // case (an ambiguous name is refused).
+    let fi = super::edit::field_in(&ds.fields, field)?.ok_or_else(|| format!("no field named '{field}'"))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
     // Features without a place or a number are left out, and said (by kind, with a count).
     let (mut no_point, mut no_value) = (0usize, 0usize);
@@ -2338,11 +2428,10 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     let name = out_name(p, format!("Route on {}", l.name))?;
     let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
     let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
-    let query_notice = resolved.query_error.map(|error| {
-        crate::notice_text::NoticeText::format(
-            "1 layer with an unreadable definition query; reading without that query: {layer}: {error}",
-            [("layer", l.name.clone().into()), ("error", error.into())],
-        )
+    let query_notice = resolved.query_error.and_then(|error| {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", l.name.clone().into()), ("error", error.into())]);
+        NoticeText::unreadable_queries(1, vec![detail])
     });
     let rows: Vec<usize> = match resolved.rows {
         rustgis_map::rows::Rows::All => (0..l.dataset.features.len()).collect(),
@@ -2453,19 +2542,8 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
             super::select::set(s, id, rows, super::select::Mode::Add);
         }
     }
-    if query_error_count > 0 {
-        use crate::notice_text::NoticeText;
-        let key = if query_error_count == 1 {
-            "{count} layer with an unreadable definition query; reading without that query: {layers}"
-        } else {
-            "{count} layers with unreadable definition queries; reading without those queries: {layers}"
-        };
-        let more = query_error_count - query_errors.len();
-        let mut layers = NoticeText::list(query_errors);
-        if more > 0 {
-            layers = NoticeText::format("{layers}; {count} more layers", [("layers", layers), ("count", more.to_string().into())]);
-        }
-        s.notify_text(NoticeText::format(key, [("count", query_error_count.to_string().into()), ("layers", layers)]), false);
+    if let Some(notice) = crate::notice_text::NoticeText::unreadable_queries(query_error_count, query_errors) {
+        s.notify_text(notice, false);
     }
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
@@ -2480,11 +2558,10 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     }
     let name = out_name(p, format!("{}_simulated", l.name))?;
     let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::SelectionAndQuery, None)?;
-    let query_notice = resolved.query_error.map(|error| {
-        crate::notice_text::NoticeText::format(
-            "1 layer with an unreadable definition query; reading without that query: {layer}: {error}",
-            [("layer", l.name.clone().into()), ("error", error.into())],
-        )
+    let query_notice = resolved.query_error.and_then(|error| {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", l.name.clone().into()), ("error", error.into())]);
+        NoticeText::unreadable_queries(1, vec![detail])
     });
     let rows: Vec<usize> = match resolved.rows {
         rustgis_map::rows::Rows::All => (0..l.dataset.features.len()).collect(),
@@ -2506,6 +2583,20 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
                 && polygons.features.row(r).is_some_and(|f| f.geometry().is_none())
         })
         .count();
+    // Polygons `random_points` skips for an empty, zero-area or non-finite extent, counted to be
+    // said; the scan looks at Cancel as it goes.
+    let mut unusable = 0usize;
+    for (i, &r) in rows.iter().enumerate() {
+        if i & 1023 == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        let skipped = polygons
+            .features
+            .row(r)
+            .and_then(|f| f.geometry())
+            .is_some_and(|g| matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent()));
+        unusable += usize::from(skipped);
+    }
     let source = l.name.clone();
     let seed = f(p, "seed").map_or(42, |v| v.max(0.0) as u64);
     let pts: Vec<(usize, Coord)> = match ps(p, "field") {
@@ -2546,13 +2637,20 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(notice) = query_notice {
         s.notify_text(notice, false);
     }
-    if unplaced > 0 {
+    // One notice for the polygons left without points, whichever the reason (the two are apart:
+    // an unplaced polygon has no geometry left to measure).
+    let dropped = unplaced + unusable;
+    if dropped > 0 {
+        let why = match (unplaced > 0, unusable > 0) {
+            (true, false) => "have a place that can't be given in longitude/latitude".to_string(),
+            (false, true) => "have an empty, zero-area or non-finite extent".to_string(),
+            _ => format!(
+                "can't be used ({unplaced} with a place that can't be given in longitude/latitude, {unusable} with an empty, zero-area or non-finite extent)"
+            ),
+        };
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedFeature,
-            format!(
-                "{}: {unplaced} polygon(s) of {source} have a place that can't be given in longitude/latitude, so no points are simulated in them",
-                ds.name
-            ),
+            format!("{}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them", ds.name),
         ));
     }
     let nid = super::layer::add_dataset(s, ds);
@@ -2755,8 +2853,10 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             (notes, result.null_numbers, result.query)
         } else {
             let (mut ds, unreadable) = if layer.is_streamed() {
-                let (ds, unreadable) =
-                    if download.is_some() { super::exports::read_for_download(&layer)? } else { layer.load_all_counted()? };
+                let (ds, unreadable) = match download {
+                    Some(room) => super::exports::read_for_download(&layer, room)?,
+                    None => layer.load_all_counted()?,
+                };
                 (Cow::Owned(ds), unreadable)
             } else {
                 (Cow::Borrowed(&layer.dataset), rustgis_map::Unreadable::default())
@@ -2863,20 +2963,20 @@ fn resample_target_name(p: &Value) -> Result<Option<&str>, String> {
 /// Binds the actual primary raster and conditional resampling template.
 fn function_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    super::Inputs::named(s.map(), [ps(p, "layer").ok_or("layer is required")?].into_iter().chain(resample_target_name(p)?))
+    super::Inputs::named(s.map(), [super::imagery::raster_name(s.map(), p)?].into_iter().chain(resample_target_name(p)?))
 }
 /// Collects each function's actual target choice in step order.
 fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    let mut names = vec![ps(p, "layer").ok_or("layer is required")?];
+    let mut names = vec![super::imagery::raster_name(s.map(), p)?];
     for step in p.get("steps").and_then(Value::as_array).ok_or("steps is required")? {
         names.extend(resample_target_name(step)?);
     }
     super::Inputs::named(s.map(), names)
 }
 /// Parses the literal raster selector used by each suitability criterion.
-fn criterion_layer(p: &Value) -> Result<&str, String> {
-    ps(p, "layer").ok_or_else(|| "each criterion names a raster layer".into())
+fn criterion_layer<'a>(map: &'a rustgis_map::Map, p: &'a Value) -> Result<&'a str, String> {
+    super::given_layer_name(map, p, "layer")?.ok_or_else(|| "each criterion names a raster layer".into())
 }
 /// Binds the same ordered criterion raster names used by the suitability executor.
 fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -2886,7 +2986,7 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
         .and_then(Value::as_array)
         .ok_or("criteria is required")?
         .iter()
-        .map(criterion_layer)
+        .map(|c| criterion_layer(s.map(), c))
         .collect::<Result<Vec<_>, _>>()?;
     super::Inputs::named(s.map(), names)
 }

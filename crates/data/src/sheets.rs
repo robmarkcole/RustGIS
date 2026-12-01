@@ -12,6 +12,7 @@ use crate::{DataError, Dataset, Field, FieldType, ReadReport, Result};
 
 mod biff;
 mod ods;
+mod xlsb;
 
 /// Spreadsheet file types.
 pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
@@ -49,6 +50,20 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// named `<name>` (or `<name> <sheet>` when the workbook has several). The report names the other
 /// sheets.
 pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
+    read_with_hint(bytes, name, sheet, opts, "", "add one with \"layer\"")
+}
+
+/// [`read`], its note of the other sheets after `prefix` (a zip member's path) and ending with
+/// `hint`, the way to pick one: a workbook inside a zip can't be picked from with `"layer"`, which
+/// picks among the zip's own layers.
+pub(crate) fn read_with_hint(
+    bytes: &[u8],
+    name: &str,
+    sheet: Option<&str>,
+    opts: &CsvOptions,
+    prefix: &str,
+    hint: &str,
+) -> Result<(Dataset, ReadReport)> {
     let g = grid(bytes, sheet)?;
     let title = if g.names.len() > 1 { format!("{name} {}", g.pick) } else { name.to_string() };
     let (ds, mut report) = read_rows(&g.headers, &g.rows, 0, &title, opts, Some((&g.dates, &g.phantom_dates)))?;
@@ -103,7 +118,7 @@ pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) ->
     }
     let others: Vec<&str> = g.names.iter().filter(|n| **n != g.pick).map(String::as_str).take(20).collect();
     if !others.is_empty() {
-        report.messages.push(format!("the workbook has more sheets ({}): add one with \"layer\"", others.join(", ")));
+        report.messages.push(format!("{prefix}the workbook has more sheets ({}): {hint}", others.join(", ")));
     }
     Ok((ds, report))
 }
@@ -331,6 +346,7 @@ fn check_expansion(bytes: &[u8]) -> Result<bool> {
     let is_ods = entries
         .iter()
         .any(|(name, data)| name.eq_ignore_ascii_case("mimetype") && data.starts_with(b"application/vnd.oasis.opendocument.spreadsheet"));
+    xlsb::check(&entries)?;
     for (name, data) in entries {
         crate::progress::check()?;
         if is_ods && name.eq_ignore_ascii_case("content.xml") {
@@ -724,6 +740,21 @@ pub fn xlsx(sheets: &[(&str, &[&[&str]])]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::Value;
+
+    /// The independent short-cell fixture must be refused, never imported without attributes.
+    #[test]
+    fn loss_coverage_xlsb_short_cells() {
+        let clean = include_bytes!("../../engine/testdata/reading-losses/book-clean.xlsb");
+        let short = include_bytes!("../../engine/testdata/reading-losses/book-short.xlsb");
+        let (ds, report) = read(clean, "a", None, &Default::default()).unwrap();
+        assert_eq!(ds.fields.len(), 2);
+        assert_eq!(ds.value(0, 0), &crate::Value::Int(7));
+        assert!(report.messages.is_empty());
+        let error = read(short, "a", None, &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("unsupported XLSB short-cell records"), "{error}");
+        assert!(sheet_names(short).unwrap_err().to_string().contains("short-cell"));
+        assert!(columns(short, None, None).unwrap_err().to_string().contains("short-cell"));
+    }
 
     #[test]
     fn dates_and_letters() {

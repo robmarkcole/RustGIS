@@ -186,7 +186,7 @@ pub fn commands() -> Vec<C> {
             profile(s, p, &pts)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster, "points": [[lon, lat], …], "samples"?: number}"#),
+        .params(r#"{"layer": elevation raster name|id, "points": [[lon, lat], …], "samples"?: number}"#),
         C::new("profile.autoComplete", "Auto-complete Profile", "View › Profile Viewing", |s, p| {
             // Continue the line from its first point through its second to the raster's edge.
             let pts = points(p)?;
@@ -204,7 +204,7 @@ pub fn commands() -> Vec<C> {
             profile(s, p, &[a, Coord::new(a.x + dx * t, a.y + dy * t)])
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
         C::new("profile.crossSection", "Cross Section", "View › Profile Viewing", |s, p| {
             // Across a line at a point: perpendicular, `width` metres long.
             let pts = points(p)?;
@@ -221,7 +221,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(
-            r#"{"layer": elevation raster, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
+            r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
         ),
         C::new("profile.alongLine", "Profile Along a Line", "View › Profile Viewing", |s, p| {
             let (lines, _) = selected_lines(s, p, false)?;
@@ -229,7 +229,7 @@ pub fn commands() -> Vec<C> {
             profile(s, p, &first)
         }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster, "samples"?: number (default 200), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
             let (lines, unplaced) = selected_lines(s, p, true)?;
             // The lines past the first 50 get no profile, and that is said (#1896).
@@ -248,11 +248,11 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Array(out))
         }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer": elevation raster, "samples"?: number (default 200), "lines": line layer}"#),
+        .params(r#"{"layer": elevation raster name|id, "samples"?: number (default 200), "lines": line layer}"#),
         // Infographics and diagnostics.
         C::new("info.infographic", "Infographics", "Home › Inspect", infographic).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"? (every visible feature layer when omitted)}"#),
+            .params(r#"{"layer"?: name|id (every visible feature layer when omitted)}"#),
         C::new("info.diagnostics", "Diagnostic Monitor", "Help › Performance", |s, _| Ok(diagnostics(s))).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // Offline areas.
         C::new("offline.download", "Download Map", "Data › Offline", offline_download).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -432,6 +432,9 @@ pub fn commands() -> Vec<C> {
                 }
                 s.project.maps.push(m);
                 s.project.active_map = s.project.maps.len() - 1;
+                // Nor their generalisations out of range (#3145), which are set and said here.
+                let opened = s.project.active_map;
+                super::raster::say_generalize_out_of_range(s, opened..opened + 1, |_| true);
             }
             s.active_layer = s.map().layers.first().map(|l| l.id);
             s.zoom_to(&extent);
@@ -500,17 +503,20 @@ pub fn view_extent(s: &Session) -> Extent {
 
 /// The longitude/latitude extent a `size` view of map `m` shows.
 pub fn view_extent_of(m: &rustgis_map::Map, (w, h): (f64, f64)) -> Extent {
-    let e = m.camera.extent(w, h);
     let mut ll = Extent::EMPTY;
-    for i in 0..=8 {
-        for j in 0..=8 {
-            let c = Coord::new(e.min_x + e.width() * i as f64 / 8.0, e.min_y + e.height() * j as f64 / 8.0);
-            if let Some(x) = m.to_lonlat(c) {
-                ll.expand(x);
-            }
-        }
+    for c in places_in(m, m.camera.extent(w, h), 8) {
+        ll.expand(c);
     }
     ll
+}
+
+/// The longitude/latitude of the points of a grid `steps` cells a side over `e`, a rectangle in map
+/// `m`'s coordinates; those with no place on the Earth are left out.
+pub(crate) fn places_in(m: &rustgis_map::Map, e: Extent, steps: u32) -> impl Iterator<Item = Coord> + '_ {
+    let at = move |min: f64, side: f64, i: u32| min + side * f64::from(i) / f64::from(steps);
+    (0..=steps)
+        .flat_map(move |i| (0..=steps).map(move |j| Coord::new(at(e.min_x, e.width(), i), at(e.min_y, e.height(), j))))
+        .filter_map(move |c| m.to_lonlat(c))
 }
 
 /// Connects active-map rendering to the common layer and raw tile route bindings.
@@ -555,12 +561,15 @@ fn points(p: &Value) -> Result<Vec<Coord>, String> {
 }
 
 fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Raster>, String> {
-    let n = ps(p, "layer").ok_or("layer (an elevation raster) is required")?;
-    s.map().layer_by_name(n).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{n}'"))
+    let l = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
+    l.raster.as_ref().and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{}'", l.name))
 }
 
 /// An elevation profile with its summary.
 fn profile(s: &Session, p: &Value, path: &[Coord]) -> CmdResult {
+    if path.iter().any(|c| !c.is_finite()) {
+        return Err("a coordinate is not a number".into());
+    }
     let r = dem(s, p)?;
     let samples = p.get("samples").and_then(Value::as_u64).unwrap_or(200) as usize;
     let prof = rustgis_analysis::rasterops::profile(&r, 0, path, samples);
@@ -705,7 +714,14 @@ pub fn diagnostics(s: &Session) -> Value {
 }
 
 fn infographic(s: &mut Session, p: &Value) -> CmdResult {
-    Ok(infographic_of(s, ps(p, "layer")))
+    // A layer's id, or its id as text, reads as its name (#3509); a name the map lacks still
+    // gives no cards, but an id it lacks is refused.
+    let only = match (super::given_layer(s.map(), p, "layer"), ps(p, "layer")) {
+        (Some(Err(_)), Some(name)) if name.parse::<u32>().is_ok() => return Err(format!("no layer with id {name}")),
+        (Some(Err(_)), Some(name)) => Some(name.to_string()),
+        (found, _) => found.transpose()?.map(|l| l.name.clone()),
+    };
+    Ok(infographic_of(s, only.as_deref()))
 }
 
 /// Cards summarising the features in view, for every visible feature layer or just `only`.
@@ -975,12 +991,13 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Copies the edits `edited` holds of offline area `ai` (its offline map, here or from a field
 /// package) back to the area's source map, as [`offline_sync`] describes, and refreshes the area.
 ///
-/// A feature added offline keeps its id when the source doesn't use it, so the next sync of the
-/// same copy (a field package's phone keeps its ids) finds it again as the same feature. One whose
-/// id is taken gets a fresh one, counted in `renumbered` (a field package's Bring Back says it; an
-/// offline map here is renewed from the source after the sync, so it has the new id): a later sync
-/// of a copy that kept the old id finds it under it, so the source's copy is deleted and the
-/// area's added again (no feature twice, but a new id, and a change made to it here meanwhile is
+/// A feature added offline keeps its id when it is above every id the source layer had or keeps new
+/// ones above, and no row uses it ([`super::field_changes::id_at_home`]), so the next sync of the
+/// same copy (a field package's phone keeps its ids) finds it again as the same feature. Otherwise
+/// it takes the next free one above them, counted in `renumbered` (a field package's Bring Back
+/// says it; an offline map here is renewed from the source after the sync, so it has the new id): a
+/// later sync of a copy that kept the old id finds it under it, so the source's copy is deleted and
+/// the area's added again (no feature twice, but a new id, and a change made to it here meanwhile is
 /// said as a conflict).
 ///
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
@@ -1426,7 +1443,9 @@ pub(crate) fn area_map_index(project: &Project, ai: usize) -> Option<usize> {
 /// Binds the elevation raster and literal selected-line source.
 fn profile_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let s = input;
-    super::Inputs::named(s.map(), [super::imagery::raster_name(p)?, profile_lines(p)?])
+    let mut inputs = super::Inputs::given(s.map(), p, "layer")?.ok_or("layer is required")?;
+    inputs.extend(super::Inputs::named(s.map(), [profile_lines(p)?])?);
+    Ok(inputs)
 }
 
 /// Parses the same required line-layer name used by profile extraction.

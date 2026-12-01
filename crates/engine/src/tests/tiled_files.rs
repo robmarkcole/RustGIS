@@ -88,7 +88,7 @@ fn red_difference(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> f64 {
 }
 
 /// Added past the size held whole, the file is read in place: the layer holds the 512 overview,
-/// says so (and that geoprocessing tools read the file), and draws zoomed in as the file held whole
+/// says so (and that geoprocessing tools and the commands that make a raster read the file), and draws zoomed in as the file held whole
 /// does, its single-pixel checks and all; drawn from the overview it holds, the checks are gone.
 #[test]
 fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
@@ -114,6 +114,7 @@ fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
     assert!(
         notes.iter().any(|n| n.starts_with("checks: read in place: the map draws its 1024 × 1024 pixels")
             && n.contains("geoprocessing tools and the commands that make a raster read the file")
+            && n.contains("Polygons to Raster's template grid")
             && n.contains("read a 512 × 512 overview")),
         "{notes:?}"
     );
@@ -194,6 +195,25 @@ fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert!(!raster(&s, "checks").tiled, "a sidecar keeps it whole");
+}
+
+/// A large tiled file whose header reports a loss (here a geographic system without an EPSG
+/// code, read as WGS 84) is held whole, not read in place, and says its loss; the clean case is
+/// `a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in`.
+#[test]
+fn a_large_tiled_file_with_a_lossy_header_is_held_whole_and_says_so() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let d = dir("lossy");
+    let path = d.join("lossy.tif");
+    std::fs::write(&path, example_with(&Example { size: 1024, tile: 512, no_epsg: true, ..Example::default() })).unwrap();
+    let _held = HeldWhole::at(1_000_000);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(!raster(&s, "lossy").tiled, "a lossy header keeps it whole");
+    let said = said(&s, mark);
+    assert!(!said.iter().any(|n| n.contains("read in place")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("read as longitude/latitude on WGS 84")), "{said:?}");
 }
 
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
@@ -569,7 +589,8 @@ fn indices_over_a_file_too_large_to_read_whole_run_a_block_at_a_time() {
     let rl = raster(&s, "index");
     assert!(rl.tiled, "the result is read in place from its file");
     assert_eq!(rl.path.as_deref(), Some(file.display().to_string().as_str()));
-    // It holds the file's overview the reader picks, as when the project is opened again.
+    // It holds the overview the writer keeps (`in_blocks::OVERVIEW_SAMPLES`, lowered in tests; in a
+    // release build the reader picks the same one, both being `2 << 20`).
     assert_eq!(rl.data.as_ref().map(|r| (r.width, r.overview)), Some((500, Some((1000, 1000)))));
     same(&rustgis_data::raster::read_path(&file).unwrap(), "written");
     let notes = said(&s, mark);
@@ -690,6 +711,73 @@ fn terrain_notices_and_pixels_agree_across_block_margins() {
             assert_eq!(notes[1], whole_notes[1], "the last stage counts only kept outputs");
         }
     }
+}
+
+/// Cells a chain's band math leaves past the range of 32-bit floats are said in one notice for
+/// the run, with a count: exact when the raster is read whole, and qualified "at most" when it is
+/// read a block at a time after a step over neighbours, whose margins later steps count again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
+    // 10^37, then 10^37 · 100 = 10^39: past the range. 1 · 10^37 fits, and 10^37 · 1000 doesn't.
+    let big = format!("1{}", "0".repeat(37));
+    let d = dir("past-f32-chain");
+    let small = d.join("small.tif");
+    let mut values = vec![1.0f32; 25];
+    for v in values.iter_mut().step_by(2) {
+        *v = 100.0;
+    }
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 5.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("small", 5, 5, vec![values], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    std::fs::write(&small, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": small})).unwrap();
+    let steps = json!([{"function": "bandMath", "expression": format!("b1 * {big}")}, {"function": "bandMath", "expression": "b1 * 1000"}]);
+    let mark = s.notice_mark();
+    s.run("raster.functionChain", &json!({"layer": "small", "steps": steps, "name": "out"})).unwrap();
+    let past: Vec<_> = said(&s, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
+    // 13 cells in the first step, the other 12 in the second: one notice for all 25.
+    assert_eq!(past.len(), 1, "{past:?}");
+    assert!(past[0].contains("25 cells past the range") && !past[0].contains("at most"), "{past:?}");
+    // A chain that fits says nothing of it.
+    let mark = s.notice_mark();
+    s.run("raster.functionChain", &json!({"layer": "small", "steps": [{"function": "bandMath", "expression": "b1 * 2"}], "name": "fits"}))
+        .unwrap();
+    assert!(said(&s, mark).iter().all(|n| !n.contains("32-bit floats")), "{:?}", said(&s, mark));
+
+    // A slope, then band math past the range, over a file read a block at a time.
+    let path = d.join("height.tif");
+    let (w, h) = (1025, 1025);
+    let dem = Raster::new(
+        "height",
+        w,
+        h,
+        vec![vec![10.0; (w * h) as usize]],
+        GeoTransform { origin_x: 0.0, origin_y: h as f64, pixel_width: 1.0, pixel_height: -1.0 },
+        Crs::WebMercator,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    rustgis_data::raster::cogwrite::write_file(&dem, 0, &path).unwrap();
+    let p = json!({"layer": "height", "steps": [{"function": "slope"}, {"function": "bandMath", "expression": format!("(b1 + 1) * {big} * 1000")}], "name": "out"});
+    let mut whole = Session::new(Project::default());
+    whole.run("layer.addData", &json!({"path": path})).unwrap();
+    let mark = whole.notice_mark();
+    whole.run("raster.functionChain", &p).unwrap();
+    let exact: Vec<_> = said(&whole, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
+    assert_eq!(exact.len(), 1, "{exact:?}");
+    assert!(!exact[0].contains("at most"), "{exact:?}");
+    let (_held, _blocks) = (HeldWhole::at(1000), BlocksPast::at(1_100_000));
+    let mut blocked = Session::new(Project::default());
+    blocked.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&blocked, "height").tiled);
+    let mark = blocked.notice_mark();
+    blocked.run("raster.functionChain", &p).unwrap();
+    let bounded: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
+    assert_eq!(bounded.len(), 1, "{bounded:?}");
+    assert!(bounded[0].contains("at most") && bounded[0].contains("repeated intermediate tile margins"), "{bounded:?}");
 }
 
 /// The other commands that work cell by cell, or over a cell's neighbours, run a block at a time

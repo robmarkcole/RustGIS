@@ -231,7 +231,7 @@ fn quick_access(ui: &mut Ui, app: &mut RustGisApp, right: f32, separate_search: 
         (HISTORY, "history", "Undo History"),
     ];
     items.extend(pinned.iter().map(|id| {
-        let label = crate::ribbon::QUICK.iter().find(|q| q.0 == id).map_or(id.as_str(), |q| q.1);
+        let label = crate::ribbon::QUICK.iter().find(|q| q.0 == id).map(|q| q.1).or_else(|| crate::keymap::ui_label(id)).unwrap_or(id);
         (id.as_str(), crate::ribbon::quick_icon(id), label)
     }));
     if !separate_search && !pinned.iter().any(|id| id == "ui.commandSearch") {
@@ -953,7 +953,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     {
         app.ui.history_jump = None;
     }
-    crate::modelbuilder::shortcuts(app, ctx);
+    crate::modeldesigner::shortcuts(app, ctx);
     let typing = typing(app, ctx);
     // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
     let text_field = ctx.text_edit_focused();
@@ -971,7 +971,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
             // While a text field has focus, it keeps the keys it acts on: those without Ctrl (⌘),
-            // which type text, and undo and redo, whatever they're bound to (#685), as ModelBuilder
+            // which type text, and undo and redo, whatever they're bound to (#685), as Model Designer
             // leaves them.
             // Pause unmodified shortcuts during first-person movement, retaining the existing Escape, Home and Delete controls.
             if text_takes(Some(b.chord), typing, text_field)
@@ -988,7 +988,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
             let press = crate::inuse::press(app, b.chord.key, Some(b.chord.modifiers()));
             let key_pane = press.map_or(pane, |press| press.pane);
             // Select All is the text's while a text field has the focus, and is left alone where
-            // there are no features to select: in a layout, in ModelBuilder and in a standalone
+            // there are no features to select: in a layout, in Model Designer and in a standalone
             // table's view.
             if b.command == "select.all" && select_all_left_alone(app, key_pane, typing || text_field) {
                 continue;
@@ -1125,7 +1125,7 @@ fn typing(app: &RustGisApp, ctx: &egui::Context) -> bool {
 
 /// Whether a text field keeps a key for itself (`chord`: the shortcut, or `None` for a key that
 /// is none): while one has the focus it keeps the keys it acts on, those without Ctrl (⌘), which
-/// type text, and undo and redo, whatever they're bound to (#685), as ModelBuilder leaves them.
+/// type text, and undo and redo, whatever they're bound to (#685), as Model Designer leaves them.
 fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: bool) -> bool {
     match chord {
         Some(chord) => (typing && !chord.command) || (text_field && chord.is_text_undo()),
@@ -1135,7 +1135,7 @@ fn text_takes(chord: Option<crate::keymap::Chord>, typing: bool, text_field: boo
 
 /// Whether Select All's key is left alone, with `pane` in use: while text is typed or a text field
 /// has the focus (`in_text`: the key selects its text), and where there are no features to select
-/// (a layout, ModelBuilder, a standalone table's view).
+/// (a layout, Model Designer, a standalone table's view).
 fn select_all_left_alone(app: &RustGisApp, pane: Pane, in_text: bool) -> bool {
     in_text || app.session.active_layout.is_some() || app.mb.shown() || (pane == Pane::Table && app.session.table_layer.is_none())
 }
@@ -1374,7 +1374,7 @@ fn pastes_features(p: &Value) -> bool {
 
 /// The dialog Rename (F2) opens for the map or layout in view, when `pane` is one where the key
 /// is about it rather than the active layer: the tabs, or a layout. `None` elsewhere, and with
-/// ModelBuilder in view (a model is named in its own toolbar).
+/// Model Designer in view (a model is named in its own toolbar).
 fn renames_view(app: &RustGisApp, pane: Pane) -> Option<&'static str> {
     if app.mb.shown() {
         return None;
@@ -1430,6 +1430,7 @@ pub(crate) const UI_COMMANDS: &[(&str, &str, &str)] = &[
     ("ui.pane.diagnosticLog", "Messages", "View › Windows"),
     ("ui.pane.assistant", "AI Assistant", "Analyze › AI"),
     ("ui.pane.sql", "SQL Pane", "Analyze › Workflows"),
+    ("ui.pane.script", "Script", "Analyze › Geoprocessing"),
     ("ui.pane.directions", "Directions", "Home › Navigate"),
     ("ui.pane.bookmarks", "Bookmarks Pane", "Home › Navigate › Bookmarks"),
     ("ui.theme", "Toggle Dark Mode", "Settings › Theme"),
@@ -1987,8 +1988,10 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
         // Enter and the number keys pass over them.
         let shown: Vec<_> = hits.iter().take(40).map(|h| (h, search_disabled(app, &h.0))).collect();
         let runnable = shown.iter().filter(|(_, why)| why.is_none()).count();
+        // A new query or a palette opened again starts from the first row, scrolled to.
+        let reset = !matches!(&cursor, Some(c) if c.query == q && c.pass + 1 >= pass);
         let row = match &cursor {
-            Some(c) if c.query == q && c.pass + 1 >= pass => c.row,
+            Some(c) if !reset => c.row,
             _ => 0,
         };
         let row = step_row(row, runnable, down, up);
@@ -2044,7 +2047,7 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                     if !resp.hovered() {
                         ui.painter().set(under, egui::Shape::rect_filled(resp.rect, CornerRadius::same(5), t.selection));
                     }
-                    if down || up {
+                    if down || up || reset {
                         resp.scroll_to_me(None);
                     }
                 }
@@ -2101,6 +2104,9 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
             };
         } else {
             let _ = app.run_by_user(&id, Value::Null);
+            if id == "ui.pane.script" && app.ui.right == Some(crate::RightPane::Script) {
+                app.workflow.script_focus_requested = true;
+            }
         }
     }
     ctx.with_plugin::<CommandSearchEscape, _>(|input| input.open = keep);
@@ -2109,6 +2115,8 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
     } else {
         ctx.memory_mut(|m| m.surrender_focus(edit_id));
         app.ui.command_search_composing = false;
+        // Opened again, even on the next pass, it starts from the first row.
+        ctx.data_mut(|d| d.remove::<SearchCursor>(cursor_id));
     }
 }
 
@@ -2237,7 +2245,7 @@ fn notice_text(notice: &rustgis_engine::Notice) -> String {
         .translated(crate::i18n::fmt_raw)
         .map(|message| crate::i18n::fmt("{message}", &[("message", &message)]))
         .or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt))
-        .unwrap_or_else(|| notice.text.clone())
+        .unwrap_or_else(|| crate::i18n::shaped(&notice.text))
 }
 
 /// A deferred message stays in logical order until the complete tooltip is shaped, including
@@ -2427,6 +2435,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_search_opens_and_focuses_the_script_pane() {
+        use crate::RightPane;
+
+        let mut app = RustGisApp::with_sample();
+        app.ui.command_search = Some("Script".into());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(800.0, 600.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                if app.ui.right == Some(RightPane::Script) {
+                    crate::analysispane::script_pane(app, ui, &Tokens::light());
+                }
+                command_search(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.right, Some(RightPane::Script));
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("script_text"))));
+    }
+
+    /// Command Search closed with a row picked and opened again on the next pass starts from the
+    /// first row: Enter runs it, not the row picked before.
+    #[test]
+    fn command_search_opened_again_starts_from_the_first_row() {
+        use crate::RightPane;
+        let mut app = RustGisApp::with_sample();
+        app.session.run("layer.select", &json!({"layer": "Cities"})).unwrap();
+        app.ui.command_search = Some("ui.pane.la".into());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(800.0, 600.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), app);
+        h.run();
+        h.key_press(Key::ArrowDown);
+        h.run();
+        h.key_press(Key::Escape);
+        h.step();
+        assert!(h.state().ui.command_search.is_none(), "Escape closes the palette");
+        // The picked row is forgotten as it closes: a palette opened again in the very next pass
+        // (a harness step runs two) would otherwise take it back.
+        let kept: Option<SearchCursor> = h.ctx.data(|d| d.get_temp(egui::Id::unique("command_search_cursor")));
+        assert!(kept.is_none(), "the picked row is kept after closing: {:?}", kept.map(|c| c.row));
+        h.state_mut().ui.command_search = Some("ui.pane.la".into());
+        h.key_press(Key::Enter);
+        h.step();
+        h.run();
+        assert_eq!(h.state().ui.right, Some(RightPane::Labeling), "the first row runs");
+    }
+
     /// Ctrl (⌘) with a digit runs that row of Command Search; one past the list does nothing.
     #[test]
     fn command_search_number_keys_run_their_row() {
@@ -2477,6 +2535,21 @@ mod tests {
     fn mosaic_rasters_opens_its_section() {
         assert!(matches!(search_action("raster.mosaic"), Some(SearchAction::Workflow("mosaic"))));
         assert!(super::search_disabled(&RustGisApp::with_sample(), "raster.mosaic").is_none());
+    }
+
+    /// A Persian notice is kept in logical order and shown in display form, as before.
+    #[test]
+    fn a_right_to_left_notice_is_painted_in_display_form() {
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fa").unwrap());
+        let args = &[("names", "GeoPackage 42")];
+        let (shown, text) = (crate::i18n::fmt("Added: {names}", args), crate::i18n::fmt_raw("Added: {names}", args));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.notify(shown.clone(), false);
+        let notice = app.session.notices.last().unwrap();
+        let (stored, painted) = (notice.text.clone(), notice_text(notice));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(stored, text);
+        assert_eq!(painted, shown);
     }
 
     /// Past the 200 notices the session keeps, each new notice it holds still makes one toast (#1755).

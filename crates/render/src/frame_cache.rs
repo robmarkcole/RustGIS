@@ -61,7 +61,7 @@ const SPRITE_PIXELS: u64 = crate::MAX_SPRITES as u64 * (2 * crate::MAX_SPRITE_RE
 
 /// The most bytes of label candidates a view keeps for its layers together, by
 /// [`Candidate::bytes`], what they hold beside them included (text, glyphs curved along a line,
-/// places to try): about 20,000 point labels, each of 464 bytes and the places around it. A
+/// places to try): about 20,000 point labels, each taking its `Candidate` and the places around it. A
 /// layer whose candidates would go past it works them out in every frame. A frame copies no more
 /// than this either, its layers bottom first.
 pub(crate) const MAX_LABEL_BYTES: usize = 16 << 20;
@@ -71,8 +71,9 @@ const KEPT: usize = 2;
 
 /// The most bytes of meshes the kept GPU checkpoints hold together ([`GpuPart`]), as
 /// [`crate::layer_meshes`] counts them: they share them with the scenes on screen and the meshes
-/// that module keeps, so what they hold beside those is at most this, the same budget again.
-const MAX_MESH_BYTES: usize = crate::layer_meshes::MAX_BYTES;
+/// that module keeps, so what they hold beside those is at most this: that module's least budget
+/// ([`crate::layer_meshes::MIN_BYTES`]).
+const MAX_MESH_BYTES: usize = crate::layer_meshes::MIN_BYTES;
 
 /// What a frame is drawn from besides its layers.
 #[derive(Clone, Debug)]

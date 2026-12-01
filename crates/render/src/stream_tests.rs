@@ -564,6 +564,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -581,6 +583,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             show_no_data: false,
             exclude: vec![],
             layer_order: Default::default(),
+            column_breaks: Default::default(),
+            one_row: false,
             columns: 1,
             labels: Default::default(),
             color: None,
@@ -589,6 +593,8 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     let expected = layout::render(&page, &mut [base.clone()], 96.0, &layout::PageInfo::default()).unwrap();
@@ -1117,13 +1123,13 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
     };
     let flat = base.flat();
     let scale = base.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, &mut None).unwrap();
+    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, false, &mut None).unwrap();
     let info = streamed(base.layer(mask).unwrap(), 1).source.unwrap().info().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut actual = base.clone();
     actual.layer_mut(mask).unwrap().source =
         Some(SourceLayer::from_path("mask.shp", None, Box::new(Counted { chunks: Chunks { info, ds, size: 1 }, calls: calls.clone() })));
-    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, &mut None).unwrap();
+    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, false, &mut None).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(got.len(), 2);
     for ((id, got), (expected_id, expected)) in got.iter().zip(&expected) {
@@ -1152,7 +1158,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
                 _ => {}
             }
         }
-        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, &mut None);
+        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, false, &mut None);
         if mode == 4 {
             assert!(got.is_none(), "a failed required mask must still fail the frame");
         } else {
@@ -1374,6 +1380,8 @@ fn layout_export_rejects_unopened_local_shapefiles_and_required_masks() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
+                extent_numbers: false,
                 border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                 border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -1650,10 +1658,13 @@ fn streamed_lod_retries_failed_decisions_and_bounds_retained_levels() {
     }
     // The oldest negative entry was evicted; recomputation may now return a different value.
     assert!(source.cached_thinning("mercator", 0, || Ok(true)).unwrap());
-    // Keep recently reused levels, rather than evicting in insertion order.
+    // Keep recently reused levels, rather than evicting in insertion order: level 1 went for 0,
+    // so 2 is the oldest until it is reused, and a new level then pushes out 3 instead.
     assert!(source.cached_thinning("mercator", 2, || panic!("recent level should remain")).unwrap());
-    assert!(source.cached_thinning("mercator", 4, || Ok(true)).unwrap());
+    let new_level = rustgis_map::lod::LEVELS_KEPT as i32 + 1;
+    assert!(source.cached_thinning("mercator", new_level, || Ok(true)).unwrap());
     assert!(source.cached_thinning("mercator", 2, || panic!("hit must refresh recency")).unwrap());
+    assert!(!source.cached_thinning("mercator", 3, || Ok(false)).unwrap(), "the least recent level is evicted");
 }
 
 /// A source panic must not disable caching for later successful frames in the same session.
@@ -2364,4 +2375,84 @@ fn streamed_row_number_keeps_layer_position_across_chunks() {
         };
         assert!(got.pixmap.data() == expected.pixmap.data(), "{name}: streamed pixels differed from whole layer");
     }
+}
+
+/// Complete Shapefile drawings must not clear the interaction window's numbering refusal.
+#[test]
+fn streamed_row_number_refusal_survives_whole_draw() {
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sites.shp");
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
+    for x in [-20.0, 20.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    for pitch in [0.0, 0.4] {
+        let source = rustgis_data::source::open_path(&path, None).unwrap();
+        let mut map = Map::new("refused interaction window");
+        map.basemap = rustgis_map::Basemap::Blank;
+        let id = map.add_streamed("Sites", SourceLayer::from_path(path.to_string_lossy(), None, source));
+        map.layer_mut(id).unwrap().definition_query = Some("@row_number = 1".into());
+        let mut camera = Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(20.0, 0.0)), 30.0);
+        camera.pitch = pitch;
+        let view = View { width: 240.0, height: 120.0, pixels_per_point: 1.0, camera, sky: false };
+        settle(&mut map, &view);
+        let layer = map.layer_mut(id).unwrap();
+        assert_eq!(layer.dataset.features.len(), 1);
+        layer.selection = vec![0];
+        let error = layer.source.as_ref().unwrap().read_error().unwrap();
+        assert!(error.contains("Use Load All Features"), "{error}");
+        assert!(render_with_backend(&mut map, &view, true, Backend::Cpu).is_some());
+        let layer = map.layer(id).unwrap();
+        assert_eq!(layer.source.as_ref().unwrap().read_error(), Some(error));
+        assert_eq!(layer.selection, vec![0]);
+        assert_eq!(layer.query_rows(&layer.dataset), Some(vec![false]));
+    }
+}
+
+/// A map export must report an unnumbered window rather than write a picture missing its layer.
+#[test]
+fn streamed_row_number_refusal_reaches_map_export() {
+    for pitch in [0.0, 35.0] {
+        row_number_export_refusal(pitch, false);
+    }
+}
+
+/// A complete point layer must not strip a refused window's source from the tilted snapshot.
+#[test]
+fn streamed_row_number_refusal_survives_tilted_snapshot() {
+    row_number_export_refusal(35.0, true);
+}
+
+/// Exercises exports with one window source, or with an additional complete depth snapshot.
+fn row_number_export_refusal(pitch: f64, mixed: bool) {
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
+    for x in [-20.0, 20.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+    }
+    let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+    let source = rustgis_data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+    let mut map = Map::new("refused window");
+    map.basemap = rustgis_map::Basemap::Blank;
+    let id = map.add_streamed("Sites", SourceLayer::from_bytes("sites.fgb", bytes, None, source));
+    let layer = map.layer_mut(id).unwrap();
+    layer.definition_query = Some("@row_number = 1".into());
+    let whole = layer.load_all().unwrap();
+    let second = whole.features.last().unwrap().geometry.as_ref().unwrap().extent().center();
+    if mixed {
+        let other = map.add_dataset(whole.clone());
+        *map.layer_mut(other).unwrap() = streamed(map.layer(other).unwrap(), 1);
+    }
+    let view = View {
+        width: 240.0,
+        height: 120.0,
+        pixels_per_point: 1.0,
+        camera: Camera { pitch, ..Camera::new(rustgis_geom::lonlat_to_merc(second), 30.0) },
+        sky: false,
+    };
+    let why = render_png(&mut map, &view).unwrap_err();
+    assert!(why.contains("Sites") && why.contains("@row_number") && why.contains("Use Load All Features"), "{why}");
+    map.layer_mut(id).unwrap().definition_query = None;
+    assert!(render_png(&mut map, &view).is_ok(), "clearing the query must recover the export");
 }

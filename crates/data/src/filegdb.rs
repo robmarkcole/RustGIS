@@ -304,6 +304,18 @@ pub(crate) fn crs_of_code(code: u32) -> Option<Crs> {
     Crs::from_epsg(code).or_else(|| crate::raster::crs::esri_crs(code))
 }
 
+/// An ArcGIS `spatialReference`'s system and code: the first of its `latestWkid` and `wkid` that
+/// [`crs_of_code`] knows, so a newer code RustGIS can't read falls back to the older one.
+pub(crate) fn arcgis_code(reference: &serde_json::Value) -> Option<(Crs, u32)> {
+    arcgis_codes(reference).find_map(|c| Some((crs_of_code(c)?, c)))
+}
+
+/// An ArcGIS `spatialReference`'s codes, `latestWkid` then `wkid`, each a nonzero `u32`.
+pub(crate) fn arcgis_codes(reference: &serde_json::Value) -> impl Iterator<Item = u32> {
+    let code = |k: &str| reference.get(k).and_then(serde_json::Value::as_u64).and_then(|c| u32::try_from(c).ok()).filter(|c| *c != 0);
+    [code("latestWkid"), code("wkid")].into_iter().flatten()
+}
+
 /// One table as a dataset: `None` for a table with no rows and no fields worth showing. `wkid` is
 /// its coordinate system's code, when the item definitions give one.
 /// Reads a table and its row index, keeping typed attributes and reporting invalid or rounded dates.
@@ -360,7 +372,7 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
         &left_out,
         ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
     ) {
-        report.messages.push(format!("{name}: {note}"));
+        report.messages.push(note.map_text(|text| format!("{name}: {text}")));
     }
     let patches = table.shape == Shape::Multipatch;
     // A multipatch's lowest and highest Z, and the difference (what an extrusion stands it up by),
@@ -390,6 +402,8 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
         ds.held_in = c;
     }
     let (mut curves, mut wall_hulls, mut unmerged, mut unprojected, mut beyond) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // Features with a place in longitude/latitude.
+    let mut placed = 0usize;
     // Multipatches with points but no footprint: too few, all on one line, or not finite numbers.
     let mut no_footprint = 0usize;
     // Shapes decoded, a multipatch's too (its M values go even when it has no footprint).
@@ -448,7 +462,10 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
         // longitude/latitude.
         if let (Some(g), Some(t)) = (&geometry, &to_lonlat) {
             match crate::io::places_lonlat_extent(g, t) {
-                Some(e) => beyond += usize::from(e.beyond_lonlat()),
+                Some(e) => {
+                    placed += 1;
+                    beyond += usize::from(e.beyond_lonlat());
+                }
                 None => unprojected += 1,
             }
         }
@@ -475,14 +492,8 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>) -> Result<Optio
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
         report.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c));
     }
-    if unprojected > 0 {
-        report
-            .messages
-            .push(if unprojected == 1 {
-                "one feature has a place that can't be given in longitude/latitude (coordinates outside its coordinate system): it is kept as the file holds it, but doesn't draw".to_string()
-            } else {
-                format!("{unprojected} features have a place that can't be given in longitude/latitude (coordinates outside their coordinate system): they are kept as the file holds them, but don't draw")
-            });
+    if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
+        report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c));
     }
     if zm {
         // The table declares them for every shape.

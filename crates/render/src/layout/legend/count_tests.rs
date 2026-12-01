@@ -116,6 +116,7 @@ fn unique(classes: Vec<String>, symbol: Symbol, expression: Option<String>) -> R
         class_fills: Default::default(),
         other_fills: Vec::new(),
         expression,
+        keep_order: false,
     }
 }
 
@@ -134,9 +135,12 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         text_size: 9.0,
         exclude: &[],
         layer_order: &[],
+        column_breaks: &[],
+        one_row: false,
         labels: &LABELS,
         class_labels: &NO_CLASS_LABELS,
         show_counts,
+        sizes: Default::default(),
     }
 }
 
@@ -149,6 +153,9 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
                 LegendRow::Plain(_, n) => n.to_string(),
                 LegendRow::Class(_, e) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Sizes(..) => "sizes".into(),
+                LegendRow::Break | LegendRow::OneRow => "break".into(),
+                LegendRow::Under => "under".into(),
             })
             .collect()
     })
@@ -368,6 +375,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         },
@@ -383,6 +392,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_no_data: false,
             exclude: Vec::new(),
             layer_order: Default::default(),
+            column_breaks: Default::default(),
+            one_row: false,
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -391,6 +402,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     page

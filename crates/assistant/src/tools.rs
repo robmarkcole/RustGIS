@@ -113,7 +113,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row; a layer's for select.rows) and a layer's location (_lon, _lat).",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -907,17 +907,12 @@ fn losses_since(s: &Session, said: &Said) -> Vec<Value> {
     };
     let kept: Vec<_> = s.notices_since(said.mark).iter().filter_map(|n| Some((n.loss()?, public_text(n.text.clone())))).collect();
     let mut out: Vec<Value> = s
-        .losses_given()
-        .iter()
-        .filter_map(|&(code, given)| {
-            let was = said.given.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
-            let held = kept.iter().filter(|(c, _)| *c == code).count() as u64;
-            let lost = given.saturating_sub(was).saturating_sub(held);
-            (lost > 0).then(|| {
-                let mut e = entry(code, format!("{lost} further {} notice(s) were not kept", code.spec().id));
-                e["count"] = json!(lost);
-                e
-            })
+        .losses_not_kept(said.mark, &said.given)
+        .into_iter()
+        .map(|(code, lost)| {
+            let mut e = entry(code, format!("{lost} further {} notice(s) were not kept", code.spec().id));
+            e["count"] = json!(lost);
+            e
         })
         .collect();
     out.extend(kept.into_iter().map(|(code, text)| entry(code, text)));
@@ -1065,11 +1060,7 @@ fn loss_forms(losses: &[Value]) -> Vec<(Value, bool)> {
 
 /// The first `max` bytes of `text`, cut at a character boundary.
 fn clip_bytes(text: &str, max: usize) -> String {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    text.get(..text.floor_char_boundary(max)).unwrap_or_default().to_string()
 }
 
 /// A failed command's error, cleaned of login values, with what the command said before failing
@@ -1090,8 +1081,8 @@ fn error_with_notices(e: String, s: &Session, said: &Said, tokens: usize) -> Str
     // Within the 8,000-character cap, and the agent's `{"error": …}` within its output budget,
     // the error giving way first and then the list ([`loss_forms`]).
     let fits = |t: &str| t.chars().count() <= 8000 && json!({"error": t}).to_string().len() <= output_bytes(tokens);
-    let raw: Vec<Value> = losses.as_array().cloned().unwrap_or_default();
-    let lines = loss_forms(&raw).into_iter().skip(2).map(|(list, _)| format!("\nlosses: {list}"));
+    let list: Vec<Value> = losses.as_array().cloned().unwrap_or_default();
+    let lines = loss_forms(&list).into_iter().skip(2).map(|(list, _)| format!("\nlosses: {list}"));
     // The first line that fits alone, for a budget with no room for any of the error.
     let mut alone = None;
     for line in lines.chain(["\nlossesTrimmed: true".to_string()]) {
@@ -1273,7 +1264,7 @@ fn row_source<'a>(s: &'a Session, a: &Value) -> Result<RowSource<'a>, String> {
 
 /// `read_features`: the rows of a layer or standalone table ([`row_source`]) that match `where` and
 /// `selected`, ordered by `order_by`, as `{layer | table, total, matched, rows}`. Only the first
-/// `limit` rows are returned, each with its `_row`, the chosen `fields` and a layer feature's
+/// `limit` rows are returned, each with its `_row` and `_id`, the chosen `fields` and a layer feature's
 /// `_lon`/`_lat`.
 fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
     let src = row_source(s, a)?;
@@ -1341,6 +1332,8 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             let f = ds.features.get(r)?;
             let mut o = serde_json::Map::new();
             o.insert("_row".into(), json!(r));
+            // Its id, which labels.move takes (#3391); a row moves with a sort or an edit.
+            o.insert("_id".into(), json!(ds.features.row(r).map(|f| f.id())));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
             if let Some(c) = f.geometry.as_ref().and_then(|g| lonlat.point(g.extent().center())) {
@@ -1357,7 +1350,16 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                     rustgis_engine::data::Value::Text(t) => json!(clip(t, 200)),
                     d @ (rustgis_engine::data::Value::Date(_) | rustgis_engine::data::Value::DateTime(_)) => json!(d.to_string()),
                 };
-                o.insert(field.name.clone(), v);
+                // A field named like one of the keys above doesn't replace it (#3391), nor takes the
+                // key of a field literally named field:<name>.
+                let mut key = field.name.clone();
+                if ["_row", "_id", "_lon", "_lat"].contains(&key.as_str()) {
+                    key = format!("field:{key}");
+                    while ds.fields.iter().any(|f| f.name == key) {
+                        key = format!("field:{key}");
+                    }
+                }
+                o.insert(key, v);
             }
             Some(Value::Object(o))
         })
@@ -1524,6 +1526,14 @@ mod tests {
     }
     use super::*;
     use rustgis_engine::render::rustgis_tiles::logins;
+
+    /// A clip keeps whole characters: one straddling the limit is dropped, not cut.
+    #[test]
+    fn clip_bytes_drops_a_character_straddling_the_limit() {
+        assert_eq!(clip_bytes("aé", 2), "a");
+        assert_eq!(clip_bytes("aé", 3), "aé");
+        assert_eq!(clip_bytes("abc", 10), "abc");
+    }
 
     #[test]
     fn results_carry_plain_addresses_not_login_wrappers() {

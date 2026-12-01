@@ -17,10 +17,10 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 pub fn commands() -> Vec<C> {
     vec![C::new("stac.addBands", "Add STAC Bands", "Home › Add › Web Data › STAC Search", add_bands).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-        r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
+        r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
     ),
     C::new("stac.addIndex", "Add STAC Index", "Home › Add › Web Data › STAC Search", add_index).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-        r#"{"item": a STAC item (from stac.search), "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue; their scale and offset applied), "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
+        r#"{"item": a STAC item (from stac.search), "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue; their scale and offset applied), "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
     )]
 }
 
@@ -67,11 +67,11 @@ mod desktop {
 
     use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::Raster;
-    use rustgis_map::{Ramp, RasterLayer, RasterRenderer, Stretch};
+    use rustgis_map::{Ramp, RasterRenderer, Stretch};
     use serde_json::{Value, json};
 
     use super::super::layer::{WindowAsked, WindowRaster};
-    use super::super::workflows::{Made, Then, Work};
+    use super::super::workflows::{Work, made_noted};
     use crate::Session;
     use crate::render::rustgis_tiles::stac::{self, bands as sb};
 
@@ -166,10 +166,15 @@ mod desktop {
             None => format!("{} {label}", item.id),
         };
         let channels = [wanted[0].clone(), wanted[1].clone(), wanted[2].clone()];
+        // Taken now: the files are read later, off the session, without its saved logins when
+        // it runs anonymously (a plugin's command).
+        let anonymous = s.web_logins.is_anonymous();
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let (made, notes) = read_and_stack(&name, &channels, &picked, &hrefs, bbox, cell)?;
-            made_saying(made, notes, json!({"bands": channels, "bbox": bbox}))
+            let (made, notes) = read_and_stack(&name, &channels, &picked, &hrefs, bbox, cell, anonymous)?;
+            made_noted(made, notes, json!({"bands": channels, "bbox": bbox}), |layer| {
+                layer.style.renderer = RasterRenderer::Rgb { red: 0, green: 1, blue: 2 };
+            })
         }))
     }
 
@@ -207,10 +212,12 @@ mod desktop {
             None => format!("{} {}", item.id, ix.id.to_ascii_uppercase()),
         };
         let id = ix.id;
+        let anonymous = s.web_logins.is_anonymous();
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let (stacked, notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell)?;
-            let band = rustgis_analysis::rasterops::band_math(&stacked, &expr)?;
+            let (stacked, mut notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell, anonymous)?;
+            let (band, past) = rustgis_analysis::rasterops::band_math_reported(&stacked, &expr)?;
+            notes.extend(rustgis_analysis::rasterops::past_f32_note(past).map(|note| Note::loss(LossCode::DroppedValue, note)));
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
                 return Err(format!(
@@ -219,22 +226,12 @@ mod desktop {
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = rustgis_analysis::rasterops::derive(&stacked, &name, vec![band])?;
-            let then = noted(raster.name.clone(), notes);
-            // The encode below is one step with no look inside it: Cancel is looked at before it.
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let bytes = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
-            let layer_name = raster.name.clone();
-            let mut layer = RasterLayer::from_written(raster, format!("{layer_name}.tif"), bytes);
             // Drawn in colour over the range the index means something in, not grey over this window's own.
             let (ramp, min, max) = index_look(id);
-            layer.style.renderer = RasterRenderer::Stretch { band: 0, ramp, invert: false };
-            layer.style.stretch = Stretch::Custom { min, max, bands: None };
-            Ok(super::super::workflows::made_layer(
-                layer_name,
-                layer,
-                Some(json!({"index": id, "bands": wanted, "bbox": bbox})),
-                Some(then),
-            ))
+            made_noted(raster, notes, json!({"index": id, "bands": wanted, "bbox": bbox}), |layer| {
+                layer.style.renderer = RasterRenderer::Stretch { band: 0, ramp, invert: false };
+                layer.style.stretch = Stretch::Custom { min, max, bands: None };
+            })
         }))
     }
 
@@ -304,7 +301,13 @@ mod desktop {
     /// index's two to three), each bounded by the window reader's own limit on values. An ordinary
     /// window (one band, about 4 million values) is far below it; files of many bands can take up to
     /// about that many times one window's peak, where reading them one at a time took one.
-    pub(super) fn read_windows(files: &[(String, usize)], bbox: [f64; 4], cell: (f64, bool)) -> Result<Vec<WindowRaster>, String> {
+    /// `anonymous`: the files are read without any saved login or implicit credentials.
+    pub(super) fn read_windows(
+        files: &[(String, usize)],
+        bbox: [f64; 4],
+        cell: (f64, bool),
+        anonymous: bool,
+    ) -> Result<Vec<WindowRaster>, String> {
         // The run's request predicate is of this thread: each reader thread is given it, as the shared
         // helpers give their workers, so a request whose claim has gone is not sent.
         let still = rustgis_data::source::remote::current_still();
@@ -317,7 +320,7 @@ mod desktop {
         let mut signed = Vec::with_capacity(files.len());
         for (href, _) in files {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let url = stac::sign_blocking(href)?;
+            let url = crate::service_logins::fetch_url(anonymous, &stac::sign_blocking(href)?);
             // The item is a document's: its files connect to public addresses only, whatever a public-looking
             // name resolves to. Marked (the address as given, and as signed) before any reader starts.
             crate::render::rustgis_tiles::cache::restrict_to_public(href);
@@ -480,6 +483,7 @@ mod desktop {
         hrefs: &[String],
         bbox: [f64; 4],
         cell: (f64, bool),
+        anonymous: bool,
     ) -> Result<(Raster, Vec<Note>), String> {
         // One read for a file, whichever of its bands are wanted (the first to want it sets the count), and
         // every band of the file is read, so the count asked is the file's, not the band's place.
@@ -493,7 +497,7 @@ mod desktop {
                 files.push((href.clone(), band.in_file.max(band.index) as usize));
             }
         }
-        let read = read_windows(&files, bbox, cell)?;
+        let read = read_windows(&files, bbox, cell, anonymous)?;
         // What each file's read said, merged into one notice for a kind (see [`merge_notes`]).
         let mut windows: Vec<(String, WindowRaster)> = Vec::new();
         let mut said: Vec<(Vec<String>, Vec<Note>)> = Vec::new();
@@ -679,30 +683,6 @@ mod desktop {
             b.name = c.clone();
         }
         Ok((raster, notes))
-    }
-
-    /// The made raster, kept as a GeoTIFF and drawn as red, green and blue, with what to say of it
-    /// once it is added (by its name on the map) and what the command answers besides.
-    fn made_saying(raster: Raster, notes: Vec<Note>, extra: Value) -> Result<Made, String> {
-        // The encode is one step with no look inside it: Cancel is looked at before it.
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let bytes = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
-        let name = raster.name.clone();
-        let mut layer = RasterLayer::from_written(raster, format!("{name}.tif"), bytes);
-        layer.style.renderer = RasterRenderer::Rgb { red: 0, green: 1, blue: 2 };
-        let then = noted(name.clone(), notes);
-        Ok(super::super::workflows::made_layer(name, layer, Some(extra), Some(then)))
-    }
-
-    /// What to say of a made layer once it is added: each note, by the layer's name on the map.
-    fn noted(name: String, notes: Vec<Note>) -> Then {
-        Box::new(move |s: &mut Session, v: &mut Value| {
-            let id = v.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok());
-            let added = id.and_then(|id| s.map().layer(id)).map_or(name, |l| l.name.clone());
-            for note in notes {
-                s.say(note.prefixed(&added));
-            }
-        })
     }
 }
 
@@ -967,7 +947,8 @@ mod tests {
         // A claim that has gone: the reads stop before any request is sent, on the reader threads too.
         let gone: rustgis_data::source::remote::Still = std::sync::Arc::new(|| false);
         let files = vec![("https://127.0.0.1:9/a.tif".to_string(), 1), ("https://127.0.0.1:9/b.tif".to_string(), 1)];
-        let err = rustgis_data::source::remote::with_still(gone, || read_windows(&files, [10.0, 45.0, 10.1, 45.1], (10.0, false))).err();
+        let err =
+            rustgis_data::source::remote::with_still(gone, || read_windows(&files, [10.0, 45.0, 10.1, 45.1], (10.0, false), false)).err();
         assert!(err.is_some_and(|e| e.contains("cancelled before it was sent")), "the predicate reached the reads");
     }
 
@@ -1109,7 +1090,7 @@ mod tests {
         let url = "https://rustgis-public-only.example/b.tif";
         assert_eq!(cache::ceiling_for(url), Reach::Local, "unmarked, a URL's ceiling is local");
         let _ = rustgis_data::source::remote::with_still(gone, || {
-            read_windows(&[(url.to_string(), 1)], [10.0, 45.0, 10.1, 45.1], (10.0, false))
+            read_windows(&[(url.to_string(), 1)], [10.0, 45.0, 10.1, 45.1], (10.0, false), false)
         });
         assert_eq!(cache::ceiling_for(url), Reach::Public, "the read of it connects to public addresses only");
     }

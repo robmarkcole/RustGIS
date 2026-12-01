@@ -14,10 +14,11 @@ use crate::render::rustgis_tiles::address::Reach;
 mod capabilities;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
-pub use capabilities::layout_file_bytes;
+pub(crate) use capabilities::{
+    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities,
+};
 #[cfg(test)]
 pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};
-pub(crate) use capabilities::{layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities};
 
 /// A map export cannot keep runtime-only download reservations, even in a larger project.
 pub(crate) fn ensure_map_imports_complete(map: &Map) -> Result<(), String> {
@@ -96,9 +97,11 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-background",
     SIZE_BY_CAPABILITY,
     "picture-markers",
+    crate::cmd::group_file::LAYER_GROUP,
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "raster-shared-files",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -108,6 +111,11 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-stack",
     "layout-chart-facing",
     "layout-chart-outline",
+    "layout-table-look",
+    "layout-table-rows",
+    "layout-colorbar-labels",
+    "layout-north-arrow-font",
+    "layout-scale-bar-font",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -123,7 +131,14 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-counts",
+    "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
+    "layout-extent-indicators",
+    "layout-extent-numbers",
     "layout-legend-order",
+    "layout-legend-column-breaks",
+    "layout-legend-one-row",
+    "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -132,6 +147,8 @@ pub const CAPABILITIES: &[&str] = &[
     "label-clearance",
     "svg-markers",
     "label-duplicates",
+    "layer-raster-mask",
+    "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
     "layout-text-statistics",
@@ -140,6 +157,10 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-shadow-softness",
     "shaded-relief-aerial",
     "shaded-relief-terrain-type",
+    "shaded-relief-flats",
+    "layout-publication-crs",
+    "shaded-relief-generalize",
+    PROJECT_OPEN_LAYOUT,
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -151,6 +172,9 @@ pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
 /// (`Project::coordinate_system`, `Project::crs_from_first_layer`, #2032 C3a): an older reader
 /// would save it again without them.
 pub(crate) const PROJECT_CRS: &str = "project-crs";
+/// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
+/// save it again without it.
+pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// The most entries a document's `requires` may list: past it the document is refused without
@@ -463,6 +487,10 @@ pub struct Project {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
     pub layouts: Vec<rustgis_map::layout::Layout>,
+    /// The layout shown when the project was saved, an index into `layouts`; none is the map
+    /// view. Kept as the session's open layout after each command, and opened with the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_layout: Option<usize>,
     /// Folder connections shown in the Browser.
     #[serde(default)]
     pub folders: Vec<String>,
@@ -912,7 +940,7 @@ pub struct ProjectedCells {
 }
 
 /// A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer
-/// of step n (1-based). A model drawn in ModelBuilder keeps its `graph` too, which is what runs;
+/// of step n (1-based). A model drawn in Model Designer keeps its `graph` too, which is what runs;
 /// `steps` then holds the same tools in run order, for older versions and web tools.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -924,7 +952,7 @@ pub struct Model {
     pub graph: Option<ModelGraph>,
 }
 
-/// A model as ModelBuilder draws it: input, tool and output nodes joined by edges from an output
+/// A model as Model Designer draws it: input, tool and output nodes joined by edges from an output
 /// port to an input port (see `crate::model`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1341,6 +1369,7 @@ impl Project {
             next_table_id: 1,
             gp_history: Vec::new(),
             layouts: Vec::new(),
+            open_layout: None,
             folders: Vec::new(),
             styles: Vec::new(),
             ramps: Vec::new(),
@@ -1551,6 +1580,13 @@ impl Project {
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self) -> Vec<(ReadPart, NoticeText)> {
         let mut notices = self.repair(true, "while opening the project");
+        // Frames centred where their map's projection can't show the centre (a pole on Web
+        // Mercator) are drawn centred elsewhere: one counted notice for them all, as
+        // `layout.import` says it (#2684). Said as the project opens only, not on each later
+        // repair (a map imported, a layer file added), which leaves the layouts as they were.
+        if let Some(said) = crate::cmd::layout::unplaced_in_layouts(&self.layouts, &self.maps, None) {
+            notices.push((ReadPart::Layouts, said.into()));
+        }
         // Pages naming a map the project doesn't have are drawn over the active map (#3191).
         use crate::cmd::presentation::{PagesOf, pages_without_their_map};
         notices.extend(pages_without_their_map(self, PagesOf::All).map(|notice| (ReadPart::Items, notice)));
@@ -1593,6 +1629,7 @@ impl Project {
                 repairs.push((l.name.clone(), r));
             }
         }
+        let mut added_fields: Vec<String> = Vec::new();
         let mut notices: Vec<(ReadPart, NoticeText)> =
             layout_notices(&self.name, when, layouts_dropped, &repairs).into_iter().map(|n| (ReadPart::Layouts, n.into())).collect();
         let mut done = Repaired::default();
@@ -1798,6 +1835,11 @@ impl Project {
                         src.error = Some(error);
                     }
                 }
+                // The raster reads as its layer does: the flag isn't saved with the raster, so it
+                // is mirrored before any read below, not only for those read in place.
+                if let Some(rl) = &mut l.raster {
+                    rl.anonymous |= l.anonymous;
+                }
                 // Read in place, read together below.
                 if let Some(rl) = &mut l.raster
                     && rl.data.is_none()
@@ -1814,12 +1856,12 @@ impl Project {
                 // before): reading a project fetches nothing with another session's keys.
                 if let Some(src) = &mut l.source {
                     l.dataset.windowed = true;
-                    if !src.is_open()
-                        && src.error.is_none()
-                        && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
-                        && let Err(e) = src.open()
-                    {
-                        log::warn!("{}: {e}", l.name);
+                    if !src.is_open() && src.error.is_none() && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
+                        match l.open_saved_source() {
+                            Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
+                            Ok(None) => {}
+                            Err(e) => log::warn!("{}: {e}", l.name),
+                        }
                     }
                 }
                 l.normalize_selection();
@@ -1833,8 +1875,21 @@ impl Project {
             }
             read_in_place(m);
         }
+        // One notice, however many layers gained fields: the first few of them by name.
+        if !added_fields.is_empty() {
+            let more = added_fields.len().saturating_sub(5);
+            added_fields.truncate(5);
+            let more = if more > 0 { format!("; and {more} more layer(s)") } else { String::new() };
+            notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
+        }
         notices.extend(done.notices(&self.name, when));
         notices
+    }
+
+    /// The layout the project was saved with open, as a session opens it; an index the project
+    /// has no layout for is the map view.
+    pub(crate) fn saved_open_layout(&self) -> Option<usize> {
+        self.open_layout.filter(|i| *i < self.layouts.len())
     }
 
     pub fn map(&self) -> &Map {
@@ -2197,7 +2252,9 @@ pub(crate) fn read_in_place(m: &mut Map) {
         .iter_mut()
         .filter_map(|l| {
             let name = l.name.clone();
+            let anon = l.anonymous;
             let rl = l.raster.as_mut()?;
+            rl.anonymous |= anon;
             (rl.in_place && rl.error.is_none() && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed))
                 .then_some((name, rl))
         })
@@ -2813,14 +2870,14 @@ pub(crate) fn layout_notices(
     let adjusted = total(|r| r.elements_adjusted);
     if adjusted > 0 {
         notices.push(format!(
-            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference or a background on a map frame repaired {when} (in {})",
+            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {})",
             layout_names(repairs, |r| r.elements_adjusted)
         ));
     }
     let cut = total(|r| r.elements_cut);
     if cut > 0 {
         notices.push(format!(
-            "{name}: {cut} layout element(s) with a name, text, polygon points, section lines, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {})",
+            "{name}: {cut} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {})",
             layout_names(repairs, |r| r.elements_cut)
         ));
     }
@@ -2901,6 +2958,7 @@ impl Durable for Project {
             next_table_id: _,
             gp_history,
             layouts: _,
+            open_layout: _,
             folders: _,
             styles: _,
             ramps: _,

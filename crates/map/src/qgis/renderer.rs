@@ -168,9 +168,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
                     "as nothing: no category is drawn"
                 };
                 // (Quoted up to 80 characters: one too long to read is longer than `expr::MAX_LEN`.)
-                let a = attr.trim();
-                let shown: String = a.chars().take(80).collect();
-                let shown = if shown.len() < a.len() { format!("{shown}…") } else { shown };
+                let shown = super::quoted_expression(attr);
                 report.approximated(
                     layer,
                     format!("its classes by the expression `{shown}`, empty or too long to read: every feature drawn {drawn}"),
@@ -254,6 +252,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         class_fills,
         other_fills,
         expression,
+        keep_order: false,
     });
     // Its boolean categories, matched to the layer's field or the expression's value where the
     // layer is added (each value once).
@@ -486,6 +485,7 @@ fn unique(
         class_fills,
         other_fills,
         expression,
+        keep_order: false,
     });
 }
 

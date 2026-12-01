@@ -18,9 +18,9 @@ pub(in crate::cmd::layout) fn gives_chart_options(p: &Value) -> bool {
 }
 
 /// Whether `p` gives an element that isn't a chart the options only a chart takes: a scale bar
-/// takes `decimals` as its own, in the same shape.
-pub(in crate::cmd::layout) fn gives_chart_options_to(p: &Value, scale_bar: bool) -> bool {
-    gives_chart_data(p) || CHART_LOOK_KEYS.iter().any(|k| !(scale_bar && *k == "decimals") && gives(p, k))
+/// and a colorbar (`decimals_too`) take `decimals` as their own, in the same shape.
+pub(in crate::cmd::layout) fn gives_chart_options_to(p: &Value, decimals_too: bool) -> bool {
+    gives_chart_data(p) || CHART_LOOK_KEYS.iter().any(|k| !(decimals_too && *k == "decimals") && gives(p, k))
 }
 
 /// Whether `p` tells a chart what to draw, which it says its losses of again.
@@ -52,11 +52,32 @@ pub(in crate::cmd::layout) fn gives_scale_bar_details(p: &Value) -> bool {
 /// A whole number from 0 to `hi` given as `k`, when it's given (and not null): an error when it's
 /// not a number, not whole or out of range.
 pub(in crate::cmd::layout) fn given_count(p: &Value, k: &str, hi: usize) -> Result<Option<usize>, String> {
-    let what = format!("a whole number from 0 to {hi}");
+    given_count_from(p, k, 0, hi)
+}
+
+/// [`given_count`] with a lowest count other than 0: one outside `lo..=hi` is refused, not held
+/// to the nearest end.
+pub(in crate::cmd::layout) fn given_count_from(p: &Value, k: &str, lo: usize, hi: usize) -> Result<Option<usize>, String> {
+    let what = format!("a whole number from {lo} to {hi}");
     match given_num(p, k, &what)? {
-        Some(n) if n >= 0.0 && n.fract() == 0.0 && n <= hi as f64 => Ok(Some(n as usize)),
+        Some(n) if n >= lo as f64 && n.fract() == 0.0 && n <= hi as f64 => Ok(Some(n as usize)),
         Some(_) => Err(format!("{k} is {what}")),
         None => Ok(None),
+    }
+}
+
+/// A scale bar's or colorbar's `"decimals"`, when given (and not null): `"auto"`, as none, or a
+/// whole number from 0 to `most`, given as the counts are.
+pub(in crate::cmd::layout) fn given_decimals(p: &Value, most: usize) -> Result<Option<Option<u8>>, String> {
+    match p.get("decimals").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) if v.as_str().is_some_and(|t| t.trim().eq_ignore_ascii_case("auto")) => Ok(Some(None)),
+        Some(_) => given_count(p, "decimals", most)
+            .ok()
+            .flatten()
+            .and_then(|n| u8::try_from(n).ok())
+            .map(|n| Some(Some(n)))
+            .ok_or_else(|| format!("decimals is \"auto\" or a whole number from 0 to {most}")),
     }
 }
 
@@ -66,6 +87,15 @@ pub(in crate::cmd::layout) fn given_name<'a>(p: &'a Value, k: &str, names: &str)
     match p.get(k).filter(|v| !v.is_null()) {
         Some(v) => v.as_str().map(Some).ok_or_else(|| format!("{k} is {names}")),
         None => Ok(None),
+    }
+}
+
+/// The layer given as `layer` in `map`, by its name, its id or its id as text (#3509), when it's
+/// given (and not null): an error when it's neither text nor a number.
+pub(in crate::cmd::layout) fn given_layer_in<'a>(map: &'a rustgis_map::Map, p: &'a Value, names: &str) -> Result<Option<&'a str>, String> {
+    match p.get("layer") {
+        Some(Value::String(_) | Value::Number(_)) => crate::cmd::given_layer_name(map, p, "layer"),
+        _ => given_name(p, "layer", names),
     }
 }
 
@@ -346,8 +376,8 @@ pub(in crate::cmd::layout) fn chart_update(
         ..
     } = &e.kind
     else {
-        let bar = matches!(e.kind, ElementKind::ScaleBar { .. });
-        return if gives_chart_options_to(p, bar) { Err(ONLY_CHART_OPTIONS.into()) } else { Ok(None) };
+        let decimals_too = matches!(e.kind, ElementKind::ScaleBar { .. } | ElementKind::Colorbar { .. });
+        return if gives_chart_options_to(p, decimals_too) { Err(ONLY_CHART_OPTIONS.into()) } else { Ok(None) };
     };
     if checked.is_none() && !gives_chart_options(p) && !changes_chart_look(p) {
         return Ok(None);
@@ -417,14 +447,14 @@ pub(in crate::cmd::layout) fn chart_update(
     Ok(Some((o, Some(to.name.clone()), said)))
 }
 
-/// Says [`chart_notices`] of the chart `id` of layout `li`: what it leaves out of what it is told
-/// to draw (an existing loss made said) and whether its box is too small for it. It reads each
-/// feature of the chart's layer once, on the command's thread, as drawing the chart does on every
-/// draw of the page: run when a chart is added, told what to draw or coloured by classes; resized
-/// or restyled, it reads them too, for [`say_chart_crowded`] to say the last alone: whether the
-/// box is too small depends on the bars, and the Layout view reads them on this thread as well
-/// when it draws the edited page. An export
-/// says [`chart_notices`] of what its pages drew.
+/// Says [`chart_notices`] of the chart `id` of layout `li`: what it leaves out of what it is told to
+/// draw (an existing loss made said) and whether its box is too small for it. It reads the chart's
+/// layer, its definition query over every feature and then the features it keeps, on the command's
+/// thread, as drawing the chart does on every draw of the page: run when a chart is added, told what to
+/// draw or coloured by classes; resized or restyled, it reads them too, for [`say_chart_crowded`] to
+/// say the last alone: whether the box is too small depends on the bars, and the Layout view reads them
+/// on this thread as well when it draws the edited page. An export says [`chart_notices`] of what its
+/// pages drew.
 pub(in crate::cmd::layout) fn say_chart_losses(s: &mut Session, li: usize, id: u32) {
     say_chart(s, li, id, false);
 }
@@ -441,7 +471,14 @@ fn say_chart(s: &mut Session, li: usize, id: u32, crowded_only: bool) {
         let Some(e) = l.element(id) else { return };
         let ElementKind::Chart { frame, layer, .. } = &e.kind else { return };
         // Read as the page draws it: at the frame's scale and on the series page shown.
-        let Some((m, env)) = rustgis_render::layout::frame_page_env(l, &s.project.maps, *frame) else { return };
+        let (m, env) = match rustgis_render::layout::frame_page_env(l, &s.project.maps, *frame) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(error) => {
+                s.warn(error);
+                return;
+            }
+        };
         let Some(data) = m.layer_by_name(layer).and_then(|fl| e.kind.chart_data_of(fl, &env)) else { return };
         chart_notices(e, &data, crowded_only)
     };

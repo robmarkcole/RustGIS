@@ -332,6 +332,14 @@ fn not_a_tile(z: u8, x: u32, y: u32) -> String {
     format!("{z}/{x}/{y} isn't a tile (zoom 0–30, x and y below 2^zoom)")
 }
 
+/// The bytes of an archive's header.
+const HEADER: usize = 127;
+
+/// The bytes `v` takes as a varint, seven bits to each.
+fn varint_length(v: u64) -> usize {
+    ((v | 1).ilog2() / 7 + 1) as usize
+}
+
 /// How many bytes were written to it.
 struct Length(usize);
 
@@ -369,6 +377,8 @@ pub struct Builder<'a> {
     data: Buffer<'a>,
     limit: &'a Limit,
     entries: Vec<Entry>,
+    /// The least the directories come to, for the entries so far.
+    directory: usize,
     /// Where each tile stored lies in the data (offset, length), by the hash of its bytes.
     stored: HashMap<u64, Vec<(u64, u64)>>,
     hasher: RandomState,
@@ -385,6 +395,7 @@ impl<'a> Builder<'a> {
             data: limit.buffer(),
             limit,
             entries: Vec::new(),
+            directory: 0,
             stored: HashMap::new(),
             hasher: RandomState::new(),
             contents: 0,
@@ -434,9 +445,13 @@ impl<'a> Builder<'a> {
             e.run_length += 1;
             return Ok(());
         }
-        // Each entry takes four bytes of a directory at least, so many of one tile's bytes can't pass
-        // the limit in what is held before the directories are made.
-        let least = (self.entries.len() + 1).saturating_mul(4).saturating_add(127);
+        // What it takes of the directories, as [`write_dir`] writes it: leaves take no less, so many
+        // of one tile's bytes are refused here, before the directories are made.
+        let after = self.entries.last();
+        let next = after.is_some_and(|e| e.offset + e.length == offset);
+        let parts = [id - after.map_or(0, |e| e.tile_id), 1, length, if next { 0 } else { offset + 1 }];
+        self.directory = parts.into_iter().map(varint_length).fold(self.directory, usize::saturating_add);
+        let least = self.directory.saturating_add(HEADER);
         self.limit.fits(self.data.written().len().saturating_add(least)).map_err(|e| e.to_string())?;
         self.entries.push(Entry { tile_id: id, offset, length, run_length: 1 });
         Ok(())
@@ -458,7 +473,7 @@ impl<'a> Builder<'a> {
         let mut root = write_dir(&entries);
         let mut leaves = Vec::new();
         let mut per_leaf = 4096usize;
-        while 127 + root.len() > HEAD as usize {
+        while HEADER + root.len() > HEAD as usize {
             leaves.clear();
             let mut index = Vec::new();
             for chunk in entries.chunks(per_leaf) {
@@ -470,7 +485,7 @@ impl<'a> Builder<'a> {
             root = write_dir(&index);
             per_leaf = per_leaf.checked_mul(2).ok_or("too many tiles")?;
         }
-        let root_at = 127u64;
+        let root_at = HEADER as u64;
         let meta_at = root_at + root.len() as u64;
         let leaf_at = meta_at + meta.len() as u64;
         let data_at = leaf_at + leaves.len() as u64;
@@ -577,14 +592,22 @@ pub(crate) fn forget() {
 }
 
 /// Forgets what was read of one archive (its header, and its directories), but not a read under
-/// way: a failed read is made again with whatever login now signs the archive's address.
+/// way: a failed read is made again with whatever login now signs the archive's address. The
+/// app forgets them together ([`forget_archives`]).
+#[cfg(test)]
 pub(crate) fn forget_archive(archive: &str) {
-    let mut all = archives().lock().unwrap_or_else(|e| e.into_inner());
-    if all.get(archive).is_some_and(|s| !matches!(s, State::Loading(_))) {
-        all.remove(archive);
+    forget_archives(&std::collections::HashSet::from([archive.to_string()]));
+}
+
+/// Forgets what was read of each archive of `archives_of` (its header, and its directories), but
+/// not a read under way, going through each cache once for them all: a failed read is made again
+/// with whatever login now signs the archive's address.
+pub(crate) fn forget_archives(archives_of: &std::collections::HashSet<String>) {
+    if archives_of.is_empty() {
+        return;
     }
-    drop(all);
-    leaves().lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, _), l| a != archive || matches!(l, Leaf::Loading(_)));
+    archives().lock().unwrap_or_else(|e| e.into_inner()).retain(|a, s| !archives_of.contains(a) || matches!(s, State::Loading(_)));
+    leaves().lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, _), l| !archives_of.contains(a) || matches!(l, Leaf::Loading(_)));
 }
 
 /// Pending callbacks are returned for disposal outside the revision lock: dropping a tile's
@@ -1298,6 +1321,33 @@ fn gunzip(b: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Many tiles of two payloads take two bytes of data and a large directory: refused as the
+    /// tiles are added, before the directories are made, and the same archive fits its own size.
+    #[test]
+    fn an_archives_directories_are_held_to_its_limit_as_tiles_are_added() {
+        let about = NewArchive {
+            tile_type: TileType::Png,
+            gzipped_tiles: false,
+            bounds: [-180.0, -85.0, 180.0, 85.0],
+            metadata: serde_json::json!({}),
+        };
+        let build = |limit: &Limit| {
+            let mut archive = Builder::new(limit);
+            let mut ids: Vec<(u64, u32, u32)> = (0..64).flat_map(|y| (0..64).map(move |x| (tile_id(12, x, y), x, y))).collect();
+            ids.sort_unstable();
+            for (n, (_, x, y)) in ids.into_iter().enumerate() {
+                archive.push(12, x, y, &[(n % 2) as u8]).map_err(|_| n)?;
+            }
+            archive.finish(&about).map_err(|_| usize::MAX)
+        };
+        let whole = build(&Limit::none()).unwrap();
+        assert_eq!(build(&Limit::new(whole.len())).unwrap(), whole);
+        assert_eq!(build(&Limit::new(whole.len() - 1)), Err(usize::MAX));
+        // Half the room: stopped at about half the tiles.
+        let half = build(&Limit::new(whole.len() / 2)).unwrap_err();
+        assert!((1500..2500).contains(&half), "{half}");
+    }
 
     #[test]
     fn retired_context_cannot_start_or_join_archive_reads() {

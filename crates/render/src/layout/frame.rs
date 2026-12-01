@@ -21,6 +21,8 @@ pub(super) struct FrameOver<'a> {
     pub(super) grid: Option<(&'a Grid, bool)>,
     /// The section lines drawn, each with its ends ([`section_ends`]).
     pub(super) sections: &'a [(&'a Section, SectionEnds)],
+    /// The frame's shape, which the attribution stays inside; none for its whole box.
+    pub(super) shape: Option<&'a FrameShape>,
 }
 
 /// [`frame_map`] on a canvas: one that records (see [`crate::canvas`]) when `record` and the
@@ -43,7 +45,7 @@ pub(super) fn frame_canvas(
     let img = img?;
     *pending |= img.tiles_pending || img.data_pending || shadows;
     let grid = over.grid.map(|(g, comma)| (&*map, view, g, comma));
-    Some(finish_frame(img, view.pixels_per_point, grid, over.sections))
+    Some(finish_frame(img, view.pixels_per_point, grid, over.sections, over.shape))
 }
 
 /// [`frame_map`] without waiting for tiles still on their way, for a preview drawn while the
@@ -56,7 +58,7 @@ pub fn frame_map_preview(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: 
 /// Map preview during a layout pan, using the same expression context as its page.
 pub fn frame_map_preview_with(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp: f64, env: &Env) -> Option<Pixmap> {
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
-    crate::render_cpu(map, &view, false, false, &mut None, env).map(|img| finish_frame(img, ppp, None, &[]).into_pixmap())
+    crate::render_cpu(map, &view, false, false, &mut None, env).map(|img| finish_frame(img, ppp, None, &[], None).into_pixmap())
 }
 
 /// A rendered frame map with its labels, its `grid` (drawn on `map` in `view`, with a decimal
@@ -68,6 +70,7 @@ pub(super) fn finish_frame(
     ppp: f64,
     grid: Option<(&Map, &View, &Grid, bool)>,
     sections: &[(&Section, SectionEnds)],
+    shape: Option<&FrameShape>,
 ) -> Canvas {
     let crate::Rendered { pixmap, recorded, labels, unplaced, label_layers, attribution, .. } = img;
     let mut pm = recorded.unwrap_or_else(|| Canvas::from_pixmap(pixmap));
@@ -80,7 +83,10 @@ pub(super) fn finish_frame(
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
     let (w, h) = (pm.width() as f32 / ppp as f32, pm.height() as f32 / ppp as f32);
-    let inset = crate::attribution_text(&attribution).map_or((0.0, 0.0), |(_, tw)| attribution_inset((w, h), tw, &kept_clear));
+    let inset = crate::attribution_text(&attribution).map_or((0.0, 0.0), |(_, tw)| match shape {
+        Some(s) if !matches!(s, FrameShape::Rectangle) => attribution_in_shape((w, h), tw, s, &kept_clear),
+        _ => attribution_inset((w, h), tw, &kept_clear),
+    });
     crate::draw_attribution(&mut pm, &attribution, ppp as f32, inset);
     pm
 }
@@ -123,6 +129,85 @@ pub(super) fn attribution_inset((w, h): (f32, f32), tw: f32, labels: &[(Edge, [f
         }
     }
     (bottom, right)
+}
+
+/// The most cells a shape is searched in for the attribution's place: a 5000 mm page's frame has
+/// some 200 million points.
+pub(super) const ATTRIBUTION_MASK_CELLS: f32 = 4_000_000.0;
+
+/// Cells a point of that search on a `w` × `h` point frame.
+pub(super) fn attribution_mask_scale((w, h): (f32, f32)) -> f32 {
+    (ATTRIBUTION_MASK_CELLS / (w * h)).sqrt().min(1.0)
+}
+
+/// [`attribution_inset`] on a frame of another `shape` than a rectangle, whose box's corner the
+/// shape cuts off: the credit goes on the lowest row of the shape that holds all of it clear of
+/// every one of the `labels`, against the right end of its room there. One that no row holds so
+/// is centred on the widest room clear of them (of rows with none, on the widest inside the
+/// shape), the lowest of those as wide; on a shape lower than the credit everywhere, which has
+/// no such row, it lies across the shape's middle.
+pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> (f32, f32) {
+    let size = crate::ATTRIBUTION_SIZE;
+    // The shape at a cell a point (fewer on a huge frame), cut as the frame's drawing is
+    // ([`shape_path`]).
+    let scale = attribution_mask_scale((w, h));
+    let (cols, rows) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
+    let Some(mut mask) = Mask::new(cols, rows) else { return (0.0, 0.0) };
+    let Some(path) = Rect::from_xywh(0.0, 0.0, w, h).and_then(|r| shape_path(shape, r)) else { return (0.0, 0.0) };
+    mask.fill_path(&path, FillRule::Winding, true, Transform::from_scale(scale, scale));
+    // The rows the credit takes, its halo included, and the gaps at its right and from a label.
+    let band = ((size * 1.6 * scale).ceil() as u32).min(rows);
+    let (margin, gap) = (crate::ATTRIBUTION_MARGIN, 2.0);
+    // The room it needs across, in cells.
+    let room = (tw + margin) * scale;
+    // Per column, how many rows up to this one are inside the shape.
+    let mut inside = vec![0u32; cols as usize];
+    // The credit's right end and its foot on the lowest row holding it; of the widest room, its
+    // length clear of the labels (with none, inside the shape), its middle and its foot.
+    let middle = path.bounds();
+    let across = ((middle.left() + middle.right()) / 2.0 * scale, (middle.top() + middle.bottom()) / 2.0 * scale + band as f32 / 2.0);
+    let (mut lowest, mut widest) = (None, ((0u32, 0u32), across.0, across.1));
+    for (y, line) in mask.data().chunks_exact(cols as usize).enumerate() {
+        for (n, &a) in inside.iter_mut().zip(line) {
+            // Wholly inside: a cell half covered would let the credit past the edge by half a cell.
+            *n = if a == u8::MAX { *n + 1 } else { 0 };
+        }
+        let foot = y as u32 + 1;
+        if foot < band {
+            continue;
+        }
+        let (top, foot) = ((foot - band) as f32, foot as f32);
+        // Each label's box with its gap, in cells.
+        let in_row: Vec<[f32; 4]> = labels
+            .iter()
+            .map(|(_, b)| [b[0] - gap, b[1] - gap, b[2] + gap, b[3] + gap].map(|v| v * scale))
+            .filter(|b| b[1] < foot && top < b[3])
+            .collect();
+        // The columns in a row inside the shape, and those of them clear of the labels.
+        let (mut run, mut free) = (0u32, 0u32);
+        for (x, &n) in inside.iter().enumerate() {
+            let full = n >= band;
+            let x = x as f32;
+            run = if full { run + 1 } else { 0 };
+            free = if full && !in_row.iter().any(|b| x < b[2] && b[0] < x + 1.0) { free + 1 } else { 0 };
+            let found = (free, if free == 0 { run } else { 0 });
+            if run > 0 && (found > widest.0 || (found == widest.0 && foot > widest.2)) {
+                let length = if free > 0 { free } else { run };
+                widest = (found, x + 1.0 - length as f32 / 2.0, foot);
+            }
+            // The rightmost room of the lowest row wins.
+            if free as f32 >= room {
+                lowest = Some((x + 1.0, foot));
+            }
+        }
+    }
+    // Where [`crate::draw_attribution`] centres a credit this far in and up.
+    let (cx, foot) = match lowest {
+        Some((end, foot)) => (end / scale - margin - tw / 2.0, foot),
+        None => (widest.1 / scale, widest.2),
+    };
+    let cy = (foot - band as f32 / 2.0) / scale;
+    (h - size * 0.9 - cy, w - cx - tw.min(w) / 2.0 - margin)
 }
 
 pub(super) fn shape_path(shape: &FrameShape, r: Rect) -> Option<tiny_skia::Path> {
@@ -477,12 +562,7 @@ pub(super) fn frame_viewport(
 /// doesn't, a globe frame's around a pole, which runs a whole turn, at ±180°.
 pub(super) fn ring_on_flat(map: &Map, mid: Option<Coord>, ring: &[Option<Coord>], from_globe: bool) -> Vec<Option<Coord>> {
     use rustgis_data::Geometry;
-    let (west, east) = ring.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(w, e), c| (w.min(c.x), e.max(c.x)));
-    let around_pole = from_globe && east - west >= 360.0 - 1e-6;
-    let shift = match (from_globe && !around_pole && west <= east, mid) {
-        (true, Some(mid)) => 360.0 * ((mid.x - (west + east) / 2.0) / 360.0).round(),
-        _ => 0.0,
-    };
+    let RingTurn { shift, around_pole, .. } = ring_turn(mid, ring, from_globe);
     let shifted = ring.iter().map(|c| c.map(|c| Coord::new(c.x + shift, c.y)));
     let flat = map.flat();
     let edge = match &flat {
@@ -501,6 +581,26 @@ pub(super) fn ring_on_flat(map: &Map, mid: Option<Coord>, ring: &[Option<Coord>]
         return shifted;
     };
     pieces.into_iter().flat_map(|p| p.into_iter().map(Some).chain([None])).collect()
+}
+
+/// How [`ring_on_flat`] takes a ring: the turn of longitude it moves it by to sit by the map's
+/// middle, whether it runs round a pole (which is not moved), and the middle of its longitudes,
+/// unless it does.
+struct RingTurn {
+    shift: f64,
+    around_pole: bool,
+    middle: Option<f64>,
+}
+
+fn ring_turn(mid: Option<Coord>, ring: &[Option<Coord>], from_globe: bool) -> RingTurn {
+    let (west, east) = ring.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(w, e), c| (w.min(c.x), e.max(c.x)));
+    let around_pole = from_globe && east - west >= 360.0 - 1e-6;
+    let middle = (!around_pole && west <= east).then_some((west + east) / 2.0);
+    let shift = match (middle.filter(|_| from_globe), mid) {
+        (Some(middle), Some(mid)) => 360.0 * ((mid.x - middle) / 360.0).round(),
+        _ => 0.0,
+    };
+    RingTurn { shift, around_pole, middle }
 }
 
 /// Strokes the ring `ring` (longitude, latitude) on a frame's map `width` points wide: another
@@ -569,4 +669,48 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
     if let Some(p) = pb.finish() {
         pm.stroke_path(&p, &paint(color, 1.0), &Stroke { width: width * ppp, ..Stroke::default() }, Transform::identity(), None);
     }
+}
+
+/// Where a map frame of `map` at `center` and `scale`, `size` mm large and facing north, draws the
+/// number of its outline of another such frame of the same map, `of` its centre, scale and size
+/// (#3394): in mm from the frame's top left. `None` where it draws none.
+pub fn extent_number_mm(
+    map: &Map,
+    center: Coord,
+    scale: f64,
+    (w, h): (f64, f64),
+    (of_center, of_scale, (of_w, of_h)): (Coord, f64, (f64, f64)),
+) -> Option<(f64, f64)> {
+    let pt = rustgis_map::layout::PT_PER_MM;
+    let camera = |center, scale| rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0);
+    let view = View { width: w * pt, height: h * pt, pixels_per_point: 1.0, camera: camera(center, scale), sky: false };
+    let of = camera(of_center, of_scale);
+    let ring = frame_outline_lonlat(map, &of, of_w * pt, of_h * pt);
+    let middle = map.to_lonlat(of.center).filter(|_| ring.iter().any(Option::is_some))?;
+    let (x, y) = place_lonlat(map, &view, middle, &ring, map.projection.is_globe())?;
+    let (x, y) = (f64::from(x) / pt, f64::from(y) / pt);
+    ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((x, y))
+}
+
+/// Where a frame's map shows `c` (longitude, latitude), the middle of the frame outlined by
+/// `ring`, in pixels of its drawing: moved and cut as [`outline_lonlat`] moves and cuts that ring,
+/// so it falls with the outline, on the piece holding it. `None` where the map can't show it.
+pub(super) fn place_lonlat(map: &Map, view: &View, c: Coord, ring: &[Option<Coord>], from_globe: bool) -> Option<(f32, f32)> {
+    let (x, y) = if map.projection.is_globe() {
+        rustgis_map::globe::Globe::new(&view.camera, view.width, view.height).forward(c)
+    } else {
+        let mid = map.to_lonlat(view.camera.center);
+        let RingTurn { shift, middle, .. } = ring_turn(mid, ring, from_globe);
+        // A globe frame's ring runs on from its first point, which can leave it a turn from its
+        // middle's longitude: the middle is brought to the ring's turn, then moved with it.
+        let own = middle.filter(|_| from_globe).map_or(0.0, |m| 360.0 * ((m - c.x) / 360.0).round());
+        let c = Coord::new(c.x + own + shift, c.y);
+        // Moved already, so only cut at the map's edge; as a ring of no length, since the cut
+        // takes lines.
+        let placed = ring_on_flat(map, mid, &[Some(c), Some(c)], false);
+        let c = placed.into_iter().flatten().next()?;
+        map.to_map(c).and_then(|m| view.camera.try_to_screen(m, view.width, view.height))
+    }?;
+    let ppp = view.pixels_per_point as f32;
+    Some((x as f32 * ppp, y as f32 * ppp))
 }

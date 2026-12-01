@@ -7,14 +7,15 @@ pub(super) use table::table_work;
 
 use std::path::Path;
 
-use rustgis_data::io::{GpkgMode, GpkgTable, GpkgWritten};
+use rustgis_data::capped::Limit;
+use rustgis_data::io::{DeclarationChanges, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
 use rustgis_data::raster::Crs;
 use rustgis_render::View;
 use serde_json::{Value, json};
 
 use super::exports::{Room, Work, Wrote};
 use super::{f, need_layer, ps};
-use crate::{CommandSpec as C, Session};
+use crate::{CommandSpec as C, Session, notice_text::NoticeText};
 
 /// The map export binds exactly the map and tile routes the worker will copy.
 fn map_inputs(s: &super::InputContext<'_>, _: &Value) -> Result<super::Inputs, String> {
@@ -64,8 +65,66 @@ pub fn gpkg_table(p: &Value, ext: &str) -> Result<GpkgTable, String> {
     Ok(GpkgTable { mode, name })
 }
 
+/// A committed overwrite's declaration changes. File and column names stay literal when
+/// the front end formats the notice.
+fn declaration_change_note(path: &str, table: Option<&str>, changes: &DeclarationChanges) -> Option<NoticeText> {
+    let clean = |name: &str| -> NoticeText { name.chars().map(rustgis_data::io::dbf_notice_char).collect::<String>().into() };
+    let target = match table {
+        Some(table) => {
+            NoticeText::format("{path} ({table})", [("path", clean(path)), ("table", rustgis_data::io::dbf_notice_name(table).into())])
+        }
+        None => clean(path),
+    };
+    let (columns, unresolved) = match changes {
+        DeclarationChanges::Unchanged => return None,
+        DeclarationChanges::Unavailable => {
+            return Some(NoticeText::format("{target}: could not compare the old column declarations", [("target", target)]));
+        }
+        DeclarationChanges::Compared { columns, unresolved } => (columns, *unresolved),
+    };
+    if columns.is_empty() {
+        let key = if unresolved == 1 {
+            "{target}: could not compare {count} column declaration"
+        } else {
+            "{target}: could not compare {count} column declarations"
+        };
+        return Some(NoticeText::format(key, [("target", target), ("count", unresolved.to_string().into())]));
+    }
+    let key = if columns.len() == 1 {
+        "{target}: changed {count} column declaration ({columns})"
+    } else {
+        "{target}: changed {count} column declarations ({columns})"
+    };
+    const SHOWN: usize = 5;
+    let mut listed = NoticeText::list(columns.iter().take(SHOWN).map(|name| rustgis_data::io::dbf_notice_name(name).into()));
+    if columns.len() > SHOWN {
+        listed =
+            NoticeText::format("{columns} and {count} more", [("columns", listed), ("count", (columns.len() - SHOWN).to_string().into())]);
+    }
+    let changed = NoticeText::format(key, [("target", target), ("count", columns.len().to_string().into()), ("columns", listed)]);
+    if unresolved == 0 {
+        Some(changed)
+    } else {
+        let key = if unresolved == 1 {
+            "{changed}. Could not compare {count} declaration"
+        } else {
+            "{changed}. Could not compare {count} declarations"
+        };
+        Some(NoticeText::format(key, [("changed", changed), ("count", unresolved.to_string().into())]))
+    }
+}
+
+/// Keeps a committed write's declaration notice through later workflow rollback.
+fn report_declaration_change(s: &mut Session, note: Option<NoticeText>) {
+    if let Some(note) = note {
+        let mark = s.notice_mark();
+        s.notify_text(note, false);
+        s.retain_written_notices(mark);
+    }
+}
+
 /// File-only GeoPackage diagnostics, available even if delivery cannot refresh live layers.
-fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWritten) -> Vec<String> {
+fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWritten) -> Vec<NoticeText> {
     let mut notes = Vec::new();
     // A new file's table is said only when it isn't the name asked for, or by default the
     // layer's (a reserved name is prefixed, control characters and edge spaces dropped); one
@@ -83,7 +142,7 @@ fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWr
                 table.table
             )
         };
-        notes.push(note);
+        notes.push(note.into());
     }
     if gpkg.mode != GpkgMode::NewFile {
         let note = if table.replaced {
@@ -94,26 +153,33 @@ fn table_write_notes(path: &str, gpkg: &GpkgTable, default: &str, table: &GpkgWr
         } else {
             format!("{path}: added the table {}", table.table)
         };
-        notes.push(note);
+        notes.push(note.into());
         if !table.dependents.is_empty() {
             let n = table.dependents.len();
-            notes.push(format!(
-                "{path}: {n} view{} or trigger{} naming {} may no longer work if a column it uses is gone: {}",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "" } else { "s" },
-                table.table,
-                table.dependents.join(", ")
-            ));
+            notes.push(
+                format!(
+                    "{path}: {n} view{} or trigger{} naming {} may no longer work if a column it uses is gone: {}",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "" } else { "s" },
+                    table.table,
+                    table.dependents.join(", ")
+                )
+                .into(),
+            );
         }
     }
+    notes.extend(declaration_change_note(path, Some(&table.table), &table.declaration_changes));
     notes
 }
 
+/// Reports the committed table and refreshes live sources that read a table it replaced.
 fn report_table(s: &mut Session, path: &str, gpkg: &GpkgTable, default: &str, table: Option<GpkgWritten>, out: &mut Value) {
     let Some(table) = table else { return };
+    let mark = s.notice_mark();
     for note in table_write_notes(path, gpkg, default, &table) {
-        s.notify_written(note);
+        s.notify_text(note, false);
     }
+    s.retain_written_notices(mark);
     if gpkg.mode != GpkgMode::NewFile {
         let (reread, failed) =
             if table.replaced { super::gpkg::reset_sources(s, Path::new(path), &table.table, true) } else { (0, Vec::new()) };
@@ -178,7 +244,7 @@ pub fn map_png_fitted(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
 /// without their cast shadows are said ([`saying_shadows`]).
 pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
-    saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi))
+    saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()))
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
@@ -186,7 +252,7 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
-    png_of(s.map_mut(), view_size, width, height, dpi)
+    png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none())
 }
 
 /// Runs `draw`, which draws maps or pages for `s` (an image, an export, a shared item), and says
@@ -217,18 +283,20 @@ pub(crate) fn shadow_warnings(what: &str, said: &rustgis_render::ShadowsSaid) ->
     out
 }
 
-/// Renders `map` at its camera in a view of `(vw, vh)` points (or a requested size) to PNG bytes.
+/// Renders `map` at its camera in a view of `(vw, vh)` points (or a requested size) to PNG bytes,
+/// held to `limit`.
 pub(super) fn png_of(
     map: &mut rustgis_map::Map,
     view_size: (f64, f64),
     width: Option<f64>,
     height: Option<f64>,
     dpi: Option<f64>,
+    limit: &Limit,
 ) -> Result<Vec<u8>, String> {
     let view = export_view(map.camera, view_size, width, height, dpi);
     // Past the canvas's limit the picture would be cut off at its top left: refused instead.
     fits_pixels(&view, false)?;
-    rustgis_render::render_png(map, &view)
+    rustgis_render::render_png_within(map, &view, limit)
 }
 
 /// Refuses an export of `view` with a side past the [`rustgis_render::MAX_SIDE`] pixels a canvas
@@ -355,11 +423,13 @@ fn export_view(
 /// inch of screen, kept as vectors with what is pixels by nature drawn at `dpi`.
 pub fn map_pdf(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
     let revisions = rustgis_render::archive_revisions([s.map()]);
-    let result = saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi));
+    let name = format!("{}.pdf", s.map().name);
+    let out = super::exports::Output::here(s, &name)?;
+    let result = saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi, out));
     revisions.finish_revision(rustgis_render::archive_revisions([s.map()]), Some(result), "could not draw the map")?
 }
 
-fn map_pdf_inner(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
+fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
     let (vw, vh) = s.view_size;
     let ppp = (dpi / 96.0).clamp(0.5, 6.0);
     let view =
@@ -369,8 +439,7 @@ fn map_pdf_inner(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
     let (w, h) = (mm(view.width), mm(view.height));
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
-        let png = rustgis_render::render_png(s.map_mut(), &view)?;
-        let pm = rustgis_render::decode_png(&png).ok_or("could not draw the map")?;
+        let pm = rustgis_render::render_pixmap(s.map_mut(), &view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
         let (mb, items) = (rustgis_render::vector::MAX_COST >> 20, rustgis_render::vector::MAX_ITEMS / 1_000_000);
@@ -381,7 +450,7 @@ fn map_pdf_inner(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
     } else {
         rustgis_render::pdf::Page::drawing(drawing, w, h)
     };
-    Ok(rustgis_render::pdf::write(&[page], &s.map().name))
+    out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))
 }
 
 /// `share.exportMap`: draws the active map as it is now to a PNG, or a GeoTIFF for a `.tif` or
@@ -421,17 +490,21 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         return Err("cog is for a GeoTIFF (.tif or .tiff) export".into());
     }
     let (mut map, view_size) = (s.map().detached(), s.view_size);
-    let download = s.download_room()?.is_some();
+    let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
         let written = (|| {
-            let (png, said) = rustgis_render::shadows_said(|| png_of(&mut map, view_size, width, height, dpi));
+            let (png, said) = rustgis_render::shadows_said(|| {
+                super::exports::held_to(download.map(|room| (room, path.as_str())), |limit| {
+                    png_of(&mut map, view_size, width, height, dpi, limit)
+                })
+            });
             let png = png?;
             shadows = shadow_warnings(&path, &said);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let bytes = png.len();
-            held = super::exports::place(download, &path, png)?;
+            held = super::exports::place(download.is_some(), &path, png)?;
             Ok(json!({"path": path, "bytes": bytes}))
         })();
         // What the size limit did, and layers drawn without their cast shadows, are said of a
@@ -494,6 +567,7 @@ fn geotiff_work(
     Ok(Box::new(move || {
         let mut notices = notices;
         let mut held = None;
+        let mut copyright_loss = None;
         let written = (|| {
             let placed = rustgis_render::render_placed(&mut map, &view)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -532,12 +606,12 @@ fn geotiff_work(
             }
             if let Some(c) = &r.copyright {
                 out["copyright"] = json!(c);
-                if let Some(note) = rustgis_data::raster::tag_text_note(c) {
+                if let Some(note) = rustgis_data::raster::tag_text_loss(c) {
                     // Quoted (control characters escaped, so a service's credits can't reach a
                     // terminal raw) and cut short: the answer holds them whole.
                     let shown: String = c.chars().take(CREDITS_SHOWN).collect();
                     let more = if c.chars().count() > CREDITS_SHOWN { "…" } else { "" };
-                    notices.push((rustgis_data::diagnostics::Severity::Info, format!("{path}: {note} (the credits: {shown:?}{more})")));
+                    copyright_loss = Some(note.map_text(|text| format!("{path}: {text} (the credits: {shown:?}{more})")));
                 }
             }
             Ok(out)
@@ -546,7 +620,12 @@ fn geotiff_work(
         if written.is_ok() {
             notices.splice(0..0, sized);
         }
-        super::exports::drawn(std::slice::from_ref(&map), notices, written, path).map(|wrote| Wrote { download: held, ..wrote })
+        super::exports::drawn(std::slice::from_ref(&map), notices, written, path).map(|mut wrote| {
+            if let Some(note) = copyright_loss {
+                wrote.notes.insert(0, note);
+            }
+            Wrote { download: held, ..wrote }
+        })
     }))
 }
 
@@ -732,7 +811,10 @@ fn write_layer(
     let mut held = None;
     use std::borrow::Cow;
     let (mut whole, unreadable) = if l.is_streamed() && chunks.is_none() {
-        let (dataset, unreadable) = if download.is_some() { super::exports::read_for_download(l)? } else { l.load_all_counted()? };
+        let (dataset, unreadable) = match download {
+            Some(room) => super::exports::read_for_download(l, room)?,
+            None => l.load_all_counted()?,
+        };
         (Cow::Owned(dataset), unreadable)
     } else {
         (Cow::Borrowed(&l.dataset), rustgis_map::Unreadable::default())
@@ -760,6 +842,7 @@ fn write_layer(
     // first geometry's, which the chunks written say.
     let mut csv_points = ds.geometry_type == rustgis_data::GeometryType::Point;
     let mut lonlat_extent = None;
+    let mut declaration_changes = DeclarationChanges::Unchanged;
     let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = match &chunks {
         Some((src, layer)) => {
             let (e, table) = rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, query)
@@ -807,17 +890,19 @@ fn write_layer(
                 .map_err(|e| e.to_string())?;
             // The layer's box in longitude/latitude comes back with the write, taken from the places
             // converted for the file when it is written there, so each is converted once.
-            let (left_out, table, placed, lonlat) = if let Some(room) = download {
+            let (written, lonlat) = if let Some(room) = download {
                 let (bytes, left_out, notes, lonlat) =
                     room.encode(path, |limit| rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, limit))?;
                 held = Some(std::sync::Arc::new(bytes));
-                (left_out, None, notes, lonlat)
+                (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
             } else {
                 rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg).map_err(|e| e.to_string())?
             };
             lonlat_extent = Some(lonlat);
-            // Old parts of a Shapefile written over that couldn't be removed.
-            format_notes.extend(placed);
+            let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
+            declaration_changes = changes;
+            // What the writer says of the file: features left out, values changed, old parts kept.
+            format_notes.extend(notes);
             let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
             let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
             let mut dates = read_notes(path, &ds.name, &unreadable);
@@ -841,7 +926,6 @@ fn write_layer(
     let mut dbf_notes = rustgis_data::loss::Notes::new();
     if shapefile {
         dbf_notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, path));
-        dbf_notes.extend(rustgis_data::io::shapefile_values_notes(ds, path));
         dbf_notes.extend(rustgis_data::io::shapefile_geometry_notes(ds, path, crs));
     }
     if ext == "gpkg" {
@@ -873,7 +957,10 @@ fn write_layer(
     let written_path = Some(path.to_string());
     let path = path.to_string();
     let default = ds.name.clone();
-    let mut refused_notes = table.as_ref().map(|t| table_write_notes(&path, &gpkg, &default, t)).unwrap_or_default();
+    let mut refused_notes =
+        table.iter().flat_map(|t| table_write_notes(&path, &gpkg, &default, t)).map(|note| note.english()).collect::<Vec<_>>();
+    let declaration_note = declaration_change_note(&path, None, &declaration_changes);
+    refused_notes.extend(declaration_note.iter().map(NoticeText::english));
     if let Some(note) = null_numbers_note(&path, null_numbers) {
         refused_notes.push(note.english());
     }
@@ -881,9 +968,10 @@ fn write_layer(
     if let Some(note) = &query_note {
         refused_notes.push(note.english());
     }
-    let then: Option<super::exports::Then> = if table.is_some() || null_numbers > 0 || query_note.is_some() {
+    let then: Option<super::exports::Then> = if table.is_some() || null_numbers > 0 || query_note.is_some() || declaration_note.is_some() {
         Some(Box::new(move |s: &mut Session, out: &mut Value| {
             notify_written_query(s, query_note);
+            report_declaration_change(s, declaration_note);
             notify_null_numbers(s, &path, null_numbers);
             if let Some(t) = table {
                 report_table(s, &path, &gpkg, &default, Some(t), out);
@@ -928,7 +1016,6 @@ pub(crate) fn query_export_note(
     layer: &str,
     report: &rustgis_data::export::QueryReport,
 ) -> Option<crate::notice_text::NoticeText> {
-    use crate::notice_text::NoticeText;
     if let Some(error) = &report.parse_error {
         return Some(NoticeText::format(
             "{path}: the definition query on {layer} could not be read ({error}) and was skipped during export",

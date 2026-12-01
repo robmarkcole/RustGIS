@@ -1,5 +1,6 @@
 use super::*;
 use crate::symbology::MAX_DASH_STEP;
+use rustgis_data::query::Env;
 
 /// Several figures of one layer, worked out in one pass over its rows, are the figures worked out
 /// one by one, errors included (#2853).
@@ -208,14 +209,14 @@ fn chart_bars_take_their_features_colours() {
         _ => Some(Rgba::rgb(2, 0, 0)),
     };
     let one = chart(serde_json::json!({"field": "people", "classes": true}));
-    let d = one.chart_data_with(&ds, Some(&by_name)).unwrap();
+    let d = one.chart_data_with(&ds, None, Some(&by_name)).unwrap();
     // Largest first: a (10), d (7), b (4), c (2), f (1), g (-3).
     let rows = [0u8, 3, 1, 2, 5, 6];
     assert_eq!(d.colors, rows.iter().map(|r| Some(Rgba::rgb(*r, 0, 0))).collect::<Vec<_>>());
     assert_eq!(d.mixed, 0);
     // Grouped by region: N is a and c, which have a colour each by name.
     let grouped = chart(serde_json::json!({"field": "people", "group": "region", "classes": true}));
-    let d = grouped.chart_data_with(&ds, Some(&by_name)).unwrap();
+    let d = grouped.chart_data_with(&ds, None, Some(&by_name)).unwrap();
     assert_eq!(bars(&d), vec![(12.0, "N"), (7.0, "E"), (4.0, "S"), (1.0, CHART_BLANK), (-3.0, "W")]);
     // S is b alone: e has no number, so its sum doesn't read it.
     assert_eq!(
@@ -225,26 +226,26 @@ fn chart_bars_take_their_features_colours() {
     assert_eq!(d.mixed, 1);
     // A count reads every feature: S is b and e then.
     let counted = chart(serde_json::json!({"field": "people", "group": "region", "statistic": "count", "classes": true}));
-    let d = counted.chart_data_with(&ds, Some(&by_name)).unwrap();
+    let d = counted.chart_data_with(&ds, None, Some(&by_name)).unwrap();
     assert_eq!(d.mixed, 2);
     // By region, every bar has one colour; the Other bar keeps the chart's.
     let cut = chart(serde_json::json!({"field": "people", "group": "region", "bars": 3, "other": true, "classes": true}));
-    let d = cut.chart_data_with(&ds, Some(&by_region)).unwrap();
+    let d = cut.chart_data_with(&ds, None, Some(&by_region)).unwrap();
     assert_eq!(bars(&d).last().map(|b| b.1), Some(CHART_OTHER));
     assert_eq!(d.colors, vec![Some(Rgba::rgb(1, 0, 0)), Some(Rgba::rgb(2, 0, 0)), None]);
     assert_eq!((d.mixed, d.unshown), (0, 0), "the Other bar is neither");
     // Features drawn with nothing (a hidden class) give their bar none, not a clear one: N's
     // features are hidden, so N keeps the chart's colour without being mixed, and is counted.
     let hidden_n = |row: usize| by_region(row).filter(|c| *c != Rgba::rgb(1, 0, 0));
-    let d = grouped.chart_data_with(&ds, Some(&hidden_n)).unwrap();
+    let d = grouped.chart_data_with(&ds, None, Some(&hidden_n)).unwrap();
     assert_eq!(d.colors.first(), Some(&None));
     assert_eq!((d.mixed, d.unshown), (0, 1));
-    let d = one.chart_data_with(&ds, Some(&hidden_n)).unwrap();
+    let d = one.chart_data_with(&ds, None, Some(&hidden_n)).unwrap();
     assert_eq!(d.colors.first(), Some(&None), "a, in N");
     assert_eq!(d.unshown, 2, "a and c, in N");
     // Only some hidden, the bar takes the colour of those that show: N is a, hidden, and c.
     let hidden_a = |row: usize| by_name(row).filter(|_| row != 0);
-    let d = grouped.chart_data_with(&ds, Some(&hidden_a)).unwrap();
+    let d = grouped.chart_data_with(&ds, None, Some(&hidden_a)).unwrap();
     assert_eq!(d.colors.first(), Some(&Some(Rgba::rgb(2, 0, 0))));
     assert_eq!((d.mixed, d.unshown), (0, 0));
     // The colour a symbol shows: a line's stroke, an area's fill or its outline where the
@@ -443,17 +444,17 @@ fn stacked_bars_colour_their_key_by_classes() {
         rustgis_data::Value::Text(_) => Some(blue),
         _ => Some(green),
     };
-    let d = kind.chart_data_with(&ds, Some(&by_kind)).unwrap();
+    let d = kind.chart_data_with(&ds, None, Some(&by_kind)).unwrap();
     assert_eq!(d.key.iter().map(|k| k.1).collect::<Vec<_>>(), vec![red, blue, green]);
     assert_eq!((d.key_kept, d.mixed, d.unshown), (0, 0, 0));
     assert!(d.colors.is_empty());
     // A colour per feature: x and y have several, the blank one feature's own.
     let by_row = |row: usize| Some(Rgba::rgb(row as u8, 0, 0));
-    let d = kind.chart_data_with(&ds, Some(&by_row)).unwrap();
+    let d = kind.chart_data_with(&ds, None, Some(&by_row)).unwrap();
     assert_eq!(d.key.iter().map(|k| k.1).collect::<Vec<_>>(), vec![palette[0], palette[1], Rgba::rgb(5, 0, 0)]);
     assert_eq!(d.key_kept, 2);
     // Drawn with nothing, every value keeps its palette colour.
-    let d = kind.chart_data_with(&ds, Some(&|_| None)).unwrap();
+    let d = kind.chart_data_with(&ds, None, Some(&|_| None)).unwrap();
     assert_eq!(d.key.iter().map(|k| k.1).collect::<Vec<_>>(), palette[..3].to_vec());
     assert_eq!(d.key_kept, 3);
     // A value's colour is read over the bars shown: x red on A's bar, blue on B's left out,
@@ -469,7 +470,7 @@ fn stacked_bars_colour_their_key_by_classes() {
     let by_region = |row: usize| Some(if row == 0 { red } else { blue });
     let one = |other: bool| {
         chart(serde_json::json!({"field": "people", "group": "region", "stack": "kind", "classes": true, "bars": 1, "other": other}))
-            .chart_data_with(&ds, Some(&by_region))
+            .chart_data_with(&ds, None, Some(&by_region))
             .unwrap()
     };
     let d = one(false);
@@ -772,6 +773,8 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             shadow_softness: None,
             aerial: 0.0,
             terrain_type: 0.0,
+            flats: None,
+            generalize: 0.0,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -851,6 +854,8 @@ fn elements_add_hit_and_remove_with_surrounds() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -865,6 +870,27 @@ fn elements_add_hit_and_remove_with_surrounds() {
     assert!(l.remove(f));
     assert!(l.element(n).is_none(), "the frame's north arrow goes with it");
     assert!(l.element(t).is_some());
+}
+
+/// A table's text size from a file is kept in range, counted, and the default isn't written
+/// (#3409).
+#[test]
+fn a_tables_text_size_is_kept_in_range() {
+    let page = |size: &str| {
+        format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":2,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000}}}}}},{{"id":1,"name":"Table","x":0,"y":0,"w":50,"h":40,"kind":{{"Table":{{"frame":2,"layer":"a"{size}}}}}}}]}}"#
+        )
+    };
+    let mut plain: Layout = serde_json::from_str(&page("")).unwrap();
+    assert_eq!(plain.clamp().elements_adjusted, 0);
+    assert_eq!(plain.elements.len(), 2);
+    assert!(!serde_json::to_string(&plain).unwrap().contains("text_size"));
+    for (given, kept) in [("1e9", 100.0), ("1", 4.0)] {
+        let mut l: Layout = serde_json::from_str(&page(&format!(r#","text_size":{given}"#))).unwrap();
+        assert_eq!(l.clamp().elements_adjusted, 1, "{given}");
+        let ElementKind::Table { text_size, .. } = &l.elements[1].kind else { panic!("a table") };
+        assert_eq!(*text_size, kept);
+    }
 }
 
 /// A legend's text size (#2581): 9 points unless set, and left out then, so a layout saved
@@ -1129,6 +1155,28 @@ fn frame_camera_keeps_paper_scale() {
     assert_eq!(fit_scale(&map, &find, 100.0, 100.0).map(|(_, s)| s), Some(MIN_FRAME_SCALE));
 }
 
+/// A frame's camera keeps its scale past the map view's coarsest zoom (#3362), up to the coarsest
+/// a frame takes; the view itself stops there.
+#[test]
+fn frame_camera_keeps_a_scale_past_the_views_coarsest_zoom() {
+    use crate::camera::MAX_RES;
+    let map = Map::new("Map");
+    for (lat, scale) in [(0.0, 1e9), (0.0, MAX_FRAME_SCALE), (60.0, 3.5e8)] {
+        let cam = frame_camera(&map, Coord::new(0.0, lat), scale, 0.0, 0.0);
+        let ground = map.ground_res_at(&cam) / PAPER_M_PER_PT;
+        assert!(cam.res > MAX_RES, "{lat}° at 1:{scale}: {}", cam.res);
+        assert!((ground / scale - 1.0).abs() < 1e-9, "{lat}° at 1:{scale}: drawn at 1:{ground}");
+    }
+    for bad in [f64::NAN, f64::INFINITY] {
+        let res = frame_camera(&map, Coord::new(0.0, 0.0), bad, 0.0, 0.0).res;
+        assert!(res.is_finite() && res <= MAX_RES, "{bad}: {res}");
+    }
+    let mut view = map.camera;
+    view.res = 1e9;
+    view.clamp();
+    assert_eq!(view.res, MAX_RES);
+}
+
 #[test]
 fn automatic_scale_bars_count_in_what_the_plan_shows() {
     assert_eq!(ScaleUnits::Auto.resolve(5_000.0), (1000.0, "km"));
@@ -1305,6 +1353,8 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
+                extent_numbers: false,
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2000,6 +2050,50 @@ fn a_legends_layer_order_saves_only_when_set_and_loads_into_range() {
     assert_eq!((saved.as_array().unwrap().len(), cut), (MAX_LEGEND_EXCLUDED, 1));
 }
 
+/// The layers a legend starts its columns at (#3445) save only when set; a hand-edited file's keep
+/// one entry a name and no more than the columns after the first, what is cut being counted, and
+/// its own columns stay as they were.
+#[test]
+fn a_legends_column_breaks_save_only_when_set_and_load_into_range() {
+    use serde_json::json;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"column_breaks":["b","a"],"columns":3}}"#;
+    let k: ElementKind = serde_json::from_str(set).unwrap();
+    assert_eq!(serde_json::to_string(&k).unwrap(), set);
+    let load = |given: &[&str]| {
+        let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+            "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+        let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50,
+            "kind": {"Legend": {"frame": 1, "title": "L", "all_classes": false, "hide_other": false, "column_breaks": given}}});
+        let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+        let repairs = l.clamp();
+        let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"]["column_breaks"].clone();
+        (saved, repairs.elements_adjusted, repairs.elements_cut)
+    };
+    assert_eq!(load(&["B", "a", "b"]), (json!(["B", "a"]), 1, 1));
+    assert_eq!(load(&["a", "b", "c", "d", "e", "f", "g"]), (json!(["a", "b", "c", "d", "e"]), 1, 1));
+}
+
+/// A legend's one row (#3487) saves only when on; a hand-edited file's columns beside it are
+/// dropped, as the commands refuse them, and counted.
+#[test]
+fn a_legends_one_row_saves_only_when_on_and_drops_the_columns_beside_it() {
+    use serde_json::json;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"one_row":true}}"#;
+    let k: ElementKind = serde_json::from_str(set).unwrap();
+    assert_eq!(serde_json::to_string(&k).unwrap(), set);
+    let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+        "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+    let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50, "kind": {"Legend": {"frame": 1, "title": "L",
+        "all_classes": false, "hide_other": false, "one_row": true, "columns": 4, "column_breaks": ["a"], "fit": "adjustColumnsAndSize"}}});
+    let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+    let repairs = l.clamp();
+    let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"].clone();
+    assert_eq!(saved["columns"], serde_json::Value::Null);
+    assert_eq!(saved["column_breaks"], serde_json::Value::Null);
+    assert_eq!(saved["fit"], json!("adjustSize"));
+    assert_eq!(repairs.elements_adjusted, 1);
+}
+
 /// A legend's class labels (#3187) save only when set; a hand-edited file's are brought into
 /// range and counted, and never fail the read.
 #[test]
@@ -2046,7 +2140,8 @@ fn legend_class_labels_save_only_when_set_and_load_into_range() {
 }
 
 /// A profile beside its frame (#2863 part 2): its box is the frame's side, which it takes back after
-/// the frame moves or is resized; saved with only what isn't its default, read back as saved; a hostile file's brought into range and counted,
+/// the frame moves or is resized, a box asked of it read as its gap and thickness; saved with only
+/// what isn't its default, read back as saved; a hostile file's brought into range and counted,
 /// and one saved elsewhere than its frame's side put back there.
 #[test]
 fn a_profile_keeps_to_its_frames_side() {
@@ -2057,8 +2152,28 @@ fn a_profile_keeps_to_its_frames_side() {
         (ProfileSide::Right, (219.0, 34.0, 30.0, 112.0)),
         (ProfileSide::Left, (-3.0, 34.0, 30.0, 112.0)),
     ] {
-        let p = Profile::new(1, "A".into(), "DEM".into(), side);
+        let mut p = Profile::new(1, "A".into(), "DEM".into(), side);
         assert_eq!(p.rect(frame), rect, "{side:?}");
+        // Dragged off along the frame, 5 mm further from it and 4 mm thicker: only the gap and
+        // thickness follow.
+        let (x, y, w, h) = rect;
+        let moved = match side {
+            ProfileSide::Bottom => (x + 40.0, y + 5.0, w, h + 4.0),
+            ProfileSide::Top => (x + 40.0, y - 9.0, w, h + 4.0),
+            ProfileSide::Right => (x + 5.0, y + 40.0, w + 4.0, h),
+            ProfileSide::Left => (x - 9.0, y + 40.0, w + 4.0, h),
+        };
+        assert!(!p.take_rect(frame, moved));
+        assert_eq!((p.gap, p.thickness), (8.0, 34.0), "{side:?}");
+        // Into the frame, or too thin: held.
+        assert!(p.take_rect(frame, if side.is_horizontal() { (x, 60.0, w, 2.0) } else { (100.0, y, 2.0, h) }));
+        assert_eq!((p.gap, p.thickness), (PROFILE_GAPS.0, PROFILE_THICKNESSES.0), "{side:?}");
+        // At a limit already, given back its own box off a frame whose edges aren't round: nothing held.
+        let odd = (30.1, 0.1, 186.3, 112.7);
+        for gap in [PROFILE_GAPS.0, PROFILE_GAPS.1] {
+            p.gap = gap;
+            assert!(!p.take_rect(odd, p.rect(odd)), "{side:?} at gap {gap}");
+        }
     }
     assert!(ProfileSide::Bottom.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
     assert!(!ProfileSide::Left.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
@@ -2078,6 +2193,8 @@ fn a_profile_keeps_to_its_frames_side() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -2133,4 +2250,288 @@ fn a_profile_keeps_to_its_frames_side() {
     assert!(l.clamp().is_empty() && l.element(id).is_some_and(|e| e.y == 5103.0));
     // Its frame removed, it goes with it.
     assert!(l.remove(f) && l.element(id).is_none());
+}
+
+/// A file's colorbar label size and decimals out of range are brought into it and counted as one
+/// adjusted element; ones in range, or the automatic decimals, are counted as none (#3437).
+#[test]
+fn a_colorbars_label_size_and_decimals_out_of_range_are_counted() {
+    for (size, decimals, kept, adjusted) in [
+        (12.0, serde_json::json!(2), (12.0, Some(2)), 0),
+        (8.0, serde_json::json!("auto"), (8.0, None), 0),
+        (500.0, serde_json::json!(2), (100.0, Some(2)), 1),
+        (12.0, serde_json::json!(40), (12.0, Some(MAX_COLORBAR_DECIMALS)), 1),
+        (12.0, serde_json::json!(-1), (12.0, None), 1),
+    ] {
+        let kind = serde_json::json!({"Colorbar": {"frame": 1, "text_size": size, "decimals": decimals}});
+        let mut l = Layout::new("Page", 120.0, 90.0);
+        l.add(
+            "Frame",
+            (0.0, 0.0, 50.0, 50.0),
+            serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+        );
+        let id = l.add("Colorbar", (60.0, 10.0, 40.0, 15.0), serde_json::from_value(kind).unwrap());
+        let repairs = l.clamp();
+        let Some(ElementKind::Colorbar { text_size, decimals: d, .. }) = l.element(id).map(|e| &e.kind) else { panic!("a colorbar") };
+        assert_eq!(((*text_size, *d), repairs.elements_adjusted), (kept, adjusted), "{size} {decimals}");
+    }
+}
+
+/// The rows a table lists: the layer's first, a field's order either way with equal values as the
+/// layer holds them, the selected ones alone, and never more than asked (#3409).
+#[test]
+fn a_table_lists_rows_sorted_and_selected() {
+    let mut layer = crate::Layer::new(1, places());
+    let order = |layer: &crate::Layer, sort: Option<&str>, descending, selected_only, limit| {
+        table_listing(layer, TableRows { sort, descending, selected_only }, &Env::default()).first(limit)
+    };
+    assert_eq!(order(&layer, None, false, false, 3), [0, 1, 2]);
+    assert_eq!(order(&layer, None, true, false, 20), [0, 1, 2, 3, 4, 5, 6], "no field to turn round");
+    // The missing number first going up, last going down.
+    assert_eq!(order(&layer, Some("people"), false, false, 20), [4, 6, 5, 2, 1, 3, 0]);
+    assert_eq!(order(&layer, Some("people"), true, false, 20), [0, 3, 1, 2, 5, 6, 4]);
+    assert_eq!(order(&layer, Some("people"), true, false, 2), [0, 3]);
+    assert_eq!(order(&layer, Some("people"), false, false, 3), [4, 6, 5]);
+    assert!(order(&layer, Some("people"), false, false, 0).is_empty());
+    // Equal values in the layer's order, either way.
+    assert_eq!(order(&layer, Some("region"), false, false, 20), [5, 3, 0, 2, 1, 4, 6]);
+    assert_eq!(order(&layer, Some("region"), true, false, 20), [6, 1, 4, 0, 2, 3, 5]);
+    // A field the layer hasn't, or spelled another way, leaves the layer's order.
+    assert_eq!(order(&layer, Some("gone"), true, false, 3), [0, 1, 2]);
+    assert_eq!(order(&layer, Some("PEOPLE"), false, false, 3), [0, 1, 2]);
+    let selected = TableRows { selected_only: true, ..TableRows::default() };
+    assert!(order(&layer, None, false, true, 20).is_empty() && table_listing(&layer, selected, &Env::default()).count() == 0);
+    // Each once, in the layer's order, and none past its last row.
+    layer.selection = vec![6, 0, 3, 0, 99];
+    assert_eq!(table_listing(&layer, selected, &Env::default()).count(), 3);
+    assert_eq!(order(&layer, None, false, true, 20), [0, 3, 6]);
+    assert_eq!(order(&layer, None, false, true, 2), [0, 3]);
+    assert_eq!(order(&layer, Some("people"), false, true, 20), [6, 3, 0]);
+    assert_eq!(order(&layer, Some("people"), true, true, 2), [0, 3]);
+    assert_eq!(table_listing(&layer, TableRows::default(), &Env::default()).count(), 7);
+    layer.dataset.features.clear();
+    assert!(order(&layer, Some("people"), false, false, 500).is_empty());
+}
+
+/// A table's rows and a chart's bars are those the definition query keeps in the page it is read
+/// on (#3478); a query that doesn't read keeps every row.
+#[test]
+fn a_table_and_a_chart_read_the_definition_query_on_the_page() {
+    let mut layer = crate::Layer::new(1, places());
+    layer.selection = vec![0, 1, 2];
+    let page = |number| Env {
+        page: Some(std::sync::Arc::new(rustgis_data::query::SeriesPage { feature_id: 1, name: String::new(), number })),
+        ..Env::default()
+    };
+    let rows = |layer: &crate::Layer, env: &Env, selected_only, sort| {
+        let listing = table_listing(layer, TableRows { sort, descending: false, selected_only }, env);
+        (listing.count(), listing.first(20))
+    };
+    let chart: ElementKind = serde_json::from_value(
+        serde_json::json!({"Chart": {"frame": 1, "layer": "t", "field": "people", "label": "name", "order": "layer"}}),
+    )
+    .unwrap();
+    let names =
+        |layer: &crate::Layer, env: &Env| chart.chart_data_of(layer, env).unwrap().bars.into_iter().map(|b| b.1).collect::<Vec<_>>();
+    layer.definition_query = Some("people > 3 * @page_number".into());
+    assert_eq!(rows(&layer, &page(1), false, None), (3, vec![0, 1, 3]));
+    assert_eq!(rows(&layer, &page(2), false, None), (2, vec![0, 3]));
+    assert_eq!(rows(&layer, &page(1), false, Some("people")), (3, vec![1, 3, 0]));
+    assert_eq!(rows(&layer, &page(2), true, None), (1, vec![0]));
+    assert_eq!(names(&layer, &page(1)), ["a", "b", "d"]);
+    assert_eq!(names(&layer, &page(2)), ["a", "d"]);
+    layer.definition_query = Some("people = = 1".into());
+    assert_eq!(rows(&layer, &page(1), false, None).0, 7);
+    assert_eq!(names(&layer, &page(1)).len(), 6, "every row with a number");
+}
+
+/// Text sorts ignoring case, dates by instant, and a number that isn't one with the nulls.
+#[test]
+fn a_tables_sort_reads_values_as_the_attribute_table_does() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let sorted = |ty: FieldType, values: Vec<Value>| {
+        let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("v", ty)]);
+        for v in values {
+            ds.push(None, vec![v]);
+        }
+        let look = TableRows { sort: Some("v"), ..TableRows::default() };
+        table_listing(&crate::Layer::new(1, ds), look, &Env::default()).first(10)
+    };
+    let text = |t: &str| Value::Text(t.into());
+    assert_eq!(sorted(FieldType::Text, vec![text("beta"), text("Alpha"), text("gamma")]), [1, 0, 2]);
+    let date = |d: &str| Value::Date(rustgis_data::Date::parse(d).unwrap());
+    assert_eq!(sorted(FieldType::Date, vec![date("2024-02-01"), date("2023-12-31"), date("2024-01-15")]), [1, 2, 0]);
+    let float = Value::Float;
+    assert_eq!(sorted(FieldType::Double, vec![float(2.0), float(f64::NAN), float(1.0), Value::Null]), [1, 3, 2, 0]);
+}
+
+/// A field holding several kinds of value still lists the first rows of one order, however the
+/// layer holds them: empty, yes or no, numbers, dates, then text.
+#[test]
+fn a_tables_sort_of_mixed_values_does_not_depend_on_the_rows_order() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let date = Value::Date(rustgis_data::Date::parse("2024-01-15").unwrap());
+    let noon = Value::DateTime(rustgis_data::DateTime::parse("2024-01-15T12:00Z").unwrap());
+    let text = |t: &str| Value::Text(t.into());
+    let float = Value::Float;
+    // Infinities and the floats whose text is "inf" among them, zero twice, and a negative one.
+    let ordered = [
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        float(f64::NEG_INFINITY),
+        float(-1e303),
+        Value::Int(-5),
+        float(-0.5),
+        Value::Int(0),
+        float(-0.0),
+        float(0.5),
+        Value::Int(9),
+        float(9.5),
+        float(1e303),
+        float(1e304),
+        float(f64::INFINITY),
+        date,
+        noon,
+        text("10a"),
+        text("Alpha"),
+        text("alpha"),
+        text("beta"),
+    ];
+    // Every rotation of them, forwards and backwards.
+    for turn in 0..ordered.len() {
+        for back in [false, true] {
+            let mut values = ordered.to_vec();
+            values.rotate_left(turn);
+            if back {
+                values.reverse();
+            }
+            let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("v", FieldType::Text)]);
+            for v in &values {
+                ds.push(None, vec![v.clone()]);
+            }
+            let layer = crate::Layer::new(1, ds);
+            for descending in [false, true] {
+                let mut want = ordered.to_vec();
+                if descending {
+                    want.reverse();
+                }
+                for limit in 1..=ordered.len() {
+                    let look = TableRows { sort: Some("v"), descending, selected_only: false };
+                    let listed: Vec<Value> =
+                        table_listing(&layer, look, &Env::default()).first(limit).into_iter().map(|row| values[row].clone()).collect();
+                    assert_eq!(listed, want[..limit], "turn {turn} back {back} descending {descending}");
+                }
+            }
+        }
+    }
+}
+
+/// Many rows give the same first ones a whole sort would.
+#[test]
+fn a_tables_first_rows_of_many_are_the_whole_sorts_first() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..20_000_i64 {
+        ds.push(None, vec![Value::Int((i * 7919) % 1009)]);
+    }
+    let layer = crate::Layer::new(1, ds);
+    for descending in [false, true] {
+        let mut whole: Vec<usize> = (0..layer.dataset.features.len()).collect();
+        whole.sort_by_key(|&row| {
+            let n = layer.dataset.value(row, 0).as_f64().unwrap_or_default() as i64;
+            (if descending { -n } else { n }, row)
+        });
+        let look = TableRows { sort: Some("n"), descending, selected_only: false };
+        assert_eq!(table_listing(&layer, look, &Env::default()).first(500), whole[..500]);
+    }
+}
+
+/// Counts its looks, and says Cancel from look `from` on (the first is 1).
+struct CancelFrom {
+    from: usize,
+    looked: std::sync::atomic::AtomicUsize,
+}
+
+impl rustgis_data::progress::Probe for CancelFrom {
+    fn cancelled(&self) -> bool {
+        self.looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= self.from
+    }
+    fn begin(&self, _: u64) {}
+    fn advance(&self, _: u64) {}
+}
+
+/// What `read` returns while Cancel is asked from look `from` on, and how often it looked.
+fn cancelled_from<T>(from: usize, read: impl FnOnce() -> T) -> (T, usize) {
+    let probe = std::sync::Arc::new(CancelFrom { from, looked: Default::default() });
+    let _guard = rustgis_data::progress::install(Some(probe.clone()));
+    let out = read();
+    (out, probe.looked.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A layer of 10,000 rows: a number and a text in each.
+fn ten_thousand() -> crate::Layer {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let fields = vec![Field::new("n", FieldType::Integer), Field::new("t", FieldType::Text)];
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, fields);
+    for i in 0..10_000_i64 {
+        ds.push(None, vec![Value::Int(i), Value::Text(format!("group {}", i % 7))]);
+    }
+    crate::Layer::new(1, ds)
+}
+
+/// A table's rows are read looking at Cancel every few thousand, sorted and selected alike, and
+/// the read stops at the first look that says so (#3493).
+#[test]
+fn a_tables_sort_looks_at_cancel_between_rows() {
+    let mut layer = ten_thousand();
+    layer.selection = (0..10_000).collect();
+    for selected_only in [false, true] {
+        let look = TableRows { sort: Some("n"), descending: true, selected_only };
+        let (rows, looked) = cancelled_from(usize::MAX, || table_listing(&layer, look, &Env::default()).first(3));
+        assert_eq!((rows, looked), (vec![9999, 9998, 9997], 3), "selected {selected_only}");
+        let (rows, looked) = cancelled_from(1, || table_listing(&layer, look, &Env::default()).first(3));
+        assert_eq!((rows, looked), (vec![], 1), "selected {selected_only}");
+        let (rows, looked) = cancelled_from(2, || table_listing(&layer, look, &Env::default()).first(3));
+        assert_eq!((rows, looked), (vec![4095, 4094, 4093], 2), "selected {selected_only}");
+    }
+}
+
+/// A chart's rows too, grouped or not, and a cancelled read is no chart (#3493).
+#[test]
+fn a_charts_read_looks_at_cancel_between_rows() {
+    let layer = ten_thousand();
+    for group in [None, Some("t")] {
+        let chart = chart(serde_json::json!({"field":"n", "label":null, "group":group, "statistic":"sum", "order":"layer"}));
+        let (data, looked) = cancelled_from(usize::MAX, || chart.chart_data(&layer.dataset));
+        assert_eq!((data.is_some(), looked), (true, 3), "group {group:?}");
+        for from in 1..=3 {
+            let (data, looked) = cancelled_from(from, || chart.chart_data(&layer.dataset));
+            assert_eq!((data.is_none(), looked), (true, from), "group {group:?}, from {from}");
+        }
+    }
+}
+
+/// Text in a table's order reads as it always did: ignoring case, character by character (a final
+/// sigma as the character it is), then by case.
+#[test]
+fn a_tables_sort_of_text_keeps_the_comparators_order() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let texts = ["", "a", "A", "aB", "Ab", "ab", "İ", "i", "i̇", "ß", "ss", "SS", "ẞ", "ΟΔΟΣ", "οδος", "οδοσ", "Οδός", "Z", "z", "É", "é"];
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("v", FieldType::Text)]);
+    for t in texts {
+        ds.push(None, vec![Value::Text(t.into())]);
+    }
+    let layer = crate::Layer::new(1, ds);
+    for descending in [false, true] {
+        let mut want: Vec<usize> = (0..texts.len()).collect();
+        want.sort_by(|&a, &b| {
+            let by_value = rustgis_data::value::cmp_values(layer.dataset.value(a, 0), layer.dataset.value(b, 0));
+            if descending { by_value.reverse() } else { by_value }.then(a.cmp(&b))
+        });
+        for limit in 1..=texts.len() {
+            let look = TableRows { sort: Some("v"), descending, selected_only: false };
+            assert_eq!(table_listing(&layer, look, &Env::default()).first(limit), want[..limit], "descending {descending} limit {limit}");
+        }
+    }
 }

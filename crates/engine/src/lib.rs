@@ -431,7 +431,7 @@ pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_fil
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, plugin tools, Build Mosaic, Train Deep Learning Model and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -781,7 +781,7 @@ struct PutAside {
     #[cfg(not(target_arch = "wasm32"))]
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, rustgis_data::raster::Raster)>,
+    landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
     plugin_retries: Vec<cmd::plugins::fetch::Retry>,
     url_waits: cmd::plugins::fetch::UrlWaits,
     /// A style of the project still loading, which mustn't move the next one's view.
@@ -943,6 +943,9 @@ pub struct Session {
     notices_given: u64,
     /// While a download's file is made, the notices that wait with it ([`Session::holding_notices`]).
     held_notices: Option<Vec<Notice>>,
+    /// While the front end runs a command whose file it downloads, the most bytes it takes
+    /// ([`Session::offer_files`]).
+    offering: Option<usize>,
     /// Loss notices given in this session by code, including ones no longer kept, less those a
     /// failed command withdrew (see [`Session::losses_given`]).
     losses_given: Vec<(rustgis_data::loss::LossCode, u64)>,
@@ -1022,10 +1025,10 @@ pub struct Session {
     /// Models made in this session (lower-cased names); the steps of others may not touch files.
     trusted_models: policy::Trust,
     /// What the last model run did, node by node (`model::RunReport`), kept even when the run
-    /// failed and the project was restored, so ModelBuilder can show which node stopped it.
+    /// failed and the project was restored, so Model Designer can show which node stopped it.
     pub model_run: Option<model::RunReport>,
     /// Counts the projects started in this session (new, open): front ends holding state about
-    /// the project (ModelBuilder's canvas) drop it when this changes.
+    /// the project (Model Designer's canvas) drop it when this changes.
     pub project_starts: u64,
     /// Notebooks made in this session (lower-cased names); the cells of others may not touch files.
     trusted_notebooks: policy::Trust,
@@ -1130,7 +1133,7 @@ pub struct Session {
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, rustgis_data::raster::Raster)>,
+    pub(crate) landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -1237,7 +1240,6 @@ pub struct Session {
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) requests_into: Option<rustgis_data::diagnostics::Capture>,
     /// A QGIS project's import prepared for the read about to run it on a copy, its logins opened
     /// before the read recorded the accounts (#2476): taken at once by that read.
@@ -1474,6 +1476,9 @@ impl Session {
         // Every panic an incident with a reference, whatever embeds the session (the apps, Python,
         // MCP): installed once, before the hook that was there (a crash log) runs.
         rustgis_data::incident::install();
+        // A QGIS expression a note quotes cut short is redacted whole first, so a login it holds
+        // can't be cut past the redactor (`rustgis_map::qgis::quoted_expression`).
+        rustgis_map::qgis::set_redactor(|text| Session::redacted(text).into_string());
         // The engine's tests never add Shapefile indexes to the user's cache (#1230).
         #[cfg(all(test, not(target_arch = "wasm32")))]
         rustgis_data::source::shp::use_temporary_index_dir();
@@ -1493,6 +1498,7 @@ impl Session {
             web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
         });
         let label_notices = project.take_read_notices(&crate::project::ALL_PARTS);
+        let open_layout = project.saved_open_layout();
         let mut session = Session {
             project,
             path: None,
@@ -1538,6 +1544,7 @@ impl Session {
             diagnostics: rustgis_data::diagnostics::History::default(),
             notices_given: 0,
             held_notices: None,
+            offering: None,
             losses_given: Vec::new(),
             beyond_said: None,
             crs_notes_said: Vec::new(),
@@ -1560,7 +1567,7 @@ impl Session {
             clipboard: None,
             layer_clipboard: None,
             keep_tool: false,
-            active_layout: None,
+            active_layout: open_layout,
             policy: Default::default(),
             document_assets: Default::default(),
             browse_origins: Default::default(),
@@ -1665,7 +1672,6 @@ impl Session {
             grids_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
-            #[cfg(not(target_arch = "wasm32"))]
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -1761,11 +1767,11 @@ impl Session {
         landed
     }
 
-    /// Hands over a PDF download's bytes with its page drawn off the frame
+    /// Hands over a PDF download's bytes with its page (or its PDF layers) drawn off the frame
     /// ([`cmd::raster::read_download_shared_page`]), for `layer.addDownload {"id"}` as
     /// [`Session::download_landed`] does.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: rustgis_data::raster::Raster) -> bool {
+    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: cmd::raster::DownloadRead) -> bool {
         let landed = self.landed(id);
         if landed {
             self.downloaded.push((id, bytes));
@@ -1854,7 +1860,20 @@ impl Session {
         if self.queue_gp_files {
             return true;
         }
-        cfg!(target_arch = "wasm32")
+        self.offering.is_some() || cfg!(target_arch = "wasm32")
+    }
+
+    /// For a front end whose button saves by downloading: until it is set back, a command that
+    /// takes a path queues its file ([`Session::take_gp_files`]) as a browser's script does, held
+    /// to `most` bytes ([`cmd::exports::NO_DOWNLOAD_LIMIT`] for no limit but memory). It leaves saying that the file was
+    /// offered to the front end. Gives what was set before.
+    pub fn offer_files(&mut self, most: Option<usize>) -> Option<usize> {
+        std::mem::replace(&mut self.offering, most)
+    }
+
+    /// Whether the front end says itself that a file was offered ([`Session::offer_files`]).
+    pub(crate) fn offers_files(&self) -> bool {
+        self.offering.is_some()
     }
 
     /// The most bytes the files waiting for download may hold in all.
@@ -1863,7 +1882,7 @@ impl Session {
         if let Some(cap) = self.download_cap {
             return cap;
         }
-        cmd::exports::MAX_DOWNLOAD_BYTES
+        self.offering.unwrap_or(cmd::exports::MAX_DOWNLOAD_BYTES)
     }
 
     /// Where files are downloaded, the room for one more; `None` where they are written. Refused
@@ -1873,7 +1892,9 @@ impl Session {
             return Ok(None);
         }
         let waiting = self.waiting_download_bytes();
-        let bytes = self.download_cap().saturating_sub(waiting);
+        // No limit stays none whatever waits.
+        let cap = self.download_cap();
+        let bytes = if cap == cmd::exports::NO_DOWNLOAD_LIMIT { cap } else { cap.saturating_sub(waiting) };
         if self.waiting_download_count() >= cmd::exports::MAX_DOWNLOADS || bytes == 0 {
             return Err(cmd::gp::queue_full(self.download_cap()));
         }
@@ -2059,10 +2080,7 @@ impl Session {
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {
         let outermost = self.depth == 0;
         let _inputs = (outermost && self.log.on()).then(rustgis_data::provenance::Capture::start);
-        #[cfg(not(target_arch = "wasm32"))]
         let _diagnostic_scope = self.requests_into.as_ref().map_or_else(|| self.diagnostics.enter(), |c| c.enter());
-        #[cfg(target_arch = "wasm32")]
-        let _diagnostic_scope = self.diagnostics.enter();
         let source = self.registry.get(id).map(|spec| spec.id).or_else(|| id.starts_with(rustgis_plugins::PREFIX).then_some("Plugin"));
         // Restored on every path, including panics outside `guarded`, so a later notice is not
         // attributed to an aborted command. Mirrors the capture scope's restore-on-drop.
@@ -2544,6 +2562,7 @@ impl Session {
         let kept = !spec.atomic || matches!(res, Ok(Ok(_)));
         self.shared_steps.requested |= unchanged;
         self.shared_steps.edited |= moved || (spec.mutates && kept && !unchanged);
+        self.keep_open_layout();
         res.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
@@ -2983,6 +3002,15 @@ impl Session {
             self.notify(text, error);
         }
         for n in &news {
+            if let crate::grids::News::Finished { grids, bytes } = n {
+                self.notify_text(
+                    crate::notice_text::NoticeText::format(
+                        if *grids == 1 { "Downloaded {count} datum grid, {size}" } else { "Downloaded {count} datum grids, {size}" },
+                        [("count", grids.to_string().into()), ("size", crate::grids::size_text(*bytes).into())],
+                    ),
+                    false,
+                );
+            }
             // Its download is over: one tried again (the setting turned on again) is said again.
             if let crate::grids::News::Got { name, .. } | crate::grids::News::Failed { name, .. } = n {
                 self.grid_downloads_said.remove(name);
@@ -3271,7 +3299,9 @@ impl Session {
         let mut started = false;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
+                let anon = l.anonymous;
                 let Some(rl) = &mut l.raster else { continue };
+                rl.anonymous |= anon;
                 let Some((e, at, failures)) = rl.read_failure() else { continue };
                 let wait = cache::backoff(cache::retry_wait(e, cache::RETRY), failures);
                 if at.elapsed() < wait {
@@ -3551,9 +3581,7 @@ impl Session {
     /// restarts, an address it has no record of is read only from the internet, so the user's own
     /// on this computer or the local network is refused.
     fn say_public_only_full(&mut self) {
-        // A copy run ahead (`requests_into`, desktop only) leaves it for the session that takes
-        // its results.
-        #[cfg(not(target_arch = "wasm32"))]
+        // A copy run ahead (`requests_into`) leaves it for the session that takes its results.
         if self.requests_into.is_some() {
             return;
         }
@@ -3708,7 +3736,10 @@ impl Session {
     /// redacted: what a notice or history record may show. Login values are known only here, so
     /// a failure redacted by [`Session::notify_redacted`]'s callers goes through this first.
     pub fn redacted(text: &str) -> rustgis_data::diagnostics::Redacted {
-        rustgis_data::diagnostics::Redacted::new(&durable::generated_text(text))
+        // Right-to-left text a front end shaped for painting is kept in logical order, and
+        // first, so that a secret in it is recognised.
+        let logical = rustgis_data::display_marks::logical(text);
+        rustgis_data::diagnostics::Redacted::new(&durable::generated_text(logical.as_deref().unwrap_or(text)))
     }
 
     /// [`Session::notify`] for text already scrubbed and redacted by [`Session::redacted`] (a
@@ -3846,12 +3877,36 @@ impl Session {
 
     /// How many loss notices this session has given for each code, including those the notice
     /// queue no longer keeps: compare two of these to learn what a run lost, however much it said.
-    /// A failed command's losses are taken back with its changes, except counted losses
-    /// ([`Session::notify_counted`]), which outlive its rollback, and one whose notice the queue
+    /// A failed command that is rolled back takes back the losses of the notices it withdraws, but
+    /// keeps those of its errors and of its notices of committed writes; a failed command that
+    /// isn't rolled back (a read-only one) keeps them all. Counted losses
+    /// ([`Session::notify_counted`]) outlive any rollback, and so does one whose notice the queue
     /// had already let go: which of those described a committed write isn't kept, so it stays
     /// counted, erring towards a loss.
     pub fn losses_given(&self) -> &[(rustgis_data::loss::LossCode, u64)] {
         &self.losses_given
+    }
+
+    /// The losses given since `since_mark` (a [`Session::notice_mark`]) whose notices the queue no
+    /// longer keeps, with how many for each code: `given_before` is [`Session::losses_given`] as it
+    /// was when the mark was taken. Each code's count is what was given since, less the notices
+    /// still kept ([`Session::notices_since`]), so a front end that reports those notices and
+    /// these counts reports each loss once.
+    pub fn losses_not_kept(
+        &self,
+        since_mark: u64,
+        given_before: &[(rustgis_data::loss::LossCode, u64)],
+    ) -> Vec<(rustgis_data::loss::LossCode, u64)> {
+        let kept = self.notices_since(since_mark);
+        self.losses_given
+            .iter()
+            .filter_map(|&(code, given)| {
+                let was = given_before.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
+                let held = kept.iter().filter(|n| n.loss() == Some(code)).count() as u64;
+                let lost = given.saturating_sub(was).saturating_sub(held);
+                (lost > 0).then_some((code, lost))
+            })
+            .collect()
     }
 
     /// The notices given since `mark` was taken (those still kept): what a command said beside its
@@ -4336,11 +4391,20 @@ impl Session {
         self.layer_selection_of = active;
     }
 
-    /// Keeps `active_layer` pointing at a layer of the active map.
-    pub(crate) fn fix_active_layer(&mut self) {
+    /// Writes the open layout into the project, so a save carries it (#3446), after each command
+    /// and each step of one: a step may save. An index the project has no layout for is let go.
+    /// Writing it isn't an edit: [`Session::state`] doesn't change.
+    fn keep_open_layout(&mut self) {
         if self.active_layout.is_some_and(|i| i >= self.project.layouts.len()) {
             self.active_layout = None;
         }
+        self.project.open_layout = self.active_layout;
+    }
+
+    /// Keeps `active_layer` pointing at a layer of the active map and the other open items at
+    /// items the project has.
+    pub(crate) fn fix_active_layer(&mut self) {
+        self.keep_open_layout();
         if self.active_report.is_some_and(|i| i >= self.project.reports.len()) {
             self.active_report = None;
         }
@@ -4418,8 +4482,7 @@ impl Session {
     }
 
     /// Takes another session's extension choices (a copy that runs a model or script ahead, on
-    /// the desktop only).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// the desktop, or draws a publication preview).
     pub(crate) fn set_extensions(&mut self, state: extensions::State) {
         self.extensions = state;
     }

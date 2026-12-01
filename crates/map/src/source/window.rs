@@ -1,7 +1,7 @@
 //! A view is decoded and projected on the source worker. The UI installs Arc-backed caches.
 use rustgis_data::query::Expr;
 use rustgis_data::raster::Crs;
-use rustgis_data::source::{Batch, FeatureSource, Request, memory};
+use rustgis_data::source::{Batch, FeatureSource, Request, WindowRowOrder, memory};
 use rustgis_data::{DataError, Dataset, Field, Geometry, Result};
 use rustgis_geom::Extent;
 use std::sync::Arc;
@@ -21,6 +21,11 @@ pub(crate) struct Cache {
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
+    /// Whether this retained read was verified to hold the complete source.
+    pub whole: bool,
+    /// Whole-layer positions established for this window's definition query.
+    pub row_order: Option<WindowRowOrder>,
+    pub row_order_refused: bool,
     /// The system its rows are given in, the source's own ([`FeatureSource::coord_crs`]).
     pub crs: Crs,
 }
@@ -75,6 +80,9 @@ pub(crate) struct Query {
 /// The bytes of features held at once while a filtered read walks the source.
 const FILTER_CHUNK_BYTES: usize = 8 << 20;
 
+pub(super) const ROW_ORDER_REFUSAL: &str =
+    "The definition query uses @row_number, but this view can't determine the rows' positions in the whole layer. Use Load All Features.";
+
 /// Reads a view for the worker: within `bytes` (an interactive view) or whole up to `req.limit`
 /// (`full`, a render or export), with the layer's definition query applied before the limit.
 pub(super) fn read_mode(
@@ -100,11 +108,17 @@ pub(super) fn read_mode(
     // A view read whole is filtered exactly by the layer. A sampled one would leave matches out
     // (#1456): the source is walked instead, keeping up to the view's limit of the matches.
     // Half the budget holds them; their projection and display levels take the rest.
-    let first = read(source)?;
+    let mut first = read(source)?;
     if full {
         check_areas(&expr, &scratch, &first.0.features, &source.info().name, first.0.complete)?;
     }
-    if first.0.complete || !source.visits_chunks() || numbers_rows(&expr) {
+    if rustgis_data::query::reads_row_number(&query.text) {
+        // Known positions for a sample do not prove that the query's matches survived thinning.
+        first.1.row_order = first.0.complete.then(|| source.window_row_order(&first.0)).flatten();
+        first.1.row_order_refused = !first.0.complete || (first.1.row_order.is_none() && !first.0.features.is_empty());
+        return Ok(first);
+    }
+    if first.0.complete || !source.visits_chunks() {
         return Ok(first);
     }
     drop(first);
@@ -120,13 +134,12 @@ pub(super) fn read_mode(
 
 /// What a sampled view of `source` is walked with, keeping the matches: the parsed `query` and a
 /// dataset of its fields to hold each chunk. `None` when the source can't be read a chunk at a
-/// time, the query doesn't parse, or it uses a row number (a row's place in the view, which a walk
-/// of the source can't number the same way).
+/// time, the query doesn't parse, or a spatial walk cannot number every matching row in the layer.
 pub(super) fn walked(source: &dyn FeatureSource, query: &Query) -> Option<(Dataset, Expr)> {
     if !source.visits_chunks() {
         return None;
     }
-    parsed_query(source, query).filter(|(_, expr)| !numbers_rows(expr))
+    parsed_query(source, query).filter(|_| !rustgis_data::query::reads_row_number(&query.text))
 }
 
 /// Parse against metadata even when a source cannot be walked: its decoded view still needs
@@ -138,27 +151,6 @@ fn parsed_query(source: &dyn FeatureSource, query: &Query) -> Option<(Dataset, E
     scratch.held_in = source.coord_crs();
     let expr = rustgis_data::query::parse(&query.text, &scratch).ok()?;
     Some((scratch, expr))
-}
-
-/// Whether an expression reads `@row_number` anywhere.
-fn numbers_rows(e: &Expr) -> bool {
-    use rustgis_data::query::Var;
-    let any = |es: &[Expr]| es.iter().any(numbers_rows);
-    match e {
-        Expr::Var(v) => *v == Var::RowNumber,
-        Expr::And(es) | Expr::Or(es) | Expr::Concat(es) | Expr::Call(_, es) => any(es),
-        Expr::Not(e) | Expr::IsNullExpr { e, .. } => numbers_rows(e),
-        Expr::Compare(_, a, b) | Expr::LikeExpr { e: a, pattern: b, .. } => numbers_rows(a) || numbers_rows(b),
-        Expr::InExpr { e, list, .. } => numbers_rows(e) || any(list),
-        Expr::Between { e, lo, hi, .. } => numbers_rows(e) || numbers_rows(lo) || numbers_rows(hi),
-        Expr::Chain(first, rest) => numbers_rows(first) || rest.iter().any(|(_, e)| numbers_rows(e)),
-        Expr::Case { subject, arms, otherwise } => {
-            subject.as_deref().is_some_and(numbers_rows)
-                || arms.iter().any(|(w, t)| numbers_rows(w) || numbers_rows(t))
-                || otherwise.as_deref().is_some_and(numbers_rows)
-        }
-        Expr::Cmp { .. } | Expr::Like { .. } | Expr::IsNull { .. } | Expr::In { .. } | Expr::Lit(_) | Expr::Field(_) => false,
-    }
 }
 
 /// The features of `req` that `expr` keeps, walking every feature of its extent: an evenly
@@ -177,7 +169,13 @@ fn read_filtered(
     let (mut kept, mut kept_bytes, mut step, mut seen) = (Vec::new(), 0usize, 1u64, 0u64);
     let mut areas = super::AmbiguousAreas::default();
     let measures_area = rustgis_data::query::uses_area(expr);
-    let summary = source.visit_chunks(req.extent, FILTER_CHUNK_BYTES, &mut |chunk| {
+    // By the whole request, its box in the source's own system too, where the source narrows by
+    // that box itself (a Shapefile, as its first read does): a map in that system keeps features
+    // its longitude/latitude extent would leave out (#2778). Another source is walked by the
+    // extent, as before, which keeps its index; walking it by its own box would visit every
+    // feature.
+    let walked = if source.walks_own_box() { *req } else { Request { own: None, ..*req } };
+    let summary = source.visit_request_chunks(&walked, FILTER_CHUNK_BYTES, &mut |chunk| {
         scratch.features = chunk.into();
         if strict
             && measures_area
@@ -258,6 +256,9 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
         projected: Arc::new(projected.unwrap_or_default()),
         key: projection.code(),
         filtered: false,
+        whole: false,
+        row_order: None,
+        row_order_refused: false,
         crs,
     };
     (batch, cache)
@@ -423,6 +424,9 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             feature_bytes,
             projected_bytes,
             filtered: false,
+            whole: false,
+            row_order: None,
+            row_order_refused: false,
             crs,
         },
     ))
@@ -536,6 +540,67 @@ mod tests {
         let (copied, cache) = read(&source, &Request::all(), budget, &other, 0).unwrap();
         assert!(!cache.own && cache.projected.len() == copied.features.len());
         assert!(batch.features.len() > copied.features.len(), "{} vs {}", batch.features.len(), copied.features.len());
+    }
+
+    /// A filtered sample of a source on a map in its own system walks the request with its own
+    /// box, as the first read does, not the longitude/latitude extent, which may leave features out.
+    #[test]
+    fn a_filtered_read_in_the_sources_system_walks_its_own_box() {
+        /// Gives nothing for a longitude/latitude extent: the features it holds have no place there.
+        struct NoLonLat(Box<dyn FeatureSource>);
+        impl FeatureSource for NoLonLat {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.0.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                self.0.read(req)
+            }
+            fn coord_crs(&self) -> Crs {
+                Crs::Epsg(32632)
+            }
+            // As a Shapefile does: its request walk narrows by its own box.
+            fn walks_own_box(&self) -> bool {
+                true
+            }
+            fn visit_request_chunks(
+                &self,
+                req: &Request,
+                bytes: usize,
+                visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> Result<()>,
+            ) -> Result<Batch> {
+                match req.own {
+                    Some((_, b)) if !b.intersects(&Extent::new(0.0, 0.0, 10.0, 10.0)) => Ok(Batch { complete: true, ..Batch::default() }),
+                    Some(_) => self.0.visit_chunks(None, bytes, visit),
+                    None => self.visit_chunks(req.extent, bytes, visit),
+                }
+            }
+            fn visit_chunks(
+                &self,
+                extent: Option<Extent>,
+                bytes: usize,
+                visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> Result<()>,
+            ) -> Result<Batch> {
+                if extent.is_some() {
+                    return Ok(Batch { complete: true, ..Batch::default() });
+                }
+                self.0.visit_chunks(None, bytes, visit)
+            }
+        }
+        let source = NoLonLat(source());
+        let scratch = Dataset::new("s", GeometryType::Polygon, vec![]);
+        let expr = rustgis_data::query::parse("1 = 1", &scratch).unwrap();
+        let req = Request {
+            extent: Some(Extent::new(8.0, 45.0, 10.0, 47.0)),
+            limit: 10,
+            own: Some((Crs::Epsg(32632), Extent::new(0.0, 0.0, 1e6, 1e7))),
+        };
+        let (batch, _) = read_filtered(&source, &req, usize::MAX, scratch.clone(), &expr, false, &Default::default()).unwrap();
+        assert_eq!(batch.matched, 600);
+        assert!(!batch.features.is_empty());
+        // Walked by that box: none lies in one far from them all.
+        let far = Request { own: Some((Crs::Epsg(32632), Extent::new(1e9, 1e9, 1e9 + 1.0, 1e9 + 1.0))), ..req };
+        let (batch, _) = read_filtered(&source, &far, usize::MAX, scratch, &expr, false, &Default::default()).unwrap();
+        assert_eq!(batch.matched, 0);
     }
 
     #[test]
@@ -729,6 +794,15 @@ mod tests {
         assert_eq!(batch.features.len(), cache.projected.len());
         assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= 96 * 1024);
         assert_eq!(source.read(&Request::all()).unwrap().features.len(), 600);
+
+        // A capped probe that stays empty must refuse a row-number query too.
+        let mut reader = super::super::SourceLayer::from_path("sparse.fgb", None, Box::new(source));
+        reader.limit = 1;
+        let mut layer = crate::Layer::new_streamed(1, reader);
+        layer.definition_query = Some("@row_number = 1".into());
+        layer.sync_source(&Extent::WORLD_LONLAT, true);
+        assert!(layer.dataset.features.is_empty());
+        assert!(layer.source.as_ref().unwrap().read_error().is_some_and(|why| why.contains("Use Load All Features")));
     }
     #[test]
     fn one_feature_can_use_the_optional_display_reservation() {

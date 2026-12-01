@@ -1,8 +1,9 @@
-use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+use rustgis_data::raster::{Crs, Raster};
 use rustgis_map::Projection;
 use rustgis_map::layout::{FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, INDICATOR_COLOR, INDICATOR_WIDTH, ProfileSide};
 
 use super::*;
+use crate::testing::{grid, mantiqueira};
 
 /// The Mantiqueira frame of #2863: 186 × 112 mm at 1:200,000 round the Agulhas Negras, in UTM 23S.
 const CENTER: Coord = Coord::new(-44.715, -22.412);
@@ -10,18 +11,6 @@ const AGULHAS_NEGRAS: Coord = Coord::new(-44.6615, -22.3802);
 const PEDRA_DA_MINA: Coord = Coord::new(-44.8429, -22.4282);
 const UTM: &str = "EPSG:31983";
 const FRAME_MM: (f64, f64, f64, f64) = (30.0, 34.0, 186.0, 112.0);
-
-/// A 30 m grid in UTM 23S over the frame and round it, each cell `z` of its centre's easting and
-/// northing.
-fn dem(z: impl Fn(f64, f64) -> f64) -> Raster {
-    let crs = Crs::from_epsg(31983).unwrap();
-    let mid = crs.transformer().unwrap().from_lonlat(CENTER).unwrap();
-    let (cols, rows, cell) = (1600usize, 1000usize, 30.0);
-    let (x0, y0) = (((mid.x - 24_000.0) / cell).round() * cell, ((mid.y + 15_000.0) / cell).round() * cell);
-    let data = (0..rows * cols).map(|i| z(x0 + ((i % cols) as f64 + 0.5) * cell, y0 - ((i / cols) as f64 + 0.5) * cell) as f32).collect();
-    let gt = GeoTransform { origin_x: x0, origin_y: y0, pixel_width: cell, pixel_height: -cell };
-    Raster::new("dem", cols as u32, rows as u32, vec![data], gt, crs, None, ColorHint::Gray, "Float32").unwrap()
-}
 
 /// A map in UTM 23S with `dem` as its layer "DEM".
 fn utm_map(dem: Raster) -> Map {
@@ -42,6 +31,8 @@ fn frame_kind(sections: Vec<Section>, bearing: f64, pitch: f64) -> ElementKind {
         extent_of: None,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
+        extent_numbers: false,
         border_color: FRAME_BORDER_COLOR,
         border_width: FRAME_BORDER_WIDTH,
         bearing,
@@ -78,7 +69,7 @@ fn a_profile_is_read_along_the_line_on_the_page() {
         (SectionLine::Horizontal(AGULHAS_NEGRAS), (|_, n| n - 7_500_000.0) as fn(f64, f64) -> f64, ProfileSide::Bottom),
         (SectionLine::Vertical(PEDRA_DA_MINA), |e, _| e - 500_000.0, ProfileSide::Right),
     ] {
-        let maps = vec![utm_map(dem(z))];
+        let maps = vec![utm_map(mantiqueira(z).unwrap())];
         let (l, id) = page(line, side, (0.0, 0.0));
         let (s, section) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
         assert_eq!(section.name, "A");
@@ -97,7 +88,7 @@ fn a_profile_is_read_along_the_line_on_the_page() {
     // A turned frame reads the line the page shows: turned a quarter, its horizontal runs north to
     // south, its northings falling a metre a metre of ground where the grid (30 km from north to
     // south) has them.
-    let maps = vec![utm_map(dem(|_, n| n))];
+    let maps = vec![utm_map(mantiqueira(|_, n| n).unwrap())];
     let (l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (90.0, 0.0));
     let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
     let read: Vec<(f64, f64)> = s.metres.iter().zip(&s.values).filter_map(|(m, v)| Some((*m, (*v)?))).collect();
@@ -113,7 +104,7 @@ fn a_profile_is_read_along_the_line_on_the_page() {
 /// latitude strays metres off the line on the page, which a profile doesn't (#2863).
 #[test]
 fn the_page_line_is_not_a_straight_line_of_longitude_and_latitude() {
-    let maps = vec![utm_map(dem(|_, n| n))];
+    let maps = vec![utm_map(mantiqueira(|_, n| n).unwrap())];
     let (l, id) = page(SectionLine::Horizontal(AGULHAS_NEGRAS), ProfileSide::Bottom, (0.0, 0.0));
     let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
     let map = maps.first().unwrap();
@@ -133,6 +124,64 @@ fn the_page_line_is_not_a_straight_line_of_longitude_and_latitude() {
     assert!(s.values.iter().flatten().all(|v| (v - along).abs() < 0.05));
 }
 
+/// The middle of the pixels `at` (a run along the profile, its curve flat at its top), at their
+/// centres.
+fn middle(at: impl Iterator<Item = u32>) -> f64 {
+    let at: Vec<u32> = at.collect();
+    at.iter().map(|v| f64::from(*v) + 0.5).sum::<f64>() / at.len().max(1) as f64
+}
+
+/// A profile's highest point is drawn straight under the place it comes from, and straight beside it
+/// for a vertical section line, whichever way the frame is turned.
+#[test]
+fn a_profiles_peak_is_drawn_straight_across_from_its_place() {
+    let crs = Crs::from_epsg(31983).unwrap();
+    let peak_at = crs.transformer().unwrap().from_lonlat(AGULHAS_NEGRAS).unwrap();
+    let peak =
+        move |e: f64, n: f64| 1000.0 + 1500.0 * (-((e - peak_at.x).powi(2) + (n - peak_at.y).powi(2)) / (2.0 * 900.0f64.powi(2))).exp();
+    for (line, side, bearing) in [
+        (SectionLine::Horizontal(AGULHAS_NEGRAS), ProfileSide::Bottom, 0.0),
+        (SectionLine::Horizontal(AGULHAS_NEGRAS), ProfileSide::Top, 25.0),
+        (SectionLine::Vertical(AGULHAS_NEGRAS), ProfileSide::Right, 0.0),
+        (SectionLine::Vertical(AGULHAS_NEGRAS), ProfileSide::Left, -15.0),
+    ] {
+        let mut maps = vec![utm_map(mantiqueira(peak).unwrap())];
+        let (mut l, id) = page(line, side, (bearing, 0.0));
+        if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+            (p.guides, p.fill) = (false, None);
+        }
+        // Where the frame shows the peak, in the page's pixels at 2 a point.
+        let map = maps.first().unwrap();
+        let (fw, fh) = (FRAME_MM.2 * PT_PER_MM, FRAME_MM.3 * PT_PER_MM);
+        let cam = frame_camera(map, CENTER, 200_000.0, bearing, 0.0);
+        let (px, py) = cam.try_to_screen(map.to_map(AGULHAS_NEGRAS).unwrap(), fw, fh).unwrap();
+        let dpi = 192.0;
+        let pm = render(&l, &mut maps, dpi, &PageInfo::default()).unwrap();
+        let (_, _, k) = page_geometry(&l, dpi);
+        let ppp = k / PT_PER_MM;
+        let e = l.element(id).unwrap();
+        let (x0, y0, x1, y1) = ((e.x * k) as u32, (e.y * k) as u32, ((e.x + e.w) * k) as u32, ((e.y + e.h) * k) as u32);
+        let dark = |x: u32, y: u32| pm.pixel(x, y).is_some_and(|p| p.red() < 90 && p.green() < 90 && p.blue() < 90 && p.alpha() > 200);
+        // The curve's point farthest from its base, in the middle of the profile (its numbers and
+        // names are at its ends).
+        let found = if side.is_horizontal() {
+            let (lo, hi) = (x0 + (x1 - x0) / 5, x1 - (x1 - x0) / 5);
+            let top = |x: u32| (y0..y1).find(|y| dark(x, *y)).unwrap_or(y1);
+            let highest = (lo..hi).map(top).min().unwrap();
+            middle((lo..hi).filter(|x| top(*x) == highest)) - FRAME_MM.0 * k - px * ppp
+        } else {
+            let (lo, hi) = (y0 + (y1 - y0) / 5, y1 - (y1 - y0) / 5);
+            let reach = |y: u32| match side {
+                ProfileSide::Right => (x0..x1).rev().find(|x| dark(*x, y)).map_or(0, |x| x - x0),
+                _ => (x0..x1).find(|x| dark(*x, y)).map_or(0, |x| x1 - x),
+            };
+            let farthest = (lo..hi).map(reach).max().unwrap();
+            middle((lo..hi).filter(|y| reach(*y) == farthest)) - FRAME_MM.1 * k - py * ppp
+        };
+        assert!(found.abs() <= 3.0, "{side:?} turned {bearing}: {found} pixels off");
+    }
+}
+
 /// What keeps a profile from being drawn is said, one notice with each profile and why: a tilted
 /// frame, a section line running the other way, a band the raster hasn't, a raster read in place, a
 /// section line that isn't there, and no data along the line. A drawable one says nothing.
@@ -142,7 +191,7 @@ fn a_profile_not_drawn_says_why() {
         let n = profiles_not_drawn(l, maps);
         profiles_notice(&n.into_iter().map(|n| (n, 1)).collect(), 1)
     };
-    let maps = vec![utm_map(dem(|_, n| n))];
+    let maps = vec![utm_map(mantiqueira(|_, n| n).unwrap())];
     let (l, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
     assert!(notes(&l, &maps).is_empty(), "{:?}", notes(&l, &maps));
     let (tilted, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 40.0));
@@ -160,16 +209,34 @@ fn a_profile_not_drawn_says_why() {
     assert!(change(&|p| p.band = 2).contains("its layer 'DEM' has no band 2 (it has 1)"));
     assert!(change(&|p| p.section = "B".into()).contains("its frame has no section line 'B'"));
     assert!(change(&|p| p.layer = "Other".into()).contains("the frame's map has no raster layer 'Other'"));
-    let mut in_place = utm_map(dem(|_, n| n));
+    let mut in_place = utm_map(mantiqueira(|_, n| n).unwrap());
     if let Some(r) = in_place.layers.first_mut().and_then(|l| l.raster.as_mut()) {
         r.in_place = true;
     }
     assert!(notes(&l, &[in_place]).join("").contains("is read in place, a part at a time, not held whole"));
-    let empty = vec![utm_map(dem(|_, _| f64::NAN))];
+    let empty = vec![utm_map(mantiqueira(|_, _| f64::NAN).unwrap())];
     assert!(notes(&l, &empty).join("").contains("has no data along section line 'A'"));
     // Drawn, it draws its placeholder otherwise.
     let mut maps = maps;
     assert!(render(&tilted, &mut maps, 96.0, &PageInfo::default()).is_ok());
+}
+
+/// A value axis given keeps to it: the samples' own ends otherwise, out to round numbers.
+#[test]
+fn a_profiles_value_axis_is_round_or_given() {
+    let base = Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom);
+    assert_eq!(value_axis(&base, (412.0, 2_791.0)), (0.0, 3_000.0, 1_000.0));
+    let (lo, hi, step) = value_axis(&base, (12.3, 12.9));
+    assert!((lo - 12.2).abs() < 1e-9 && (hi - 13.0).abs() < 1e-9 && (step - 0.2).abs() < 1e-12, "{lo} {hi} {step}");
+    let given = Profile { min: Some(400.0), max: Some(2_900.0), ..base.clone() };
+    assert_eq!(value_axis(&given, (412.0, 2_791.0)).0, 400.0);
+    assert_eq!(value_axis(&given, (412.0, 2_791.0)).1, 2_900.0);
+    // Given the wrong way round, they make no axis: the samples' own ends again.
+    let wrong = Profile { min: Some(2_900.0), max: Some(400.0), ..base.clone() };
+    assert_eq!(value_axis(&wrong, (412.0, 2_791.0)), (0.0, 3_000.0, 1_000.0));
+    // Flat, it still has a span.
+    let (lo, hi, _) = value_axis(&base, (5.0, 5.0));
+    assert!(lo < 5.0 && hi > 5.0);
 }
 
 /// A gap of no data along the line leaves a gap in the samples, which breaks the curve: two runs,
@@ -177,7 +244,7 @@ fn a_profile_not_drawn_says_why() {
 #[test]
 fn a_gap_in_the_data_is_a_gap_in_the_samples() {
     let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
-    let maps = vec![utm_map(dem(move |e, _| if (e - mid).abs() < 2_000.0 { f64::NAN } else { 100.0 }))];
+    let maps = vec![utm_map(mantiqueira(move |e, _| if (e - mid).abs() < 2_000.0 { f64::NAN } else { 100.0 }).unwrap())];
     let (l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
     let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
     let runs = s.values.windows(2).filter(|w| w[0].is_some() != w[1].is_some()).count();
@@ -187,7 +254,7 @@ fn a_gap_in_the_data_is_a_gap_in_the_samples() {
 /// A band of 0 is no band: refused, not read as the first (#2863).
 #[test]
 fn a_band_of_0_is_refused() {
-    let maps = vec![utm_map(dem(|_, n| n))];
+    let maps = vec![utm_map(mantiqueira(|_, n| n).unwrap())];
     let (l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
     let p = Profile { band: 0, ..profile_of(&l, id).clone() };
     let why = profile_samples(&l, &maps, &p).err().unwrap_or_default();
@@ -199,8 +266,7 @@ fn a_band_of_0_is_refused() {
 /// from wherever the ground begins (#2863).
 #[test]
 fn a_line_off_the_ground_is_refused() {
-    let gt = GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 1.0, pixel_height: -1.0 };
-    let world = Raster::new("w", 360, 180, vec![vec![1.0; 360 * 180]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let world = grid(Crs::LonLat, (-180.0, 90.0), 1.0, (360, 180), |_, _| 1.0).unwrap();
     let mut map = Map::new("m");
     map.projection = Projection::Custom("ESRI:54008".into());
     map.add_raster("DEM", rustgis_map::RasterLayer::from_path(world, "w.tif"));
@@ -219,8 +285,7 @@ fn a_line_off_the_ground_is_refused() {
 /// stored from 179° to 181° crosses about eight cells, read one a cell (#2863).
 #[test]
 fn a_line_across_the_antimeridian_counts_the_cells_it_crosses() {
-    let gt = GeoTransform { origin_x: 179.0, origin_y: -16.0, pixel_width: 0.05, pixel_height: -0.05 };
-    let fiji = Raster::new("f", 40, 40, vec![vec![1.0; 40 * 40]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let fiji = grid(Crs::LonLat, (179.0, -16.0), 0.05, (40, 40), |_, _| 1.0).unwrap();
     let mut map = Map::new("m");
     map.projection = Projection::Custom("EPSG:32760".into());
     map.add_raster("DEM", rustgis_map::RasterLayer::from_path(fiji, "f.tif"));
@@ -241,23 +306,26 @@ fn a_line_across_the_antimeridian_counts_the_cells_it_crosses() {
 #[test]
 fn a_profile_with_gaps_says_how_many_samples_have_no_value() {
     let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
-    let gap = vec![utm_map(dem(move |e, _| if (e - mid).abs() < 2_000.0 { f64::NAN } else { 100.0 }))];
+    let gap = vec![utm_map(mantiqueira(move |e, _| if (e - mid).abs() < 2_000.0 { f64::NAN } else { 100.0 }).unwrap())];
     let (l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
     let said = |maps: &[Map]| profiles_notice(&profiles_not_drawn(&l, maps).into_iter().map(|n| (n, 1)).collect(), 1);
     let (s, _) = profile_samples(&l, &gap, profile_of(&l, id)).unwrap();
     let blank = s.values.iter().filter(|v| v.is_none()).count();
     assert!(blank > 100, "{blank} of {}", s.values.len());
-    let want = format!("1 profile(s) drawn with gaps, where the line has no data: 'Profile' ({id}), {blank} of {} samples", s.values.len());
+    let want = format!(
+        "1 profile(s) drawn with gaps, where the line has no data or runs off its raster: 'Profile' ({id}), {blank} of {} samples",
+        s.values.len()
+    );
     assert_eq!(said(&gap), vec![want]);
     // A line read whole says nothing.
-    assert!(said(&[utm_map(dem(|_, _| 100.0))]).is_empty());
+    assert!(said(&[utm_map(mantiqueira(|_, _| 100.0).unwrap())]).is_empty());
 }
 
 /// Over several pages, a profile read thinned or with gaps says on how many of them, as one not
 /// drawn does; on one page it says nothing of pages (#2863).
 #[test]
 fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
-    let note = |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank };
+    let note = |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank, cut: 0 };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
         profiles_notice(&notes, 3),
@@ -265,9 +333,195 @@ fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
             format!(
                 "1 profile(s) read at {MAX_PROFILE_SAMPLES} samples, fewer than their raster's cells along the line: 'Profile' (2), across 12000 cells on 2 of 3 pages"
             ),
-            "1 profile(s) drawn with gaps, where the line has no data: 'Profile' (2), 133 of 1242 samples on 1 of 3 pages".to_string(),
+            "1 profile(s) drawn with gaps, where the line has no data or runs off its raster: 'Profile' (2), 133 of 1242 samples on 1 of 3 pages".to_string(),
         ]
     );
     let one: BTreeMap<ProfileNote, usize> = [(note(0, (133, 1242)), 1)].into_iter().collect();
-    assert_eq!(profiles_notice(&one, 1), ["1 profile(s) drawn with gaps, where the line has no data: 'Profile' (2), 133 of 1242 samples"]);
+    assert_eq!(
+        profiles_notice(&one, 1),
+        ["1 profile(s) drawn with gaps, where the line has no data or runs off its raster: 'Profile' (2), 133 of 1242 samples"]
+    );
+}
+
+/// The page the Layout view draws says what its profiles read as they were drawn, as
+/// [`profiles_not_drawn`] would, so the view doesn't read each one again to say it (#2863).
+#[test]
+fn a_drawn_page_says_what_its_profiles_read() {
+    let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
+    // Drawn with a gap, and not drawn on a tilted frame.
+    let mut maps = vec![utm_map(mantiqueira(move |e, n| if (e - mid).abs() < 2_000.0 { f64::NAN } else { n }).unwrap())];
+    for (bearing, pitch) in [(0.0, 0.0), (0.0, 40.0)] {
+        let (l, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (bearing, pitch));
+        let (_, pending) = render_pending(&l, &mut maps, 30.0, &PageInfo::default()).unwrap();
+        let read = profiles_not_drawn(&l, &maps);
+        assert!(read.len() == 1 && pending.profiles == read, "{:?} drawn, {read:?} read", pending.profiles);
+    }
+}
+
+/// A profile whose given value ends cut its samples says how many fall past them, drawn flat at the
+/// axis' edge: a clipped curve is not left unexplained (#2863).
+#[test]
+fn a_profile_cut_by_its_given_ends_says_how_many_samples_are_past_them() {
+    let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
+    let maps = vec![utm_map(mantiqueira(move |e, _| e - mid).unwrap())];
+    let (mut l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let said = |l: &Layout| profiles_notice(&profiles_not_drawn(l, &maps).into_iter().map(|n| (n, 1)).collect(), 1);
+    assert!(said(&l).is_empty(), "{:?}", said(&l));
+    if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+        p.max = Some(0.0);
+    }
+    let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
+    let past = s.values.iter().flatten().filter(|v| **v > 0.0).count();
+    assert!(past > 0 && past < s.values.len(), "{past} of {}", s.values.len());
+    let want =
+        format!("1 profile(s) drawn cut at their axis' given ends: 'Profile' ({id}), {past} of {} samples past them", s.values.len());
+    assert_eq!(said(&l), [want]);
+}
+
+/// One end given past the samples' other end keeps its place, the other a span away on its own side:
+/// no axis taken over by the end worked out (#2863).
+#[test]
+fn an_end_given_past_the_samples_keeps_its_place() {
+    let base = Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom);
+    let (lo, hi, _) = value_axis(&Profile { max: Some(0.0), ..base.clone() }, (100.0, 200.0));
+    assert!(hi == 0.0 && lo < 0.0, "{lo} to {hi}");
+    let (lo, hi, _) = value_axis(&Profile { min: Some(300.0), ..base }, (100.0, 200.0));
+    assert!(lo == 300.0 && hi > 300.0 + 1e-3, "{lo} to {hi}");
+}
+
+/// A tiny step's numbers keep their decimals: the ticks of an axis from 0 to 0.0000004 read apart.
+#[test]
+fn a_tiny_steps_numbers_read_apart() {
+    let given = Profile { min: Some(0.0), max: Some(4e-7), ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom) };
+    let (lo, hi, step) = value_axis(&given, (0.0, 4e-7));
+    let ticks: Vec<String> =
+        (0..).map(|i| lo + f64::from(i) * step).take_while(|v| *v <= hi + step * 1e-9).map(|v| number(v, step, false)).collect();
+    assert!(ticks.len() > 2 && ticks.windows(2).all(|w| w[0] != w[1]), "{ticks:?}");
+    // Past the decimals a number can carry, too.
+    let given = Profile { min: Some(0.0), max: Some(4e-17), ..given };
+    let (lo, hi, step) = value_axis(&given, (0.0, 4e-17));
+    let ticks: Vec<String> =
+        (0..).map(|i| lo + f64::from(i) * step).take_while(|v| *v <= hi + step * 1e-9).map(|v| number(v, step, false)).collect();
+    assert!(ticks.len() > 2 && ticks.windows(2).all(|w| w[0] != w[1]), "{ticks:?}");
+}
+
+/// A sample with a value between two gaps leaves its mark: a dot where a run of one point has no
+/// line to draw (#2863).
+#[test]
+fn a_lone_sample_between_gaps_is_drawn() {
+    let red = Rgba::rgb(0xFF, 0, 0);
+    let p = Profile {
+        guides: false,
+        fill: None,
+        line_color: red,
+        line_width: 1.0,
+        ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom)
+    };
+    let n = 41;
+    // Values at both ends make the axis; the one in the middle stands alone between gaps.
+    let values = (0..n).map(|i| match i {
+        0 | 1 => Some(0.0),
+        20 => Some(50.0),
+        39 | 40 => Some(100.0),
+        _ => None,
+    });
+    let samples = ProfileSamples {
+        along: (0..n).map(|i| f64::from(i) * 10.0).collect(),
+        metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
+        values: values.collect(),
+        cells: None,
+    };
+    let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
+    let ppp = 2.0;
+    let (w, h) = ((400.0 * ppp) as u32, (120.0 * ppp) as u32);
+    let mut pm = Canvas::new(w, h).unwrap();
+    draw_profile(&mut pm, Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &p, (&samples, &section), false, ppp);
+    let pm = pm.into_pixmap();
+    // Around the lone sample's place, 200 points along.
+    let x = (200.0 * ppp) as u32;
+    let reddish = (x - 6..x + 6)
+        .flat_map(|x| (0..h).map(move |y| (x, y)))
+        .filter(|(x, y)| pm.pixel(*x, *y).is_some_and(|c| c.red() > 150 && c.green() < 80))
+        .count();
+    assert!(reddish > 0, "no mark where the lone sample is");
+    // As wide as the line (1 point, 2 pixels), give or take a pixel of antialiasing.
+    let columns = (x - 6..x + 6).filter(|x| (0..h).any(|y| pm.pixel(*x, y).is_some_and(|c| c.red() > 150 && c.green() < 80))).count();
+    assert!(columns <= 3, "a dot {columns} pixels wide for a line of 2");
+}
+
+/// A profile whose box is too thin to hold its axes and names, drawn as the placeholder, says so;
+/// one that fits says nothing (#2863).
+#[test]
+fn a_profile_too_thin_for_its_axes_says_so() {
+    let maps = vec![utm_map(mantiqueira(|_, n| n).unwrap())];
+    let (mut l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let said = |l: &Layout| profiles_notice(&profiles_not_drawn(l, &maps).into_iter().map(|n| (n, 1)).collect(), 1);
+    assert!(said(&l).is_empty(), "{:?}", said(&l));
+    if let Some(e) = l.element_mut(id) {
+        e.h = 6.0;
+    }
+    let said = said(&l);
+    assert!(said.len() == 1 && said[0].contains("not drawn") && said[0].contains("too thin"), "{said:?}");
+}
+
+/// A horizontal profile's title too long for the room between its section's names is shortened
+/// with an ellipsis, clear of the second name, and the page says it is cut; a title that fits is
+/// drawn whole and says nothing (#3316).
+#[test]
+fn a_horizontal_profiles_long_title_stops_short_of_its_second_name() {
+    let title = "Perfil topográfico da Serra da Mantiqueira, do Pico das Agulhas Negras à Pedra da Mina";
+    let n = 41;
+    let samples = ProfileSamples {
+        along: (0..n).map(|i| f64::from(i) * 3.0).collect(),
+        metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
+        values: (0..n).map(|i| Some(f64::from(i))).collect(),
+        cells: None,
+    };
+    let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
+    let ppp = 2.0;
+    let (w, h) = ((120.0 * ppp) as u32, (120.0 * ppp) as u32);
+    let drawn = |title: &str| {
+        let p = Profile { title: title.into(), ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom) };
+        let mut pm = Canvas::new(w, h).unwrap();
+        draw_profile(&mut pm, Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &p, (&samples, &section), false, ppp);
+        pm.into_pixmap()
+    };
+    let (long, none) = (drawn(title), drawn(""));
+    // From the second name's start to the end, the head strip is as without a title.
+    let k = ppp as f32;
+    let second = w as f32 - 2.0 * k - text::measure("A'", PROFILE_NAME_PT * 1.33 * k / 1.33, true);
+    let head = (PROFILE_NAME_PT * 1.33 * k * 1.5) as u32;
+    for x in (second.floor() as u32).saturating_sub(1)..w {
+        for y in 0..head {
+            assert_eq!(long.pixel(x, y), none.pixel(x, y), "title ink at {x}, {y}, past the second name at {second}");
+        }
+    }
+    // The title is drawn, shortened, before it.
+    let differs = (0..second as u32).any(|x| (0..head).any(|y| long.pixel(x, y) != none.pixel(x, y)));
+    assert!(differs, "the shortened title is drawn");
+    let fit = profile_title_fit(title, ["A", "A'"], 0.0, w as f32, k).1.expect("some of it fits");
+    assert!(fit.ends_with('…') && fit.chars().count() < title.chars().count(), "{fit}");
+    // The page says it: cut on a narrow profile, whole on a wide one with a short title.
+    let maps = vec![utm_map(mantiqueira(|_, n| n).unwrap())];
+    let (mut l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let info = PageInfo::default();
+    if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+        p.title = "Mantiqueira".into();
+    }
+    assert!(text_losses(&l, &maps, 96.0, &info).is_empty(), "{:?}", text_losses(&l, &maps, 96.0, &info));
+    if let Some(e) = l.element_mut(id) {
+        e.w = 40.0;
+        if let ElementKind::Profile(p) = &mut e.kind {
+            p.title = title.into();
+        }
+    }
+    let losses = text_losses(&l, &maps, 96.0, &info);
+    assert!(losses.iter().any(|loss| loss.id == id && loss.below_box && loss.left_out == 0), "{losses:?}");
+    let notice = clipped_text_notice(&l, &clipped_text(&l, &maps, 96.0, &info)).expect("said");
+    assert!(notice.contains("make the profile longer or its title shorter"), "{notice}");
+    // In a transparent ink it draws nothing, and nothing is said cut.
+    if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+        p.color = Some(Rgba::new(0, 0, 0, 0));
+    }
+    assert!(text_losses(&l, &maps, 96.0, &info).is_empty(), "{:?}", text_losses(&l, &maps, 96.0, &info));
 }

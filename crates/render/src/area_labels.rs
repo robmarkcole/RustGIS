@@ -294,9 +294,9 @@ pub(super) fn centre_line(rings: &[Vec<(f32, f32)>], w: f32, h: f32, half_width:
 /// of the polygon `polys` as drawn: the label's centre and its characters. Tried at the line's
 /// middle, then at places either side of it ([`line_labels::positions`]); the text must fit on the
 /// line, with the polygon at least half its height either side of it. `None` when it fits nowhere,
-/// or a part of the polygon near the view doesn't project (behind the globe): the label is then
-/// placed as `Auto`. With a `stretch`, the letters are first spaced to cover its share of the centre
-/// line, then (where that text can't follow it) `gap` apart.
+/// or no part of the polygon is on the near side of the globe: the label is then placed as `Auto`.
+/// With a `stretch`, the letters are first spaced to cover its share of the centre line, then
+/// (where that text can't follow it) `gap` apart.
 ///
 /// It works per frame, for each polygon labelled this way with its label point in view, and looks at
 /// no Cancel: a step bounded by the outline's points near the view (each read once or a few times
@@ -318,23 +318,45 @@ pub(super) fn glyphs(
 }
 
 /// The rings of the polygon `polys` near the view on the screen, thinned before they are projected
-/// (about [`MAX_VERTICES`] in all); `None` when a place of one doesn't project (behind the globe).
+/// (about [`MAX_VERTICES`] in all). On the globe they are cut at the horizon as its fill is
+/// ([`super::Ctx::globe_ring_vectors`], which draws them whole, so this never costs more): a
+/// polygon with its outer ring wholly behind is left out, holes and all, as is a hole wholly
+/// behind. `None` when none is left.
 pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<(f32, f32)>>> {
     let near = |ring: &Vec<Coord>| {
         let mut e = Extent::EMPTY;
         ring.iter().for_each(|c| e.expand(*c));
         ctx.globe.is_some() || ctx.cull.intersects(&e)
     };
-    let near: Vec<&Vec<Coord>> = polys.iter().filter(|poly| poly.first().is_some_and(near)).flatten().collect();
-    let how = Thinning::new(near.iter().map(|r| r.len()));
-    near.into_iter()
-        .map(|ring| {
-            thin(ring, how, |c| (c.x, c.y))
-                .into_iter()
-                .map(|c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32)))
-                .collect::<Option<Vec<_>>>()
-        })
-        .collect()
+    let candidates: Vec<&Vec<Vec<Coord>>> = polys.iter().filter(|poly| poly.first().is_some_and(near)).collect();
+    let how = Thinning::new(candidates.iter().copied().flatten().map(Vec::len));
+    let thinned = |ring: &Vec<Coord>| thin(ring, how, |c| (c.x, c.y));
+    let Some(globe) = &ctx.globe else {
+        let project = |c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32));
+        return candidates.into_iter().flatten().map(|ring| thinned(ring).into_iter().map(project).collect()).collect();
+    };
+    let cut = |ring: &Vec<Coord>| globe_outline(globe, thinned(ring));
+    let mut rings = Vec::new();
+    for poly in candidates {
+        let mut cuts = poly.iter().map(cut);
+        if let Some(outer) = cuts.next().filter(|outer| !outer.is_empty()) {
+            rings.push(outer);
+            rings.extend(cuts.filter(|hole| !hole.is_empty()));
+        }
+    }
+    (!rings.is_empty()).then_some(rings)
+}
+
+/// A thinned ring's outline on the globe, in points, cut at the horizon. Closed first (thinning
+/// may drop the closing place), so its last edge is bent and cut as the others are.
+fn globe_outline(globe: &rustgis_map::Globe, mut ring: Vec<Coord>) -> Vec<(f32, f32)> {
+    if let Some(&first) = ring.first()
+        && ring.last() != Some(&first)
+    {
+        ring.push(first);
+    }
+    let seen = super::Ctx::globe_ring_vectors(globe, &ring);
+    seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect()
 }
 
 /// Where in `g`'s label part a label `aspect` times as wide as it is tall fits best on the screen
@@ -348,28 +370,23 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
 ///
 /// The text stays upright in the view the frame is `shown` in (a turned or tilted one; none: the
 /// frame's own), so the search is made there. The place is given in the frame's points, then in
-/// that view's. `None` for no polygon, one with no area near the view or one with a place behind
-/// the globe or the camera.
+/// that view's. On the globe it is searched in the part this side of the horizon (#3356). `None`
+/// for no polygon, one with no area near the view (or this side of the horizon) or one with a
+/// place behind the camera.
+///
+/// `rings` are [`shown_rings`]' of the label part. Cut to the view there (#3276), the place is in
+/// the polygon's part in view and the view's edges count as its own: a name that fits in that part
+/// is whole on the screen.
 pub(super) fn pole(
     ctx: &super::Ctx<'_>,
-    g: &rustgis_data::Geometry,
+    mut rings: Vec<Vec<(f32, f32)>>,
     aspect: f32,
     shown: Option<&super::View>,
 ) -> Option<((f32, f32), (f32, f32))> {
     #[cfg(test)]
     SEARCHES.with(|n| n.set(n.get() + 1));
-    let mut rings = screen_rings(ctx, std::slice::from_ref(g.label_part()?))?;
     let here = ctx.view;
-    if let Some(to) = shown {
-        for p in rings.iter_mut().flatten() {
-            let m = here.camera.to_map(f64::from(p.0), f64::from(p.1), here.width, here.height);
-            let (x, y) = to.camera.try_to_screen(m, to.width, to.height)?;
-            *p = (x as f32, y as f32);
-        }
-    }
-    // A text of no measurable shape counts as square; a very long or tall one as 20 to 1.
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect.clamp(0.05, 20.0) } else { 1.0 };
-    rings.iter_mut().flatten().for_each(|p| p.0 /= aspect);
+    let aspect = narrow(&mut rings, aspect);
     let (x, y) = rustgis_tiles::symbols::pole_of_inaccessibility(&rings, 1.0)?;
     let there = (x * aspect, y);
     let Some(to) = shown else { return Some((there, there)) };
@@ -378,10 +395,85 @@ pub(super) fn pole(
     Some(((x as f32, y as f32), there))
 }
 
+/// Narrows `rings` by a text `aspect` times as wide as it is tall, which makes its box a square
+/// there, and returns the aspect used: a text of no measurable shape counts as square, a very long
+/// or tall one as 20 to 1.
+fn narrow(rings: &mut [Vec<(f32, f32)>], aspect: f32) -> f32 {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect.clamp(0.05, 20.0) } else { 1.0 };
+    rings.iter_mut().flatten().for_each(|p| p.0 /= aspect);
+    aspect
+}
+
+/// Whether a box `w` by `h` centred on a point lies whole inside `rings`, holes kept out (#3500):
+/// the circle round the box, narrowed as [`pole`] narrows them, is inside, so a box that only just
+/// fits may be refused. Inside the rings as given: of an outline of more than about
+/// [`MAX_VERTICES`], the thinned one [`pole`] searches too, whose chords may pass over a notch.
+pub(super) fn holds(mut rings: Vec<Vec<(f32, f32)>>, (w, h): (f32, f32)) -> impl Fn((f32, f32)) -> bool {
+    let aspect = narrow(&mut rings, w / h);
+    let reach = (w / aspect).hypot(h) / 2.0;
+    move |(x, y)| rustgis_tiles::symbols::signed_distance((x / aspect, y), &rings) >= reach
+}
+
+/// The rings of `g`'s label part as [`pole`] searches them, in the points of the view the frame is
+/// `shown` in (none: the frame's own), cut to the frame and that view with `clip`.
+pub(super) fn shown_rings(
+    ctx: &super::Ctx<'_>,
+    g: &rustgis_data::Geometry,
+    shown: Option<&super::View>,
+    clip: bool,
+) -> Option<Vec<Vec<(f32, f32)>>> {
+    #[cfg(test)]
+    THINNED.with(|n| n.set(n.get() + 1));
+    let mut rings = screen_rings(ctx, std::slice::from_ref(g.label_part()?))?;
+    let here = ctx.view;
+    // Cut to the frame before a tilted view is projected to: a vertex far outside the frame may be
+    // behind its camera.
+    if clip {
+        rings = clipped(&rings, here)?;
+    }
+    if let Some(to) = shown {
+        for p in rings.iter_mut().flatten() {
+            let m = here.camera.to_map(f64::from(p.0), f64::from(p.1), here.width, here.height);
+            let (x, y) = to.camera.try_to_screen(m, to.width, to.height)?;
+            *p = (x as f32, y as f32);
+        }
+    }
+    if let Some(to) = shown.filter(|_| clip) {
+        rings = clipped(&rings, to)?;
+    }
+    Some(rings)
+}
+
+/// The box round [`shown_rings`], as left, top, right and bottom: what a label goes round when its
+/// places inside are taken (#3484).
+pub(super) fn around(rings: &[Vec<(f32, f32)>]) -> Option<(f32, f32, f32, f32)> {
+    let none = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (l, t, r, b) = rings.iter().flatten().fold(none, |(l, t, r, b), &(x, y)| (l.min(x), t.min(y), r.max(x), b.max(y)));
+    (l <= r && t <= b).then_some((l, t, r, b))
+}
+
+/// The parts of `rings` (an outer ring first) inside `view`'s box, in its points; `None` with none
+/// of the outer ring in it, whatever is left of the holes.
+fn clipped(rings: &[Vec<(f32, f32)>], view: &super::View) -> Option<Vec<Vec<(f32, f32)>>> {
+    let screen = Extent { min_x: 0.0, min_y: 0.0, max_x: view.width, max_y: view.height };
+    let cut = |ring: &Vec<(f32, f32)>| {
+        let ring: Vec<(f64, f64)> = ring.iter().map(|&(x, y)| (f64::from(x), f64::from(y))).collect();
+        super::clip_ring(&ring, &screen).into_iter().map(|(x, y)| (x as f32, y as f32)).collect::<Vec<_>>()
+    };
+    let mut cut: Vec<_> = rings.iter().map(cut).collect();
+    if cut.first().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    cut.retain(|r| !r.is_empty());
+    Some(cut)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The [`pole`] searches made on this thread.
     pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The times [`shown_rings`] thinned a label's rings on this thread.
+    pub(super) static THINNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`glyphs`]' characters `advances` wide and `height` tall, as [`Line::curved`] takes them.
@@ -620,6 +712,19 @@ mod tests {
         // Text thin enough for it gets a line down its middle.
         let line = centre_line(&[thin_band], 1000.0, 1000.0, 3.0).expect("down its middle");
         assert!(line.iter().all(|p| (p.1 - 5.0).abs() < 2.0), "{line:?}");
+    }
+
+    /// Thinning may drop a ring's closing place: the edge back to its first one is still bent
+    /// along its great circle and cut at the horizon.
+    #[test]
+    fn a_ring_without_its_closing_place_has_the_same_outline_on_the_globe() {
+        let camera = rustgis_map::Camera { center: Coord::new(0.0, 0.0), res: 25_000.0, bearing: 0.0, pitch: 0.0 };
+        let globe = rustgis_map::Globe::new(&camera, 800.0, 600.0);
+        // The edge from the last corner back to the first crosses the horizon.
+        let open: Vec<Coord> = [(60.0, 40.0), (60.0, -40.0), (140.0, -40.0), (140.0, 40.0)].map(|(x, y)| Coord::new(x, y)).into();
+        let mut closed = open.clone();
+        closed.push(Coord::new(60.0, 40.0));
+        assert_eq!(globe_outline(&globe, open), globe_outline(&globe, closed));
     }
 
     #[test]

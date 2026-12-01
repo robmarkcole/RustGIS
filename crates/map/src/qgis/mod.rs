@@ -13,6 +13,9 @@ mod annotation;
 mod diagram;
 mod expr;
 mod labels;
+mod layout;
+#[cfg(test)]
+mod layout_tests;
 mod raster;
 mod renderer;
 mod source;
@@ -31,6 +34,7 @@ use crate::effects::Blend;
 use crate::symbology::{Labeling, LineStroke, MarkerRotation, Renderer};
 pub use annotation::{Annotation, MAX_ITEMS as MAX_ANNOTATIONS};
 pub use expr::{reads_measure, to_sql};
+pub use layout::{LayoutFrame, LayoutPicture, MAX_LAYOUTS, ProjectLayout, picture_named};
 use rustgis_data::loss::LossCode;
 pub use source::{
     ImageSource, MAX_MEMORY_FIELDS, Source, VirtualFrom, WebOptions, check_resolved_image_source, is_drive_relative, is_relative,
@@ -60,8 +64,8 @@ pub struct Report {
     /// thousands of different notes, and a repeat is found without going through them all.
     #[serde(skip)]
     index: HashMap<NoteKey, usize>,
-    /// Different notes past [`MAX_NOTES`], not kept but counted in a closing note of their kind
-    /// and loss code.
+    /// Notes past [`MAX_NOTES`], each time one is made (a repeat of one left out counts again),
+    /// not kept but counted in a closing note of their kind and loss code.
     #[serde(skip)]
     more: HashMap<(NoteKind, Option<LossCode>), usize>,
     /// Where each closing note is in `notes`, kept in step by [`Report::forget`].
@@ -137,6 +141,21 @@ impl Report {
         self.note_coded(layer, kind, None, text.into());
     }
 
+    /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
+    /// `other`'s closing notes (past its cap) are counted in this report's, never listed.
+    pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
+        for (i, n) in other.notes.iter().enumerate() {
+            if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
+                self.count_past_cap(n.kind, n.loss, other.more.get(&(n.kind, n.loss)).copied().unwrap_or(n.count));
+                continue;
+            }
+            // Once per occurrence, so a note past the cap is counted in the closing note too.
+            for _ in 0..n.count {
+                self.note_coded(layer, n.kind, n.loss, n.text.clone());
+            }
+        }
+    }
+
     fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) {
         let key: NoteKey = (layer.to_string(), kind, loss, text);
         if let Some(n) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {
@@ -146,23 +165,30 @@ impl Report {
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
-            // Past the cap, a new note is counted in the one closing note of its kind and code,
-            // never listed itself (a loss keeps its code there).
-            let at = (kind, loss);
-            let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(1);
-            let text = format!("{more} more note(s) not listed");
-            match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
-                Some(closing) => {
-                    closing.text = text;
-                    closing.count = closing.count.saturating_add(1);
-                }
-                None => {
-                    self.notes.push(Note { layer: String::new(), kind, text, count: 1, loss });
-                    self.closing.insert(at, self.notes.len() - 1);
-                }
-            }
-            self.more.insert(at, more);
+            self.count_past_cap(kind, loss, 1);
         }
+    }
+
+    /// Past the cap, `n` new notes are counted in the one closing note of their kind and code,
+    /// never listed themselves (a loss keeps its code there).
+    fn count_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let at = (kind, loss);
+        let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(n);
+        let text = format!("{more} more note(s) not listed");
+        match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
+            Some(closing) => {
+                closing.text = text;
+                closing.count = closing.count.saturating_add(n);
+            }
+            None => {
+                self.notes.push(Note { layer: String::new(), kind, text, count: n, loss });
+                self.closing.insert(at, self.notes.len() - 1);
+            }
+        }
+        self.more.insert(at, more);
     }
 
     pub fn approximated(&mut self, layer: &str, text: impl Into<String>) {
@@ -265,6 +291,32 @@ pub struct Style {
 pub struct CategoriesBy {
     pub qgis: String,
     pub first: Option<(crate::symbology::Symbol, Vec<LineStroke>, Vec<crate::fills::FillLayer>)>,
+}
+
+/// What redacts a note's text before [`quoted_expression`] cuts it: set by the engine, which knows
+/// the logins to take out ([`set_redactor`]); none, and the text is cut as it is.
+static REDACTOR: std::sync::OnceLock<fn(&str) -> String> = std::sync::OnceLock::new();
+
+/// Sets what [`quoted_expression`] redacts with, once for the process (a later call changes
+/// nothing): a note is redacted again when it is published, but a login cut in two there would no
+/// longer be recognised.
+pub fn set_redactor(redact: fn(&str) -> String) {
+    let _ = REDACTOR.set(redact);
+}
+
+/// A style's expression as a note quotes it: trimmed, redacted whole ([`set_redactor`]), then cut
+/// to 80 characters with `…` when longer (one too long to read is longer than the expression
+/// limit, so isn't quoted whole). Without a redactor one that would be cut isn't quoted at all
+/// (fails closed): whole, the note is redacted when it is published, but cut it might not be.
+pub fn quoted_expression(expr: &str) -> String {
+    let redacted = REDACTOR.get().map(|redact| redact(expr.trim()));
+    let e = redacted.as_deref().unwrap_or(expr).trim();
+    let shown: String = e.chars().take(80).collect();
+    match (shown.len() < e.len(), redacted.is_some()) {
+        (false, _) => shown,
+        (true, true) => format!("{shown}…"),
+        (true, false) => "…".to_string(),
+    }
 }
 
 /// Renames the Unique Values class `from` of `r` to `to`, with its label, strokes and fills;
@@ -537,6 +589,8 @@ pub struct Project {
     pub bookmarks: Vec<ProjectBookmark>,
     /// Its relations between layers.
     pub relations: Vec<ProjectRelation>,
+    /// Its print layouts, each page a layout of its own ([`layout`]).
+    pub layouts: Vec<ProjectLayout>,
 }
 
 /// A group of a QGIS project's layer tree.
@@ -616,11 +670,13 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         rotation: 0.0,
         bookmarks: Vec::new(),
         relations: Vec::new(),
+        layouts: Vec::new(),
     };
     // The layer tree (QGIS 2's legend before it): the order layers draw in (top first), which
     // are checked, and their groups.
     let mut tree = Tree::read(root);
     project_notes(root, report);
+    project.layouts = layout::read_layouts(root, dir, &project.title, report);
     // The map's rotation: one that doesn't read faces north, noted.
     if let Some(r) = canvas.and_then(|c| child(c, "rotation")).and_then(|r| r.text()).map(str::trim).filter(|r| !r.is_empty()) {
         match r.parse::<f64>().ok().filter(|r| r.is_finite()) {
@@ -1073,14 +1129,10 @@ fn layer_notes(node: Node, layer: &str, report: &mut Report) {
     }
 }
 
-/// Notes the project's parts RustGIS has no place for: print layouts, annotations of QGIS's
-/// older kind and map themes.
+/// Notes the project's parts RustGIS has no place for: annotations of QGIS's older kind and map
+/// themes (print layouts: [`layout::read_layouts`]).
 fn project_notes(root: Node, report: &mut Report) {
     let count = |list: &str, item: &str| child(root, list).map_or(0, |l| l.children().filter(|c| c.has_tag_name(item)).count());
-    let layouts = count("Layouts", "Layout") + root.children().filter(|c| c.has_tag_name("Composer")).count();
-    if layouts > 0 {
-        report.skipped("", format!("its print layouts ({layouts})"));
-    }
     // QGIS 3's older annotations, kept beside the annotation layers (form, HTML, SVG and text
     // balloons).
     let balloons = child(root, "Annotations").map_or(0, |a| a.children().filter(Node::is_element).count());

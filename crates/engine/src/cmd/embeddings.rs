@@ -438,6 +438,9 @@ fn series_notes(f: &emb::SeriesFound) -> Vec<String> {
 
 /// Bytes the app read and handed over, by their id (`ran`).
 fn handed(s: &mut Session, p: &Value) -> Result<Option<(u64, Vec<u8>)>, String> {
+    if p.get("ran").is_some_and(|v| !v.is_null()) && !s.policy_user() {
+        return Err("internal read results are reserved for the app".into());
+    }
     let Some(id) = f(p, "ran").filter(|v| *v >= 0.0 && v.fract() == 0.0).map(|v| v as u64) else { return Ok(None) };
     let i = s.downloaded.iter().position(|(d, _)| *d == id).ok_or("no such read (it was dropped when another project opened)")?;
     Ok(Some((id, s.downloaded.remove(i).1)))
@@ -513,6 +516,7 @@ pub(crate) fn style_points(s: &mut Session, id: u32) {
         class_fills: Default::default(),
         other_fills: Vec::new(),
         expression: None,
+        keep_order: false,
     };
 }
 
@@ -820,6 +824,10 @@ pub(crate) fn similarity_work(s: &Session, p: &Value) -> Result<super::workflows
         let _ = (area, cell, name, year, points);
         Err(IN_THE_BROWSER.into())
     }
+    // Taken now: the files are read later, off the session, without its saved logins when it
+    // runs anonymously (a plugin's command).
+    #[cfg(not(target_arch = "wasm32"))]
+    let anonymous = s.web_logins.is_anonymous();
     #[cfg(not(target_arch = "wasm32"))]
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -828,7 +836,7 @@ pub(crate) fn similarity_work(s: &Session, p: &Value) -> Result<super::workflows
         let (files, place, searched) = tile_files(area, &[year])?;
         let mut notes: Vec<Note> = searched.into_iter().map(Note::plain).collect();
         let file = files.first().ok_or("AlphaEarth has no file there")?;
-        let w = read_window(file, area, cell)?;
+        let w = read_window(file, area, cell, anonymous)?;
         notes.extend(w.notes());
         let r = &w.raster;
         // A reference with no embedding fails with what its layer said.
@@ -842,7 +850,7 @@ pub(crate) fn similarity_work(s: &Session, p: &Value) -> Result<super::workflows
         if let Some(from) = from {
             answer["reference"] = from;
         }
-        made_saying(raster, notes, answer)
+        super::workflows::made_noted(raster, notes, answer, |_| {})
     }))
 }
 
@@ -860,43 +868,29 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         let _ = (area, cell, name, from, to);
         Err(IN_THE_BROWSER.into())
     }
+    // Taken now: the files are read later, off the session, without its saved logins when it
+    // runs anonymously (a plugin's command).
+    #[cfg(not(target_arch = "wasm32"))]
+    let anonymous = s.web_logins.is_anonymous();
     #[cfg(not(target_arch = "wasm32"))]
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let (files, place, searched) = tile_files(area, &[from, to])?;
         let mut notes: Vec<Note> = searched.into_iter().map(Note::plain).collect();
         let (Some(a), Some(b)) = (files.first(), files.get(1)) else { return Err("AlphaEarth has no files there".into()) };
-        let a = read_window(a, area, cell)?;
-        let b = read_window(b, area, cell)?;
+        let a = read_window(a, area, cell, anonymous)?;
+        let b = read_window(b, area, cell, anonymous)?;
         notes.extend(two_years_notes(&a, &b, (from, to)));
         let band = change_band(&a.raster, &b.raster)?;
         let name = name.unwrap_or_else(|| format!("AlphaEarth change {from}–{to}"));
         let raster = rustgis_analysis::rasterops::derive(&a.raster, &name, vec![band])?;
-        made_saying(raster, notes, json!({"from": from, "to": to, "tile": place}))
+        super::workflows::made_noted(raster, notes, json!({"from": from, "to": to, "tile": place}), |_| {})
     }))
 }
 
 /// Similarity and change aren't worked out in the web app yet: nothing there may wait for files.
 #[cfg(target_arch = "wasm32")]
 const IN_THE_BROWSER: &str = "AlphaEarth's similarity and change are worked out on the desktop and the command line for now";
-
-/// The made raster, kept as a GeoTIFF, with what to say of it once it is added (by its name on
-/// the map) and what the command answers besides.
-#[cfg(not(target_arch = "wasm32"))]
-fn made_saying(r: rustgis_data::raster::Raster, notes: Vec<Note>, extra: Value) -> Result<super::workflows::Made, String> {
-    let bytes = raster::geotiff::write_all(&r).map_err(|e| e.to_string())?;
-    let name = r.name.clone();
-    let layer = RasterLayer::from_written(r, format!("{name}.tif"), bytes);
-    let said = name.clone();
-    let then: super::workflows::Then = Box::new(move |s: &mut Session, v: &mut Value| {
-        let id = v.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok());
-        let added = id.and_then(|id| s.map().layer(id)).map_or(said, |l| l.name.clone());
-        for note in notes {
-            s.say(note.prefixed(&added));
-        }
-    });
-    Ok(super::workflows::made_layer(name, layer, Some(extra), Some(then)))
-}
 
 /// AlphaEarth's files of `years` (in their order) for the tile nearest the centre of `area` that
 /// has them all, from one read of the index (a wait that doesn't look at Cancel); the tile's
@@ -997,9 +991,10 @@ fn missed_points(missed: usize, of: usize) -> Option<Note> {
 /// this one looks at the run's Cancel and stops the read once it is set. A thread the system
 /// refuses costs only that: the read runs here, Cancel looked at once it is in.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_window(url: &str, area: [f64; 4], cell: Option<f64>) -> Result<super::layer::WindowRaster, String> {
+/// `anonymous`: read without any saved login or implicit credentials (a plugin's command).
+fn read_window(url: &str, area: [f64; 4], cell: Option<f64>, anonymous: bool) -> Result<super::layer::WindowRaster, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let asked = super::layer::WindowAsked::of(url, area, cell, AEF_BANDS);
+    let asked = super::layer::WindowAsked::of(&crate::service_logins::fetch_url(anonymous, url), area, cell, AEF_BANDS);
     let stop = AtomicBool::new(false);
     // The reader carries the request context on (a plugin's command reaches only the internet).
     let still = crate::render::rustgis_tiles::cache::current_still();
@@ -1545,7 +1540,7 @@ mod tests {
         let r = quantised([[1.0; 3]; 4]);
         let made = |name: &str, notes: Vec<Note>| {
             let raster = rustgis_analysis::rasterops::derive(&r, name, vec![vec![0.5; 4]]).unwrap();
-            made_saying(raster, notes, json!({"year": 2024})).unwrap()
+            super::super::workflows::made_noted(raster, notes, json!({"year": 2024}), |_| {}).unwrap()
         };
         let mark = s.notice_mark();
         let mut with_loss: Vec<Note> = notes.iter().map(Note::from).collect();
@@ -1704,7 +1699,8 @@ mod tests {
         s.map_mut().add_dataset(lines);
         let grid = quantised([[1.0; 3]; 4]);
         let raster = rustgis_analysis::rasterops::derive(&grid, "Grid", vec![vec![0.5; 4]]).unwrap();
-        super::super::workflows::add_made(&mut s, made_saying(raster, Vec::new(), json!({})).unwrap()).unwrap();
+        super::super::workflows::add_made(&mut s, super::super::workflows::made_noted(raster, Vec::new(), json!({}), |_| {}).unwrap())
+            .unwrap();
         let mut refused = |points: Value| {
             let before = s.map().layers.len();
             let e = s.run("embeddings.similarity", &json!({"dataset": "alphaearth", "points": points, "bbox": area})).unwrap_err();
