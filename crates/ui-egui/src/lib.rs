@@ -1070,6 +1070,8 @@ pub struct UiState {
     /// Whether raster tiles and single pictures are fetched for a HiDPI display's own pixels
     /// (#2390): on unless turned off.
     pub sharp_tiles: bool,
+    /// Use the interface canvas colour for blank maps with no fixed paper colour.
+    pub(crate) follow_blank_theme: bool,
     /// Key combinations the native menu bar keeps for itself (macOS: Quit, Close Window, Hide…):
     /// a shortcut on one would never reach the app, so the shortcut editor refuses them, except
     /// their own commands in `forwarded_shortcuts`.
@@ -1368,6 +1370,7 @@ impl Default for UiState {
             ask_layers: true,
             download_grids: false,
             sharp_tiles: true,
+            follow_blank_theme: false,
             reserved_shortcuts: Vec::new(),
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
@@ -2134,6 +2137,7 @@ impl RustGisApp {
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
+        self.ui.follow_blank_theme = self.services.load_pref.as_ref().and_then(|load| load("follow_blank_theme")).as_deref() == Some("on");
         self.ui.sharp_tiles = self.services.load_pref.as_ref().and_then(|load| load("sharp_tiles")).is_none_or(|v| v != "off");
         rustgis_engine::render::rustgis_tiles::template::set_sharp(self.ui.sharp_tiles);
         // A stored projection this version can't use means Web Mercator.
@@ -4663,6 +4667,23 @@ impl RustGisApp {
                     save("download_datum_grids", if self.ui.download_grids { "on" } else { "off" });
                 }
                 return Ok(json!({"on": self.ui.download_grids}));
+            }
+            "ui.followBlankTheme" => {
+                let map = self.session.map();
+                if map.basemap != rustgis_engine::map::Basemap::Blank || map.tiles.iter().any(|t| !t.overlay) {
+                    return Err("choose the Blank basemap first".into());
+                }
+                let fixed = map.paper.is_some();
+                let on = match p.get("on") {
+                    None | Some(Value::Null) => fixed || !self.ui.follow_blank_theme,
+                    Some(v) => v.as_bool().ok_or("on must be true or false")?,
+                };
+                if on && fixed {
+                    self.run("map.basemap", json!({"name": "blank", "color": null, "keepTiles": true}))?;
+                }
+                self.ui.follow_blank_theme = on;
+                self.save_pref("follow_blank_theme", if on { "on" } else { "off" });
+                return Ok(json!({"on": on}));
             }
             // Whether raster tiles are sharp on a HiDPI display (#2390).
             "ui.sharpTiles" => {

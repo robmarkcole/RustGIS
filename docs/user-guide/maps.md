@@ -537,8 +537,10 @@ place names there. On the desktop, its optional `url` selects another Valhalla s
 Ocean, Atlas, Blank), which need no network, and web tile layers over them. On Blank, **Paper
 color** under the basemaps sets the colour the map draws where it would draw white, a tilted view's
 sky included, so a map frame sits on a coloured layout page without a white box around it
-(`map.basemap {"name": "blank", "color": "#F1EADF"}`). Choosing another basemap takes the paper
-colour off, as that basemap draws its own colours:
+(`map.basemap {"name": "blank", "color": "#F1EADF"}`). Turn on **Follow app theme** here to use the interface canvas
+colour when viewing a blank map. A fixed paper colour takes precedence. Layouts and exports use
+the map's own paper colour. Choosing another basemap takes the paper colour off, as that basemap
+draws its own colours:
 
 - **Raster tiles** from an XYZ or TMS template (`https://…/{z}/{x}/{y}.png`; `{-y}` for rows
   from the south, `{s}` for subdomains, `{q}` for Bing-style quadkeys) or a WMS through

@@ -259,6 +259,7 @@ struct SelectionGesture {
 pub struct MapView {
     /// The project whose frames and reported tile errors are kept here.
     project: Option<u64>,
+    theme_paper: Option<rustgis_engine::map::Rgba>,
     texture: Option<egui::TextureHandle>,
     key: Option<Key>,
     /// A preview is attempted once for each frame key, including when drawing fails.
@@ -373,7 +374,7 @@ pub struct MapView {
     snap: Option<([f64; 5], Option<Coord>)>,
     /// The side-by-side map's last render (texture and labels) and what it was drawn for, so it
     /// redraws only when that map, the project or the view changes.
-    split: Option<([f64; 10], egui::TextureHandle, Vec<PlacedLabel>)>,
+    split: Option<([f64; 11], egui::TextureHandle, Vec<PlacedLabel>)>,
     /// The picture an identified feature carries (a photo's thumbnail, a `data:image/…` value):
     /// a hash of the value, and its texture (or why it couldn't be read).
     picture: Option<(u64, Result<egui::TextureHandle, String>)>,
@@ -423,7 +424,7 @@ pub struct MapView {
     pub(crate) gpu_target: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     /// The last side-by-side map's GPU scene (its key, buffers and labels), when the second
     /// map rendered on the GPU.
-    pub(crate) split_gpu: Option<([f64; 10], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
+    pub(crate) split_gpu: Option<([f64; 11], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
     /// The split map's offscreen MSAA target (its own slot — main and split differ in size).
     pub(crate) gpu_target_split: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
@@ -443,6 +444,7 @@ impl Default for MapView {
     /// Starts with no chosen node, preview or retained gesture owner, alongside empty map caches.
     fn default() -> Self {
         MapView {
+            theme_paper: None,
             texture: None,
             key: None,
             preview_attempt: None,
@@ -935,11 +937,14 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     let ppp = ui.ctx().pixels_per_point();
     let revision = app.session.revision;
     let Some(m) = app.session.project.maps.get_mut(other) else { return };
+    let saved_paper = m.paper;
+    m.paper = theme_paper(m, app.ui.follow_blank_theme, t).or(saved_paper);
     let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: m.camera, sky: true };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
     let key = [
         other as f64,
+        f64::from(u32::from_be_bytes(m.palette().0.0)),
         revision as f64,
         m.camera.center.x,
         m.camera.center.y,
@@ -991,6 +996,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
             }
         }
     }
+    m.paper = saved_paper;
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -1031,6 +1037,12 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     }
 }
 
+/// The paper substituted only while drawing the interactive view. Explicit paper colours belong to the map.
+fn theme_paper(map: &rustgis_engine::map::Map, follow: bool, t: &Tokens) -> Option<rustgis_engine::map::Rgba> {
+    (follow && map.basemap == rustgis_engine::map::Basemap::Blank && map.paper.is_none() && map.tiles.iter().all(|tile| tile.overlay))
+        .then(|| crate::theme::rgba(t.canvas))
+}
+
 /// Draws the interactive map and its active tool controls before dispatching pointer gestures.
 fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let t = *t;
@@ -1057,6 +1069,28 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     }
     interact(app, ui, &resp, rect);
+
+    let paper = theme_paper(app.session.map(), app.ui.follow_blank_theme, &t);
+    if app.map.theme_paper != paper {
+        app.map.theme_paper = paper;
+        app.map.invalidate();
+        app.map.drape.clear();
+        app.map.tilt_drape.clear();
+    }
+    let saved_paper = app.session.map().paper;
+    app.session.map_mut().paper = paper.or(saved_paper);
+    paint_map(app, ui, rect, ppp, time);
+    app.session.map_mut().paper = saved_paper;
+
+    if !app.map.hide_overlays {
+        overlays(app, ui, &ui.painter_at(rect), rect, &t);
+        popup(app, ui, rect);
+    }
+}
+
+/// Draws the map and its labels while the view's paper colour is in effect.
+fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64) {
+    let (w, h) = (rect.width() as f64, rect.height() as f64);
 
     // Render when the map changed and we're not in the middle of a pan/zoom: meanwhile the flat
     // map's last frame is shifted and scaled. The globe can't be faked that way (turning and
@@ -1801,11 +1835,6 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             draw_label(&painter, &callout_from(l, at, feature), at);
         }
     }
-    if app.map.hide_overlays {
-        return;
-    }
-    overlays(app, ui, &painter, rect, &t);
-    popup(app, ui, rect);
 }
 
 /// What a drape of the map shows besides the view (see `DrapeKey`), and the tiles come so far (0
@@ -5827,6 +5856,48 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_paper_follows_the_theme_around_a_raster() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::{Basemap, RasterLayer};
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let map = app.session.map_mut();
+        let gt = GeoTransform { origin_x: -20.0, origin_y: 20.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let image = Raster::new("image", 4, 4, vec![vec![100.0; 16]], gt, Crs::WebMercator, None, ColorHint::Gray, "Byte").unwrap();
+        map.add_raster("image", RasterLayer::from_path(image, "image.tif"));
+        map.camera = Camera::new(Coord::new(0.0, 0.0), 1.0);
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        app.map.hide_overlays = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut RustGisApp, theme: Tokens| {
+            let input = egui::RawInput { time: Some(10.0), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(128.0, 128.0));
+                main_view(app, ui, &theme);
+            });
+            let id = app.map.texture.as_ref().unwrap().id();
+            let pixels = output.textures_delta.set.get(&id).map(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
+                (image[(0, 0)], image[(image.size[0] / 2, image.size[1] / 2)])
+            });
+            output.textures_delta.clear();
+            pixels
+        };
+        let (paper, raster) = frame(&mut app, Tokens::dark()).unwrap();
+        assert_eq!(paper, Color32::WHITE);
+        assert_ne!(raster, paper);
+        app.run("ui.followBlankTheme", json!({"on": true})).unwrap();
+        for theme in [Tokens::light(), Tokens::dark(), Tokens::light()] {
+            assert_eq!(frame(&mut app, theme), Some((theme.canvas, raster)));
+            assert!(app.session.map().paper.is_none(), "the map keeps its own paper for saving and export");
+        }
+        app.run("map.basemap", json!({"name": "blank", "color": "#663344"})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::light()), Some((Color32::from_rgb(0x66, 0x33, 0x44), raster)));
+        assert_eq!(frame(&mut app, Tokens::dark()), None, "fixed paper needs no new frame");
+    }
 
     /// The graphics card running out of memory doesn't close the app (#1777): it's noted, and
     /// the map then leaves the GPU for the CPU with a notice, its GPU resources let go. Once:
