@@ -184,13 +184,17 @@ impl SketchClass {
         let target = binding(app).ok_or_else(|| tl!("Choose a loaded editable point or polygon layer.").to_string())?;
         Ok(Self { target, attributes: drawing_attributes(app)? })
     }
-    pub(crate) fn current(&self, app: &RustGisApp) -> bool {
-        Some(self.target) == binding(app) && app.session.map().editing.settings.enabled
-    }
-    pub(crate) fn attributes(self, app: &RustGisApp) -> Result<Value, String> {
-        if !self.current(app) {
+    pub(crate) fn check_target(&self, app: &RustGisApp) -> Result<(), String> {
+        if !app.session.map().editing.settings.enabled {
+            return Err(tl!("Editing was turned off, so the annotation sketch was cancelled.").into());
+        }
+        if Some(self.target) != binding(app) {
             return Err(tl!("The annotation target changed. Start drawing again.").into());
         }
+        Ok(())
+    }
+    pub(crate) fn attributes(self, app: &RustGisApp) -> Result<Value, String> {
+        self.check_target(app)?;
         if let Some(fields) = self.attributes.as_object() {
             for name in fields.keys() {
                 validate_field(app, name)?;

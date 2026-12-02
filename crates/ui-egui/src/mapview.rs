@@ -3802,9 +3802,9 @@ fn snapped(app: &mut RustGisApp, c: Coord) -> Coord {
 }
 
 pub(crate) fn cancel_stale_annotation(app: &mut RustGisApp) {
-    if app.map.sketch_class.as_ref().is_some_and(|sketch| !sketch.current(app)) {
+    if let Some(reason) = app.map.sketch_class.as_ref().and_then(|sketch| sketch.check_target(app).err()) {
         app.map.cancel_sketch();
-        app.session.notify(tl!("The annotation target changed. Start drawing again."), false);
+        app.session.notify(reason, false);
     }
 }
 
@@ -3824,17 +3824,22 @@ fn create_point(app: &mut RustGisApp, c: Coord) {
 }
 
 fn insert_annotation(app: &mut RustGisApp, geometry: Value, sketch: Option<crate::annotation_classes::SketchClass>) {
-    let mut params = with_template(app, json!({"geometry":geometry}));
-    if let Some(sketch) = sketch {
+    let started_in_edit = sketch.is_none() && app.ui.right == Some(crate::RightPane::Annotation) && app.session.tool == Tool::CreatePolygon;
+    let params = if let Some(sketch) = sketch {
         match sketch.attributes(app) {
-            Ok(attributes) => params["attributes"] = attributes,
+            Ok(attributes) => json!({"geometry":geometry,"attributes":attributes}),
             Err(error) => {
                 app.session.notify(error, true);
                 return;
             }
         }
+    } else {
+        json!({"geometry":geometry})
+    };
+    if app.run("edit.addFeature", with_template(app, params)).is_ok() && started_in_edit {
+        app.session
+            .notify(tl!("This polygon was started in Edit. To apply the active class, choose Assign to selected annotation."), false);
     }
-    let _ = app.run("edit.addFeature", params);
 }
 
 /// Feature creation parameters with the Editing pane's chosen template, if it belongs to the layer.
@@ -6562,6 +6567,30 @@ mod tests {
         finish_sketch(&mut app);
         assert_eq!(app.session.undo_depth(), depth);
         assert_eq!(features(&app, "First").as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn annotation_reports_edit_sketch_handoff_and_editing_disabled() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("layer.template", json!({"template":"polygons","name":"Areas"})).unwrap();
+        app.run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 0.));
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("ui.annotationCreateClassField", Value::Null).unwrap();
+        app.run("ui.annotationClass", json!({"value":"lake"})).unwrap();
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(1., 0.));
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 1.));
+        let mark = app.session.notice_mark();
+        finish_sketch(&mut app);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("started in Edit")));
+        let data = &app.session.map().layer_by_name("Areas").unwrap().dataset;
+        assert_eq!(data.features.len(), 1);
+        assert!(data.value(0, data.field_index("class").unwrap()).is_null());
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 0.));
+        let mark = app.session.notice_mark();
+        app.run("edit.enable", json!({"on":false})).unwrap();
+        assert!(app.map.sketch.is_empty());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
     }
 
     #[test]

@@ -483,8 +483,8 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
             (Tool::RotatedBox, tl!("Rotated Box"), constrained, ready),
             (Tool::Circle, tl!("Circle"), constrained, ready),
         ];
-        for (tool, name, show, enabled) in tools {
-            if show && ui.add_enabled(enabled, egui::Button::selectable(app.session.tool == tool, name)).clicked() {
+        for (tool, name, show, usable) in tools {
+            if show && ui.add_enabled(usable, egui::Button::selectable(app.session.tool == tool, name)).clicked() {
                 let _ = app.run("tool.set", json!({"tool":tool.code()}));
             }
         }
