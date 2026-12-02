@@ -1014,12 +1014,12 @@ fn command_colours_the_page(id: &str, params: &Value) -> bool {
 }
 
 /// A `map.basemap` command that gives the blank basemap a paper colour (#2532): an older reader
-/// ignores `color` and draws white. White, `null` or another basemap leaves no paper to keep.
+/// ignores `color` and draws white. An explicit colour, including white, is fixed paper.
 fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
     match id {
         "map.basemap" => {
             params.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case("blank"))
-                && params.get("color").and_then(Value::as_str).is_some_and(|c| !c.trim().eq_ignore_ascii_case("#FFFFFF"))
+                && params.get("color").and_then(Value::as_str).is_some()
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_blank_paper)),
         _ => false,
@@ -4601,7 +4601,7 @@ mod tests {
     }
 
     /// A blank basemap's paper colour (#2532) is required by name in a project and a map file: an
-    /// older reader would draw the paper white and save the colour away. White paper needs nothing.
+    /// older reader would draw the paper white and save the colour away. Default paper needs nothing.
     #[test]
     fn a_blank_paper_colour_is_required_where_it_is_saved() {
         let mut p = Project::from_json(include_str!("../../../schema/fixtures/blank_paper.rgis")).unwrap();
@@ -4614,12 +4614,12 @@ mod tests {
         let clean = serde_json::to_value(&p).unwrap();
         assert!(clean.get("requires").is_none());
         assert!(clean["maps"][0].get("paper").is_none());
-        // A saved command that gives the blank basemap a colour needs it too; white, null or
+        // A saved command that gives the blank basemap a colour needs it too; null or
         // another basemap doesn't.
         for (params, required) in [
             (json!({"name": "blank", "color": "#F1EADF"}), true),
             (json!({"name": "Blank", "color": "#101820"}), true),
-            (json!({"name": "blank", "color": "#ffffff"}), false),
+            (json!({"name": "blank", "color": "#ffffff"}), true),
             (json!({"name": "blank", "color": null}), false),
             (json!({"name": "blank"}), false),
             (json!({"name": "paper", "color": "#F1EADF"}), false),

@@ -1070,8 +1070,6 @@ pub struct UiState {
     /// Whether raster tiles and single pictures are fetched for a HiDPI display's own pixels
     /// (#2390): on unless turned off.
     pub sharp_tiles: bool,
-    /// Use the interface canvas colour for blank maps with no fixed paper colour.
-    pub(crate) follow_blank_theme: bool,
     /// Key combinations the native menu bar keeps for itself (macOS: Quit, Close Window, Hide…):
     /// a shortcut on one would never reach the app, so the shortcut editor refuses them, except
     /// their own commands in `forwarded_shortcuts`.
@@ -1370,7 +1368,6 @@ impl Default for UiState {
             ask_layers: true,
             download_grids: false,
             sharp_tiles: true,
-            follow_blank_theme: false,
             reserved_shortcuts: Vec::new(),
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
@@ -1669,6 +1666,8 @@ pub struct RustGisApp {
     /// When this frame's `logic` began, for the double-click delay `ui` sets when it ends.
     frame_start: Option<web_time::Instant>,
     applied_theme: Option<(String, bool)>,
+    /// A fresh startup project created before the window reported the system theme.
+    startup_theme_project: Option<u64>,
     /// The themes the app can offer: built in, then the ones in the user's themes folder.
     pub themes: Vec<theme::Theme>,
     /// The theme files that did not load, with the reason.
@@ -2026,6 +2025,7 @@ impl RustGisApp {
             fonts_frames: 0,
             frame_start: None,
             applied_theme: None,
+            startup_theme_project: None,
             themes: theme::Theme::builtin(),
             theme_errors: Vec::new(),
             theme_notes: Vec::new(),
@@ -2137,7 +2137,6 @@ impl RustGisApp {
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
-        self.ui.follow_blank_theme = self.services.load_pref.as_ref().and_then(|load| load("follow_blank_theme")).as_deref() == Some("on");
         self.ui.sharp_tiles = self.services.load_pref.as_ref().and_then(|load| load("sharp_tiles")).is_none_or(|v| v != "off");
         rustgis_engine::render::rustgis_tiles::template::set_sharp(self.ui.sharp_tiles);
         // A stored projection this version can't use means Web Mercator.
@@ -3439,6 +3438,11 @@ impl RustGisApp {
         Ok(())
     }
 
+    fn theme_basemap(&self) -> rustgis_engine::map::Basemap {
+        use rustgis_engine::map::Basemap;
+        if self.ui.dark { Basemap::Midnight } else { Basemap::Paper }
+    }
+
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
     /// passes its own overrides (the web app's `?blank`, `?projection=` and `?extent=`). Call it
     /// once, after [`Self::with_services`] and before opening files. The start is not an edit to
@@ -3451,6 +3455,9 @@ impl RustGisApp {
         let opened = match (overrides.blank, self.ui.start_with.clone()) {
             (Some(true), _) | (None, StartWith::Blank) => {
                 self.run("project.new", Value::Null)?;
+                if self.ui.dark_follows_system && self.applied_theme.is_none() {
+                    self.startup_theme_project = Some(self.session.opened);
+                }
                 false
             }
             (Some(false), _) | (None, StartWith::Sample) => false,
@@ -3926,6 +3933,7 @@ impl RustGisApp {
         if id == "gpkg.discardEdits" {
             diskwatch::reading(self, id, &params);
         }
+        self.session.new_map_basemap = Some(self.theme_basemap());
         let mut r = match dispatch {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
@@ -3939,6 +3947,9 @@ impl RustGisApp {
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
             AppDispatch::Direct => self.session.run(id, &params),
         };
+        if r.is_ok() && id == "map.basemap" {
+            self.startup_theme_project = None;
+        }
         r = self.deliver_gp_files(r);
         // A reload acknowledges what it read; a save into a watched file is RustGIS's own write.
         #[cfg(not(target_arch = "wasm32"))]
@@ -4667,23 +4678,6 @@ impl RustGisApp {
                     save("download_datum_grids", if self.ui.download_grids { "on" } else { "off" });
                 }
                 return Ok(json!({"on": self.ui.download_grids}));
-            }
-            "ui.followBlankTheme" => {
-                let map = self.session.map();
-                if map.basemap != rustgis_engine::map::Basemap::Blank || map.tiles.iter().any(|t| !t.overlay) {
-                    return Err("choose the Blank basemap first".into());
-                }
-                let fixed = map.paper.is_some();
-                let on = match p.get("on") {
-                    None | Some(Value::Null) => fixed || !self.ui.follow_blank_theme,
-                    Some(v) => v.as_bool().ok_or("on must be true or false")?,
-                };
-                if on && fixed {
-                    self.run("map.basemap", json!({"name": "blank", "color": null, "keepTiles": true}))?;
-                }
-                self.ui.follow_blank_theme = on;
-                self.save_pref("follow_blank_theme", if on { "on" } else { "off" });
-                return Ok(json!({"on": on}));
             }
             // Whether raster tiles are sharp on a HiDPI display (#2390).
             "ui.sharpTiles" => {
@@ -7908,6 +7902,14 @@ impl RustGisApp {
             && let Some(system) = ctx.system_theme()
         {
             self.ui.dark = system == egui::Theme::Dark;
+        }
+        let basemap = self.theme_basemap();
+        self.session.new_map_basemap = Some(basemap);
+        if self.startup_theme_project.take() == Some(self.session.opened)
+            && let Some(map) = self.session.project.maps.first_mut()
+            && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
+        {
+            map.basemap = basemap;
         }
         widgets::let_go_on_panel_press(ctx);
         widgets::note_escape(ctx);
@@ -11516,6 +11518,40 @@ mod look_tests {
         let app = app.with_services(services);
         assert_eq!(app.themes_revision, 1, "the folder is read once during preference restoration");
         assert_eq!(crate::i18n::current().code(), "de");
+    }
+
+    #[test]
+    fn theme_basemap_for_new_projects_and_maps() {
+        use rustgis_engine::map::Basemap;
+        let mut app = app_with(&[]);
+        for (dark, expected) in [(true, Basemap::Midnight), (false, Basemap::Paper)] {
+            app.run("ui.theme", serde_json::json!({"dark": dark})).unwrap();
+            app.run("project.new", serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+            app.run("map.basemap", serde_json::json!({"name": "blank", "color": "#ffffff"})).unwrap();
+            app.run("map.new", serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+            assert!(app.session.map().paper.is_none());
+            assert_eq!(app.session.project.maps[0].basemap, Basemap::Blank);
+            let saved = serde_json::to_string(&app.session.project).unwrap();
+            app.run("ui.theme", serde_json::json!({"dark": !dark})).unwrap();
+            app.run("project.openText", serde_json::json!({"text": saved})).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+        }
+    }
+
+    #[test]
+    fn theme_basemap_at_start_uses_the_first_system_theme() {
+        use rustgis_engine::map::Basemap;
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let input = egui::RawInput { system_theme: Some(theme), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+            assert_eq!(app.session.map().basemap, Basemap::Midnight);
+        }
     }
 
     #[test]

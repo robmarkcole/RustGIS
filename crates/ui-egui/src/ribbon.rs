@@ -795,18 +795,12 @@ fn blank_paper(ui: &mut Ui, app: &mut RustGisApp) {
     let fixed = map.paper;
     ui.add_space(6.0);
     egui::CollapsingHeader::new(tl!("Paper color")).id_salt("blank_paper").show(ui, |ui| {
-        let mut follow = app.ui.follow_blank_theme && fixed.is_none();
-        if ui.checkbox(&mut follow, tl!("Follow app theme")).changed() {
-            let _ = app.run("ui.followBlankTheme", json!({"on": follow}));
+        let current = fixed.unwrap_or_else(|| crate::theme::rgba(Tokens::get(ui.ctx()).canvas));
+        if let Some(c) = opaque_picker(ui, app, current) {
+            let _ = app.run("map.basemap", json!({"name": "blank", "color": c.hex(), "keepTiles": true}));
         }
-        let current = if follow { crate::theme::rgba(Tokens::get(ui.ctx()).canvas) } else { app.session.map().palette().0 };
-        if let Some(c) = opaque_picker(ui, app, current)
-            && app.run("map.basemap", json!({"name": "blank", "color": c.hex(), "keepTiles": true})).is_ok()
-            && app.ui.follow_blank_theme
-            && app.session.map().paper.is_none()
-        {
-            // The map stores fixed white as the absence of a paper colour.
-            let _ = app.run("ui.followBlankTheme", json!({"on": false}));
+        if ui.add_enabled(fixed.is_some(), egui::Button::new(tl!("Use theme color"))).clicked() {
+            let _ = app.run("map.basemap", json!({"name": "blank", "color": null, "keepTiles": true}));
         }
     });
 }

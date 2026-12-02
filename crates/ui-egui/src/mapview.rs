@@ -938,7 +938,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     let revision = app.session.revision;
     let Some(m) = app.session.project.maps.get_mut(other) else { return };
     let saved_paper = m.paper;
-    m.paper = theme_paper(m, app.ui.follow_blank_theme, t).or(saved_paper);
+    m.paper = theme_paper(m, t).or(saved_paper);
     let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: m.camera, sky: true };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
@@ -1038,8 +1038,8 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
 }
 
 /// The paper substituted only while drawing the interactive view. Explicit paper colours belong to the map.
-fn theme_paper(map: &rustgis_engine::map::Map, follow: bool, t: &Tokens) -> Option<rustgis_engine::map::Rgba> {
-    (follow && map.basemap == rustgis_engine::map::Basemap::Blank && map.paper.is_none() && map.tiles.iter().all(|tile| tile.overlay))
+fn theme_paper(map: &rustgis_engine::map::Map, t: &Tokens) -> Option<rustgis_engine::map::Rgba> {
+    (map.basemap == rustgis_engine::map::Basemap::Blank && map.paper.is_none() && map.tiles.iter().all(|tile| tile.overlay))
         .then(|| crate::theme::rgba(t.canvas))
 }
 
@@ -1070,9 +1070,10 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     interact(app, ui, &resp, rect);
 
-    let paper = theme_paper(app.session.map(), app.ui.follow_blank_theme, &t);
+    let paper = theme_paper(app.session.map(), &t);
     if app.map.theme_paper != paper {
         app.map.theme_paper = paper;
+        app.map.texture = None;
         app.map.invalidate();
         app.map.drape.clear();
         app.map.tilt_drape.clear();
@@ -5887,9 +5888,8 @@ mod tests {
             pixels
         };
         let (paper, raster) = frame(&mut app, Tokens::dark()).unwrap();
-        assert_eq!(paper, Color32::WHITE);
+        assert_eq!(paper, Tokens::dark().canvas);
         assert_ne!(raster, paper);
-        app.run("ui.followBlankTheme", json!({"on": true})).unwrap();
         for theme in [Tokens::light(), Tokens::dark(), Tokens::light()] {
             assert_eq!(frame(&mut app, theme), Some((theme.canvas, raster)));
             assert!(app.session.map().paper.is_none(), "the map keeps its own paper for saving and export");
@@ -5897,6 +5897,12 @@ mod tests {
         app.run("map.basemap", json!({"name": "blank", "color": "#663344"})).unwrap();
         assert_eq!(frame(&mut app, Tokens::light()), Some((Color32::from_rgb(0x66, 0x33, 0x44), raster)));
         assert_eq!(frame(&mut app, Tokens::dark()), None, "fixed paper needs no new frame");
+        app.run("map.basemap", json!({"name": "blank", "color": "#FFFFFF"})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::dark()), Some((Color32::WHITE, raster)));
+        let saved = serde_json::to_string(&app.session.project).unwrap();
+        assert_eq!(rustgis_engine::Project::from_json(&saved).unwrap().map().paper, app.session.map().paper);
+        app.run("map.basemap", json!({"name": "blank", "color": null})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::dark()), Some((Tokens::dark().canvas, raster)));
     }
 
     /// The graphics card running out of memory doesn't close the app (#1777): it's noted, and
