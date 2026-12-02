@@ -148,6 +148,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let Some(settled) =
         crate::textform::section(ui, "Text", |ui| crate::textform::show(ui, ("graphic_format", k), &[graphics::TOKENS], Vec::new, fields))
     else {
+        app.graphic_format.refused = refused;
         return;
     };
     let save = |app: &mut RustGisApp, change: serde_json::Value| {
@@ -193,6 +194,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
 pub(crate) fn save_draft(app: &mut RustGisApp) {
     let drawn = app.graphic_format.drawn.take();
     if drawn.is_none() {
+        // A refused correction is pane-local: closing/hiding drops it without retrying the
+        // already-reported failure. Valid text still being typed follows the save path below.
         app.graphic_format.refused = None;
     }
     let Some((k, opened, text)) = app.graphic_format.draft.take() else { return };
@@ -324,6 +327,7 @@ mod tests {
         assert_eq!(saved(h.state()), "Old");
         assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some(long.as_str()));
         assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+        let corrected = h.state().session.notice_mark();
         h.get_by_role(Role::MultilineTextInput).focus();
         h.run_steps(2);
         h.key_press(egui::Key::End);
@@ -332,6 +336,69 @@ mod tests {
         h.get_by_role_and_label(Role::CheckBox, "Bold").focus();
         h.run_steps(3);
         assert_eq!(saved(h.state()), "x".repeat(2000));
+        assert!(h.state().session.notices_since(corrected).iter().all(|n| !n.error));
+    }
+
+    #[test]
+    fn folding_text_keeps_a_refused_edit_but_not_one_for_changed_saved_text() {
+        for changed in [false, true] {
+            let mut app = RustGisApp::with_sample();
+            place(&mut app, 10.0, 50.0, Some("Old")).unwrap();
+            let (layer, row) = selected(&app).unwrap();
+            let mut h = harness(app);
+            h.run_steps(3);
+            let long = "x".repeat(2001);
+            h.get_by_role(Role::MultilineTextInput).type_text(&long);
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::CheckBox, "Bold").focus();
+            h.run_steps(3);
+            assert!(h.state().graphic_format.refused.is_some());
+            let mark = h.state().session.notice_mark();
+            let depth = h.state().session.undo_depth();
+            h.get_by_role_and_label(Role::DisclosureTriangle, "Text").click();
+            h.run_steps(12);
+            assert!(h.query_by_role(Role::MultilineTextInput).is_none());
+            assert_eq!(graphics::label(&h.state().session.map().layer(layer).unwrap().dataset, row), Some("Old"));
+            assert_eq!(h.state().session.undo_depth(), depth);
+            if changed {
+                h.state_mut().run("graphics.edit", json!({"layer":layer,"row":row,"text":"Changed elsewhere"})).unwrap();
+                h.run_steps(3);
+            }
+            h.get_by_role_and_label(Role::DisclosureTriangle, "Text").click();
+            h.run_steps(3);
+            let expected = if changed { "Changed elsewhere" } else { long.as_str() };
+            assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some(expected));
+            assert_eq!(h.state().graphic_format.refused.is_some(), !changed);
+            assert!(h.state().session.notices_since(mark).iter().all(|n| !n.error));
+        }
+    }
+
+    #[test]
+    fn closing_the_pane_discards_an_already_refused_edit_without_resaving_or_repeating_the_error() {
+        let mut app = RustGisApp::with_sample();
+        place(&mut app, 10.0, 50.0, Some("Old")).unwrap();
+        let (layer, row) = selected(&app).unwrap();
+        let mut h = harness(app);
+        h.run_steps(3);
+        let mark = h.state().session.notice_mark();
+        h.get_by_role(Role::MultilineTextInput).type_text(&"x".repeat(2001));
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::CheckBox, "Bold").focus();
+        h.run_steps(3);
+        assert!(h.state().graphic_format.refused.is_some());
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+        let depth = h.state().session.undo_depth();
+        h.state_mut().run("ui.pane.format", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.right, None);
+        assert!(h.state().graphic_format.refused.is_none());
+        assert_eq!(h.state().session.undo_depth(), depth);
+        h.state_mut().run("ui.pane.format", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some("Old"));
+        assert_eq!(graphics::label(&h.state().session.map().layer(layer).unwrap().dataset, row), Some("Old"));
+        assert_eq!(h.state().session.undo_depth(), depth);
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
     }
 
     /// The map with the text being typed moves (its tab, Move Up, `map.move`) and stays in view: the
