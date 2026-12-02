@@ -502,9 +502,16 @@ pub fn view_extent(s: &Session) -> Extent {
 }
 
 /// The longitude/latitude extent a `size` view of map `m` shows.
-pub fn view_extent_of(m: &rustgis_map::Map, (w, h): (f64, f64)) -> Extent {
+pub fn view_extent_of(m: &rustgis_map::Map, size: (f64, f64)) -> Extent {
+    camera_extent(m, &m.camera, size)
+}
+
+/// The longitude/latitude extent a `size` view through `camera` of map `m` shows: the places on a
+/// grid of 9 × 9 points over it (enough for its footprint on a flat or a curved map), those with no
+/// place on the Earth left out.
+pub(crate) fn camera_extent(m: &rustgis_map::Map, camera: &rustgis_map::Camera, (w, h): (f64, f64)) -> Extent {
     let mut ll = Extent::EMPTY;
-    for c in places_in(m, m.camera.extent(w, h), 8) {
+    for c in places_in(m, camera.extent(w, h), 8) {
         ll.expand(c);
     }
     ll
@@ -649,32 +656,36 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
             m.camera.center = mc;
         }
         m.set_scale(scale);
-        let png = super::share::map_png(s, Some(w), Some(h), Some(96.0))?;
+        let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(96.0))?;
         n += 1;
         frames.push((format!("frame_{n:04}.png"), png));
         Ok(())
     };
-    let mut result = Ok(());
-    'frames: for pair in keys.windows(2) {
-        let [a, b2] = pair else { continue };
-        let steps = (b2.seconds * fps).round().max(1.0) as usize;
-        for i in 0..steps {
-            let t = i as f64 / steps as f64;
-            // Smooth in and out; scale changes geometrically.
-            let e = t * t * (3.0 - 2.0 * t);
-            let c = Coord::new(a.center.x + (b2.center.x - a.center.x) * e, a.center.y + (b2.center.y - a.center.y) * e);
-            let sc = rustgis_map::camera::scale_between(a.scale, b2.scale, e);
-            if let Err(e) = render(s, c, sc) {
-                result = Err(e);
-                break 'frames;
+    // What the frames say of their cast shadows and credits is said once, about the animation.
+    let result = super::share::saying_shadows(s, "The animation", |s| {
+        let mut result = Ok(());
+        'frames: for pair in keys.windows(2) {
+            let [a, b2] = pair else { continue };
+            let steps = (b2.seconds * fps).round().max(1.0) as usize;
+            for i in 0..steps {
+                let t = i as f64 / steps as f64;
+                // Smooth in and out; scale changes geometrically.
+                let e = t * t * (3.0 - 2.0 * t);
+                let c = Coord::new(a.center.x + (b2.center.x - a.center.x) * e, a.center.y + (b2.center.y - a.center.y) * e);
+                let sc = rustgis_map::camera::scale_between(a.scale, b2.scale, e);
+                if let Err(e) = render(s, c, sc) {
+                    result = Err(e);
+                    break 'frames;
+                }
             }
         }
-    }
-    if result.is_ok()
-        && let Some(last) = keys.last()
-    {
-        result = render(s, last.center, last.scale);
-    }
+        if result.is_ok()
+            && let Some(last) = keys.last()
+        {
+            result = render(s, last.center, last.scale);
+        }
+        result
+    });
     s.map_mut().camera = saved;
     s.view_size = saved_size;
     result?;

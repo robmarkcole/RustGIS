@@ -523,8 +523,11 @@ mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+            pause: rustgis_assistant::provider::Pause::ByBilling,
         };
         app.assistant.agent = Some(rustgis_assistant::Agent::new(cfg, &app.session));
         let layers = app.session.map().layers.len();

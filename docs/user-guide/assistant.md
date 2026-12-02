@@ -15,12 +15,13 @@ RustGIS commands and geoprocessing tools for you:
 - "Switch to a dark basemap and hide the rivers."
 
 Each step it takes shows in the conversation (click one to see its parameters and result).
-Project edits use the usual undo history, so Ctrl+Z takes them back; undo does not remove
-exported files or reverse actions outside the project. Check the tool results and map rather
-than relying only on the model's reply. Commands that would read or write files, connect to
+It can run several commands in one step, which one Ctrl+Z takes back together. Project edits use
+the usual undo history, so Ctrl+Z takes them back; undo does not remove exported files or reverse
+actions outside the project. Check the tool results and map rather than relying only on the
+model's reply. Commands that would read or write files, connect to
 an address on the internet, run a plugin, script, task or model, or replace the project wait
 for you: **Allow** or **Decline**. SQL queries also ask, because SQL can access files and the
-network. **Allow such actions for this conversation** remembers the exact command and all
+network. **Don't ask again for exactly this action** remembers the exact command and all
 its parameters, not general access to a file or server. Plugin commands and tools, user automation and
 project replacement ask every time.
 
@@ -139,6 +140,35 @@ only when you choose that provider. Saved settings win over the environment. The
 field changes the endpoint for providers other than ChatGPT; use the OpenAI-compatible API
 path (usually `/v1`) for local servers. Models that call tools well give the best results;
 small local models may stop early or skip steps.
+
+### Long runs
+
+A step is one reply of the model's that uses tools. Where the provider bills each request, a run
+pauses after 50 steps, with **Continue** and **Continue and don't pause again**. On a ChatGPT plan,
+or with a model on this computer or its network, it goes on until it finishes or you press
+**Stop**. **Pause long runs** in the settings changes this for each provider, and **Default** goes back to
+pausing by billing. A subagent's steps
+count as the assistant's. Any run also pauses when the same call, with the same arguments, fails
+three times without working in between. Declining one isn't a failure.
+
+On the command line, a run that pauses ends there. `RUSTGIS_ASSISTANT_PAUSE_AFTER` sets the number
+of steps (1 to 10,000), `off` or `default`, for every provider; in the app, a choice in the settings
+wins. A value that isn't one of these is said, and the default is used.
+
+### Tokens and effort
+
+After each message, the pane shows the tokens its requests took, subagents' included (agent
+threads on this computer bill their own and aren't counted), as the
+provider counts them. Tokens in are counted for every request, so a long run counts the
+conversation many times, though providers usually charge less for what they had cached. Nothing
+is shown for a server that doesn't report them, and "at least" when some of a message's requests
+didn't. **Show the tokens each message uses** in the settings turns the line off. A message sent while an earlier one
+was never answered, or after Compact, goes with it and is counted with it.
+
+With a ChatGPT sign-in, **Effort** sets how much the model thinks before it answers, where the
+model offers a choice: `medium` unless you choose, or the model's first level when it has no
+`medium` (and `medium` when the catalog lists none). `RUSTGIS_ASSISTANT_EFFORT` sets it for the app and the command line until one is chosen
+in the settings; a level the model doesn't list isn't sent, and the command line says so.
 
 ### OpenRouter private routing
 

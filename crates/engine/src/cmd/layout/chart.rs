@@ -90,6 +90,15 @@ pub(in crate::cmd::layout) fn given_name<'a>(p: &'a Value, k: &str, names: &str)
     }
 }
 
+/// The layer given as `layer` in `map`, by its name, its id or its id as text (#3509), when it's
+/// given (and not null): an error when it's neither text nor a number.
+pub(in crate::cmd::layout) fn given_layer_in<'a>(map: &'a rustgis_map::Map, p: &'a Value, names: &str) -> Result<Option<&'a str>, String> {
+    match p.get("layer") {
+        Some(Value::String(_) | Value::Number(_)) => crate::cmd::given_layer_name(map, p, "layer"),
+        _ => given_name(p, "layer", names),
+    }
+}
+
 /// A choice given as `k` by name, when it's given (and not null): an error when it isn't one of
 /// `names`.
 pub(in crate::cmd::layout) fn given_choice<T>(p: &Value, k: &str, from: fn(&str) -> Option<T>, names: &str) -> Result<Option<T>, String> {
@@ -438,14 +447,14 @@ pub(in crate::cmd::layout) fn chart_update(
     Ok(Some((o, Some(to.name.clone()), said)))
 }
 
-/// Says [`chart_notices`] of the chart `id` of layout `li`: what it leaves out of what it is told
-/// to draw (an existing loss made said) and whether its box is too small for it. It reads each
-/// feature of the chart's layer once, on the command's thread, as drawing the chart does on every
-/// draw of the page: run when a chart is added, told what to draw or coloured by classes; resized
-/// or restyled, it reads them too, for [`say_chart_crowded`] to say the last alone: whether the
-/// box is too small depends on the bars, and the Layout view reads them on this thread as well
-/// when it draws the edited page. An export
-/// says [`chart_notices`] of what its pages drew.
+/// Says [`chart_notices`] of the chart `id` of layout `li`: what it leaves out of what it is told to
+/// draw (an existing loss made said) and whether its box is too small for it. It reads the chart's
+/// layer, its definition query over every feature and then the features it keeps, on the command's
+/// thread, as drawing the chart does on every draw of the page: run when a chart is added, told what to
+/// draw or coloured by classes; resized or restyled, it reads them too, for [`say_chart_crowded`] to
+/// say the last alone: whether the box is too small depends on the bars, and the Layout view reads them
+/// on this thread as well when it draws the edited page. An export says [`chart_notices`] of what its
+/// pages drew.
 pub(in crate::cmd::layout) fn say_chart_losses(s: &mut Session, li: usize, id: u32) {
     say_chart(s, li, id, false);
 }

@@ -1073,6 +1073,24 @@ fn merge_alike(entries: Vec<LegendEntry>) -> Vec<LegendEntry> {
 
 /// Most unique-value classes created automatically.
 pub const MAX_UNIQUE: usize = 64;
+
+/// Validate a new class key shared by the attribute and its automatic colour rule.
+pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("Choose a non-empty class name.");
+    }
+    if name.trim() != name {
+        return Err("Remove leading or trailing whitespace from the class name.");
+    }
+    if name.chars().take(257).count() > 256 {
+        return Err("Class names may contain at most 256 characters.");
+    }
+    if rustgis_data::Value::is_null_marker(name) {
+        return Err("<Null> is reserved for missing values. Choose another class name.");
+    }
+    Ok(())
+}
+
 /// The most classes by an expression: a QGIS rule-based style's rules (one class each), kept when
 /// its classes are made again from the expression.
 pub const MAX_EXPRESSION_CLASSES: usize = 200;
@@ -2940,6 +2958,11 @@ pub struct Labeling {
     pub default: LabelClass,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<LabelClass>,
+    /// How much labels keep off this layer's points (#3526): a label whose class's weight isn't
+    /// above it isn't placed over one. 0 to 10; 0: the layer is no obstacle. The layer's, not a
+    /// class's, and in force with its labels off too.
+    #[serde(default, skip_serializing_if = "is_no_obstacle")]
+    pub obstacle_weight: u8,
 }
 
 /// A layer's labels as a file holds them, read into what the commands would leave (see `From`).
@@ -2950,6 +2973,8 @@ struct LabelingFile {
     default: LabelClass,
     #[serde(default)]
     classes: Vec<LabelClass>,
+    #[serde(default, deserialize_with = "de_obstacle_weight")]
+    obstacle_weight: u8,
 }
 
 impl From<LabelingFile> for Labeling {
@@ -2974,7 +2999,7 @@ impl From<LabelingFile> for Labeling {
                 classes.push(c);
             }
         }
-        Labeling { enabled: f.enabled, default: f.default, classes }
+        Labeling { enabled: f.enabled, default: f.default, classes, obstacle_weight: f.obstacle_weight }
     }
 }
 
@@ -3422,6 +3447,16 @@ pub const DEFAULT_LABEL_WEIGHT: u8 = 5;
 /// A label's weight: rounded, within [`LABEL_WEIGHT`]; one that isn't a number is the default.
 pub fn label_weight(v: f64) -> u8 {
     if v.is_finite() { v.round().clamp(*LABEL_WEIGHT.start(), *LABEL_WEIGHT.end()) as u8 } else { DEFAULT_LABEL_WEIGHT }
+}
+
+/// An obstacle weight (#3526) from a file: held within [`LABEL_WEIGHT`] and rounded; one that
+/// isn't a number is 0, no obstacle.
+fn de_obstacle_weight<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(lenient::<D, f64>(d)?.filter(|v| v.is_finite()).map_or(0, label_weight))
+}
+
+fn is_no_obstacle(w: &u8) -> bool {
+    *w == 0
 }
 
 fn de_label_weight<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
@@ -4051,7 +4086,7 @@ impl Labeling {
 
     /// Off, on the first text field that looks like a name, with only its Default class.
     pub fn default_for(ds: &Dataset) -> Labeling {
-        Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new() }
+        Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new(), obstacle_weight: 0 }
     }
 }
 

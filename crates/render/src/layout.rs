@@ -22,6 +22,7 @@ use crate::{View, paint, point_marks, text};
 mod chart;
 mod colorbar;
 mod coverage;
+mod credit;
 mod dynamic_text;
 mod frame;
 mod grid;
@@ -39,6 +40,7 @@ mod textbox;
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
+pub use credit::*;
 pub use dynamic_text::*;
 pub use frame::*;
 pub use grid::*;
@@ -51,7 +53,7 @@ pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
 use table::*;
-pub use table::{TableCut, table_notices, tables_cut};
+pub use table::{TableCut, table_cut, table_notices, tables_cut};
 pub use textbox::*;
 
 /// Page values for dynamic text.
@@ -472,7 +474,9 @@ fn draw_page(
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
                 let over = FrameOver { grid, sections: &sections, shape: Some(shape) };
                 let mut failed_source = None;
-                let Some(mut frame_pm) = frame_canvas(map, &view, pm.is_recording(), &mut pending.frames, over, &mut failed_source, env)
+                let mut cut_here = false;
+                let Some(mut frame_pm) =
+                    frame_canvas(map, &view, pm.is_recording(), (&mut pending.frames, &mut cut_here), over, &mut failed_source, env)
                 else {
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
@@ -487,12 +491,16 @@ fn draw_page(
                     frame_pm.overflowed() || pm.recorded_cost().saturating_add(frame_pm.recorded_cost()) > crate::vector::max_cost();
                 if frame_pm.is_recording()
                     && too_large
-                    && let Some(pixels) = frame_canvas(map, &view, false, &mut pending.frames, over, &mut None, env)
+                    && let Some(pixels) = frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env)
                 {
                     frame_pm = pixels;
                     if let Some(list) = record.as_deref_mut() {
                         list.push((e.id, e.name.clone()));
                     }
+                }
+                // Its tile credits' ends cut off, for an export to say ([`cut_credits`]).
+                if cut_here {
+                    credit_cut(e.id, &e.name, &layout.name);
                 }
                 // The extent indicators, in order, a later one over an earlier one.
                 let mut numbers = Vec::new();
@@ -538,10 +546,17 @@ fn draw_page(
                 // colour draws none, as it draws no outline, rather than a halo alone.
                 let (cw, ch) = (frame_pm.width(), frame_pm.height());
                 let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
-                for (n, color, (nx, ny)) in numbers {
-                    if color.a() > 0 && on_frame(mask.as_ref(), (cw, ch), (nx, ny)) {
-                        text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
-                    }
+                // Numbers that would fall on one another (outlines with one centre) are set apart
+                // in a row there, so each outline keeps one that can be told apart (#3528); a row
+                // the frame can't hold whole isn't used. A clear outline, or one whose middle is
+                // off the frame (inside its shape), has no number and no place in a row.
+                let on = |at| on_frame(mask.as_ref(), (cw, ch), at);
+                let drawn: Vec<_> = numbers.into_iter().filter(|&(_, color, was)| color.a() > 0 && on(was)).collect();
+                // A row place fits where the number's whole width is on the frame, not only its centre.
+                let fits = |(x, y): (f32, f32)| on((x, y)) && on((x - 0.6 * size, y)) && on((x + 0.6 * size, y));
+                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size, fits);
+                for ((n, color, _), (nx, ny)) in drawn.into_iter().zip(apart) {
+                    text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
                 }
                 if !frame_pm.is_recording()
                     && let Some(m) = &mask
@@ -612,6 +627,8 @@ fn draw_page(
                 show_counts,
                 subtitle,
                 sizes,
+                patch_width,
+                patch_height,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -652,6 +669,7 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
+                        patch: Patch::new(*patch_width, *patch_height),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -746,11 +764,16 @@ fn draw_page(
                 None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
             },
             ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header, sort, descending, selected_only } => {
-                match frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)) {
-                    Some(shown) => {
+                // Its rows are read at the frame's scale and on this page, as the frame draws them.
+                let shown = frame(*f).and_then(|&(_, mi, cam, _, _)| {
+                    let m = maps.get(mi)?;
+                    Some((m.layer_by_name(layer)?, frame_style_env(m, &cam, env)))
+                });
+                match shown {
+                    Some((shown, on_frame)) => {
                         let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
                         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-                        table(&mut pm, r, shown, look, *color, ppp)
+                        table(&mut pm, r, (shown, &on_frame), look, *color, ppp)
                     }
                     None => placeholder(&mut pm, r, "Table", ppp),
                 }
@@ -1132,6 +1155,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
         };
         f(&mut kind);
         l.add("Legend", at, kind);

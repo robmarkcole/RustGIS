@@ -1281,6 +1281,7 @@ pub(crate) fn publication_style(id: &str) -> Option<(&'static str, &'static str)
         "modular" => (tl!("Modular"), tl!("Cards on a light page: the map, the locator and the legend each in one.")),
         "poster" => (tl!("Poster"), tl!("The page in colour, the title in light text and the map in a light card.")),
         "edge" => (tl!("Edge"), tl!("The map from side to side of the page; a kicker and title over it, the footer under a thin rule.")),
+        "mosaic" => (tl!("Mosaic"), tl!("A key map and up to six detail maps, each numbered on it.")),
         _ => return None,
     })
 }
@@ -1767,6 +1768,7 @@ pub fn quick_icon(id: &str) -> &'static str {
         "map.zoomFull" => "zoom_full",
         "select.clear" => "clear_sel",
         "ui.pane.geoprocessing" => "toolbox",
+        "ui.modelDesigner" => "modelbuilder",
         _ => "search",
     }
 }
@@ -1817,9 +1819,9 @@ fn analysis_groups(app: &mut RustGisApp, ui: &mut Ui) {
             ui,
             app,
             "modelbuilder",
-            "Model\nBuilder",
+            "Model\nDesigner",
             "Draw a model: chain tools from input layers to the results to keep.",
-            "ui.modelBuilder",
+            "ui.modelDesigner",
             Value::Null,
             app.mb.shown(),
             false,
@@ -4177,7 +4179,14 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
                     "When a coordinate system's most accurate datum transformation needs a grid RustGIS doesn't have, download it from PROJ's grid server (cdn.proj.org). Grids already downloaded stay in use when this is off: to stop using them, delete the datum-grids folder in RustGIS's app data and start RustGIS again (grids installed for PROJ are still used)."
                 )
             };
-            let resp = ui.checkbox(&mut on, tl!("Download Datum Grids")).on_hover_text(tip);
+            // On one line: the column is as narrow as its widest row, so a wrapped label is a letter a line.
+            let resp = ui
+                .scope(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.checkbox(&mut on, tl!("Download Datum Grids"))
+                })
+                .inner
+                .on_hover_text(tip);
             if resp.clicked() {
                 let _ = app.run("ui.datumGrids", json!({"on": on}));
             }
@@ -7193,11 +7202,23 @@ mod tests {
     /// says what it looks like.
     #[test]
     fn every_publication_style_is_named_by_a_literal() {
-        for (id, name) in rustgis_engine::cmd::layout::PUBLICATION_STYLES {
+        for (id, name) in rustgis_engine::cmd::layout::PUBLICATION_STYLES.iter().chain([&rustgis_engine::cmd::layout::PUBLICATION_MOSAIC]) {
             let (label, about) = publication_style(id).unwrap_or_else(|| panic!("{id}"));
             assert_eq!(label, *name, "{id}");
             assert!(!about.is_empty(), "{id}");
         }
+    }
+
+    /// The Mosaic description names the most panels a mosaic takes in words, as a `tl!` literal
+    /// can't take the constant: it fails when the limit changes, saying where to edit.
+    #[test]
+    fn the_mosaic_description_names_the_panel_limit() {
+        use rustgis_engine::cmd::layout::PUBLICATION_MAX_PANELS;
+        let word = match PUBLICATION_MAX_PANELS {
+            6 => "six",
+            n => panic!("a mosaic takes {n} panels now: edit the Mosaic description in `publication_style`, and this test"),
+        };
+        assert!(publication_style("mosaic").unwrap().1.contains(word));
     }
 
     /// Publish › Text › Dynamic Text › Layer statistic adds a text holding the token picked, from

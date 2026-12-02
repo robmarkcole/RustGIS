@@ -35,26 +35,13 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .unwrap_or_default();
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
             icons::paint(ui.painter(), r, "assistant", t.text_dim, t.accent);
-            let model_label = egui::Label::new(RichText::new(format!("{} · {}", tl!(label), model)).small().color(t.text_dim))
-                .truncate()
-                .sense(egui::Sense::click());
-            // Room for the two buttons; a long model name is cut short.
-            let w = (ui.available_width() - 2.0 * (26.0 + ui.spacing().item_spacing.x)).max(0.0);
-            if ui
-                .allocate_ui(vec2(w, 16.0), |ui| ui.add(model_label))
-                .inner
-                .on_hover_text(tl!("The model answering; click to change it"))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                assistant::toggle_settings(app);
-            }
+            // The buttons first: the model's name is cut to the room they leave.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if crate::widgets::icon_button(ui, "settings", tl!("Assistant settings")).clicked() {
                     assistant::toggle_settings(app);
                 }
                 let has_chat = !app.assistant.messages().is_empty();
-                if has_chat && crate::widgets::icon_button(ui, "delete", tl!("New conversation")).clicked() {
+                if has_chat && crate::widgets::icon_button(ui, "new", tl!("New conversation")).clicked() {
                     assistant::new_conversation(app);
                 }
                 if has_chat
@@ -66,6 +53,17 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 {
                     assistant::compact(app, &ctx);
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let label = RichText::new(format!("{} · {}", tl!(label), model)).small().color(t.text_dim);
+                    if ui
+                        .add(egui::Label::new(label).truncate().sense(egui::Sense::click()))
+                        .on_hover_text(tl!("The model answering; click to change it"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        assistant::toggle_settings(app);
+                    }
+                });
             });
         });
     });
@@ -81,7 +79,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .id_salt("assistant_settings_scroll")
             .auto_shrink([false, true])
             .min_scrolled_height(0.0)
-            .max_height((ui.available_height() - 8.0).max(0.0))
+            // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
+            // less, so the settings keep most of it.
+            .max_height((ui.available_height() - 8.0 - CONVERSATION_ROOM.min(ui.available_height() * 0.3)).max(0.0))
             .show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| settings(app, ui, t));
             });
@@ -96,6 +96,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         });
     });
 }
+
+/// The height the conversation keeps under open settings, at most: never over 30% of the pane.
+const CONVERSATION_ROOM: f32 = 96.0;
 
 fn composer_panel(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context) {
     egui::Panel::bottom("assistant_composer")
@@ -122,6 +125,14 @@ fn settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         ui.label(RichText::new(tl!(why)).small().color(t.amber));
     }
+    let mut tokens = assistant::showing_tokens(app);
+    if ui
+        .checkbox(&mut tokens, tl!("Show the tokens each message uses"))
+        .on_hover_text(tl!("As the provider counts them, under the last reply. Some servers don't say."))
+        .changed()
+    {
+        assistant::show_tokens(app, tokens);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     local_agents_setting(app, ui, t);
     #[cfg(not(target_arch = "wasm32"))]
@@ -141,15 +152,27 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
         egui::ComboBox::from_id_salt("assistant_provider")
             .selected_text(tl!(current))
             .width(180.0)
+            // Room for every provider and the headings over them.
+            .height(420.0)
             .show_ui(ui, |ui| {
-                for p in PRESETS {
+                // Grouped by who is paid: a plan, the provider for each request, or nobody (a server
+                // of the user's own, though one elsewhere may bill too).
+                let kinds: [(&str, fn(&provider::Preset) -> bool); 3] = [
+                    (tl!("With a plan you have"), |p| p.login),
+                    (tl!("With an API key, billed by use"), |p| !p.login && !p.keyless),
+                    (tl!("Your own server, or another address"), |p| !p.login && p.keyless),
+                ];
+                for (kind, of) in kinds {
                     // Signing in needs the browser and a server on this computer, and ollama.com
                     // refuses web pages: the desktop app.
-                    if !provider::usable_choice(p.id, cfg!(target_arch = "wasm32")) {
-                        continue;
-                    }
-                    if ui.selectable_label(cfg.provider == p.id, tl!(p.label)).clicked() && cfg.provider != p.id {
-                        assistant::choose_provider(app, cfg, p.id, ui.ctx());
+                    let usable = |p: &&provider::Preset| of(p) && provider::usable_choice(p.id, cfg!(target_arch = "wasm32"));
+                    for (i, p) in PRESETS.iter().filter(usable).enumerate() {
+                        if i == 0 {
+                            ui.label(RichText::new(kind).small().color(t.text_dim));
+                        }
+                        if ui.selectable_label(cfg.provider == p.id, tl!(p.label)).clicked() && cfg.provider != p.id {
+                            assistant::choose_provider(app, cfg, p.id, ui.ctx());
+                        }
                     }
                 }
             })
@@ -219,6 +242,22 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
             });
         });
         ui.end_row();
+        if cfg.login() && !signed_out && cfg.reasoning != Some(false) && !cfg.efforts.is_empty() {
+            let effort_label = ui.label(tl!("Effort"));
+            egui::ComboBox::from_id_salt("assistant_effort")
+                .selected_text(cfg.effort_sent().to_string())
+                .show_ui(ui, |ui| {
+                    for effort in cfg.efforts.clone() {
+                        if ui.selectable_label(cfg.effort_sent() == effort, &effort).clicked() {
+                            cfg.effort = effort;
+                        }
+                    }
+                })
+                .response
+                .labelled_by(effort_label.id)
+                .on_hover_text(tl!("How much the model thinks before it answers. More is slower and uses more of your plan."));
+            ui.end_row();
+        }
         let preset = provider::preset(&cfg.provider);
         if !cfg.login() {
             let address_label = ui.label(tl!("Address"));
@@ -226,13 +265,14 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
                 .labelled_by(address_label.id);
             ui.end_row();
             let key_label = ui.label(tl!("API key"));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let hint = if preset.is_some_and(|p| p.keyless) { tl!("not needed") } else { tl!("paste your key") };
+                let width = crate::widgets::fit(ui, 150.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut cfg.key)
                         .id(egui::Id::unique(FIELDS[2]))
                         .password(!app.assistant.show_key)
-                        .desired_width(150.0)
+                        .desired_width(width)
                         .hint_text(hint),
                 )
                 .labelled_by(key_label.id);
@@ -244,6 +284,7 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
         }
         ui.end_row();
     });
+    pause_row(ui, cfg);
     let preset = provider::preset(&cfg.provider);
     if cfg.provider == "openrouter" {
         ui.checkbox(&mut cfg.openrouter_private, tl!("Private routing"))
@@ -278,6 +319,48 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
     if let Some(e) = &app.assistant.login_error {
         show_error(ui, e, t);
     }
+}
+
+/// After how many steps a run pauses, if it does.
+fn pause_row(ui: &mut Ui, cfg: &mut Config) {
+    ui.horizontal_wrapped(|ui| {
+        let after = cfg.pause_after();
+        let mut on = after.is_some();
+        let hint = tl!(
+            "A step is one reply of the model's that uses tools. By default, runs pause only where the provider bills each request, not on a ChatGPT plan or a model on this computer or its network."
+        );
+        let mut steps = after.unwrap_or(provider::METERED_STEPS);
+        let label = ui.checkbox(&mut on, tl!("Pause long runs, after this many steps:")).on_hover_text(hint);
+        let number = ui.add_enabled(on, egui::DragValue::new(&mut steps).range(1..=provider::MAX_PAUSE)).labelled_by(label.id);
+        // Only an edit changes the choice: drawing it leaves one made explicitly as it is.
+        if label.changed() || number.changed() {
+            assistant::pause_choice(cfg, on.then_some(steps));
+        }
+        if cfg.pause != provider::Pause::ByBilling && ui.small_button(tl!("Default")).on_hover_text(hint).clicked() {
+            cfg.pause = provider::Pause::ByBilling;
+        }
+    });
+}
+
+/// The way on from a paused run.
+fn paused(app: &mut RustGisApp, ui: &mut Ui, ctx: &egui::Context) {
+    if !assistant::can_continue(app) {
+        return;
+    }
+    let limited = app.assistant.config().is_some_and(|c| c.pause_after().is_some());
+    ui.horizontal_wrapped(|ui| {
+        if crate::widgets::primary_button(ui, tl!("Continue"), true, vec2(84.0, 26.0)).clicked() {
+            assistant::resume(app, false, ctx);
+        }
+        if limited
+            && ui
+                .button(tl!("Continue and don't pause again"))
+                .on_hover_text(tl!("Runs with this provider no longer pause by their steps. The settings turn it back on."))
+                .clicked()
+        {
+            assistant::resume(app, true, ctx);
+        }
+    });
 }
 
 /// Where the ChatGPT sign-in is kept, as truthfully as is known.
@@ -444,10 +527,20 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         tl!("No agents that speak ACP (Claude Code, Codex, Gemini CLI, GitHub Copilot CLI, Cursor, OpenCode, goose) were found on this computer.").to_string()
     } else {
         let names: Vec<&str> = found.iter().map(|(spec, _)| spec.label).collect();
-        crate::i18n::fmt(
-            "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work. It asks you before each action.",
-            &[("names", &names.join(", "))],
-        )
+        let names = names.join(", ");
+        let names = [("names", names.as_str())];
+        // "It asks you" isn't said beside the switch that turns asking off, when that is on.
+        if app.assistant.agents_auto {
+            crate::i18n::fmt(
+                "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work.",
+                &names,
+            )
+        } else {
+            crate::i18n::fmt(
+                "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work. It asks you before each action.",
+                &names,
+            )
+        }
     };
     ui.label(RichText::new(note).small().color(t.text_dim));
     if found.iter().any(|(spec, command)| {
@@ -637,6 +730,11 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     // An action waiting for approval comes first.
     if let Some(approval) = assistant::pending(app) {
         let Approval { what, why, can_always, asked, .. } = &approval;
+        // The tick is this approval's: another's, answered or not, isn't carried over to it.
+        if app.assistant.always_for.as_ref() != Some(asked) {
+            app.assistant.always = false;
+            app.assistant.always_for = Some(asked.clone());
+        }
         egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8).stroke(egui::Stroke::new(1.0, t.amber)).show(
             ui,
             |ui| {
@@ -646,7 +744,7 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
                 });
                 // Plugin commands, scripts and replacing the project are asked about every time.
                 if *can_always {
-                    ui.checkbox(&mut app.assistant.always, tl!("Allow such actions for this conversation"));
+                    ui.checkbox(&mut app.assistant.always, tl!("Don't ask again for exactly this action"));
                 } else {
                     app.assistant.always = false;
                 }
@@ -656,7 +754,8 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
                         let allow = crate::widgets::primary_button(ui, tl!("Allow"), true, vec2(70.0, 26.0)).clicked();
                         let deny = ui.button(tl!("Decline")).clicked();
                         if allow || deny {
-                            let always = app.assistant.always;
+                            // Answered either way, the tick is gone with its approval.
+                            let always = std::mem::take(&mut app.assistant.always);
                             assistant::decide(app, asked, allow, always, ctx);
                         }
                     });
@@ -773,11 +872,12 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
         return;
     }
     if app.assistant.messages().is_empty() {
-        ui.label(RichText::new(tl!("Ask a question about your data, or describe what to do with the map. The assistant runs RustGIS commands for you; every change can be undone.")).color(t.text_dim));
+        ui.label(RichText::new(tl!("Ask a question about your data, or describe what to do with the map. The assistant runs RustGIS commands for you. Changes to the project can be undone; files it writes can't.")).color(t.text_dim));
         ui.add_space(8.0);
         let mut chosen = None;
         for s in SUGGESTIONS {
-            let b = egui::Button::new(RichText::new(tl!(s)).small()).corner_radius(12);
+            // Wrapped: a suggestion is wider than a narrow pane.
+            let b = egui::Button::new(RichText::new(tl!(s)).small()).corner_radius(12).wrap();
             if ui.add(b).clicked() {
                 chosen = Some(tl!(s).to_string());
             }
@@ -807,10 +907,10 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
             }
             Entry::Tool { name, summary, result, error } => {
                 let (mark, col) = if *error { ("✗", t.red) } else { ("✓", t.green) };
-                let head = format!("{mark} {}", summary.chars().take(90).collect::<String>());
+                let head = format!("{mark} {}", assistant::plain_call(app, name, summary));
                 // A header never wraps: it is cut to the room there is. Opened, it shows the whole call.
                 let room = (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(0.0);
-                let head = egui::WidgetText::from(RichText::new(head).monospace().small().color(col)).into_galley(
+                let head = egui::WidgetText::from(RichText::new(crate::i18n::display(&head)).small().color(col)).into_galley(
                     ui,
                     Some(egui::TextWrapMode::Truncate),
                     room,
@@ -829,6 +929,12 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
             }
         }
     }
+    if !app.assistant.busy()
+        && let Some(line) = app.assistant.usage_line()
+    {
+        ui.label(RichText::new(line).small().color(t.text_dim));
+    }
+    paused(app, ui, ctx);
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
         if let Some(text) = app.assistant.preview() {
@@ -1321,6 +1427,198 @@ pub(crate) mod tests {
         )
     }
 
+    /// A model chosen that doesn't offer the effort asked for is said, once, and one that does
+    /// isn't.
+    #[test]
+    fn an_effort_the_model_doesnt_offer_is_said() {
+        let mut app = plan_app();
+        app.assistant.catalog = vec![
+            provider::Model { id: "both".into(), name: "Both".into(), reasoning: Some(true), efforts: vec!["low".into(), "high".into()] },
+            provider::Model { id: "low".into(), name: "Low".into(), reasoning: Some(true), efforts: vec!["low".into()] },
+        ];
+        let ctx = egui::Context::default();
+        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("isn't offered")).count();
+        let mut cfg = app.assistant.config().cloned().unwrap();
+        cfg.key = "token".into();
+        cfg.model = "both".into();
+        cfg.effort = "high".into();
+        let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, cfg.clone(), before, &ctx);
+        assert_eq!(said(&app), 0, "high is offered");
+        let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, Config { model: "low".into(), ..cfg }, before, &ctx);
+        assert_eq!(said(&app), 1, "high isn't, on low");
+        // Another model leaving it out with the same level in its place says nothing again.
+        app.assistant.catalog.push(provider::Model {
+            id: "low2".into(),
+            name: "Low 2".into(),
+            reasoning: Some(true),
+            efforts: vec!["low".into()],
+        });
+        let cfg = app.assistant.config().cloned().unwrap();
+        let before = (cfg.clone(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, Config { model: "low2".into(), ..cfg }, before, &ctx);
+        assert_eq!(said(&app), 1);
+    }
+
+    /// The tokens a message took show under it, until the setting turns them off, which is kept.
+    #[test]
+    fn the_tokens_line_follows_its_setting() {
+        use egui_kittest::kittest::Queryable;
+        use std::sync::{Arc, Mutex};
+        let mut app = plan_app();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        let mut agent = Agent::new(Config { model: "m".into(), ..Config::from_env("custom") }, &app.session);
+        agent.ask("hi", &app.session);
+        let body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1234, "completion_tokens": 5}});
+        let body = body.to_string().into_bytes();
+        agent.receive(agent.generation(), Ok(HttpResponse { status: 200, body, headers: vec![] }), &mut app.session);
+        app.assistant.agent = Some(agent);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Tokens for this message: 1 234 in, 5 out");
+        // Below the provider's settings, which leave the conversation its room: folded, they make
+        // room for it.
+        h.get_by_label("AI provider").click();
+        h.run_steps(4);
+        h.get_by_label("Show the tokens each message uses").click();
+        h.run_steps(4);
+        assert!(h.query_by_label("Tokens for this message: 1 234 in, 5 out").is_none());
+        assert!(saved.lock().unwrap().contains(&("assistant_show_tokens".into(), "off".into())));
+    }
+
+    /// Steps in words: the command's name and its layer, what a search was for, a subagent's
+    /// mark, and the call itself where its parameters were cut.
+    #[test]
+    fn steps_are_said_in_words() {
+        let app = RustGisApp::with_sample();
+        let said = |name: &str, summary: &str| assistant::plain_call(&app, name, summary);
+        assert_eq!(said("run_command", r#"layer.visibility {"layer":"Rivers","visible":false}"#), "Visibility · Rivers");
+        assert_eq!(said("run_command", "map.zoomIn {}"), "Fixed Zoom In");
+        assert_eq!(said("run_command", "no.such {}"), "no.such");
+        assert_eq!(said("read_features", r#"read_features {"layer":"Countries","limit":5}"#), "Read features of Countries");
+        assert_eq!(said("read_features", r#"read_features {"table":"Stats"}"#), "Read features of Stats");
+        assert_eq!(said("read_features", r#"read_features {"layer":"Countries","table":"Stats"}"#), "Read features of Stats");
+        assert_eq!(said("read_features", r#"read_features {"layer":"Countries","table":7}"#), "Read features of 7");
+        assert_eq!(said("search_tools", r#"search_tools {"query":"buffer"}"#), "Looked for a tool: buffer");
+        assert_eq!(said("describe_tool", r#"describe_tool {"tool":"clip"}"#), "Read about a tool: clip");
+        assert_eq!(said("run_tool", r#"gp.run {"params":{},"tool":"buffer"}"#), "Ran the tool buffer");
+        assert_eq!(said("list_layers", "↳ list_layers {}"), "↳ Looked at the layers");
+        let script = serde_json::json!({"script": "# two\nmap.zoomIn {}\nlayer.visibility {\"layer\": \"Rivers\"}"});
+        assert_eq!(said("run", &format!("run {script}")), "Ran Fixed Zoom In, Visibility");
+        // A script longer than a line is named from all of it.
+        let long = serde_json::json!({"script": format!("# {}\nmap.zoomIn {{}}", "x".repeat(80))});
+        assert_eq!(said("run", &format!("run {long}")), "Ran Fixed Zoom In");
+        // Parameters cut short by the summary leave the name alone.
+        assert_eq!(said("read_features", r#"read_features {"layer":"Count…"#), "Read features");
+    }
+
+    /// An approval to remember is one action's: the box starts unticked for the next one. A query's
+    /// card shows its text without opening Details.
+    #[test]
+    fn the_next_approval_starts_unticked_and_a_query_shows_its_text() {
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+        let mut app = RustGisApp::with_sample();
+        let config =
+            Config { provider: "custom".into(), base_url: "http://localhost:1/v1".into(), model: "m".into(), ..Config::from_env("custom") };
+        let mut agent = Agent::new(config, &app.session);
+        agent.ask("ask", &app.session);
+        let query = |id: &str, sql: &str| {
+            json!({"id": id, "type": "function", "function": {"name": "run_command",
+            "arguments": json!({"command": "sql.query", "params": {"sql": sql}}).to_string()}})
+        };
+        let calls = [query("1", "SELECT 1 AS first"), query("2", "SELECT 2 AS second")];
+        let body =
+            json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": calls}, "finish_reason": "tool_calls"}]});
+        let body = body.to_string().into_bytes();
+        agent.receive(agent.generation(), Ok(HttpResponse { status: 200, body, headers: vec![] }), &mut app.session);
+        app.assistant.agent = Some(agent);
+        app.assistant.loaded = true;
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(680.0, 600.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                let ctx = ui.ctx().clone();
+                composer(app, ui, &Tokens::light(), true, &ctx);
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.get_by_label("SELECT 1 AS first");
+        assert!(h.query_by_label_contains("are hidden here").is_none(), "a query without secrets says nothing");
+        h.get_by_label("Don't ask again for exactly this action").click();
+        h.run_steps(3);
+        assert!(h.state().assistant.always);
+        h.get_by_label("Decline").click();
+        h.run_steps(3);
+        h.get_by_label("SELECT 2 AS second");
+        assert!(!h.state().assistant.always);
+    }
+
+    /// A choice made is kept as made, even where it matches the default, and a pause a newer
+    /// RustGIS saved, which this one doesn't read, isn't written over by saving the settings.
+    #[test]
+    fn pause_choices_stay_as_made_and_an_unread_one_is_kept() {
+        use std::sync::{Arc, Mutex};
+        let metered = Config { model: "m".into(), base_url: "https://llm.example/v1".into(), ..Config::from_env("custom") };
+        let mut cfg = metered.clone();
+        assistant::pause_choice(&mut cfg, Some(provider::METERED_STEPS));
+        assert_eq!(cfg.pause, provider::Pause::After(provider::METERED_STEPS));
+        let mut local = Config { base_url: "http://localhost:1234/v1".into(), ..metered.clone() };
+        assistant::pause_choice(&mut local, None);
+        assert_eq!(local.pause, provider::Pause::Never);
+        let mut app = RustGisApp::with_sample();
+        let prefs = Arc::new(Mutex::new(vec![("assistant_pause_custom".to_string(), "by-cost:5".to_string())]));
+        let (read, write) = (prefs.clone(), prefs.clone());
+        app.services.load_pref = Some(Box::new(move |k| read.lock().unwrap().iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())));
+        app.services.save_pref = Some(Box::new(move |k, v| write.lock().unwrap().push((k.to_string(), v.to_string()))));
+        let ctx = egui::Context::default();
+        assistant::save_config(&mut app, &metered, &ctx);
+        assert!(!prefs.lock().unwrap().iter().any(|(k, v)| k == "assistant_pause_custom" && v != "by-cost:5"), "kept as it was");
+        assistant::save_config(&mut app, &Config { pause: provider::Pause::Never, ..metered }, &ctx);
+        assert!(prefs.lock().unwrap().contains(&("assistant_pause_custom".into(), "off".into())), "another choice is saved");
+    }
+
+    /// A pause chosen in so many words stays chosen while the settings are drawn, even when it is
+    /// the default's number: it doesn't turn back into the default.
+    #[test]
+    fn an_explicit_pause_survives_the_settings_being_drawn() {
+        let mut app = plan_app();
+        let cfg = Config {
+            model: "m".into(),
+            base_url: "https://llm.example/v1".into(),
+            pause: provider::Pause::After(provider::METERED_STEPS),
+            ..Config::from_env("custom")
+        };
+        app.assistant.agent = Some(Agent::new(cfg, &app.session));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.config().map(|c| c.pause), Some(provider::Pause::After(provider::METERED_STEPS)));
+    }
+
     /// The actual Remember checkbox goes through the deferred save path and deletes the stored key.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1769,8 +2067,11 @@ pub(crate) mod tests {
                 client_id: String::new(),
                 session: String::new(),
                 reasoning: None,
+                effort: String::new(),
+                efforts: Vec::new(),
                 openrouter_private: true,
                 tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+                pause: rustgis_assistant::provider::Pause::ByBilling,
             };
             let mut agent = Agent::new(config, &app.session);
             assert!(matches!(agent.ask("Review only", &app.session), Step::Send(_)));
@@ -1807,7 +2108,7 @@ pub(crate) mod tests {
                 assert!(h.query_by_label_contains(text).is_some(), "missing overview context: {text}");
             }
             assert!(h.query_by_label_contains("Starting active layer: Cities; selected layers: [Cities]").is_some());
-            assert_eq!(h.query_by_label("Allow such actions for this conversation").is_some(), can_always);
+            assert_eq!(h.query_by_label("Don't ask again for exactly this action").is_some(), can_always);
             h.get_by_label("Details").click();
             h.run();
             h.get_by_label(&exact);
@@ -2253,8 +2554,11 @@ pub(crate) mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+            pause: rustgis_assistant::provider::Pause::ByBilling,
         };
         app.assistant.agent = Some(Agent::new(cfg.clone(), &app.session));
         let c = chatgpt::Credentials { access_token: "synthetic-chatgpt-token".into(), ..Default::default() };
@@ -2275,8 +2579,11 @@ pub(crate) mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+            pause: rustgis_assistant::provider::Pause::ByBilling,
         };
         let mut agent = Agent::new(cfg.clone(), &app.session);
         assert!(matches!(agent.ask("hello", &app.session), Step::Send(_)));

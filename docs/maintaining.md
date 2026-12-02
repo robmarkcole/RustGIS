@@ -176,7 +176,9 @@ tool as a step needs.
 
 `report.existingTemplate` imports a layout file as `layout.import` does. Wherever this section says
 a saved `layout.import` whose `text` has something requires a capability, so does a saved
-`report.existingTemplate` step that passes it as `text` or as base64 `data`.
+`report.existingTemplate` step that passes it as `text` or as base64 `data`. Each step is read as
+its command reads it: `layout.import` reads `text`, never `data`; `report.existingTemplate` reads
+`data` before `text`, and neither when `layout` names a layout.
 
 Projects with a background on a layout element, or a saved task step, script, notebook command
 cell or history entry that gives one (`layout.addElement` or `layout.update` with a
@@ -208,6 +210,11 @@ Likewise a label class keeping other than 2 points free round its labels (`label
 `clearance`) requires `label-clearance`, in a layer, a saved style or a saved `labels.placement`
 step: an older reader would place the labels 2 points apart and save them again without the
 clearances, or run the step without it.
+
+A layer whose points are obstacles for labels (`labels.placement` with an `obstacleWeight` other
+than 0) requires `label-obstacles`, in a layer, a saved style or a saved `labels.placement` step:
+an older reader would place the labels over the points and save the layer again without the weight,
+or run the step without it.
 
 A label class removing duplicates (`labels.placement` with a `removeDuplicates` distance) requires
 `label-duplicates`, in a layer, a saved style or a saved `labels.placement` step: an older reader
@@ -391,6 +398,15 @@ Projects with a legend that has a subtitle (`subtitle` on a legend element) requ
 `layout-legend-subtitle`, so an older reader refuses them instead of drawing no subtitle and
 saving the legend again without it (#3324). Saved `layout.addElement` and `layout.update` commands
 whose `subtitle` is text require it too; `""` and `null` need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose line and polygon patches aren't at their default size
+(`patch_width` other than 16 or `patch_height` other than 9 on a legend element) require
+`layout-legend-patch-size`, so an older reader refuses them instead of drawing the patches at the
+default and saving the legend again without the size (#3559). Saved `layout.addElement` and
+`layout.update` commands whose `patchWidth` or `patchHeight` is a number other than the default
+require it too; `null` and the defaults need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 

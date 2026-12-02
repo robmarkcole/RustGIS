@@ -781,7 +781,7 @@ struct PutAside {
     #[cfg(not(target_arch = "wasm32"))]
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, rustgis_data::raster::Raster)>,
+    landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
     plugin_retries: Vec<cmd::plugins::fetch::Retry>,
     url_waits: cmd::plugins::fetch::UrlWaits,
     /// A style of the project still loading, which mustn't move the next one's view.
@@ -1025,10 +1025,10 @@ pub struct Session {
     /// Models made in this session (lower-cased names); the steps of others may not touch files.
     trusted_models: policy::Trust,
     /// What the last model run did, node by node (`model::RunReport`), kept even when the run
-    /// failed and the project was restored, so ModelBuilder can show which node stopped it.
+    /// failed and the project was restored, so Model Designer can show which node stopped it.
     pub model_run: Option<model::RunReport>,
     /// Counts the projects started in this session (new, open): front ends holding state about
-    /// the project (ModelBuilder's canvas) drop it when this changes.
+    /// the project (Model Designer's canvas) drop it when this changes.
     pub project_starts: u64,
     /// Notebooks made in this session (lower-cased names); the cells of others may not touch files.
     trusted_notebooks: policy::Trust,
@@ -1133,7 +1133,7 @@ pub struct Session {
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, rustgis_data::raster::Raster)>,
+    pub(crate) landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -1767,11 +1767,11 @@ impl Session {
         landed
     }
 
-    /// Hands over a PDF download's bytes with its page drawn off the frame
+    /// Hands over a PDF download's bytes with its page (or its PDF layers) drawn off the frame
     /// ([`cmd::raster::read_download_shared_page`]), for `layer.addDownload {"id"}` as
     /// [`Session::download_landed`] does.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: rustgis_data::raster::Raster) -> bool {
+    pub fn download_landed_page(&mut self, id: u64, bytes: Vec<u8>, page: cmd::raster::DownloadRead) -> bool {
         let landed = self.landed(id);
         if landed {
             self.downloaded.push((id, bytes));

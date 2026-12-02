@@ -99,7 +99,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     no heading, and it can be left out) and the review, as it takes no style, accent or other text.
     A field left empty is left out (for the credit line, the reference and the headings, the
     command's default applies); the title is the exception: empty, it means no title. A layout the
-    command refuses is said, and the wizard stays open. The window can be resized. Its steps are
+    command refuses is said, and the wizard stays open. A mosaic sheet has a **Panels** step after
+    the style (below). The window can be resized. Its steps are
     listed on the left, and a click goes to one; a narrow screen leaves the list out, and the
     heading still says which step this is.
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
@@ -171,7 +172,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     nearest, the one with the most room is kept. Where the projection stretches, as Web Mercator
     does away from the equator, the
     moved frame is drawn at its new centre's ground scale, and the extent has to stay whole at that
-    scale. Only when no move makes room for it, a continuous map with a long legend is veiled: at
+    scale and keep its size within 20%: a move that would draw it 20% larger or smaller isn't made.
+    Only when no move makes room for it, a continuous map with a long legend is veiled: at
     the asked scale, at least 80% of the extent's part of the frame and 30% of the rest are drawn
     (not counting the layers just named), and the legend's box in one column, its colorbar included,
     is taller than a quarter of the frame; a sparser map stays unveiled. The veil covers what is
@@ -284,7 +286,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     A figure leaves the style to its caption. In the menu, each sheet opens a list of those seven
     styles, each saying what it looks like, in its default accent (`"accent"` in the command
     picks another).
-  - **A mosaic** (`"style": "mosaic"`, from a script or the assistant; not in the menu) is a
+  - **A mosaic** (`"style": "mosaic"`, from a script or the Layout Wizard; not in the one-click menu) is a
     classic sheet whose map area holds a key map and 1 to 6 detail maps of the same map, listed in
     `"panels"` as `[west, south, east, north]` in degrees. The key map takes the left of a wide
     area, or the top of a tall one, with the grid, legend, scale bar, north arrow and locator; the
@@ -293,10 +295,23 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     **Extent indicators**). Without `"extent"` the key map holds every panel with a little room
     around them; the panels whose middle lies outside what the key map shows, which it can't
     number, are named in one warning. Panels stay in degrees where `"extent"` is given with `"crs"`.
+    The Layout Wizard offers it as the eighth style, with a **Panels** step after it: 1 to 6 panels,
+    each its west, south, east and north in degrees (on any map), an optional label and an optional
+    scale. On a mosaic its Map step's first choice reads **Around the panels**, and the review lists
+    the panels; one whose sides are out of order is said in its step, and Create says which and makes
+    nothing.
+    A panel may also be an object: `{"extent": [w, s, e, n]}` or `{"bookmark": "name"}` (what that
+    bookmark of the map covers, as a map view of the app's size shows it: the sheet can differ
+    where the view's size does), with a `"label"` and a `"scale"` if it
+    has them. A label widens the number's plate to read "1 · Name" (cut with "…", and said, where
+    the panel has no room for it all), and a scale puts the panel at 1:N, centred on its extent
+    (kept, and said, where it doesn't show the whole extent). A bad one is an error naming
+    `panels[i]`.
 
     ```
     layout.publication={"profile": "a4-landscape", "style": "mosaic", "title": "Three study areas",
-      "panels": [[-46, -11, -43, -8], [-42, -8, -39, -5], [-45, -5, -42, -2]]}
+      "panels": [[-46, -11, -43, -8], {"extent": [-42, -8, -39, -5], "label": "Delta"},
+        {"bookmark": "Port", "scale": 5000000}]}
     ```
   - Every element is an ordinary one, to move or restyle afterwards. The command returns element
     IDs for `layout.update`, and `warnings`. Running it again with another `profile` makes
@@ -346,12 +361,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
   indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
   removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
-  centre of each outline, in its colour, so a key map points to numbered detail maps; removing one
-  renumbers the rest, and an outline centred off the frame has no number (`layout.update` with
-  `"extentNumbers": true`). The frame keeps the setting when all its indicators are removed, so
-  the next one added is numbered. An outline breaks
-  where the other frame's edge leaves the Earth (off a globe's disc, or past the edge of its
-  projection's world) and runs up to it there, and where the overview's own projection can't show
+  centre of each outline, in its colour, so a key map points to numbered detail maps; the numbers of
+  outlines that would fall on one another (one centre, or close ones) go side by side in a row
+  there (where the whole row fits the frame and clears the other numbers; otherwise they keep
+  their places). Removing one renumbers the rest, and an outline centred off the frame has no
+  number (`layout.update` with `"extentNumbers": true`). The frame keeps the setting when all its
+  indicators are removed, so the next one added is numbered. An outline breaks where the other
+  frame's edge leaves the Earth (off a globe's disc, or past the edge of its projection's world)
+  and runs up to it there, and where the overview's own projection can't show
   the place. An outline across the overview map's edge (on a world projection, the meridian
   opposite its central one) is cut there, each piece on its side of the map, and so is a frame on
   the globe around a pole outlined on Web Mercator, at ±180°.
@@ -532,7 +549,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"subtitle"` or `"sizes"`, and,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"subtitle"`, `"sizes"`, `"patchWidth"` or `"patchHeight"`, and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
     what it lists changes. A legend in one column at the default size and with no fit is told so
     only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
@@ -567,6 +584,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     outline (each such mark of a stack of markers) gets a thin one in the legend's ink. The markers
     keep the size the map draws them at, and the block is never split between columns. Class rows
     stay as rows.
+  - **Patch size** (`"patchWidth"` 4 to 100 and `"patchHeight"` 3 to 100, in points at the default
+    text size; 16 and 9 unless set; **Patch width** and **Patch height** in the Format pane):
+    how wide and how tall the patch of a line or polygon row, or of a classified raster's class, is.
+    They grow and shrink with the legend's text size, as its rows do. A taller patch makes the
+    rows of lines, polygons and raster classes taller (a row is never shorter than the default's), and a wider one
+    widens the column of patches, so the labels stay lined up. A point symbol keeps the size the
+    map draws it at, and its column is as wide as the wider of it and the patch; a layer's name
+    and a web layer's legend picture don't change, and a nested block keeps its marker sizes, though its
+    markers and labels move with the widened column. The column is as wide as the patch even for a
+    legend of point layers only, which draws no patch: the width is the legend's, so it leaves that
+    room before the labels. `null` leaves each as it is.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
@@ -926,9 +954,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   give it a **Background** for a box. From a command:
   `layout.update={"element":5,"color":"#FFFFFF"}`, and `"color":null` for the default;
   `layout.addElement` takes it too.
-- **Table frame**: a layer's attribute table. Its properties set the **Rows** (1 to 500), the
-  **Text size** (4 to 100 points, 8 unless set; rows and columns follow it) and the **Header**, the
-  row of field names. It shows the layer's fields in their order, as many as its box holds. The
+- **Table frame**: a layer's attribute table, of the features its definition query keeps on the page
+  (display filters and the time window don't narrow it). Its properties set the **Rows** (1 to 500),
+  the **Text size** (4 to 100 points, 8 unless set; rows and columns follow it) and the **Header**,
+  the row of field names. It shows the layer's fields in their order, as many as its box holds. The
   **Columns** section below picks which and their order: tick or untick each field, and move a
   ticked one with ▲ and ▼, each one undo step. Ticked fields are listed first, as drawn, and a
   field ticked goes after them. **Select All** and **Select None** tick or untick every field
@@ -944,16 +973,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   numbers by value, dates by instant, text ignoring case (then by case), equal values in the
   layer's order; in a field holding several kinds of value, yes or no come first, then numbers,
   dates and text. **Descending** turns it round. **Selected only** lists the layer's selected
-  features, and no rows while none is selected. From a command:
+  features that the query keeps, and no rows while none is selected. From a command:
   `layout.update={"element":6,"sort":"POP","descending":true,"selectedOnly":false}`, `"sort":null`
   returning to the layer's order; another layer without a sort of its own drops it. A sort field
   removed or renamed afterwards is kept by name and its rows come in the layer's order; a change
   to the table's box or to what it lists says so, as an export and a report do. When its box doesn't
   hold the rows and columns it is asked to show, adding or changing the table says how many it
   shows, and so does an export or a report.
-- **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
-  and the numeric **Field**, and by default draw a bar per feature, the largest first, each
-  labelled by the **Label** field. **Group by** a field draws a bar per value of that field
+- **Chart frame**: a bar chart of a layer of the frame's map, of the features its definition query
+  keeps on the page (display filters and the time window don't narrow it). Its properties pick the
+  **Layer** and the numeric **Field**, and by default draw a bar per feature, the largest first,
+  each labelled by the **Label** field. **Group by** a field draws a bar per value of that field
   instead, its **Statistic** of the field over that value's features: sum, count (features,
   numbers or not, so a count can chart a text field), mean, minimum or maximum. Values are
   grouped as they are stored, capitals and spaces included: "North" and "north " are two bars.

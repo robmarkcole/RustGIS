@@ -83,6 +83,8 @@ pub struct AssistantState {
     pub(crate) history_pos: Option<usize>,
     /// "Allow for this conversation" in the approval card.
     pub(crate) always: bool,
+    /// The approval [`Self::always`] was ticked for.
+    pub(crate) always_for: Option<rustgis_assistant::Asking>,
     pub(crate) loaded: bool,
     /// Settings changed and not yet saved: they are saved once no settings field is being typed in.
     pub(crate) unsaved: bool,
@@ -108,6 +110,8 @@ pub struct AssistantState {
     pub(crate) retry: Option<(u64, web_time::Instant)>,
     /// The user lets the assistant hand tasks to local agents (Claude Code, Codex).
     pub(crate) local_agents: bool,
+    /// The tokens a message took are left out of the conversation (shown unless the user says).
+    pub(crate) hide_tokens: bool,
     /// Agent threads on this computer: their processes, windows and requests (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) threads: crate::agentthreads::Threads,
@@ -141,6 +145,28 @@ impl AssistantState {
     /// what came back, errors and notes.
     pub fn messages(&self) -> &[Entry] {
         self.agent.as_ref().map_or(&[], |a| a.transcript.as_slice())
+    }
+
+    /// A line of the tokens the last message took so far, "at least" when some of its requests
+    /// didn't say; `None` when none did, or when the user turned the line off.
+    pub fn usage_line(&self) -> Option<String> {
+        if self.hide_tokens {
+            return None;
+        }
+        let usage = self.agent.as_ref().and_then(Agent::usage)?;
+        // Digits in threes, apart by a space, which reads the same in every language.
+        let count = |n: u64| {
+            let digits = n.to_string();
+            let threes: Vec<String> = digits.as_bytes().rchunks(3).rev().map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+            threes.join(" ")
+        };
+        let counts = [("input", count(usage.input)), ("output", count(usage.output))];
+        let counts = counts.each_ref().map(|(k, v)| (*k, v.as_str()));
+        Some(if usage.partial {
+            crate::i18n::fmt("Tokens for this message: at least {input} in, {output} out (some requests didn't say)", &counts)
+        } else {
+            crate::i18n::fmt("Tokens for this message: {input} in, {output} out", &counts)
+        })
     }
 
     /// The text so far of a reply still streaming in.
@@ -251,11 +277,30 @@ pub(crate) fn pref(app: &RustGisApp, key: &str) -> Option<String> {
     app.services.load_pref.as_ref().and_then(|l| l(key)).filter(|v| !v.is_empty())
 }
 
+/// The preference that hides the tokens a message took ("off"), shown otherwise.
+const TOKENS_PREF: &str = "assistant_show_tokens";
+
+/// Shows or hides the tokens each message took, and remembers it.
+pub fn show_tokens(app: &mut RustGisApp, show: bool) {
+    app.assistant.hide_tokens = !show;
+    save_pref(app, TOKENS_PREF, if show { "on" } else { "off" });
+}
+
+/// Whether the tokens each message took are shown.
+pub fn showing_tokens(app: &RustGisApp) -> bool {
+    !app.assistant.hide_tokens
+}
+
 /// Saves a preference through the platform hook.
 pub(crate) fn save_pref(app: &RustGisApp, key: &str, value: &str) {
     if let Some(s) = &app.services.save_pref {
         s(key, value);
     }
+}
+
+/// The preference that keeps when a provider's runs pause.
+fn pause_pref(provider: &str) -> String {
+    format!("assistant_pause_{provider}")
 }
 
 /// A provider's settings: its defaults and the environment, then what the user saved.
@@ -269,6 +314,12 @@ fn load_config(app: &mut RustGisApp, provider: &str, ctx: &egui::Context) -> Con
     }
     if provider == "openrouter" {
         c.openrouter_private = pref(app, provider::OPENROUTER_PRIVATE_PREF).as_deref() != Some("off");
+    }
+    if let Some(effort) = pref(app, &format!("assistant_effort_{provider}")).filter(|_| c.login()) {
+        c.effort = effort;
+    }
+    if let Some(pause) = pref(app, &pause_pref(provider)) {
+        c.pause = provider::Pause::from_pref(Some(&pause));
     }
     if !c.login() {
         let legacy = pref(app, &format!("assistant_key_{provider}"));
@@ -328,6 +379,20 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     let mut agent = Agent::new(cfg, &app.session);
     app.assistant.local_agents = pref(app, "assistant_local_agents").as_deref() == Some("on");
+    app.assistant.hide_tokens = pref(app, TOKENS_PREF).as_deref() == Some("off");
+    // A pause set in the environment that isn't one is said, as the command line says it.
+    if let Ok(asked) = std::env::var(provider::PAUSE_ENV)
+        && !asked.trim().is_empty()
+        && !provider::Pause::understood(&asked)
+    {
+        app.session.notify(
+            crate::i18n::fmt(
+                "{name} is {value}, not a number of steps or off: the default is used.",
+                &[("name", provider::PAUSE_ENV), ("value", &asked)],
+            ),
+            true,
+        );
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.assistant.agents_auto = pref(app, "assistant_agents_auto").as_deref() == Some("on");
@@ -510,9 +575,22 @@ pub(crate) fn save_config(app: &mut RustGisApp, c: &Config, ctx: &egui::Context)
     if c.provider == "openrouter" {
         save_pref(app, provider::OPENROUTER_PRIVATE_PREF, provider::remember_key_value(c.openrouter_private));
     }
+    // The environment's choice stays there, unless another was made here.
+    // A value this RustGIS doesn't read (a newer one's) stays as it is unless another is chosen.
+    let stored = pref(app, &pause_pref(&c.provider));
+    let unread = stored.as_deref().is_some_and(|v| !provider::Pause::understood(v));
+    let keep = unread && c.pause == provider::Pause::ByBilling;
+    if !keep && (c.pause != Config::from_env(&c.provider).pause || stored.is_some()) {
+        save_pref(app, &pause_pref(&c.provider), &c.pause.to_pref());
+    }
     // A key from the environment stays there; a sign-in's tokens live in their own file.
     let from_env = Config::from_env(&c.provider).key;
     if c.login() {
+        let name = format!("assistant_effort_{}", c.provider);
+        // The environment's choice stays there, unless another was made here.
+        if c.effort != Config::from_env(&c.provider).effort || pref(app, &name).is_some() {
+            save_pref(app, &name, &c.effort);
+        }
         return;
     }
     let pref_key = format!("assistant_key_{}", c.provider);
@@ -934,9 +1012,14 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 if catalog.is_empty() {
                     return Err("No models are available for this account.".into());
                 }
+                let mut dropped = None;
                 if let Some(a) = app.assistant.agent.as_mut() {
                     provider::use_catalog(&mut a.config, &catalog, false);
                     app.assistant.unsaved = true;
+                    dropped = Some(a.config.clone());
+                }
+                if let Some(cfg) = dropped {
+                    say_dropped_effort(app, &cfg);
                 }
                 let ids = catalog.iter().map(|m| m.id.clone()).collect();
                 app.assistant.catalog = catalog;
@@ -1076,6 +1159,84 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
     follow(app, step, ctx);
 }
 
+/// A tool call in plain words: the command's name and the layer it is given, or what the tool does.
+/// In logical order: the caller puts the line it goes into in display form once.
+pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
+    use crate::i18n::fmt_raw;
+    use serde_json::Value;
+    const LONGEST: usize = 60;
+    // A subagent's calls are marked as its.
+    let (mark, summary) = match summary.strip_prefix("↳ ") {
+        Some(rest) => ("↳ ", rest),
+        None => ("", summary),
+    };
+    let first = summary.split_whitespace().next().unwrap_or_default();
+    // The summary's parameters, unless they were too long for it.
+    let args: Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
+    // A text, or a number (a table's id), as it was given.
+    let arg = |path: &str| {
+        let text = match args.pointer(path) {
+            Some(Value::String(t)) => Some(t.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        text.filter(|t| !t.is_empty()).map(|t| rustgis_assistant::tools::clip(&t, LONGEST))
+    };
+    let words = match name {
+        "run_command" => {
+            let label = match app.session.registry.get(first) {
+                // Without the dots of a label that opens a dialog: here it ran.
+                Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
+                None => rustgis_assistant::tools::clip(first, LONGEST),
+            };
+            match arg("/layer") {
+                Some(layer) => format!("{label} · {layer}"),
+                None => label,
+            }
+        }
+        "run_tool" => match arg("/tool") {
+            Some(tool) => fmt_raw("Ran the tool {tool}", &[("tool", &tool)]),
+            None => tl_raw!("Ran a tool").to_string(),
+        },
+        "run" => {
+            // The commands of each line, by name, from the whole script; the line is cut after.
+            let script = args.pointer("/script").and_then(Value::as_str).unwrap_or_default();
+            let named: Vec<String> = script
+                .lines()
+                .filter_map(|l| l.split_whitespace().next().filter(|w| !w.starts_with('#')))
+                .map(|id| app.session.registry.get(id).map_or(id.to_string(), |s| tl_raw!(s.label).trim_end_matches('…').to_string()))
+                .collect();
+            match named.as_slice() {
+                [] => tl_raw!("Ran several commands").to_string(),
+                names => fmt_raw("Ran {commands}", &[("commands", &rustgis_assistant::tools::clip(&names.join(", "), LONGEST))]),
+            }
+        }
+        "list_layers" => tl_raw!("Looked at the layers").to_string(),
+        "view_map" => tl_raw!("Looked at the map").to_string(),
+        "search_commands" => tl_raw!("Looked for a command").to_string(),
+        "search_tools" => tl_raw!("Looked for a tool").to_string(),
+        "describe_tool" => tl_raw!("Read about a tool").to_string(),
+        // A table, when given, is what is read (as read_features takes it).
+        "read_features" => match arg("/table").or_else(|| arg("/layer")) {
+            Some(layer) => fmt_raw("Read features of {layer}", &[("layer", &layer)]),
+            None => tl_raw!("Read features").to_string(),
+        },
+        "search_docs" | "read_doc" => tl_raw!("Read the user guide").to_string(),
+        "load_skill" => tl_raw!("Loaded a skill").to_string(),
+        "delegate" => tl_raw!("Handed a task to a subagent").to_string(),
+        _ => rustgis_assistant::tools::clip(summary, LONGEST),
+    };
+    let query = if matches!(name, "search_commands" | "search_tools" | "search_docs") {
+        arg("/query")
+    } else {
+        arg("/tool").filter(|_| name == "describe_tool")
+    };
+    match query {
+        Some(query) => format!("{mark}{words}: {query}"),
+        None => format!("{mark}{words}"),
+    }
+}
+
 /// An action waiting for the user's approval.
 #[derive(Clone)]
 pub struct Approval {
@@ -1117,8 +1278,37 @@ pub fn stop(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.stop();
     }
+    app.assistant.always = false;
     drop_request(&mut app.assistant);
     app.assistant.hold();
+}
+
+/// Whether the run paused and [`resume`] goes on with it.
+pub fn can_continue(app: &RustGisApp) -> bool {
+    app.assistant.agent.as_ref().is_some_and(Agent::can_continue) && !key_loading(app)
+}
+
+/// Goes on with a paused run. With `never`, the provider's runs no longer pause by their steps,
+/// which is remembered. A message being written stays in the box.
+pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
+    if !can_continue(app) {
+        return;
+    }
+    if never && let Some(agent) = app.assistant.agent.as_mut() {
+        agent.config.pause = provider::Pause::Never;
+        let name = pause_pref(&agent.config.provider);
+        save_pref(app, &name, &provider::Pause::Never.to_pref());
+    }
+    if let Some(step) = with_agent(app, |a, s| a.resume(s)) {
+        follow(app, step, ctx);
+    }
+}
+
+/// The steps after which the provider's runs pause, as the user changes it in a settings form;
+/// `None` for never. Called on an edit, not each time the form is drawn. The choice is kept as
+/// made, even where it matches the default: only Default goes back to pausing by billing.
+pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
+    cfg.pause = after.map_or(provider::Pause::Never, provider::Pause::After);
 }
 
 /// Puts a message that isn't being sent into the input box: as the draft when the box is empty
@@ -1138,6 +1328,7 @@ pub fn new_conversation(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.clear();
     }
+    app.assistant.always = false;
     app.assistant.hold();
     drop_request(&mut app.assistant);
     end_threads(app);
@@ -1202,6 +1393,18 @@ pub fn choose_provider(app: &mut RustGisApp, cfg: &mut Config, id: &str, ctx: &e
     }
 }
 
+/// Says that the effort chosen isn't sent, because the model doesn't list it, and which is, as
+/// the command line says it. Nothing when it is sent.
+fn say_dropped_effort(app: &mut RustGisApp, cfg: &Config) {
+    if cfg.effort_dropped() {
+        let text = crate::i18n::fmt(
+            "The effort {effort} isn't offered for {model}; {used} is used.",
+            &[("effort", cfg.effort.trim()), ("model", &cfg.model), ("used", cfg.effort_sent())],
+        );
+        app.session.notify(text, false);
+    }
+}
+
 /// Applies what a settings form made of the provider's settings and of "Remember the key"; `before`
 /// is what the form started from. Nothing changes when they are the same.
 pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bool), ctx: &egui::Context) {
@@ -1210,6 +1413,12 @@ pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bo
     }
     if (cfg.clone(), app.assistant.remember_key) == before {
         return;
+    }
+    // Another model, or another level, that leaves the one chosen unsent is said, and so is
+    // another level used in its place.
+    let changed = cfg.model != before.0.model || cfg.effort != before.0.effort;
+    if changed && (!before.0.effort_dropped() || before.0.effort_sent() != cfg.effort_sent()) {
+        say_dropped_effort(app, &cfg);
     }
     if app.assistant.remember_key != before.1 {
         save_pref(app, provider::REMEMBER_KEY_PREF, provider::remember_key_value(app.assistant.remember_key));

@@ -98,9 +98,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (sheet, page_w, page_h) = (profile.sheet, profile.width, profile.height);
     let whole_globe = shows_whole_globe(s.map(), p);
     // Its error is raised once the style is known: another style is told panels isn't for it.
-    let panels = publication_panels(p);
+    let panels = publication_panels(s, p);
     let globe = s.map().projection.is_globe();
-    let around_panels = panels.as_ref().ok().and_then(|p| p.as_deref()).map(|p| panels_extent(p, globe));
+    let around_panels = panels
+        .as_ref()
+        .ok()
+        .and_then(|p| p.as_deref())
+        .map(|p| panels_extent(&p.iter().map(|panel| panel.extent).collect::<Vec<_>>(), globe));
     // An extent in the map's own system (#3322): `plane` is that rectangle, framed as it is, and
     // `extent` only says how large it is in degrees.
     let in_own = match crate::cmd::imagery::crs_param(s, p, "crs")? {
@@ -184,7 +188,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         );
     }
     let panels = match panels? {
-        None if mosaic => return Err(PANELS_WANTED.into()),
+        None if mosaic => return Err(panels_wanted()),
         panels => panels.unwrap_or_default(),
     };
     // White is the page's own colour, kept as none, as `layout.page` keeps it.
@@ -246,6 +250,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             .filter_map(|t| t.as_deref())
             .chain(sources.iter().chain(&reference).chain(&headings).map(String::as_str))
             .chain(headlines.iter().flat_map(|(value, label)| [Some(value), label.as_ref()]).flatten().map(String::as_str))
+            .chain(panels.iter().filter_map(|panel| panel.label.as_deref()))
             .collect();
         crate::render::layout::statistic_figures(s.map(), comma, &texts)
     };
@@ -1099,14 +1104,28 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
-    let panel_views = panels
-        .iter()
-        .zip(&cells)
-        .enumerate()
-        .map(|(i, (e, &(.., w, h)))| {
-            fit_frame(s.map(), e, None, false, (w, h)).ok_or_else(|| format!("panels[{i}] can't be drawn on the map's projection"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut panel_views = Vec::with_capacity(panels.len());
+    let mut too_small = Vec::new();
+    for (i, (panel, &(.., w, h))) in panels.iter().zip(&cells).enumerate() {
+        let (panel_center, fitted) = fit_frame(s.map(), &panel.extent, None, false, (w, h))
+            .ok_or_else(|| format!("panels[{i}] can't be drawn on the map's projection"))?;
+        // A scale given is kept, and said where it shows less than the panel's extent: nothing is
+        // cut without a word (#3579).
+        if let Some(scale) = panel.scale {
+            // `fit_scale` keeps a tenth of spare: a scale that shows the extent edge to edge holds it.
+            let holds = fit_scale(s.map(), &panel.extent, w, h)
+                .is_none_or(|(_, whole)| scale >= whole / rustgis_map::layout::FIT_MARGIN * (1.0 - 1e-9));
+            if !holds {
+                too_small.push(format!("panels[{i}] at 1:{scale} (1:{fitted:.0} does)"));
+            }
+        }
+        panel_views.push((panel_center, panel.scale.unwrap_or(fitted)));
+    }
+    warnings.extend(panels_warning(
+        &too_small,
+        "is at a scale that doesn't show its whole extent",
+        "are at scales that don't show their whole extents",
+    ));
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
     let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or(PUBLICATION_NAME).trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);
@@ -1142,7 +1161,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         },
     );
     if mosaic {
-        add_panels(&mut l, &s.map().name, frame, &cells, &panel_views, k, ink);
+        let labels: Vec<Option<String>> = panels.iter().map(|panel| panel.label.clone()).collect();
+        warnings.extend(add_panels(&mut l, &s.map().name, frame, &cells, &panel_views, &labels, &drawn, k, ink));
     }
     // Over the map, clear of the grid's labels (drawn inside the frame along its labelled
     // edges): the north arrow, the legend sized to what it lists, the scale bar with the numeric
@@ -1469,13 +1489,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     };
     let size_of = |kind: Surround| surrounds.iter().find(|x| x.0 == kind).map(|x| (x.1, x.2));
     let (locator_size, arrow_size) = (size_of(Surround::Locator), size_of(Surround::Arrow));
-    // The fewest columns from `from` up in which the surrounds group in a band around `clip`, with
-    // their places; the scale bar's box `scale_bar` is the one at the scale tried.
-    let grouped = |clip: Rect, from: usize, known: &[(f64, f64); PUBLICATION_LEGEND_COLUMNS], scale_bar: (f64, f64)| {
+    // The fewest columns from `from` up in which the surrounds group in a band around `clip` that
+    // hides none of the key map's `numbers`, with their places; the scale bar's box `scale_bar` is
+    // the one at the scale tried.
+    type Numbers = [(usize, Rect)];
+    let grouped = |clip: Rect, from: usize, known: &[(f64, f64); PUBLICATION_LEGEND_COLUMNS], scale_bar: (f64, f64), numbers: &Numbers| {
+        let hides = |place: Rect| numbers.iter().any(|n| overlap_area(&[n.1, place]) > 0.0);
         (from..known.len()).find_map(|i| {
             bands_around(clip)
                 .iter()
-                .find_map(|band| veil_panel(*band, whole(known[i]), locator_size, arrow_size, scale_bar, GROUP_GAP))
+                .find_map(|band| {
+                    veil_panel(*band, whole(known[i]), locator_size, arrow_size, scale_bar, GROUP_GAP).filter(
+                        |&(legend, locator, arrow, bar)| ![Some(legend), locator, arrow, Some(bar)].into_iter().flatten().any(hides),
+                    )
+                })
                 .map(|places| (i, places))
         })
     };
@@ -1485,6 +1512,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         let at = flat.forward_checked(center).filter(|_| !plane.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
+            let ground_at = flat.ground_per_unit(at);
             let continuous = coverage.as_ref().is_some_and(|(gw, gh, cells)| {
                 let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
                 let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
@@ -1622,8 +1650,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // by `dx` and south by `dy` is the wide one's part that far west and north of
                     // its middle while that scale moves a corner of it one cell of the coverage grid
                     // at most, which the cut is exact to anyway; past that, it is drawn on its own
-                    // (what is context then judged on itself, for the legend too), once.
-                    let here_mm = mm * flat.ground_per_unit(Coord::new(cx, cy)) / flat.ground_per_unit(plane.center());
+                    // (what is context then judged on itself, for the legend too), once. A move that
+                    // would draw the extent more than `MOVE_SIZE_CHANGE` larger or smaller isn't made
+                    // either: a smaller extent fits any margins, so the margins check can't refuse it.
+                    // A sheet then goes on to the scales tried after this one (zooming out, said); a
+                    // figure keeps its scale, so with no move left the legend is laid out where the
+                    // map is, as at any place no move makes room (#3514).
+                    let ground_here = flat.ground_per_unit(Coord::new(cx, cy));
+                    let here_mm = mm * ground_here / flat.ground_per_unit(plane.center());
                     let clip = (
                         fx + fw / 2.0 + (plane.min_x - cx) * here_mm,
                         fy + fh / 2.0 - (plane.max_y - cy) * here_mm,
@@ -1634,10 +1668,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                         && clip.1 >= fy + top - 0.5
                         && clip.0 + clip.2 <= fx + fw - right + 0.5
                         && clip.1 + clip.3 <= fy + fh - bottom + 0.5;
-                    if !still && !kept_whole {
+                    let size_change = (1.0 - ground_here / ground_at).abs();
+                    if !still && (!kept_whole || size_change > MOVE_SIZE_CHANGE) {
                         continue;
                     }
-                    let drift = (1.0 - flat.ground_per_unit(Coord::new(cx, cy)) / flat.ground_per_unit(at)).abs() * fw.hypot(fh) / 2.0;
+                    let drift = size_change * fw.hypot(fh) / 2.0;
                     let (mut moved, legend_sizes, legend_context) = if drift <= fw.max(fh) / 384.0 {
                         (crop_cells(whole_frame, wide, (slack_x - dx, slack_y - dy), (fw, fh)), *here, here_context.clone())
                     } else if let Some((_, own, own_context, own_sizes)) = own_drawn.iter().find(|o| o.0 == (tried, dx, dy)) {
@@ -1673,7 +1708,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     let Some(n) = need(&legend_sizes, room) else { continue };
                     // Under a veil the whole group has to fit, not the legend alone, the scale bar's box
                     // as drawn there.
-                    let in_group = |s: &Session| grouped(clip, n, &legend_sizes, scale_box(ground_per_pt(s, there, tried), tried));
+                    let in_group = |s: &Session| {
+                        let numbers = number_zones(s.map(), there, tried, (fx, fy, fw, fh), &cells, &panel_views);
+                        grouped(clip, n, &legend_sizes, scale_box(ground_per_pt(s, there, tried), tried), &numbers)
+                    };
                     let Some(n) = (if veil { in_group(s).map(|(i, _)| i) } else { Some(n) }) else { continue };
                     let off = visual_centre_offset((clip.0 + clip.2 / 2.0, clip.1 + clip.3 / 2.0), (w, h));
                     fits.push((n, off, room.0 * room.1, there, moved, (dx, dy), veil.then_some(clip), legend_sizes, legend_context));
@@ -1890,19 +1928,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // it no room.
     let mut arrangement_used =
         tries.iter().find(|(_, h)| *h == homes).map_or_else(|| arrangement_name(homes).to_string(), |(n, _)| n.clone());
-    let mut group = veiled
-        .zip(sizes)
-        .and_then(|(clip, known)| grouped(clip, 0, &known, scale_box(ground_per_pt(s, center, scale), scale)).map(|g| (g, known)));
-    // A group that would hide a panel's number isn't taken, nor the map veiled for it: the corners,
-    // which keep off the numbers, stay.
-    if let Some(((_, (legend_place, locator_place, arrow_place, scale_place)), _)) = &group
-        && [Some(*legend_place), *locator_place, *arrow_place, Some(*scale_place)]
-            .iter()
-            .flatten()
-            .any(|place| numbers.iter().any(|n| overlap_area(&[n.1, *place]) > 0.0))
-    {
-        (group, veiled) = (None, None);
-    }
+    let group = veiled.zip(sizes).and_then(|(clip, known)| {
+        grouped(clip, 0, &known, scale_box(ground_per_pt(s, center, scale), scale), &numbers).map(|g| (g, known))
+    });
     if let Some(((i, (legend_place, locator_place, arrow_place, scale_place)), known)) = group {
         legend_cols = i + 1;
         (cw, ch) = known[i];
@@ -2138,6 +2166,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     show_counts: Default::default(),
                     subtitle: Default::default(),
                     sizes: Default::default(),
+                    patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+                    patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
                 },
             );
         }
@@ -2397,6 +2427,13 @@ pub(in crate::cmd::layout) fn publication_flag(p: &Value, key: &str) -> Result<O
 /// graticule's meridians then turn too far across the frame for one north arrow to point north
 /// everywhere, and they give north themselves (#1379).
 pub(crate) const CONTINENTAL_DEG: f64 = 20.0;
+
+/// How much a move of the map for the legend's room may change the size the extent is drawn at
+/// (Web Mercator's ground scale changes with the latitude): 20 %, which is 1 - 1/1.25, the step the
+/// scale search zooms out by. A move that would draw the extent this much larger or smaller isn't
+/// made, since a smaller extent passes the margins check that would otherwise refuse it. Tighter
+/// (10 %) refuses the moves of a high-latitude extent that #1379 keeps (#3514).
+const MOVE_SIZE_CHANGE: f64 = 0.20;
 
 /// An extent's span in degrees on its longer side, its width as long at its middle latitude.
 pub(crate) fn extent_span_deg(e: &Extent) -> f64 {

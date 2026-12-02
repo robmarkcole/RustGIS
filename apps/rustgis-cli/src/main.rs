@@ -676,6 +676,25 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     }
     let pictures = ask_pictures(args)?;
     eprintln!("[{} · {}]", cfg.provider, cfg.model);
+    // A level asked for that the model doesn't take isn't sent: said.
+    if cfg.effort_dropped() {
+        let mark = s.notice_mark();
+        s.notify(format!("the effort {:?} isn't offered for {}; {} is used", cfg.effort.trim(), cfg.model, cfg.effort_sent()), false);
+        for n in s.notices_since(mark) {
+            eprintln!("rustgis-cli: {}", n.text);
+        }
+    }
+    if let Ok(asked) = std::env::var(provider::PAUSE_ENV)
+        && !asked.trim().is_empty()
+        && !provider::Pause::understood(&asked)
+    {
+        // A notice, as the app gives it, printed here.
+        let mark = s.notice_mark();
+        s.notify(format!("{} is {asked:?}, not a number of steps (1 to 10000) or off: the default is used", provider::PAUSE_ENV), true);
+        for n in s.notices_since(mark) {
+            eprintln!("rustgis-cli: {}", n.text);
+        }
+    }
     let yes = args.iter().any(|a| a == "--yes");
     let trace_key = cfg.key.clone();
     let mut a = Agent::new(cfg, s);
@@ -719,6 +738,10 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
         allow
     });
     show(&a);
+    if let Some(u) = a.usage() {
+        let least = if u.partial { "at least " } else { "" };
+        eprintln!("(tokens: {least}{} in, {} out)", u.input, u.output);
+    }
     if a.transcript.iter().any(|e| matches!(e, Entry::Error(_))) {
         return Err("the assistant couldn't finish".into());
     }

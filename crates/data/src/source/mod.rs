@@ -207,7 +207,7 @@ impl SourceInfo {
 /// The note of some columns a reader left out, counting them and naming the first 12 with their
 /// kind ("photo (binary)"): `what` says it for one column, then for several. `None` when there
 /// are none.
-pub(crate) fn columns_note(cols: &[(String, String)], what: [&str; 2]) -> Option<String> {
+pub(crate) fn columns_note(cols: &[(String, String)], what: [&str; 2]) -> Option<crate::loss::Note> {
     const NAMED: usize = 12;
     let [one, several] = what;
     let n = cols.len();
@@ -218,7 +218,10 @@ pub(crate) fn columns_note(cols: &[(String, String)], what: [&str; 2]) -> Option
     };
     let named: Vec<String> = cols.iter().take(NAMED).map(|(name, kind)| format!("{name} ({kind})")).collect();
     let more = if n > NAMED { format!(" and {} more", n - NAMED) } else { String::new() };
-    Some(format!("{n} column{} {what}: {}{more}", if n == 1 { "" } else { "s" }, named.join(", ")))
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedColumn,
+        format!("{n} column{} {what}: {}{more}", if n == 1 { "" } else { "s" }, named.join(", ")),
+    ))
 }
 
 /// A read: the features intersecting `extent` (longitude/latitude; `None` = all), at most `limit`.
@@ -728,7 +731,7 @@ pub fn open_path(path: &Path, layer: Option<&str>) -> Result<Box<dyn FeatureSour
 pub fn open_path_for_fields(path: &Path, layer: Option<&str>, saved: &[crate::Field]) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => Ok(Box::new(parquet::ParquetSource::open_path(path, &name)?)),
+        "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path(path, &name)?)),
         #[cfg(not(target_arch = "wasm32"))]
@@ -768,7 +771,7 @@ pub fn open_shared(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, layer: Optio
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => Ok(Box::new(parquet::ParquetSource::open_shared(bytes, &name)?)),
+        "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_shared(bytes, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes(bytes.as_ref(), &name)?)),
         // The desktop reads GeoPackages with SQLite (and its R-tree); the browser, which has no

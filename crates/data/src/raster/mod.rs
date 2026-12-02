@@ -225,6 +225,21 @@ pub fn read_pdf_layers(path: &Path, page: Option<&str>) -> Result<PdfLayers> {
     }
 }
 
+/// [`read_pdf_layers`] for a PDF's contents (an upload, a download) named `file_name`, shared
+/// with the layers read from them.
+pub fn read_shared_pdf_layers(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>) -> Result<PdfLayers> {
+    #[cfg(feature = "pdf")]
+    {
+        let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+        pdf::read_layers(name, bytes, page, true)
+    }
+    #[cfg(not(feature = "pdf"))]
+    {
+        let _ = (file_name, bytes, page);
+        Ok(PdfLayers::default())
+    }
+}
+
 /// Why a PDF isn't read in a build without the `pdf` feature (the browser, phones).
 pub const PDF_ELSEWHERE: &str = "PDFs are read in the desktop app, the command line and Python, not here: open it there";
 
@@ -849,6 +864,9 @@ pub struct Raster {
     /// when this raster is exported; a raster made from it (clipped, reprojected) starts
     /// without.
     pub copyright: Option<String>,
+    /// The file says 0 is white (a TIFF's MinIsWhite): the values are as stored, and a stretch of
+    /// them is drawn the other way round. A raster with other values made from it starts without.
+    pub white_is_zero: bool,
     transformer: Transformer,
     extent: Extent,
 }
@@ -925,6 +943,14 @@ pub fn tag_text_note(s: &str) -> Option<String> {
     .map(|(_, part)| part)
     .collect();
     (!parts.is_empty()).then(|| format!("the Copyright tag holds ASCII only, so it is written with {}", parts.join(", ")))
+}
+
+/// The export's copyright notice with its loss code: an omitted tag differs from text
+/// represented with substitutions in ASCII. The text-only API remains [`tag_text_note`].
+pub fn tag_text_loss(s: &str) -> Option<crate::loss::Note> {
+    let text = tag_text_note(s)?;
+    let code = if tag_text(s).is_empty() { crate::loss::LossCode::DroppedCopyright } else { crate::loss::LossCode::ChangedEncoding };
+    Some(crate::loss::Note::loss(code, text))
 }
 
 /// How many of the names [`gdal_metadata_of`] writes for `bands` hold a character XML can't (a
@@ -1030,6 +1056,7 @@ impl Raster {
             rounded: Vec::new(),
             rounded_some: Vec::new(),
             copyright: None,
+            white_is_zero: false,
             transformer,
             extent: Extent::EMPTY,
         };
@@ -1250,7 +1277,18 @@ impl Raster {
     /// larger. A rotated, skewed or mirrored one is resampled north up, as a rotated GeoTIFF is,
     /// keeping its bands' names, classes and wavelengths. When it can't be placed (it would lie
     /// nowhere it can be drawn, or be too large turned), the scan comes back unchanged with why.
-    pub fn placed_by_world_file(mut self, wf: &world::WorldFile, crs: Crs) -> std::result::Result<Raster, (Box<Raster>, String)> {
+    pub fn placed_by_world_file(self, wf: &world::WorldFile, crs: Crs) -> std::result::Result<Raster, (Box<Raster>, String)> {
+        self.placed_by_world_file_within(wf, crs, max_samples())
+    }
+
+    /// [`Raster::placed_by_world_file`], turned within `max` samples: a share of them, for one of
+    /// several rasters read together (a PDF's layers).
+    pub fn placed_by_world_file_within(
+        mut self,
+        wf: &world::WorldFile,
+        crs: Crs,
+        max: usize,
+    ) -> std::result::Result<Raster, (Box<Raster>, String)> {
         if self.georeferenced {
             return Err((Box::new(self), "only a raster with no coordinates can be placed".into()));
         }
@@ -1268,7 +1306,7 @@ impl Raster {
         } else {
             // The bands are only read, so a picture that can't be turned comes back as it was.
             let data: Vec<&[f32]> = self.bands.iter().map(|b| b.data.as_slice()).collect();
-            let (data, ow, oh, t) = match north_up(&data, self.width, self.height, affine, max_samples()) {
+            let (data, ow, oh, t) = match north_up(&data, self.width, self.height, affine, max) {
                 Ok(turned) => turned,
                 Err(e) => return Err((Box::new(self), e.to_string())),
             };
@@ -1294,6 +1332,7 @@ impl Raster {
             let exact = (r.transform.pixel_width.abs() / (f64::from(self.step) * file_cell) - 1.0).abs() < 1e-9;
             r.step = if exact { self.step } else { 1 };
             (r.source, r.lost, r.copyright) = (self.source, self.lost, self.copyright);
+            r.white_is_zero = self.white_is_zero;
             (r.rounded, r.rounded_some) = (self.rounded, self.rounded_some);
             r
         };
@@ -1542,15 +1581,13 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     // left out of the rounded count: it left out the sidecar's no-data for all bands. When the two
     // differ (a record for a band the raster lacks, or one only some bands give), the file is read
     // again with the one applied (none, when the bands it has give none), so the rounded count
-    // leaves out just its pixels. Only an ASCII grid, a GRIB file, or a GeoTIFF of a type `f32` can
-    // round, is read again.
+    // leaves out just its pixels, and a sparse GeoTIFF's missing chunks hold it (#2761). Only an
+    // ASCII grid, a GRIB file or a GeoTIFF is read again.
     let applied = pam.as_ref().map(|p| p.nodata_within(r.bands.len()));
     if let Some(nd) = applied
         && nd != sidecar_nodata
         && r.nodata.is_none()
-        && (matches!(ext.as_str(), "asc" | "grb" | "grib" | "grb2" | "grib2")
-            || (matches!(ext.as_str(), "tif" | "tiff")
-                && matches!(r.data_type.as_str(), "UInt32" | "Int32" | "UInt64" | "Int64" | "Float64")))
+        && matches!(ext.as_str(), "asc" | "grb" | "grib" | "grb2" | "grib2" | "tif" | "tiff")
     {
         // The second read gives all the first did: the first goes before it, so two aren't held.
         drop(r);
@@ -1689,12 +1726,11 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
     let Some(mut read) = geotiff::read_file_part(path, &name, sidecar_nodata, part, max, same_as)? else { return Ok(None) };
     let r = &mut read.raster;
     // As [`read_path_placing`]: read again with the no-data the bands it has give, so the
-    // rounded count leaves out just its pixels.
+    // rounded count leaves out just its pixels and missing chunks hold it.
     let applied = pam.as_ref().map(|p| p.nodata_within(r.bands.len()));
     if let Some(nd) = applied
         && nd != sidecar_nodata
         && r.nodata.is_none()
-        && matches!(r.data_type.as_str(), "UInt32" | "Int32" | "UInt64" | "Int64" | "Float64")
     {
         drop(read);
         let Some(again) = geotiff::read_file_part(path, &name, nd, part, max, same_as)? else { return Ok(None) };
@@ -2658,6 +2694,31 @@ pub(crate) mod tests {
         std::fs::write(dir.join("grid.aux.xml"), xml).unwrap();
         let g = read_path(&asc).unwrap();
         assert_eq!((g.bands[0].name.as_str(), g.nodata, g.value(0, 1, 0)), ("Elevation", Some(-1.0), Some(0.0)));
+        // A sparse file's missing strip holds the no-data value of the bands it has, though the
+        // sidecar gives another for a band it lacks (#2761).
+        let mut sparse = std::io::Cursor::new(Vec::new());
+        {
+            use tiff::encoder::{TiffEncoder, colortype};
+            let mut enc = TiffEncoder::new(&mut sparse).unwrap();
+            let mut img = enc.new_image::<colortype::Gray8>(4, 4).unwrap();
+            img.rows_per_strip(2).unwrap();
+            img.write_data(&[1u8; 16]).unwrap();
+        }
+        let mut b = sparse.into_inner();
+        let at32 = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+        let ifd = at32(&b, 4);
+        for e in (0..u16::from_le_bytes([b[ifd], b[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+            if [273u16, 279].contains(&u16::from_le_bytes([b[e], b[e + 1]])) {
+                let table = at32(&b, e + 8);
+                b[table + 4..table + 8].fill(0);
+            }
+        }
+        let holes = dir.join("holes.tif");
+        std::fs::write(&holes, b).unwrap();
+        let two = r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand><PAMRasterBand band="2"><NoDataValue>9</NoDataValue></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(dir.join("holes.tif.aux.xml"), two).unwrap();
+        let back = read_path(&holes).unwrap();
+        assert_eq!((back.nodata, back.value(0, 0, 0), back.value(0, 0, 3)), (Some(7.0), Some(1.0), None));
         // A broken sidecar is ignored.
         std::fs::write(dir.join("dem.tif.aux.xml"), "<PAMDataset><PAMRasterBand").unwrap();
         assert_eq!(read_path(&tif).unwrap().bands[0].name, "Band 1");

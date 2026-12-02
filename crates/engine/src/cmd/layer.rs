@@ -51,10 +51,10 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?: name|id, "crs": "EPSG:… or WKT; reinterpret native coordinates, without rewriting the source file"}"#),
         C::new("layer.loadAll", "Load All Features", "Layers", load_all).roles(&[]).effects(crate::policy::Effects::NONE).when(need_streamed).params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.zip|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the rows of the box are downloaded from a record of simple packing without a bitmap, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (desktop and command line), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "service"?: "bool: a web service's features (an ArcGIS query, OGC API Features items): read in pages as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.zip|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the rows of the box are downloaded from a record of simple packing without a bitmap, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (desktop and command line), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "service"?: "bool: a web service's features (an ArcGIS query, OGC API Features items): read in pages as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
-            .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: text, "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330)}"#),
+            .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: text, "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330)}"#),
         C::new("layer.addEncodedPolyline", "Add Encoded Polyline", "Home › Add", add_encoded_polyline).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"polyline": "encoded polyline text" | [texts] (one line each), "precision"?: 5 (Google) | 6 (OSRM, Valhalla), "name"?: text}"#,
         ),
@@ -224,10 +224,10 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#)
         .when(need_layer),
-        C::new("layer.classStyle", "Class Style", "Style › Drawing", class_style).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("layer.classStyle", "Class Style", "Style › Drawing", class_style).roles(&[]).effects(crate::policy::Effects::NONE).atomic()
             .when(need_feature_layer)
             .params(
-                r##"{"layer"?, "value"?: text|number (a Unique Values class), "index"?: number (a Graduated Colors class, 0 = the lowest), "other"?: true (Unique Values' <all other values>), "color"?: "#RRGGBB" (preserves polygon translucency, minimum alpha 150)|"#RRGGBBAA" (sets alpha exactly), "outline"?: "#RRGGBB"|"#RRGGBBAA", "label"?: text (the legend label; "" goes back to the value or range)}"##,
+                r##"{"layer"?, "value"?: text|number (a Unique Values class), "create"?: bool (with field: append a missing value with an automatic colour, preserving existing classes; at most 64), "field"?: text (with create: a loaded field; Single Symbol becomes Unique Values, other renderers must already class this field), "index"?: number (a Graduated Colors class, 0 = the lowest), "other"?: true (Unique Values' <all other values>), "color"?: "#RRGGBB" (preserves polygon translucency, minimum alpha 150)|"#RRGGBBAA" (sets alpha exactly), "outline"?: "#RRGGBB"|"#RRGGBBAA", "label"?: text (the legend label; "" goes back to the value or range)}"##,
             ),
         C::new("layer.groupClasses", "Group Classes", "Style › Drawing", group_classes).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
@@ -2109,6 +2109,13 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         return add_layer_file(s, path);
     }
     if rustgis_data::source::is_source_name(path) {
+        // A Parquet file opened ahead in the desktop app, a table read whole there ([`in_place_ahead`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_parquet_name(path)
+            && let Some(Opened { source, whole, .. }) = take_opened(s, path, None)
+        {
+            return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| format!("{path}: {e}"))?), whole, None);
+        }
         return add_source(s, p, Origin::Path(path), None);
     }
     // Only a possible city model is read whole; ordinary GeoJSON keeps its streaming path.
@@ -2611,6 +2618,10 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
             rustgis_data::progress::check().ok()?;
             let src = rustgis_data::source::open_path(Path::new(path), table).ok()?;
             // One table read in place links them all, so those after it aren't opened.
+            // A Parquet file with no geometry column is a table, always read whole: nothing to ask (#3539).
+            if src.info().format == rustgis_data::source::parquet::TABLE_FORMAT {
+                return None;
+            }
             if streams_by_count(src.info().count) {
                 linked = true;
                 break;
@@ -2623,7 +2634,8 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     Some(json!({"linked": linked, "copy": copy}))
 }
 
-/// A large Shapefile or GeoJSON file, read in place, as Add Data opens it ahead (#2446).
+/// A large Shapefile or GeoJSON file, read in place, or a Parquet file, as Add Data opens it ahead
+/// (#2446, #3539).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Opened {
     /// The size and modification time of the file and those beside it of its name (a
@@ -2659,6 +2671,13 @@ impl Opened {
         };
         Self { stamp, source, whole }
     }
+}
+
+/// Whether `path` names a Parquet file, which Add Data opens ahead ([`in_place_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_parquet_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".parquet") || lower.ends_with(".geoparquet")
 }
 
 /// The size and modification time (where the file system keeps one) of `path` and of the files
@@ -2718,6 +2737,22 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
     let lower = path.to_ascii_lowercase();
     let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("layer").to_string();
     let given = |k: &str| ps(p, k).is_some_and(|v| !v.trim().is_empty());
+    // A Parquet file: one with no geometry column is a standalone table, read whole here (#3539);
+    // a GeoParquet is only opened, and add_data reads it as before.
+    if is_parquet_name(path) {
+        let path = path.to_string();
+        return Some(super::reads::ahead(NAME, in_place_key(&path, None), move || {
+            let stamp = file_stamp(&path);
+            let source = rustgis_data::source::open_path(Path::new(&path), None);
+            let whole = match &source {
+                Ok(src) if src.info().format == rustgis_data::source::parquet::TABLE_FORMAT => {
+                    Some(rustgis_data::source::materialize(src.as_ref()))
+                }
+                _ => None,
+            };
+            Opened { stamp, source, whole }
+        }));
+    }
     if is_geojson(path)
         && !rustgis_data::cityjson::is_cityjson_name(path)
         // Match add_data's bounded city-model probe before opening GeoJSON in place.
@@ -3556,6 +3591,13 @@ fn add_source_read(
             })?,
         };
         let info = src.info().clone();
+        // A Parquet file with no geometry column is a standalone table, read whole (#3539).
+        if info.format == source::parquet::TABLE_FORMAT {
+            let (mut ds, report) = whole.take().unwrap_or_else(|| source::materialize(src.as_ref())).map_err(err)?;
+            // Kept, so a tool's output can't write over the file the table was read from.
+            ds.source = Some(label.clone());
+            return add_read(s, p, (ds, report), zoom);
+        }
         // A point cloud is always read in place, so a project keeps its file's path, not millions
         // of points; its colours come from a sample of it.
         let lidar = info.format == "LiDAR";
@@ -6946,6 +6988,7 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
     let mut r =
         rustgis_data::raster::Raster::new(&name, width, height, bands, transform, layout.crs, layout.nodata, color, layout.data_type)
             .map_err(|e| named(e.to_string()))?;
+    r.white_is_zero = layout.white_is_zero;
     if rounded.iter().any(|n| *n > 0) {
         r.rounded = rounded;
     }
@@ -8568,6 +8611,80 @@ fn class_ref(p: &Value) -> Result<Option<ClassRef>, String> {
     }))
 }
 
+/// Append one category without scanning features or regenerating existing symbols. Work is
+/// bounded by the 64-class automatic palette and 72 candidate colours, on the UI thread.
+pub(super) fn ensure_unique_class(l: &mut rustgis_map::Layer, field: &str, value: &str) -> Result<(), String> {
+    use rustgis_map::symbology::MAX_UNIQUE;
+    rustgis_map::symbology::validate_class_name(value)?;
+    let fi = l.dataset.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+    let field = l.dataset.fields.get(fi).map(|f| f.name.clone()).ok_or("no such field")?;
+    let g = l.geometry_type();
+    let single = match &l.renderer {
+        Renderer::Single(symbol) => Some(*symbol),
+        Renderer::Unique { field: existing, expression: None, classes, .. } if *existing == field => {
+            if classes.iter().any(|(v, _)| v == value) {
+                return Ok(());
+            }
+            if classes.len() >= MAX_UNIQUE {
+                return Err(format!("at most {MAX_UNIQUE} automatically coloured classes; edit the existing classes in Symbology"));
+            }
+            None
+        }
+        Renderer::Unique { expression: Some(_), .. } => {
+            return Err(format!(
+                "turn off expression-based classification and choose the '{field}' field in Unique Values before adding a class"
+            ));
+        }
+        _ => return Err(format!("choose Unique Values on the '{field}' field in Class colours before adding a class")),
+    };
+    if let Some(other) = single {
+        l.renderer = Renderer::Unique {
+            field,
+            classes: Vec::new(),
+            other,
+            ramp: Ramp::Harbour,
+            class_labels: Default::default(),
+            other_label: None,
+            class_strokes: Default::default(),
+            other_strokes: Vec::new(),
+            class_fills: Default::default(),
+            other_fills: Vec::new(),
+            expression: None,
+            keep_order: false,
+        };
+    }
+    let Renderer::Unique { classes, other, .. } = &mut l.renderer else { return Err("no Unique Values renderer".into()) };
+    // Maximise the nearest RGB distance, ignoring opacity. Existing custom colours participate
+    // too, so an appended category does not reuse a manually chosen colour.
+    let distance = |a: Rgba, b: Rgba| {
+        let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2) as u32;
+        d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())
+    };
+    let colour = (0..8)
+        .map(|i| Ramp::Harbour.pick(i, 8))
+        .chain((0..64).map(|i| Ramp::Turbo.pick(i, 64)))
+        .max_by_key(|candidate| {
+            classes.iter().map(|(_, s)| s.fill).chain(std::iter::once(other.fill)).map(|used| distance(*candidate, used)).min().unwrap_or(0)
+        })
+        .ok_or("no class colours available")?;
+    let mut symbol = other.with_fill(colour.with_alpha(other.fill.a()), g);
+    if g == GeometryType::Polygon {
+        symbol.fill = colour.with_alpha(other.fill.a());
+        symbol.stroke = colour.shade(0.6).with_alpha(other.stroke.a());
+    }
+    let at = classes.len();
+    classes.push((value.into(), symbol));
+    // Symbols are stored as classes followed by 'other'. Keep No Fill's saved alpha vector
+    // aligned so Restore Fill still restores every pre-existing symbol exactly.
+    if let Some(hidden) = &mut l.hidden_fills
+        && hidden.alphas.len() == at + 1
+    {
+        let alpha = hidden.alphas.last().copied().unwrap_or(symbol.fill.a());
+        hidden.alphas.insert(at, alpha);
+    }
+    Ok(())
+}
+
 /// `layer.classStyle`: one class's colour, outline colour and legend label (#314).
 fn class_style(s: &mut Session, p: &Value) -> CmdResult {
     let class = class_ref(p)?.ok_or("name one class: value (Unique Values), index (Graduated Colors) or other: true")?;
@@ -8584,12 +8701,25 @@ fn class_style(s: &mut Session, p: &Value) -> CmdResult {
     }
     let preserve_fill_alpha = ps(p, "color").is_some_and(|hex| hex.trim().trim_start_matches('#').len() == 6);
     let style = ClassStyle { color: s.get_color(p, "color")?, outline: s.get_color(p, "outline")?, label, preserve_fill_alpha };
-    if style == ClassStyle::default() {
+    let create = match p.get("create") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(create)) => *create,
+        Some(_) => return Err("create must be true or false".into()),
+    };
+    if p.get("field").is_some_and(|v| !v.is_null()) && !create {
+        return Err("field requires create: true; ordinary class styling uses the renderer's existing field".into());
+    }
+    if style == ClassStyle::default() && !create {
         return Err("nothing to change: give a color, an outline or a label".into());
     }
     let id = s.layer_id(p)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let g = l.geometry_type();
+    if create {
+        let ClassRef::Value(value) = &class else { return Err("create requires a class value".into()) };
+        let field = ps(p, "field").ok_or("create requires a field")?;
+        ensure_unique_class(l, field, value)?;
+    }
     let e = l.renderer.set_class_style(&class, &style, g)?;
     // A fill colour chosen while No Fill hides the fills is the one Restore Fill shows. The saved
     // opacities are only this class's while they still match the symbols, as Restore Fill needs.
@@ -9356,5 +9486,25 @@ mod geodatabase_tests {
         for path in ["a.geojson", "A.SHP"] {
             assert!(super::asks_link(path) && super::link_choice(path, &[]).is_some(), "{path:?}");
         }
+    }
+
+    /// A Parquet file with no geometry column is a table, always read whole (#3539): Add Data asks
+    /// nothing about it, however many rows it has, as an answer of Link would go unheard.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_choice_asks_nothing_about_a_parquet_table() {
+        use rustgis_data::{Dataset, Feature, Field, FieldType, GeometryType, Value};
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        let rows = rustgis_map::source::STREAM_ABOVE + 1;
+        ds.features = (1..=rows).map(|id| Feature { id, geometry: None, attrs: vec![Value::Int(id as i64)] }).collect();
+        let dir = std::env::temp_dir().join(format!("rustgis-link-parquet-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.parquet");
+        std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+        let path = path.to_str().unwrap();
+        // The tables as Add Data's listing gives them: the file's one layer.
+        let tables = ["t".to_string()];
+        assert!(super::asks_link(path) && super::link_choice(path, &tables).is_none(), "{:?}", super::link_choice(path, &tables));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

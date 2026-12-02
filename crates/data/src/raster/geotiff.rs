@@ -748,15 +748,26 @@ pub(crate) fn read_chunk<R: Read + Seek>(
 }
 
 /// Turns a JPEG-compressed image's three YCbCr bands into red, green and blue in place, with the
-/// JFIF (full-range) coefficients JPEG-in-TIFF files use.
-fn ycbcr_to_rgb(bands: &mut [Vec<f32>]) {
+/// JFIF (full-range) coefficients JPEG-in-TIFF files use. A grey (neutral chroma) is its luma in
+/// each band, unclamped, so a missing chunk's no-data value outside 0 to 255 stays no data.
+pub(super) fn ycbcr_to_rgb(bands: &mut [Vec<f32>]) {
     let [y, cb, cr] = bands else { return };
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
         let (luma, blue, red) = (*y, *cb - 128.0, *cr - 128.0);
+        if blue == 0.0 && red == 0.0 {
+            (*cb, *cr) = (luma, luma);
+            continue;
+        }
         *y = (luma + 1.402 * red).round().clamp(0.0, 255.0);
         *cb = (luma - 0.344_136 * blue - 0.714_136 * red).round().clamp(0.0, 255.0);
         *cr = (luma + 1.772 * blue).round().clamp(0.0, 255.0);
     }
+}
+
+/// Whether the current image is JPEG-compressed YCbCr, which the decoder leaves as it is: its bands
+/// are turned into colours with [`ycbcr_to_rgb`] (#692).
+pub(super) fn is_ycbcr_jpeg<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
+    matches!(dec.colortype(), Ok(ColorType::YCbCr(_))) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(7)
 }
 
 /// Bits per sample of the current image (the most of any sample).
@@ -767,6 +778,25 @@ fn bits<R: Read + Seek>(dec: &mut Decoder<R>) -> u16 {
 /// Bytes per sample of the current image (from its bits per sample).
 fn sample_bytes<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
     (bits(dec) as usize).div_ceil(8).max(1)
+}
+
+/// The type the current image's header gives its samples, as [`to_f32`] names them: an image with
+/// no chunk decoded (a sparse file's) has it too.
+fn declared_type<R: Read + Seek>(dec: &mut Decoder<R>) -> &'static str {
+    let format = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().and_then(|v| v.first().copied()).unwrap_or(1);
+    match (format, bits(dec)) {
+        (3, 64) => "Float64",
+        (3, 16) => "Float16",
+        (3, _) => "Float32",
+        (2, ..=8) => "Int8",
+        (2, ..=16) => "Int16",
+        (2, ..=32) => "Int32",
+        (2, _) => "Int64",
+        (_, ..=8) => "UInt8",
+        (_, ..=16) => "UInt16",
+        (_, ..=32) => "UInt32",
+        _ => "UInt64",
+    }
 }
 
 fn samples<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
@@ -781,6 +811,9 @@ fn samples<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
 /// every sample is decoded. The only change is the PhotometricInterpretation value (→ 1) in each
 /// such image's IFD, in memory.
 ///
+/// So is a grey image whose 0 is white (MinIsWhite, 0): the `tiff` crate inverts its samples, and
+/// they are read as stored, the picture inverted as it is drawn (`Raster::white_is_zero`, #2761).
+///
 /// It also shows a SampleFormat of 4 ("undefined", which CBERS-4 scenes have) as 1, unsigned, as
 /// libtiff and GDAL read it: the `tiff` crate refuses to decode it (#2593).
 pub(crate) struct Unpaletted<R> {
@@ -792,6 +825,8 @@ pub(crate) struct Unpaletted<R> {
     /// Whether the first image is an RGB image with samples past the colour ones (shown to the
     /// decoder as grey): its first three samples are red, green and blue, every sample read.
     first_wide_rgb: bool,
+    /// Whether the first image is grey with 0 as white.
+    first_white_is_zero: bool,
     pos: u64,
 }
 
@@ -803,13 +838,13 @@ const MAX_ENTRIES: u64 = 4096;
 /// samples past the colour ones (which the decoder would leave out, or refuse), walking the IFD
 /// chain (classic and BigTIFF). A file it can't walk has none: the decoder reports what's wrong.
 /// Each SampleFormat value of 4 (undefined) is patched to 1 too, in the entry or in the array it
-/// points to (#2593). Returns the patches, whether the first image is a palette image, and whether
-/// it is such an RGB image.
-fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, bool) {
+/// points to (#2593). Returns the patches, whether the first image is a palette image, whether it is
+/// such an RGB image, and whether it is grey with 0 as white.
+fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, bool, bool) {
     use std::io::SeekFrom;
     let mut patches = Vec::new();
     // Whether the first image is one of them, and whether it is an RGB image with more samples.
-    let (mut first, mut first_wide) = (false, false);
+    let (mut first, mut first_wide, mut first_white) = (false, false, false);
     let mut walk = || -> Option<()> {
         let mut head = [0u8; 16];
         r.seek(SeekFrom::Start(0)).ok()?;
@@ -891,6 +926,10 @@ fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, boo
                     patches.push((at, one));
                     first |= k == 0;
                 }
+                Some((at, 0)) => {
+                    patches.push((at, one));
+                    first_white |= k == 0;
+                }
                 // An RGB image whose fourth sample isn't alpha, or with five or more: RGBI
                 // orthophotos, multispectral images.
                 Some((at, 2)) if samples > 4 || (samples == 4 && !matches!(extra, Some(1 | 2))) => {
@@ -918,7 +957,7 @@ fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, boo
         Some(())
     };
     let _ = walk();
-    (patches, first, first_wide)
+    (patches, first, first_wide, first_white)
 }
 
 /// Any reader, boxed: the decoder is compiled once for every kind of source (a file, bytes in
@@ -941,6 +980,12 @@ impl<R> Unpaletted<R> {
         self.first_palette
     }
 
+    /// Whether the first image is grey with 0 as white (PhotometricInterpretation 0), shown as
+    /// grey with 0 as black.
+    pub(crate) fn first_white_is_zero(&self) -> bool {
+        self.first_white_is_zero
+    }
+
     /// Whether the first image is an RGB image with more samples than its colours.
     pub(crate) fn first_is_wide_rgb(&self) -> bool {
         self.first_wide_rgb
@@ -949,9 +994,9 @@ impl<R> Unpaletted<R> {
 
 impl<R: Read + Seek> Unpaletted<R> {
     fn new(mut inner: R) -> std::io::Result<Self> {
-        let (patches, first_palette, first_wide_rgb) = palette_patches(&mut inner);
+        let (patches, first_palette, first_wide_rgb, first_white_is_zero) = palette_patches(&mut inner);
         inner.seek(std::io::SeekFrom::Start(0))?;
-        Ok(Unpaletted { inner, patches, first_palette, first_wide_rgb, pos: 0 })
+        Ok(Unpaletted { inner, patches, first_palette, first_wide_rgb, first_white_is_zero, pos: 0 })
     }
 }
 
@@ -1259,6 +1304,48 @@ impl Chunks {
         }
         Ok(())
     }
+
+    /// The value band sample `b` of a pixel of `plane` takes where the file leaves its chunk out:
+    /// `fill`'s for the sample, or the plane's where the bands are stored apart (or its one value
+    /// for each).
+    fn fill_value(&self, fill: &[f32], plane: usize, b: usize) -> f32 {
+        let v = match fill.len() {
+            n if self.planar && n > 1 => fill.get(plane),
+            n if n == self.samples.max(1) => fill.get(b),
+            _ => fill.first(),
+        };
+        v.copied().unwrap_or(0.0)
+    }
+
+    /// Sets the pixels of chunk `c` of `plane` that [`Chunks::place`] would copy to each band's
+    /// fill (see [`Chunks::fill_value`]): a chunk the file leaves out (a sparse file's: no bytes,
+    /// and no offset where it is uncompressed, see [`super::lerc::Table::absent`]) holds the file's no-data value or 0, as GDAL writes a sparse file without the
+    /// blocks all that value and reads them back as it. Nothing the size of the chunk is held.
+    fn fill(&self, bands: &mut [Vec<f32>], fill: &[f32], plane: usize, c: u32, k: u32, span: Span) {
+        let c = c % self.per_plane.max(1);
+        let ow = span.width();
+        let (x0, y0, cols, rows) = self.span(c);
+        let k = u64::from(k.max(1));
+        let ((xs, xe), (ys, ye)) = (span.kept(span.cols, x0, cols, k), span.kept(span.rows, y0, rows, k));
+        let (sc, sr) = (u64::from(span.cols.0), u64::from(span.rows.0));
+        for b in 0..self.samples.max(1) {
+            let band = if self.planar { plane } else { b };
+            let v = self.fill_value(fill, plane, b);
+            let Some(out) = bands.get_mut(band) else { continue };
+            let mut y = ys;
+            while y < ye {
+                let row = (y / k - sr) as usize * ow;
+                let mut x = xs;
+                while x < xe {
+                    if let Some(slot) = out.get_mut(row + (x / k - sc) as usize) {
+                        *slot = v;
+                    }
+                    x += k;
+                }
+                y += k;
+            }
+        }
+    }
 }
 
 /// The most bytes the tiff crate decodes one chunk to, or a whole image to: the sample limit as
@@ -1296,6 +1383,7 @@ fn decimate<R: Read + Seek>(
     k: u32,
     span: Option<Span>,
     nodata: Uncounted,
+    fill: &[f32],
     open: Option<(Opener<'_>, usize, Limits)>,
 ) -> Result<(Vec<Vec<f32>>, &'static str, Vec<u64>)> {
     crate::progress::check()?;
@@ -1324,6 +1412,9 @@ fn decimate<R: Read + Seek>(
         return Err(err(format!("a strip or tile of {cols} × {rows} pixels is too large to read ({} MB)", bytes >> 20)));
     }
     let mut bands = (0..nbands).map(|_| super::filled(ow, oh, f32::NAN)).collect::<Result<Vec<_>>>()?;
+    // The chunks' places, read once and shared by the threads.
+    let mut table = super::lerc::Table::default();
+    table.chunks(dec);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((open, image, limits)) = open
         && examined >= PARALLEL_CHUNKS
@@ -1335,17 +1426,22 @@ fn decimate<R: Read + Seek>(
         let chunk_count = usize::try_from(examined).unwrap_or(usize::MAX);
         let threads = crate::threads::max().min(affordable.max(crate::threads::default_max())).min(chunk_count);
         if threads > 1 {
-            return decimate_parallel(chunks, bands, k, span, nodata, threads, open, image, limits);
+            return decimate_parallel(chunks, bands, declared_type(dec), k, span, nodata, threads, open, image, limits, &table, fill);
         }
     }
     let _ = open;
     crate::progress::begin(usize::try_from(examined).unwrap_or(usize::MAX));
-    let mut data_type = "Float32";
+    let mut data_type = declared_type(dec);
     let mut rounded = vec![0u64; nbands];
-    let mut table = super::lerc::Table::default();
     for p in 0..examined {
         crate::progress::check()?;
         if let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) {
+            // A chunk the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
+            if table.absent(dec, index) {
+                chunks.fill(&mut bands, fill, plane, index, k, span);
+                crate::progress::step(1)?;
+                continue;
+            }
             let (buf, gaps) = read_chunk(dec, index, &mut table)?;
             let changed = rounded_bits(&buf, nodata);
             let (mut values, dt) = to_f32(buf, (ow, oh))?;
@@ -1364,6 +1460,7 @@ fn decimate<R: Read + Seek>(
 fn decimate_parallel(
     chunks: Chunks,
     bands: Vec<Vec<f32>>,
+    data_type: &'static str,
     k: u32,
     span: Span,
     nodata: Uncounted,
@@ -1371,6 +1468,8 @@ fn decimate_parallel(
     open: Opener<'_>,
     image: usize,
     limits: Limits,
+    table: &super::lerc::Table,
+    fill: &[f32],
 ) -> Result<(Vec<Vec<f32>>, &'static str, Vec<u64>)> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1383,7 +1482,7 @@ fn decimate_parallel(
     let failed = AtomicBool::new(false);
     let failure: Mutex<Option<DataError>> = Mutex::new(None);
     let rounded = vec![0u64; bands.len()];
-    let out = Mutex::new((bands, "Float32", rounded));
+    let out = Mutex::new((bands, data_type, rounded));
     let fail = |e: DataError| {
         failed.store(true, Ordering::Relaxed);
         if let Ok(mut f) = failure.lock() {
@@ -1400,7 +1499,7 @@ fn decimate_parallel(
             Ok(d) => d,
             Err(e) => return fail(e),
         };
-        let mut table = super::lerc::Table::default();
+        let mut table = table.clone();
         while !failed.load(Ordering::Relaxed) {
             if let Err(e) = crate::progress::check() {
                 return fail(e);
@@ -1415,6 +1514,20 @@ fn decimate_parallel(
                 }
                 continue;
             };
+            // A chunk the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
+            if table.absent(&mut dec, index) {
+                let placed = match out.lock() {
+                    Ok(mut o) => {
+                        chunks.fill(&mut o.0, fill, plane, index, k, span);
+                        Ok(())
+                    }
+                    Err(_) => Err(err("a chunk couldn't be decoded")),
+                };
+                if let Err(e) = placed.and_then(|()| crate::progress::step(1)) {
+                    return fail(e);
+                }
+                continue;
+            }
             match read_chunk(&mut dec, index, &mut table) {
                 Ok((buf, gaps)) => {
                     let changed = rounded_bits(&buf, nodata);
@@ -1754,6 +1867,7 @@ fn read_image(
     // overviews of it.
     let palette = r.first_is_palette();
     let wide_rgb = r.first_is_wide_rgb();
+    let white_is_zero = r.first_white_is_zero();
     let limits = limits();
     let mut dec = Decoder::new(r).map_err(err)?.with_limits(limits.clone());
     let (full_w, full_h) = dec.dimensions().map_err(err)?;
@@ -1780,7 +1894,7 @@ fn read_image(
     // doesn't read as text is left out, and said.
     let (copyright, copyright_lost) = match copyright_tag(&mut dec) {
         Ok(c) => (c, None),
-        Err(e) => (None, Some(e)),
+        Err(e) => (None, Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedCopyright, e))),
     };
     let spp = samples(&mut dec);
     let full_alpha = extra_alpha(&mut dec);
@@ -1866,7 +1980,7 @@ fn read_image(
     // From here on, tags (colour type, planar layout) are those of the chosen image.
     let ct = dec.colortype().map_err(err)?;
     // JPEG-compressed YCbCr, the only YCbCr read (the colour match below rejects the rest).
-    let ycbcr = matches!(ct, ColorType::YCbCr(_)) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(7);
+    let ycbcr = is_ycbcr_jpeg(&mut dec);
     // A palette image (shown to the decoder as grey) is coloured by its table. One whose table
     // doesn't decode, or is too short, is drawn grey, and says so (`Raster::lost`).
     let (colour_map, map_why) = if palette {
@@ -1955,7 +2069,16 @@ fn read_image(
     // The decoder has no LERC codec: such an image is read a chunk at a time, every chunk decoded
     // by [`super::lerc`] (#1818).
     let lerc = super::lerc::is_lerc(&mut dec);
-    let whole = if decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some() {
+    // A sparse file's chunks aren't there to decode: the decoder fails on them, or reads another
+    // part of the file. Read a chunk at a time, they hold the file's no-data value, or 0, as they
+    // do in place and as GDAL reads them.
+    let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
+    let (_, absent) = super::lerc::Table::default().chunks(&mut dec);
+    let sparse = !by_chunk && absent > 0;
+    if absent > 0 && bits(&mut dec) < 8 {
+        return Err(err("a sparse file of fewer than 8 bits a sample isn't supported"));
+    }
+    let whole = if by_chunk || sparse {
         None
     } else {
         let mut buf = DecodingResult::U8(Vec::new());
@@ -2011,8 +2134,13 @@ fn read_image(
     } else {
         let (iw, ih) = if decimate_by > 1 { (full_w, full_h) } else { (w, h) };
         let open = open.map(|o| (o, image, limits));
+        // What the chunks the file leaves out (a sparse file's) hold, as GDAL reads them: the
+        // no-data value, the file's or its sidecar's, else 0.
+        // A JPEG's YCbCr is turned into colours after: its fill is that value's grey in YCbCr.
+        let fill = geo.nodata.or(sidecar_nodata).map_or(0.0, |v| v as f32);
+        let fill = if ycbcr { vec![fill, 128.0, 128.0] } else { vec![fill] };
         // Already one vector per band.
-        decimate(&mut dec, iw, ih, nbands, planar, decimate_by, span, uncounted, open)?
+        decimate(&mut dec, iw, ih, nbands, planar, decimate_by, span, uncounted, &fill, open)?
     };
     let rounded = if rounded.iter().any(|n| *n > 0) { rounded } else { Vec::new() };
 
@@ -2044,6 +2172,7 @@ fn read_image(
     if !geo.referenced {
         let mut r = Raster::new(name, w, h, bands, super::unreferenced(w, h), Crs::LonLat, geo.nodata, color, data_type)?;
         r.georeferenced = false;
+        r.white_is_zero = white_is_zero;
         r.overview = overview;
         r.step = decimate_by.max(1);
         r.rounded = rounded;
@@ -2138,6 +2267,7 @@ fn read_image(
         None => (w, h, overview),
     };
     let mut r = Raster::new(name, w, h, bands, transform, crs, geo.nodata, color, data_type)?;
+    r.white_is_zero = white_is_zero;
     r.overview = overview;
     // A turned image is resampled to a grid of its own: its pixels are no longer the file's.
     r.step = if geo.affine.is_none() { decimate_by.max(1) } else { 1 };
@@ -2396,7 +2526,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             h,
             spp: u16::try_from(colour + extra.len()).map_err(|_| err("a TIFF holds at most 65,535 bands"))?,
             sample,
-            photometric: if rgb { 2 } else { 1 },
+            photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
             extra,
             classes: matches!(written, [b] if r.bands.get(*b).is_some_and(few_classes)),
             tags: geo_entries(r, &geo, written, nodata_tag()),
@@ -2681,6 +2811,7 @@ mod tests {
                         decimate_parallel(
                             chunks,
                             vec![vec![f32::NAN; (side * side) as usize]],
+                            "UInt8",
                             k,
                             Span::whole(side, side),
                             Uncounted::new(None, None),
@@ -2688,9 +2819,11 @@ mod tests {
                             &open,
                             0,
                             Limits::default(),
+                            &super::super::lerc::Table::default(),
+                            &[0.0],
                         )
                     } else {
-                        decimate(&mut dec, 16, 16, 1, false, k, None, Uncounted::new(None, None), None)
+                        decimate(&mut dec, 16, 16, 1, false, k, None, Uncounted::new(None, None), &[0.0], None)
                     };
                     if let Some(after) = after {
                         assert!(matches!(got, Err(DataError::Cancelled)), "parallel={parallel}, k={k}, after={after}: {got:?}");
@@ -2900,6 +3033,14 @@ mod tests {
             super::super::tag_text_note("\0\n").as_deref(),
             Some("the credits hold nothing a Copyright tag can, so the file has none")
         );
+        for (text, code) in [
+            ("© a\nb ü", Some(crate::loss::LossCode::ChangedEncoding)),
+            ("\0\n", Some(crate::loss::LossCode::DroppedCopyright)),
+            ("plain", None),
+            ("", None),
+        ] {
+            assert_eq!(super::super::tag_text_loss(text).and_then(|n| n.loss), code);
+        }
         let mut blank = small();
         blank.copyright = Some("\0\n".into());
         assert_eq!(read(std::io::Cursor::new(write(&blank, 0).unwrap()), "none").unwrap().copyright, None);
@@ -2913,6 +3054,10 @@ mod tests {
         }
         let odd = read(std::io::Cursor::new(buf.into_inner()), "odd").unwrap();
         assert_eq!(odd.copyright, None);
+        assert_eq!(
+            odd.lost.iter().find(|n| n.text.starts_with("its Copyright tag:")).unwrap().loss,
+            Some(crate::loss::LossCode::DroppedCopyright)
+        );
         assert!(odd.lost.iter().any(|l| l.starts_with("its Copyright tag: it isn't ASCII text")), "{:?}", odd.lost);
         assert_eq!(super::super::tag_text("a\nb\u{85}c ü"), "a b c ?");
         // A scan (a TIFF with no GeoTIFF tags) keeps it too.
@@ -5394,6 +5539,176 @@ mod tests {
         out
     }
 
+    /// A grey image whose 0 is white has its values as stored, whole and in place, whichever
+    /// decoder reads its chunks, and no-data matched with them; the flag says how to draw it (#2761).
+    #[test]
+    fn white_is_zero_values_are_read_as_stored() {
+        use super::super::cog;
+        let data: Vec<u8> = (0..40 * 16).map(|i| (i * 7 % 251) as u8).collect();
+        let mut bytes = grey8(40, 16, &data, None);
+        set_photometric(&mut bytes, 0);
+        let r = read(std::io::Cursor::new(&bytes), "w").unwrap();
+        assert!(r.white_is_zero && r.color == ColorHint::Gray);
+        assert_eq!(r.bands[0].data, data.iter().map(|v| f32::from(*v)).collect::<Vec<_>>());
+        let header = Sparse::default().with(0, bytes.clone());
+        let cog::Parse::Done(mut layout) = cog::layout(&header).unwrap() else { panic!("not read in place") };
+        assert!(layout.white_is_zero);
+        layout.nodata = Some(f64::from(data[1]));
+        let (at, n) = (layout.levels[0].offsets[0] as usize, layout.levels[0].counts[0] as usize);
+        let strip = cog::decode_tile(&header, &layout, 0, 0, bytes[at..at + n].to_vec()).unwrap();
+        assert_eq!(strip[0][2], f32::from(data[2]));
+        assert!(strip[0][1].is_nan(), "no-data is a stored value");
+        // LZW, by our decoder too, which refused such an image before.
+        let pixel = |x: u32, y: u32| (x * 3 + y) as f32;
+        let mut lzw = lzw_tiled(300, 170, 128, 1, pixel);
+        set_photometric(&mut lzw, 0);
+        let r = read(std::io::Cursor::new(&lzw), "w").unwrap();
+        assert!(r.white_is_zero);
+        assert_eq!(r.value(0, 299, 169), Some(pixel(299, 169)));
+        let mut dec = Decoder::new(reader(std::io::Cursor::new(&lzw)).unwrap()).unwrap();
+        let DecodingResult::F32(ours) = super::super::lzw::chunk(&mut dec, 0).unwrap() else { panic!("not Float32") };
+        assert_eq!(ours[129], pixel(1, 1));
+        // Every overview too, whether it says 0 is white or, as some writers have it, isn't.
+        for overview in [0, 1] {
+            let mut two = std::io::Cursor::new(Vec::new());
+            {
+                use tiff::encoder::{TiffEncoder, colortype};
+                let mut enc = TiffEncoder::new(&mut two).unwrap();
+                for (side, photometric) in [(64u32, 0u16), (32, overview)] {
+                    let mut img = enc.new_image::<colortype::Gray8>(side, side).unwrap();
+                    let e = img.encoder();
+                    if side == 32 {
+                        e.write_tag(Tag::NewSubfileType, 1u32).unwrap();
+                    }
+                    e.write_tag(Tag::PhotometricInterpretation, photometric).unwrap();
+                    img.write_data(&(0..side * side).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+                }
+            }
+            let r = read_limited(reader(std::io::Cursor::new(two.into_inner())).unwrap(), "o", 2_000, None).unwrap();
+            assert_eq!((r.width, r.white_is_zero, r.value(0, 3, 0)), (32, true, Some(3.0)), "overview {overview}");
+        }
+        // Written again, plain or cloud-optimised, the file says so still, and holds the values.
+        let r = read(std::io::Cursor::new(&bytes), "w").unwrap();
+        for out in [write(&r, 0).unwrap(), super::super::cogwrite::write(&r, 0).unwrap()] {
+            let back = read(std::io::Cursor::new(&out), "back").unwrap();
+            assert!(back.white_is_zero);
+            assert_eq!(back.bands[0].data, r.bands[0].data);
+        }
+        // 0 as black says nothing.
+        assert!(!read(std::io::Cursor::new(&grey8(40, 16, &data, None)), "b").unwrap().white_is_zero);
+    }
+
+    /// A missing chunk's samples are the fill's: a pixel's in turn where its bands are together,
+    /// the plane's where they are stored apart (a JPEG's YCbCr either way).
+    #[test]
+    fn a_missing_chunk_takes_each_band_its_fill() {
+        let chunks = |planar: bool| Chunks {
+            w: 2,
+            h: 2,
+            cw: 2,
+            ch: 2,
+            across: 1,
+            per_plane: 1,
+            planes: if planar { 3 } else { 1 },
+            samples: if planar { 1 } else { 3 },
+            planar,
+        };
+        let ycbcr = [0.0, 128.0, 128.0];
+        assert_eq!((0..3).map(|b| chunks(false).fill_value(&ycbcr, 0, b)).collect::<Vec<_>>(), ycbcr);
+        assert_eq!((0..3).map(|plane| chunks(true).fill_value(&ycbcr, plane, 0)).collect::<Vec<_>>(), ycbcr);
+        assert_eq!(chunks(true).fill_value(&[7.0], 1, 0), 7.0);
+    }
+
+    /// The chunks a sparse file leaves out hold 0, or the file's no-data value, read whole, with one
+    /// thread or several, whole or every k-th pixel, compressed or not, as GDAL reads them, and
+    /// the image keeps its type (#2761).
+    #[test]
+    fn a_sparse_files_missing_chunks_are_0_or_no_data() {
+        // The byte counts of chunks `gone` set to 0, and their offsets unless `keep_offsets`.
+        let left_out = |mut b: Vec<u8>, gone: &[usize], keep_offsets: bool| {
+            let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            let ifd = at32(&b, 4);
+            for i in 0..u16::from_le_bytes([b[ifd], b[ifd + 1]]) as usize {
+                let e = ifd + 2 + 12 * i;
+                let tags: &[u16] = if keep_offsets { &[279, 325] } else { &[273, 279, 324, 325] };
+                if tags.contains(&u16::from_le_bytes([b[e], b[e + 1]])) {
+                    let size = if b[e + 2] == 3 { 2 } else { 4 };
+                    let table = if at32(&b, e + 4) * size <= 4 { e + 8 } else { at32(&b, e + 8) };
+                    gone.iter().for_each(|c| b[table + c * size..table + (c + 1) * size].fill(0));
+                }
+            }
+            b
+        };
+        let sparse = |b: Vec<u8>, gone: &[usize]| left_out(b, gone, false);
+        // Strips of 4 rows, uncompressed: the second and the last one gone.
+        let data: Vec<u8> = (0..40 * 16).map(|i| (i % 251 + 1) as u8).collect();
+        let bytes = sparse(grey8(40, 16, &data, None), &[1, 3]);
+        let r = read(std::io::Cursor::new(&bytes), "holes").unwrap();
+        assert_eq!(r.data_type, "UInt8");
+        assert!(r.lost.is_empty(), "nothing is assumed: {:?}", r.lost);
+        for y in 0..16i64 {
+            for x in 0..40i64 {
+                let want = if y / 4 % 2 == 0 { f32::from(data[(y * 40 + x) as usize]) } else { 0.0 };
+                assert_eq!(r.value(0, x, y), Some(want), "{x}, {y}");
+            }
+        }
+        // With a no-data value, they are no data.
+        let mut with_nodata = std::io::Cursor::new(Vec::new());
+        {
+            use tiff::encoder::{TiffEncoder, colortype};
+            let mut enc = TiffEncoder::new(&mut with_nodata).unwrap();
+            let mut img = enc.new_image::<colortype::Gray8>(40, 16).unwrap();
+            img.encoder().write_tag(Tag::Unknown(42113), "255").unwrap();
+            img.rows_per_strip(4).unwrap();
+            img.write_data(&data).unwrap();
+        }
+        let r = read(std::io::Cursor::new(&sparse(with_nodata.into_inner(), &[3])), "nd").unwrap();
+        assert_eq!((r.nodata, r.value(0, 0, 0), r.value(0, 39, 15)), (Some(255.0), Some(f32::from(data[0])), None));
+        // A JPEG's missing strip is black once its YCbCr is turned into colours, not 0 in each.
+        let colors = [[200, 30, 30], [30, 160, 40], [20, 40, 220], [230, 230, 60]];
+        let r = read(std::io::Cursor::new(&sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1])), "jpeg").unwrap();
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
+        assert!((r.value(0, 10, 10).unwrap() - 200.0).abs() <= 4.0, "the strip there is read");
+        // A compressed chunk with no bytes is left out whatever its offset, as GDAL reads it.
+        let r = read(std::io::Cursor::new(&left_out(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1], true)), "count").unwrap();
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
+        // A no-data value no byte can hold stays itself through the colours: no data, not 0.
+        let jpeg = sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1]);
+        let r = read_with_nodata(std::io::Cursor::new(&jpeg), "jpeg", Some(-9999.0)).unwrap();
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(-9999.0); 3]);
+        // A no-data value its .aux.xml sidecar gives counts too: they hold it, which makes them no
+        // data once the sidecar is applied to the raster.
+        let r = read_with_nodata(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[3])), "sidecar", Some(5.0)).unwrap();
+        assert_eq!((r.value(0, 0, 0), r.value(0, 39, 15)), (Some(f32::from(data[0])), Some(5.0)));
+        // Every strip gone: all no-data, still bytes.
+        let r = read(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[0, 1, 2, 3])), "none").unwrap();
+        assert_eq!((r.data_type.as_str(), r.value(0, 0, 0)), ("UInt8", Some(0.0)));
+        // No byte counts, but offsets: chunks some writers store uncompressed, read as they were.
+        let mut bytes = grey8(40, 16, &data, None);
+        let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let ifd = at32(&bytes, 4);
+        for e in (0..u16::from_le_bytes([bytes[ifd], bytes[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+            if bytes[e..e + 2] == 279u16.to_le_bytes() {
+                let (table, size) = (at32(&bytes, e + 8), if bytes[e + 2] == 3 { 2 } else { 4 });
+                bytes[table..table + 4 * size].fill(0);
+            }
+        }
+        let r = read(std::io::Cursor::new(&bytes), "uncounted").unwrap();
+        assert_eq!(r.value(0, 3, 5), Some(f32::from(data[5 * 40 + 3])));
+        // LZW tiles, on several threads, then every other pixel.
+        let pixel = |x: u32, y: u32| (x * 3 + y) as f32;
+        let bytes = sparse(lzw_tiled(1100, 1000, 128, 1, pixel), &[0, 13]);
+        for (max, k) in [(usize::MAX, 1i64), (300_000, 2)] {
+            let r = read_threaded(&bytes, max).unwrap();
+            assert_eq!(i64::from(r.width), (1100 + k - 1) / k);
+            for (x, y) in [(4, 4), (126, 126), (128, 0), (0, 128), (520, 130), (1098, 998)] {
+                let tile = y / 128 * 9 + x / 128;
+                let want = Some(if tile != 0 && tile != 13 { pixel(x as u32, y as u32) } else { 0.0 });
+                assert_eq!(r.value(0, x / k, y / k), want, "every {k}: {x}, {y}");
+            }
+        }
+    }
+
     #[test]
     fn ycbcr_jpeg_is_shown_as_rgb() {
         // Issue #692: the tiff crate leaves JPEG-compressed YCbCr as it is, which drew a COG with
@@ -5425,6 +5740,44 @@ mod tests {
         let r = read_limited(reader(std::io::Cursor::new(&cog)).unwrap(), "cog", 4_000, None).unwrap();
         assert_eq!(r.overview, Some((64, 64)));
         check(&r, 32, 32);
+    }
+
+    /// Read in place, a chunk at a time, every level is turned into colours as the whole file is
+    /// (#2761), and no-data is matched with the colours, not with the stored luma.
+    #[test]
+    fn ycbcr_jpeg_is_shown_as_rgb_read_in_place() {
+        use super::super::cog;
+        let colors = [[200, 30, 30], [30, 160, 40], [20, 40, 220], [230, 230, 60]];
+        let file = ycbcr_jpeg_tiff(&[(128, 128, 64), (64, 64, 64)], colors, true);
+        let header = Sparse::default().with(0, file.clone());
+        let cog::Parse::Done(mut layout) = cog::layout(&header).unwrap() else { panic!("not read in place") };
+        assert_eq!(layout.levels.len(), 2);
+        let chunk = |layout: &cog::Layout, level: usize, c: usize| {
+            let l = &layout.levels[level];
+            let (at, n) = (l.offsets[c] as usize, l.counts[c] as usize);
+            cog::decode_tile(&header, layout, level, c as u32, file[at..at + n].to_vec()).unwrap()
+        };
+        for (level, size) in [(0, 128usize), (1, 64)] {
+            for (i, rgb) in colors.iter().enumerate() {
+                let (x, y) = (size / 4 + size / 2 * (i % 2), size / 4 + size / 2 * (i / 2));
+                let bands = chunk(&layout, level, y / 64);
+                for (band, want) in bands.iter().zip(rgb) {
+                    let got = band[(y % 64) * size + x];
+                    assert!((got - f32::from(*want)).abs() <= 4.0, "level {level}, quarter {i}: {got} for {want}");
+                }
+            }
+        }
+        // The first quarter's red as it decodes, then its luma, as the file's no-data value.
+        let red = chunk(&layout, 1, 0)[0][16 * 64 + 16];
+        layout.nodata = Some(f64::from(red));
+        assert!(chunk(&layout, 1, 0)[0][16 * 64 + 16].is_nan());
+        let mut dec = Decoder::new(std::io::Cursor::new(&file)).unwrap();
+        dec.seek_to_image(1).unwrap();
+        let DecodingResult::U8(stored) = dec.read_chunk(0).unwrap() else { panic!("not bytes") };
+        let luma = stored[(16 * 64 + 16) * 3];
+        assert_ne!(f32::from(luma), red);
+        layout.nodata = Some(f64::from(luma));
+        assert_eq!(chunk(&layout, 1, 0)[0][16 * 64 + 16], red);
     }
 
     #[test]

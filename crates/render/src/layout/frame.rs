@@ -10,7 +10,8 @@ pub fn frame_map(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp
     let mut failed_source = None;
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
     let over = FrameOver::default();
-    let result = frame_canvas(map, &view, false, &mut false, over, &mut failed_source, &Env::default()).map(Canvas::into_pixmap);
+    let result =
+        frame_canvas(map, &view, false, (&mut false, &mut false), over, &mut failed_source, &Env::default()).map(Canvas::into_pixmap);
     revisions.finish(map, failed_source, result, "could not draw the map frame")
 }
 
@@ -29,12 +30,13 @@ pub(super) struct FrameOver<'a> {
 /// frame can be kept as vectors (flat, north up, without view effects), else its pixels; with
 /// what goes `over` it drawn on it under the attribution.
 /// `pending` is set when some of its tiles, or a read of its streamed layers or rasters, were
-/// still on their way (in the browser, which doesn't wait for them).
+/// still on their way (in the browser, which doesn't wait for them); `cut` when its tile credits
+/// don't fit in it ([`finish_frame`]).
 pub(super) fn frame_canvas(
     map: &mut Map,
     view: &View,
     record: bool,
-    pending: &mut bool,
+    (pending, cut): (&mut bool, &mut bool),
     over: FrameOver,
     failed_source: &mut Option<u64>,
     env: &Env,
@@ -45,7 +47,9 @@ pub(super) fn frame_canvas(
     let img = img?;
     *pending |= img.tiles_pending || img.data_pending || shadows;
     let grid = over.grid.map(|(g, comma)| (&*map, view, g, comma));
-    Some(finish_frame(img, view.pixels_per_point, grid, over.sections, over.shape))
+    let (canvas, cut_here) = finish_frame(img, view.pixels_per_point, grid, over.sections, over.shape);
+    *cut |= cut_here;
+    Some(canvas)
 }
 
 /// [`frame_map`] without waiting for tiles still on their way, for a preview drawn while the
@@ -58,20 +62,20 @@ pub fn frame_map_preview(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: 
 /// Map preview during a layout pan, using the same expression context as its page.
 pub fn frame_map_preview_with(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp: f64, env: &Env) -> Option<Pixmap> {
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
-    crate::render_cpu(map, &view, false, false, &mut None, env).map(|img| finish_frame(img, ppp, None, &[], None).into_pixmap())
+    crate::render_cpu(map, &view, false, false, &mut None, env).map(|img| finish_frame(img, ppp, None, &[], None).0.into_pixmap())
 }
 
 /// A rendered frame map with its labels, its `grid` (drawn on `map` in `view`, with a decimal
 /// comma or not), its section lines and its attribution drawn on it: on its recording when it was
 /// recorded, else on its pixels. The attribution keeps clear of the grid's labels and the sections'
-/// names.
+/// names. Also whether the attribution doesn't fit in the frame, so that its ends are cut off.
 pub(super) fn finish_frame(
     img: crate::Rendered,
     ppp: f64,
     grid: Option<(&Map, &View, &Grid, bool)>,
     sections: &[(&Section, SectionEnds)],
     shape: Option<&FrameShape>,
-) -> Canvas {
+) -> (Canvas, bool) {
     let crate::Rendered { pixmap, recorded, labels, unplaced, label_layers, attribution, .. } = img;
     let mut pm = recorded.unwrap_or_else(|| Canvas::from_pixmap(pixmap));
     crate::draw_labels(&mut pm, (&unplaced, &labels, &label_layers), ppp as f32);
@@ -83,12 +87,48 @@ pub(super) fn finish_frame(
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
     let (w, h) = (pm.width() as f32 / ppp as f32, pm.height() as f32 / ppp as f32);
-    let inset = crate::attribution_text(&attribution).map_or((0.0, 0.0), |(_, tw)| match shape {
+    let tw = crate::attribution_text(&attribution).map(|(_, tw)| tw);
+    let inset = tw.map_or((0.0, 0.0), |tw| match shape {
         Some(s) if !matches!(s, FrameShape::Rectangle) => attribution_in_shape((w, h), tw, s, &kept_clear),
         _ => attribution_inset((w, h), tw, &kept_clear),
     });
     crate::draw_attribution(&mut pm, &attribution, ppp as f32, inset);
-    pm
+    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape));
+    (pm, cut)
+}
+
+/// Samples across the credit's box, per point of it, that [`credit_leaves_frame`] tests against the
+/// shape: its width and height are sampled by rows and columns of this many to the point, whatever
+/// the pixels the frame is drawn at, so an overhang is seen from a quarter of a point.
+const CREDIT_SAMPLES: f32 = 4.0;
+
+/// Whether the credit `tw` points wide that [`crate::draw_attribution`] writes `inset` further in
+/// (up, in) on a frame `w` × `h` points reaches outside the frame's `shape`, so that its ends are
+/// cut off. Judged on the credit as drawn, not on the search that placed it: its box is sampled
+/// ([`CREDIT_SAMPLES`] to the point, the samples spread evenly over the box so the last one is half
+/// a sample from its end) and any sample outside the shape cuts it, so an overhang over an eighth of
+/// a point goes unsaid at most, at any resolution. A rectangle's credit is cut when it is wider
+/// than the frame; `attribution_center` keeps it inside otherwise.
+pub(super) fn credit_leaves_frame((w, h): (f32, f32), tw: f32, (bottom, right): (f32, f32), shape: Option<&FrameShape>) -> bool {
+    // A credit with no width (empty texts) can't be cut.
+    if tw <= 0.0 {
+        return false;
+    }
+    if crate::credit_cut_off(w, tw) {
+        return true;
+    }
+    let Some(shape) = shape.filter(|s| !matches!(s, FrameShape::Rectangle)) else { return false };
+    let size = crate::ATTRIBUTION_SIZE;
+    // The box [`attribution_inset`] keeps clear of the labels: the credit's width, its height with
+    // its halo.
+    let (x0, y0, box_h) = (crate::attribution_center(w, tw, right) - tw / 2.0, h - bottom - size * 0.9 - size * 0.8, size * 1.6);
+    let (cols, rows) = ((tw * CREDIT_SAMPLES).ceil().max(1.0) as u32, (box_h * CREDIT_SAMPLES).ceil().max(1.0) as u32);
+    let (Some(mut mask), Some(path)) = (Mask::new(cols, rows), Rect::from_xywh(0.0, 0.0, w, h).and_then(|r| shape_path(shape, r))) else {
+        return false;
+    };
+    let to_samples = Transform::from_translate(-x0, -y0).post_scale(cols as f32 / tw, rows as f32 / box_h);
+    mask.fill_path(&path, FillRule::Winding, false, to_samples);
+    mask.data().contains(&0)
 }
 
 /// How far further in (up from the bottom, in from the right, in points) the attribution `tw`
@@ -145,7 +185,8 @@ pub(super) fn attribution_mask_scale((w, h): (f32, f32)) -> f32 {
 /// every one of the `labels`, against the right end of its room there. One that no row holds so
 /// is centred on the widest room clear of them (of rows with none, on the widest inside the
 /// shape), the lowest of those as wide; on a shape lower than the credit everywhere, which has
-/// no such row, it lies across the shape's middle.
+/// no such row, it lies across the shape's middle (see [`credit_leaves_frame`] for whether that
+/// leaves it cut off).
 pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> (f32, f32) {
     let size = crate::ATTRIBUTION_SIZE;
     // The shape at a cell a point (fewer on a huge frame), cut as the frame's drawing is
@@ -690,6 +731,65 @@ pub fn extent_number_mm(
     let (x, y) = place_lonlat(map, &view, middle, &ring, map.projection.is_globe())?;
     let (x, y) = (f64::from(x) / pt, f64::from(y) / pt);
     ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((x, y))
+}
+
+/// The places of numbers of `size` pixels (their font size), with the ones that fall on one
+/// another (outlines with one centre, or close ones: within `size` each way, linked to the first
+/// by a chain of such pairs) spread in a row across their middle, in list order, 1.3 × `size`
+/// apart (room for two-digit numbers), each keeping its own height. A number the row would land
+/// on joins it. A row is used only where `fits` says every place of it is usable and it is near
+/// no number laid before; else the group keeps its places, as without a row. Numbers nowhere near
+/// another keep theirs (#3528).
+pub(super) fn set_apart(places: &[(f32, f32)], size: f32, fits: impl Fn((f32, f32)) -> bool) -> Vec<(f32, f32)> {
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < size && (a.1 - b.1).abs() < size;
+    let mut out = places.to_vec();
+    let mut placed = vec![false; places.len()];
+    for first in 0..places.len() {
+        if placed[first] {
+            continue;
+        }
+        placed[first] = true;
+        let mut group = vec![first];
+        let mut at = 0;
+        while at < group.len() {
+            for other in 0..places.len() {
+                if !placed[other] && near(places[group[at]], places[other]) {
+                    placed[other] = true;
+                    group.push(other);
+                }
+            }
+            at += 1;
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        loop {
+            group.sort_unstable();
+            let middle = group.iter().map(|&i| places[i].0).sum::<f32>() / group.len() as f32;
+            let row: Vec<(f32, f32)> = group
+                .iter()
+                .enumerate()
+                .map(|(k, &i)| (middle + (k as f32 - (group.len() - 1) as f32 / 2.0) * size * 1.3, places[i].1))
+                .collect();
+            // A number not yet placed that the row would land on joins it, and the row is laid again.
+            let joining: Vec<usize> = (0..places.len()).filter(|&i| !placed[i] && row.iter().any(|&p| near(p, places[i]))).collect();
+            if joining.is_empty() {
+                // A row on a number outside the group (one already laid) would only move the overlap there.
+                let clear = out.iter().enumerate().all(|(i, &p)| group.contains(&i) || row.iter().all(|&at| !near(at, p)));
+                if clear && row.iter().all(|&at| fits(at)) {
+                    for (&i, at) in group.iter().zip(row) {
+                        out[i] = at;
+                    }
+                }
+                break;
+            }
+            for i in joining {
+                placed[i] = true;
+                group.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// Where a frame's map shows `c` (longitude, latitude), the middle of the frame outlined by

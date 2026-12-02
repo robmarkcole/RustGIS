@@ -12,6 +12,14 @@ use crate::raster::wkt::clip;
 use parquet::basic::LogicalType;
 use serde_json::{Value, json};
 
+/// The error of a file with no geometry column at all, which opens as a standalone table (#3539).
+const NO_GEOMETRY: &str = "not a GeoParquet file: no geometry column";
+
+/// Whether `e` says the file has no geometry column at all ([`NO_GEOMETRY`]).
+pub(super) fn no_geometry(e: &DataError) -> bool {
+    matches!(e, DataError::Format(m) if m == NO_GEOMETRY)
+}
+
 /// The names taken for a geometry column's when nothing says which column it is.
 const USUAL_NAMES: [&str; 5] = ["geometry", "geom", "wkb_geometry", "the_geom", "wkb"];
 
@@ -87,7 +95,7 @@ impl Column {
                 let found = usual(&natives)
                     .or_else(|| natives.first().copied())
                     .or_else(|| usual(&named))
-                    .ok_or_else(|| DataError::Format("not a GeoParquet file: no geometry column".into()))?;
+                    .ok_or_else(|| DataError::Format(NO_GEOMETRY.into()))?;
                 if natives.len() > 1 {
                     notes.push(format!(
                         "it has {} geometry columns and nothing says which is the main one: '{}' is read",
@@ -799,18 +807,18 @@ mod tests {
         // A native type over a usual name without one.
         let s = open(&[("geom", None), ("shape", utm())], UTM, &[]);
         assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap());
-        assert_eq!(notes(&s), [(None, left("geom", "binary"))]);
+        assert_eq!(notes(&s), [(Some(LossCode::DroppedColumn), left("geom", "binary"))]);
         // Several: a usual name, else the first, saying which.
         for (names, read, other) in [(["a", "geom"], "geom", "a"), (["b", "a"], "b", "a")] {
             let columns = names.map(|n| (n, if n == read { utm() } else { geometry(None) }));
             let s = open(&columns, UTM, &[]);
             assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap(), "{names:?}");
             let which = format!("it has 2 geometry columns and nothing says which is the main one: '{read}' is read");
-            assert_eq!(notes(&s), [(None, which), (None, left(other, "geometry"))]);
+            assert_eq!(notes(&s), [(None, which), (Some(LossCode::DroppedColumn), left(other, "geometry"))]);
         }
         // The metadata's primary column, whatever the others are.
         let s = open(&[("a", utm()), ("geometry", None)], DEGREES, &[geo("1.0.0", json!({}))]);
-        assert_eq!((s.coord_crs(), notes(&s)), (Crs::LonLat, vec![(None, left("a", "geometry"))]));
+        assert_eq!((s.coord_crs(), notes(&s)), (Crs::LonLat, vec![(Some(LossCode::DroppedColumn), left("a", "geometry"))]));
         // A usual name alone, and none.
         assert_eq!(notes(&open(&[("the_geom", None)], DEGREES, &[])), []);
         assert!(ParquetSource::open_bytes(file(&[("shape", None)], DEGREES, &[]), "t").is_err());

@@ -170,6 +170,10 @@ struct Scan {
     nested: Option<Nested>,
     value: Option<(usize, String, bool)>,
     values: Vec<(String, String, bool)>,
+    /// The key of the entry the end is in: at the top level (`entry`), and in a second-level
+    /// object that is a top-level key's own value (`inner`).
+    entry: Option<String>,
+    inner: Option<String>,
     // Top-level strings and numeric table IDs, in order; command value_of stays string-only.
     inputs: Vec<(String, serde_json::Value)>,
 }
@@ -196,6 +200,8 @@ fn scan(text: &str) -> Scan {
     let (mut array, mut nested) = (None::<String>, None::<(Nested, usize)>);
     let mut values = Vec::new();
     let mut inputs = Vec::new();
+    // The key being read, with its depth (1 or 2), and the last one read at each.
+    let (mut keyed, mut last, mut inner) = (None::<(usize, usize)>, None::<String>, None::<String>);
     for (i, &c) in chars.iter().enumerate() {
         let was_quoted = q.quoted();
         q.read(c);
@@ -211,6 +217,7 @@ fn scan(text: &str) -> Scan {
                 }
                 start = None;
                 named = from.take().and_then(|f| chars.get(f..i)).map(|k| k.iter().collect());
+                read_key(keyed.take(), chars.get(..i), &mut last, &mut inner);
             }
             continue;
         }
@@ -220,6 +227,7 @@ fn scan(text: &str) -> Scan {
             '"' => {
                 start = (top && entry).then_some(i + 1);
                 from = (depth == 1 && entry).then_some(i + 1);
+                keyed = (top && entry && depth <= 2).then_some((i + 1, depth));
                 // A top-level key's value, or one right in its array.
                 value = match (valued.take(), &array) {
                     (Some(key), _) if depth == 1 => Some((i + 1, key, false)),
@@ -251,10 +259,19 @@ fn scan(text: &str) -> Scan {
                 }
                 if depth < 2 {
                     array = None;
+                    inner = None;
                 }
                 entry = false;
             }
-            ',' => entry = top,
+            ',' => {
+                entry = top;
+                if depth == 1 {
+                    last = None;
+                }
+                if depth <= 2 {
+                    inner = None;
+                }
+            }
             ':' => (valued, entry) = (named.take().filter(|_| depth == 1), false),
             c if c.is_whitespace() => {}
             _ => {
@@ -281,7 +298,21 @@ fn scan(text: &str) -> Scan {
             }
         }
     }
-    Scan { start, nested: nested.map(|(n, _)| n), value, values, inputs }
+    read_key(keyed, Some(&chars), &mut last, &mut inner);
+    Scan { start, nested: nested.map(|(n, _)| n), value, values, entry: last, inner, inputs }
+}
+
+/// Keeps the key read from `keyed` (its start and depth) to the end of `chars`, as the last at its
+/// depth.
+fn read_key(keyed: Option<(usize, usize)>, chars: Option<&[char]>, last: &mut Option<String>, inner: &mut Option<String>) {
+    let Some((from, depth)) = keyed else { return };
+    let Some(key) = chars.and_then(|c| c.get(from..)) else { return };
+    let key = Some(key.iter().collect());
+    if depth == 1 {
+        *last = key;
+    } else {
+        *inner = key;
+    }
 }
 
 /// The line's object from its `{` up to the cursor at char `at` of `script`, read (`scan`), with
@@ -391,7 +422,11 @@ fn line_of<'a>(script: &'a str, h: &Hint) -> Option<&'a str> {
 /// The keys of the parameters `desc` describes, entry by entry, each with its alternatives
 /// (`"lon" | "x"`), and the entry's text as described.
 fn entries(desc: &str) -> Vec<(Vec<String>, String)> {
-    let params = rustgis_engine::param_list(desc).unwrap_or_default();
+    with_keys(&rustgis_engine::param_list(desc).unwrap_or_default())
+}
+
+/// `entries`, of a description already split into its `params`.
+fn with_keys(params: &[rustgis_engine::Param]) -> Vec<(Vec<String>, String)> {
     params
         .iter()
         .map(|p| {
@@ -1140,7 +1175,7 @@ fn tool_help(t: &rustgis_engine::analysis::ToolSpec) -> Help {
         keys: signature(t.params.iter().map(|p| (p.name, !p.required))),
         label: tl!(t.name).to_string(),
         about: tl!(t.summary).to_string(),
-        params: t.params.iter().map(param_line).collect(),
+        params: t.params.iter().map(|p| (vec![p.name.to_string()], param_line(p))).collect(),
         location: crate::i18n::location(t.toolbox),
     }
 }
@@ -1154,6 +1189,25 @@ fn help_at(session: &rustgis_engine::Session, script: &str, at: usize, h: &Hint)
         (Named::Command, name) => help(session, &name),
     };
     inner().or_else(|| help(session, &h.id))
+}
+
+/// Which of `help`'s parameters the cursor at char `at` of `script` is in, in line `h`'s braces:
+/// the entry of the line's object naming the key there, or, with the help of what a `"params"`
+/// object runs, of that object.
+fn param_here(script: &str, at: usize, h: &Hint, help: &Help) -> Option<usize> {
+    let (from, to) = (byte_at(script, h.brace)?, byte_at(script, at)?);
+    let mut read = scan(script.get(from..to)?);
+    // With the cursor in a key, the key whole: read on to its closing quote, when that comes on
+    // the line before what ends a key left unclosed (another entry's quote isn't its own).
+    let rest = script.get(to..)?.split('\n').next()?;
+    if read.start.is_some()
+        && let Some(end) = rest.find(['"', ',', ':', '}']).filter(|&i| rest.get(i..).is_some_and(|r| r.starts_with('"')))
+    {
+        read = scan(script.get(from..=to + end)?);
+    }
+    // As the key's string reads (`"s\u0069ze"` is `size`); an unfinished escape names nothing.
+    let key = text_of(&(if help.id == h.id { read.entry } else { read.inner })?)?;
+    help.params.iter().position(|(keys, _)| keys.contains(&key))
 }
 
 /// `script_ids`, kept until the loaded plugins or the session's commands change (the built-in
@@ -1192,7 +1246,8 @@ pub struct Help {
     pub keys: String,
     pub label: String,
     pub about: String,
-    pub params: Vec<String>,
+    /// Each parameter's keys (its alternatives together) and its line.
+    pub params: Vec<(Vec<String>, String)>,
     pub location: String,
 }
 
@@ -1219,7 +1274,7 @@ pub fn help(session: &rustgis_engine::Session, id: &str) -> Option<Help> {
     };
     let params = rustgis_engine::param_list(&desc).unwrap_or_default();
     let keys = signature(params.iter().map(|p| (p.key, p.optional)));
-    Some(Help { id: id.to_string(), keys, label, about, params: params.iter().map(|p| p.text.to_string()).collect(), location })
+    Some(Help { id: id.to_string(), keys, label, about, params: with_keys(&params), location })
 }
 
 /// The keys after an id in a help's signature, each with `?` when it may be left out
@@ -1292,28 +1347,59 @@ fn draw_key_help(ui: &mut Ui, text: &str, about: Option<&str>, width: f32) {
     });
 }
 
-/// Draws `help` beside the list: the signature and parameters coloured as the script is, in its
-/// monospace font (smaller for the parameters).
-fn draw_help(ui: &mut Ui, help: &Help, width: f32) {
+/// A help's `text` coloured as the script is (after command `id`, in its signature), wrapped at
+/// `width`.
+fn coloured(id: Option<&str>, text: &str, palette: crate::scriptcolor::Palette, font: &egui::FontId, width: f32) -> egui::text::LayoutJob {
+    let mut job = crate::scriptcolor::help_job(id, text, palette, font);
+    job.wrap.max_width = width;
+    job
+}
+
+/// How a command's help is written: the script's colours, its monospace font for the signature,
+/// and a smaller one for the parameters.
+fn help_style(ui: &Ui) -> (crate::scriptcolor::Palette, egui::FontId, egui::FontId) {
     let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::get(ui.ctx()));
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
     let small = egui::FontId::monospace(mono.size * 0.85);
-    let coloured = |id: Option<&str>, text: &str, font: &egui::FontId| {
-        let mut job = crate::scriptcolor::help_job(id, text, palette, font);
-        job.wrap.max_width = width;
-        job
-    };
+    (palette, mono, small)
+}
+
+/// The most rows the short form of a help gives the signature, and the parameter's line.
+const SHORT_SIGNATURE_ROWS: usize = 2;
+const SHORT_PARAM_ROWS: usize = 6;
+
+/// Draws the short form of `help`: its signature, and the line of parameter `param`.
+fn draw_short(ui: &mut Ui, help: &Help, param: Option<usize>, width: f32) {
+    let (palette, mono, small) = help_style(ui);
     ui.vertical(|ui| {
         ui.set_max_width(width);
-        ui.label(coloured(Some(&help.id), &help.keys, &mono));
+        // Cut off past a few rows: some commands take over a hundred keys.
+        let cut = |mut job: egui::text::LayoutJob, rows| {
+            job.wrap.max_rows = rows;
+            job
+        };
+        ui.label(cut(coloured(Some(&help.id), &help.keys, palette, &mono, width), SHORT_SIGNATURE_ROWS));
+        if let Some((_, text)) = param.and_then(|i| help.params.get(i)) {
+            ui.label(cut(coloured(None, text, palette, &small, width), SHORT_PARAM_ROWS));
+        }
+    });
+}
+
+/// Draws `help` beside the list: the signature and parameters coloured as the script is, in its
+/// monospace font (smaller for the parameters).
+fn draw_help(ui: &mut Ui, help: &Help, width: f32) {
+    let (palette, mono, small) = help_style(ui);
+    ui.vertical(|ui| {
+        ui.set_max_width(width);
+        ui.label(coloured(Some(&help.id), &help.keys, palette, &mono, width));
         ui.label(&help.label);
         if !help.about.is_empty() {
             ui.label(egui::RichText::new(&help.about).small());
         }
         if !help.params.is_empty() {
             ui.add_space(4.0);
-            for p in &help.params {
-                ui.label(coloured(None, p, &small));
+            for (_, p) in &help.params {
+                ui.label(coloured(None, p, palette, &small, width));
             }
         }
         ui.add_space(4.0);
@@ -1389,6 +1475,9 @@ struct HintState {
     /// char index of the script). Each has what Escape closed of its own: closing one doesn't
     /// close the other, and going through a call doesn't bring back a command's help closed.
     call: Tip<usize>,
+    /// Where the user left the help by dragging its grip, for both: the corner it takes until a
+    /// double-click on the grip clears it. Kept while the app is open, not saved.
+    moved: Option<egui::Pos2>,
     /// What it was worked out to show, for which cursor, script (its hash), language (the help is
     /// translated), plugins' revision (a plugin's command comes and goes with its plugin) and
     /// project (the session's revision and active layer: the fields an expression is read over):
@@ -1401,7 +1490,7 @@ struct HintState {
 /// the command whose braces it's in and where that call's `(` is (a char index of the script).
 #[derive(Clone)]
 enum Shown {
-    Help(Hint, Help),
+    Help(Hint, Help, Option<usize>),
     Call(Hint, usize, rustgis_engine::data::query::Call),
 }
 
@@ -1441,6 +1530,11 @@ pub fn close(ui: &Ui, box_id: Id) {
 /// dropped, not acted on: its word could be elsewhere now.
 pub fn keys(ui: &Ui, box_id: Id, script: &str) -> Option<(Offer, String)> {
     let mut state = load(ui, box_id);
+    // The short help's More and Less, before Ctrl+Space, which would take the key.
+    if !state.list.is_open() && state.hint.tip.toggle_keys(ui, box_id) {
+        store(ui, box_id, state);
+        return None;
+    }
     if state.asked.keys(ui, box_id, script) {
         state.list.reopen();
         store(ui, box_id, state);
@@ -1558,7 +1652,10 @@ fn rows_key(session: &rustgis_engine::Session, offer: &Offer) -> u64 {
 pub fn hint(ui: &Ui, box_id: Id, out: &TextEditOutput, visible: egui::Rect, script: &str, session: &rustgis_engine::Session) {
     let mut state = load(ui, box_id);
     let focused = out.response.response.has_focus() && ui.input(|i| i.focused);
-    let at = out.cursor_range.filter(|r| focused && !state.list.is_open() && r.is_empty()).map(|r| r.primary.index.0);
+    let cursor = out.cursor_range.filter(|r| focused && !state.list.is_open() && r.is_empty()).map(|r| r.primary.index.0);
+    // While More, Less or a grip is pressed, the cursor the help was shown for (a command's or a
+    // function's: only one of them is shown).
+    let at = state.hint.tip.held(ui).or_else(|| state.hint.call.held(ui)).or(cursor);
     // Its own hash of the script, not the list's: it mustn't depend on how `show` ran this frame.
     let text = egui::util::hash(script);
     // The help is translated, a plugin's command comes and goes with its plugin, and an
@@ -1574,14 +1671,15 @@ pub fn hint(ui: &Ui, box_id: Id, out: &TextEditOutput, visible: egui::Rect, scri
                     return Some(Shown::Call(h, open, call));
                 }
                 let help = help_at(session, script, at, &h)?;
-                Some(Shown::Help(h, help))
+                let param = param_here(script, at, &h, &help);
+                Some(Shown::Help(h, help, param))
             });
             state.hint.worked = Some(Worked { at, text, with, value: found.clone() });
             found
         }
     };
     let (help, call) = match found {
-        Some(Shown::Help(h, help)) => (Some((h, help)), None),
+        Some(Shown::Help(h, help, param)) => (Some((h, help, param)), None),
         Some(Shown::Call(h, open, call)) => {
             // In a call its command's help is hidden, not left: what Escape closed of it stays
             // closed while the cursor is still in that command's braces (`Tip::hide`).
@@ -1594,21 +1692,55 @@ pub fn hint(ui: &Ui, box_id: Id, out: &TextEditOutput, visible: egui::Rect, scri
     // in (what this `ui` is clipped to) with room there, so the script stays in view.
     let pane = Some(ui.clip_rect());
     if call.is_none() {
-        let rows = help.as_ref().map_or(0, |(_, help)| help.params.len() + 3);
-        let about = help.as_ref().map(|(h, _)| (h.clone(), h.brace));
-        state.hint.tip.show(ui, box_id.with("complete_hint"), out, visible, at, about, rows, Side::Below, pane, |ui, width| {
-            if let Some((_, help)) = &help {
-                draw_help(ui, help, width);
-            }
-        });
+        let rows = help.as_ref().map_or(0, |(_, help, _)| help.params.len() + 3);
+        let about = help.as_ref().map(|(h, ..)| (h.clone(), h.brace));
+        // With nothing to leave out, there is no short form.
+        let short = help.as_ref().is_some_and(|(_, help, _)| !help.params.is_empty());
+        let id = box_id.with("complete_hint");
+        state.hint.tip.show(
+            ui,
+            id,
+            out,
+            visible,
+            at,
+            about,
+            rows,
+            Side::Below,
+            pane,
+            short,
+            Some(&mut state.hint.moved),
+            |ui, width, whole| {
+                if let Some((_, help, param)) = &help {
+                    if whole {
+                        draw_help(ui, help, width);
+                    } else {
+                        draw_short(ui, help, *param, width);
+                    }
+                }
+            },
+        );
     }
     let about = call.as_ref().map(|(open, _)| (*open, *open));
     let rows = crate::exprcomplete::TIP_ROWS;
-    state.hint.call.show(ui, box_id.with("complete_call"), out, visible, at, about, rows, Side::Below, pane, |ui, width| {
-        if let Some((_, call)) = &call {
-            crate::exprcomplete::draw_call(ui, call, width);
-        }
-    });
+    let moved = Some(&mut state.hint.moved);
+    state.hint.call.show(
+        ui,
+        box_id.with("complete_call"),
+        out,
+        visible,
+        at,
+        about,
+        rows,
+        Side::Below,
+        pane,
+        false,
+        moved,
+        |ui, width, _| {
+            if let Some((_, call)) = &call {
+                crate::exprcomplete::draw_call(ui, call, width);
+            }
+        },
+    );
     store(ui, box_id, state);
 }
 
@@ -2365,7 +2497,7 @@ mod tests {
         let h = super::help(&app.session, "labels.style").unwrap();
         assert!(h.keys.starts_with(" {layer?, class?, size?"), "{}", h.keys);
         assert_eq!(h.label, "Text Symbol");
-        assert!(h.params.iter().any(|p| p == r#""size"?: number"#), "{:?}", h.params);
+        assert!(h.params.iter().any(|(_, p)| p == r#""size"?: number"#), "{:?}", h.params);
         assert_eq!(h.location, "Labeling › Text Symbol");
         // Required keys go bare.
         assert!(super::help(&app.session, "labels.field").unwrap().keys.contains("field}"));
@@ -2860,14 +2992,20 @@ mod tests {
 
     /// The Script pane docked at a side of a wide window, `typed` into its box.
     fn docked(left: bool, typed: &str) -> egui_kittest::Harness<'static, crate::RustGisApp> {
+        docked_stepping(left, typed, 0.25)
+    }
+
+    /// `docked`, each frame `dt` seconds long (kittest's default 0.25).
+    fn docked_stepping(left: bool, typed: &str, dt: f32) -> egui_kittest::Harness<'static, crate::RustGisApp> {
         use egui_kittest::kittest::Queryable;
-        let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(1200.0, 700.0)).build_ui_state(
-            move |ui, app: &mut crate::RustGisApp| {
-                let panel = if left { egui::Panel::left("script_side") } else { egui::Panel::right("script_side") };
-                panel.exact_size(400.0).show(ui, |ui| crate::analysispane::script_pane(app, ui, &crate::theme::Tokens::light()));
-            },
-            crate::RustGisApp::with_sample(),
-        );
+        let mut h =
+            egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(1200.0, 700.0)).with_step_dt(dt).build_ui_state(
+                move |ui, app: &mut crate::RustGisApp| {
+                    let panel = if left { egui::Panel::left("script_side") } else { egui::Panel::right("script_side") };
+                    panel.exact_size(400.0).show(ui, |ui| crate::analysispane::script_pane(app, ui, &crate::theme::Tokens::light()));
+                },
+                crate::RustGisApp::with_sample(),
+            );
         h.run();
         h.get_by_role(egui::accesskit::Role::MultilineTextInput).focus();
         h.run();
@@ -2891,7 +3029,9 @@ mod tests {
                 let clear = if left { sig.min.x > script.max.x } else { sig.max.x < script.min.x };
                 assert!(clear, "left {left}, {id}: beside the pane: {sig:?} {script:?}");
                 if id == "map.goToXY" {
-                    assert!((sig.min.y - script.min.y).abs() < 20.0, "left {left}: level with the line: {sig:?} {script:?}");
+                    // The grip is the help's top; the signature sits under it.
+                    let top = grip(&h).min.y;
+                    assert!((top - script.min.y).abs() < 20.0, "left {left}: level with the line: {top} {script:?}");
                     // Typed on until the line wraps: the help stays where it was.
                     type_in(&mut h, r#""lon": 2.35, "lat": 48.85, "scale": 5000000, "name": "long enough to wrap", "#);
                     let on = h.get_by_label(&label).rect();
@@ -2928,6 +3068,511 @@ mod tests {
         let sig = h.get_by_role_and_label(egui::accesskit::Role::Label, "round(x[, places])").rect();
         let script = h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect();
         assert!(sig.max.x < script.min.x, "beside the pane: {sig:?} {script:?}");
+    }
+
+    /// The parameter line of `key` in command `id`'s description.
+    fn entry(h: &egui_kittest::Harness<'static, crate::RustGisApp>, id: &str, key: &str) -> String {
+        let desc = h.state().session.registry.get(id).unwrap().params;
+        super::entries(desc).into_iter().find(|(keys, _)| keys.iter().any(|k| k == key)).unwrap().1
+    }
+
+    fn button(h: &egui_kittest::Harness<'static, crate::RustGisApp>, label: &str) -> bool {
+        use egui_kittest::kittest::Queryable;
+        h.query_by_role_and_label(egui::accesskit::Role::Button, label).is_some()
+    }
+
+    /// Presses and lets go of button `label` over two frames, as a hand does.
+    fn press(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>, label: &str) {
+        use egui_kittest::kittest::Queryable;
+        let pos = h.get_by_role_and_label(egui::accesskit::Role::Button, label).rect().center();
+        h.event(egui::Event::PointerMoved(pos));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run();
+        }
+    }
+
+    /// The grip at the top of the help, which moves it (#3569).
+    const GRIP_LABEL: &str = "Move the help";
+
+    fn grip(h: &egui_kittest::Harness<'static, crate::RustGisApp>) -> egui::Rect {
+        use egui_kittest::kittest::Queryable;
+        h.get_by_role_and_label(egui::accesskit::Role::Button, GRIP_LABEL).rect()
+    }
+
+    /// Presses the grip, moves the pointer by `by` in a few frames and lets go, as a hand does.
+    fn drag_grip(h: &mut egui_kittest::Harness<'static, crate::RustGisApp>, by: egui::Vec2) {
+        let from = grip(h).center();
+        h.event(egui::Event::PointerMoved(from));
+        h.run();
+        h.event(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.run();
+        for step in 1..=4 {
+            h.event(egui::Event::PointerMoved(from + by * (step as f32 / 4.0)));
+            h.run();
+        }
+        h.event(egui::Event::PointerButton {
+            pos: from + by,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run();
+    }
+
+    /// A command's signature as drawn, where its help is.
+    fn signature(h: &egui_kittest::Harness<'static, crate::RustGisApp>, id: &str) -> egui::Rect {
+        use egui_kittest::kittest::Queryable;
+        let help = super::help(&h.state().session, id).unwrap();
+        h.get_by_label(&format!("{}{}", help.id, help.keys)).rect()
+    }
+
+    /// Dragging the grip at the top of the help moves it as far as the pointer went, and the
+    /// script keeps the focus and what is typed goes on into it (#3569).
+    #[test]
+    fn dragging_the_grip_moves_the_help() {
+        let mut h = docked(false, "map.goToXY {");
+        let before = signature(&h, "map.goToXY");
+        drag_grip(&mut h, egui::vec2(-150.0, 100.0));
+        let after = signature(&h, "map.goToXY");
+        assert!(((after.min - before.min) - egui::vec2(-150.0, 100.0)).length() < 1.5, "moved by the drag: {before:?} {after:?}");
+        type_in(&mut h, r#""lon": 2"#);
+        assert!(h.state().workflow.script.ends_with(r#""lon": 2"#), "the script kept the focus: {:?}", h.state().workflow.script);
+        assert!((signature(&h, "map.goToXY").min - after.min).length() < 0.5, "typing didn't move it back");
+    }
+
+    /// A moved help stays where it was left for the next ones, too: after Escape, in another
+    /// command's braces, and for a function's signature (#3569).
+    #[test]
+    fn a_moved_help_shows_where_it_was_left() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = docked(false, "map.goToXY {");
+        drag_grip(&mut h, egui::vec2(-150.0, 100.0));
+        let left = signature(&h, "map.goToXY").min;
+        // Escape closes it; out of the braces and into another command's, it shows there again.
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, GRIP_LABEL).is_none(), "closed");
+        type_in(&mut h, "}\nmap.goToXY {");
+        assert!((signature(&h, "map.goToXY").min - left).length() < 1.5, "another command: where it was left");
+        // A function's signature in an expression, in place of its command's help.
+        type_in(&mut h, r#""kind": "x"}"#);
+        type_in(&mut h, "\nselect.byAttributes {\"layer\": \"Countries\", \"where\": \"round(pop_est, ");
+        let call = h.get_by_role_and_label(egui::accesskit::Role::Label, "round(x[, places])").rect();
+        assert!((call.min - left).length() < 1.5, "a signature: {call:?} {left:?}");
+    }
+
+    /// A double-click on the grip puts the help back where it goes by itself, for the next ones too.
+    #[test]
+    fn double_clicking_the_grip_puts_the_help_back() {
+        // A short frame, so two clicks one frame apart are a double-click (egui's window for it is
+        // 0.3 s).
+        let mut h = docked_stepping(false, "map.goToXY {", 0.05);
+        let first = signature(&h, "map.goToXY");
+        drag_grip(&mut h, egui::vec2(-150.0, 100.0));
+        assert!((signature(&h, "map.goToXY").min - first.min).length() > 50.0, "moved");
+        let at = grip(&h).center();
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        // Two clicks one frame apart (a step each, not `run`, which spends several: egui's
+        // double-click window is 0.3 s).
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        assert!((signature(&h, "map.goToXY").min - first.min).length() < 1.5, "back where it was");
+        type_in(&mut h, r#""lon": 2"#);
+        assert!((signature(&h, "map.goToXY").min - first.min).length() < 1.5, "and it stays there");
+    }
+
+    /// A click on the grip, with no drag, moves nothing and leaves the focus in the script.
+    #[test]
+    fn clicking_the_grip_moves_nothing() {
+        let mut h = docked(false, "map.goToXY {");
+        let before = signature(&h, "map.goToXY");
+        press(&mut h, GRIP_LABEL);
+        assert!((signature(&h, "map.goToXY").min - before.min).length() < 0.5, "didn't move");
+        type_in(&mut h, r#""lon": 2"#);
+        assert!(h.state().workflow.script.ends_with(r#""lon": 2"#), "the script kept the focus: {:?}", h.state().workflow.script);
+    }
+
+    /// With no room beside the pane, the short help moves too, and More still shows the whole one,
+    /// where it is.
+    #[test]
+    fn the_short_help_moves_and_expands_in_place() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        type_in(&mut h, "map.goToXY {");
+        let before = signature(&h, "map.goToXY");
+        drag_grip(&mut h, egui::vec2(-20.0, 60.0));
+        let moved = signature(&h, "map.goToXY");
+        assert!(((moved.min - before.min) - egui::vec2(-20.0, 60.0)).length() < 1.5, "moved: {before:?} {moved:?}");
+        assert!(button(&h, "More"), "still short");
+        press(&mut h, "More");
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        h.get_by_label(&help.label);
+        assert!((signature(&h, "map.goToXY").min - moved.min).length() < 1.5, "whole, in the same place");
+    }
+
+    /// Dragged past the screen's edge, the whole help stays on the screen, and dragged back it
+    /// follows the pointer from where it was left, not from the edge it stopped at.
+    #[test]
+    fn a_help_dragged_off_the_screen_stays_on_it() {
+        let mut h = docked(false, "map.goToXY {");
+        let start = signature(&h, "map.goToXY");
+        drag_grip(&mut h, egui::vec2(5000.0, 5000.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0));
+        let sig = signature(&h, "map.goToXY");
+        assert!(screen.contains_rect(sig), "inside the screen: {sig:?}");
+        drag_grip(&mut h, egui::vec2(-5000.0, -5000.0));
+        assert!((signature(&h, "map.goToXY").min - start.min).length() < 1.5, "back where it started");
+    }
+
+    /// A window too narrow for a moved help holds it on the screen; widened again, it is back
+    /// where it was left.
+    #[test]
+    fn a_moved_help_comes_back_when_the_window_widens() {
+        let mut h = docked(false, "map.goToXY {");
+        let start = signature(&h, "map.goToXY");
+        drag_grip(&mut h, egui::vec2(300.0, 0.0));
+        let left = signature(&h, "map.goToXY");
+        // Moved the whole way, and short of the screen's right edge, so it was left where the
+        // pointer put it and not where the edge holds it.
+        assert!(((left.min - start.min) - egui::vec2(300.0, 0.0)).length() < 1.5, "moved: {start:?} {left:?}");
+        assert!(left.max.x < 1200.0 - 8.0, "short of the edge: {left:?}");
+        h.set_size(egui::vec2(800.0, 700.0));
+        h.run();
+        let narrow = signature(&h, "map.goToXY");
+        assert!(narrow.max.x <= 800.5 && narrow.min.x < left.min.x - 50.0, "held inside the narrow window: {narrow:?}");
+        h.set_size(egui::vec2(1200.0, 700.0));
+        h.run();
+        assert!((signature(&h, "map.goToXY").min - left.min).length() < 1.5, "back where it was left");
+    }
+
+    /// A press on the body of the whole help (not on its grip or a button) keeps it open and gives
+    /// the focus back to the script box, as it does for the short help's buttons: with the grip,
+    /// every help is pressed to be dragged (#3569).
+    #[test]
+    fn a_press_on_the_whole_help_keeps_it_and_the_focus() {
+        let mut h = docked(false, "map.goToXY {");
+        let at = signature(&h, "map.goToXY").center();
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run();
+        }
+        assert!(grip(&h).height() > 0.0, "the help, with its grip, is still there");
+        type_in(&mut h, r#""lon": 2"#);
+        assert!(h.state().workflow.script.ends_with(r#""lon": 2"#), "the box got the focus back: {:?}", h.state().workflow.script);
+        assert!(grip(&h).height() > 0.0, "and it stays");
+    }
+
+    /// A help placed beside a narrow pane is narrower than a moved one (which takes the width the
+    /// window gives it): the first frames of a drag are held on the screen for the width it is
+    /// drawn at now, not for last frame's, so it never overhangs the edge.
+    #[test]
+    fn a_help_moved_from_beside_a_narrow_pane_never_overhangs() {
+        let mut h = docked(true, "map.goToXY {");
+        h.set_size(egui::vec2(700.0, 700.0));
+        h.run();
+        let from = grip(&h).center();
+        h.event(egui::Event::PointerMoved(from));
+        h.run();
+        h.event(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.run();
+        for step in 1..=6 {
+            h.event(egui::Event::PointerMoved(from + egui::vec2(60.0 * step as f32, 0.0)));
+            h.step();
+            let sig = signature(&h, "map.goToXY");
+            assert!(sig.max.x <= 700.5, "step {step}: inside the window: {sig:?}");
+        }
+    }
+
+    /// A function's signature has the grip too, and a click or a double-click on it keeps the
+    /// signature open and the script's focus, as for a command's help: the box gives the focus up
+    /// on the press, and the signature is kept by its own tip (#3569).
+    #[test]
+    fn a_calls_signature_keeps_its_help_when_its_grip_is_clicked() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = docked_stepping(false, r#"select.byAttributes {"layer": "Countries", "where": "round(pop_est, "#, 0.05);
+        let sig = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
+            h.get_by_role_and_label(egui::accesskit::Role::Label, "round(x[, places])").rect()
+        };
+        sig(&h);
+        press(&mut h, GRIP_LABEL);
+        sig(&h);
+        type_in(&mut h, "2");
+        assert!(h.state().workflow.script.ends_with("pop_est, 2"), "the box got the focus back: {:?}", h.state().workflow.script);
+        sig(&h);
+        // A double-click: the help goes back to where it goes by itself, and stays.
+        let at = grip(&h).center();
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        sig(&h);
+        type_in(&mut h, "3");
+        assert!(h.state().workflow.script.ends_with("pop_est, 23"), "and still typing: {:?}", h.state().workflow.script);
+    }
+
+    /// With nothing in a command's braces there is no help in the Script box, so no grip.
+    #[test]
+    fn no_grip_without_a_script_help() {
+        use egui_kittest::kittest::Queryable;
+        let h = docked(false, "");
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, GRIP_LABEL).is_none(), "no help, no grip");
+    }
+
+    /// With no room beside the pane, a command's help is short: its signature and More, with the
+    /// parameter the cursor is in once it's in one (#3535).
+    #[test]
+    fn with_no_room_beside_the_help_is_short() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        let sig = format!("{}{}", help.id, help.keys);
+        let (lat, scale) = (entry(&h, "map.goToXY", "lat"), entry(&h, "map.goToXY", "scale"));
+        type_in(&mut h, "map.goToXY {");
+        let at = h.get_by_label(&sig).rect().left();
+        assert!(button(&h, "More"));
+        assert!(h.query_by_label(&help.label).is_none(), "not the name");
+        assert!(h.query_by_label(&lat).is_none() && h.query_by_label(&scale).is_none(), "no parameter before the first key");
+        // An alternative key shows its entry.
+        type_in(&mut h, r#""y": 5"#);
+        h.get_by_label(&lat);
+        assert!(h.query_by_label(&scale).is_none(), "only the cursor's");
+        type_in(&mut h, ", ");
+        assert!(h.query_by_label(&lat).is_none(), "past its comma");
+        type_in(&mut h, r#""scale": 3"#);
+        h.get_by_label(&scale);
+        assert!(h.query_by_label(&lat).is_none());
+        assert!((h.get_by_label(&sig).rect().left() - at).abs() < 0.5, "it didn't slide");
+        // Back into the first value.
+        for _ in 0..r#", "scale": 3"#.len() {
+            h.key_press(egui::Key::ArrowLeft);
+            h.run();
+        }
+        h.get_by_label(&lat);
+        assert!(h.query_by_label(&scale).is_none());
+    }
+
+    /// A command with a very long signature, or a parameter with a very long line, is cut off in
+    /// the short help, which stays small; More shows it whole.
+    #[test]
+    fn a_long_signature_is_cut_off_in_the_short_help() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "layout.addElement").unwrap();
+        let sig = format!("{}{}", help.id, help.keys);
+        let kind = entry(&h, "layout.addElement", "kind");
+        type_in(&mut h, r#"layout.addElement {"kind": "#);
+        // In rows of the help's font, whatever its size.
+        let mono = egui::TextStyle::Monospace.resolve(&h.ctx.global_style());
+        let row = h.ctx.fonts_mut(|f| f.row_height(&mono));
+        let rows = |n: usize| (n as f32 + 0.5) * row;
+        let signature = h.get_by_label(&sig).rect().height();
+        let line = h.get_by_label(&kind).rect().height();
+        assert!(signature < rows(super::SHORT_SIGNATURE_ROWS), "cut off: {signature} in rows of {row}");
+        assert!(line < rows(super::SHORT_PARAM_ROWS), "cut off: {line} in rows of {row}");
+        press(&mut h, "More");
+        assert!(h.get_by_label(&sig).rect().height() > rows(super::SHORT_SIGNATURE_ROWS), "whole");
+    }
+
+    /// A button taller than the usual (its padding) has its room under the whole help too: the
+    /// help stays under the line instead of being pushed up over it.
+    #[test]
+    fn a_tall_button_keeps_the_whole_help_under_the_line() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        h.ctx.all_styles_mut(|s| s.spacing.button_padding.y = 24.0);
+        let help = super::help(&h.state().session, "layout.addElement").unwrap();
+        let sig = format!("{}{}", help.id, help.keys);
+        type_in(&mut h, "layout.addElement {");
+        let short = h.get_by_label(&sig).rect().top();
+        press(&mut h, "More");
+        let whole = h.get_by_label(&sig).rect().top();
+        assert!((whole - short).abs() < 0.5, "still where it was: {whole}, short at {short}");
+    }
+
+    /// In a second-level object the line is its top-level key's, not that of a key of the same
+    /// name; in a `gp.run` line's `"params"`, the tool's parameter.
+    #[test]
+    fn the_short_helps_parameter_in_a_second_level_object() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let params = entry(&h, "gp.run", "params");
+        let tool = entry(&h, "gp.run", "tool");
+        type_in(&mut h, r#"gp.run {"params": {"tool": 1"#);
+        h.get_by_label(&params);
+        assert!(h.query_by_label(&tool).is_none());
+        let mut h = pane();
+        let buffer = rustgis_engine::analysis::tool("buffer").unwrap();
+        let line = super::param_line(buffer.params.iter().find(|p| p.name == "distance").unwrap());
+        type_in(&mut h, r#"gp.run {"tool": "buffer", "params": {"distance": 5"#);
+        h.get_by_label(&line);
+        assert!(h.query_by_label(&params).is_none());
+    }
+
+    /// With the cursor inside a key already written, the line is that key's, not one named by what
+    /// comes before the cursor (`"halo|Color"` isn't `halo`), at the top level and in `"params"`.
+    #[test]
+    fn the_short_helps_parameter_is_the_whole_key_under_the_cursor() {
+        let app = crate::RustGisApp::with_sample();
+        for (script, key) in [
+            (r##"labels.style {"haloColor": "#ffffff"}"##, "haloColor"),
+            (r#"map.goToXY {"lat": 5, "lon": 2}"#, "lat"),
+            (r#"gp.run {"tool": "buffer", "params": {"distance": 5}}"#, "distance"),
+        ] {
+            let from = script.find(&format!("\"{key}\"")).unwrap() + 1;
+            for at in from..=from + key.len() {
+                let h = super::hint_at(script, at).unwrap();
+                let help = super::help_at(&app.session, script, at, &h).unwrap();
+                let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
+                assert!(param.is_some_and(|keys| keys.iter().any(|k| k == key)), "{key} at {at}: {param:?}");
+            }
+        }
+    }
+
+    /// A key with no closing quote is read up to the cursor: another entry's quote doesn't close
+    /// it.
+    #[test]
+    fn the_short_helps_parameter_in_an_unclosed_key_before_another() {
+        let app = crate::RustGisApp::with_sample();
+        for script in [r#"map.goToXY {"lat, "scale": 3}"#, r#"map.goToXY {"lat: 5, "scale": 3}"#, r#"map.goToXY {"lat} "x""#] {
+            let at = script.find("lat").unwrap() + "lat".len();
+            let h = super::hint_at(script, at).unwrap();
+            let help = super::help_at(&app.session, script, at, &h).unwrap();
+            let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
+            assert!(param.is_some_and(|keys| keys.iter().any(|k| k == "lat")), "{script}: {param:?}");
+        }
+    }
+
+    /// A key written with a JSON escape names what the escape reads as (`"s\u0069ze"` is `size`).
+    #[test]
+    fn the_short_helps_parameter_reads_the_escapes_of_a_key() {
+        let app = crate::RustGisApp::with_sample();
+        let script = r#"labels.style {"s\u0069ze": 12"#;
+        let at = script.chars().count();
+        let h = super::hint_at(script, at).unwrap();
+        let help = super::help_at(&app.session, script, at, &h).unwrap();
+        let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
+        assert!(param.is_some_and(|keys| keys.iter().any(|k| k == "size")), "{param:?}");
+        // An escape left unfinished names nothing, and doesn't panic.
+        let script = r#"labels.style {"s\u00": 12"#;
+        let h = super::hint_at(script, script.chars().count()).unwrap();
+        let help = super::help_at(&app.session, script, script.chars().count(), &h).unwrap();
+        assert!(super::param_here(script, script.chars().count(), &h, &help).is_none());
+    }
+
+    /// More shows the whole help and Less the short one again, the script keeping the focus; it
+    /// stays whole in the same braces, and is short again in the next ones.
+    #[test]
+    fn more_shows_the_whole_help_and_less_the_short_one() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        let scale = entry(&h, "map.goToXY", "scale");
+        type_in(&mut h, "map.goToXY {");
+        press(&mut h, "More");
+        h.get_by_label(&help.label);
+        h.get_by_label(&scale);
+        assert!(h.get_by_role(Role::MultilineTextInput).is_focused(), "the script keeps the focus");
+        type_in(&mut h, r#""lat": 5"#);
+        assert_eq!(h.state().workflow.script, r#"map.goToXY {"lat": 5"#, "and the cursor");
+        h.get_by_label(&help.label);
+        press(&mut h, "Less");
+        assert!(h.query_by_label(&help.label).is_none(), "short again");
+        assert!(button(&h, "More") && !button(&h, "Less"));
+        assert!(h.get_by_role(Role::MultilineTextInput).is_focused());
+        // A quick click, in one frame.
+        h.get_by_role_and_label(Role::Button, "More").click();
+        h.run();
+        h.get_by_label(&help.label);
+        // Out of the braces, then in the next ones.
+        h.key_press(egui::Key::End);
+        h.run();
+        type_in(&mut h, "\nmap.goToXY {");
+        assert!(button(&h, "More") && h.query_by_label(&help.label).is_none(), "short in the next braces");
+        // Escape closes it whole too, and it comes back short.
+        press(&mut h, "More");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!button(&h, "Less"), "closed");
+        h.key_press(egui::Key::End);
+        h.run();
+        type_in(&mut h, "\nmap.goToXY {");
+        assert!(button(&h, "More"), "short");
+    }
+
+    /// Ctrl+Shift+Space does what More and Less do, from the keyboard (#3535); Ctrl+Space still
+    /// asks for the list.
+    #[test]
+    fn ctrl_shift_space_shows_the_whole_help_and_the_short_one() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        type_in(&mut h, "map.goToXY {");
+        for whole in [true, false] {
+            h.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Space);
+            h.run();
+            assert_eq!(h.query_by_label(&help.label).is_some(), whole);
+            assert!(button(&h, if whole { "Less" } else { "More" }), "no list in its place");
+            assert!(h.get_by_role(Role::MultilineTextInput).is_focused());
+        }
+        assert_eq!(h.state().workflow.script, "map.goToXY {", "nothing typed");
+        h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Space);
+        h.run();
+        assert!(h.query_by_label(&help.label).is_none() && !button(&h, "Less"), "Ctrl+Space alone leaves it short");
+    }
+
+    /// A command with no parameters has nothing to leave out: its help whole, with no button.
+    #[test]
+    fn a_help_with_no_parameters_is_whole() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "map.zoomFull").unwrap();
+        assert!(help.params.is_empty());
+        type_in(&mut h, "map.zoomFull {");
+        h.get_by_label(&help.label);
+        assert!(!button(&h, "More"));
+    }
+
+    /// With room beside the pane the help is whole, with no button; a function's signature has
+    /// none either.
+    #[test]
+    fn only_a_help_with_no_room_is_short() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = docked(false, "map.goToXY {");
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        h.get_by_label(&help.label);
+        assert!(!button(&h, "More") && !button(&h, "Less"));
+        h.set_size(egui::vec2(500.0, 700.0));
+        h.run();
+        assert!(button(&h, "More") && h.query_by_label(&help.label).is_none(), "narrowed: short");
+        h.set_size(egui::vec2(1200.0, 700.0));
+        h.run();
+        h.get_by_label(&help.label);
+        assert!(!button(&h, "More"), "widened: whole, beside");
+        let mut h = pane();
+        type_in(&mut h, r#"select.byAttributes {"layer": "Countries", "where": "round(pop_est, "#);
+        h.get_by_role_and_label(egui::accesskit::Role::Label, "round(x[, places])");
+        assert!(!button(&h, "More"));
     }
 
     /// A command's help closed with Escape stays closed through a call in its expression: the

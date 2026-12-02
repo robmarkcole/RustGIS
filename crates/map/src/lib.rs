@@ -1414,6 +1414,13 @@ impl Layer {
         kind != GeometryType::None && (self.geometry_type() == kind || self.geometry_kinds.contains(&self.dataset.features, kind))
     }
 
+    /// Whether the layer's points can be obstacles for labels (#3526): it has points, draws them
+    /// (not a graphics, cluster or heat map layer), so an obstacle weight above 0 means something.
+    /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
+    pub fn takes_obstacle_weight(&self) -> bool {
+        !self.graphics && self.aggregation.is_none() && self.has_geometry(GeometryType::Point)
+    }
+
     /// Copies of every geometry in a map projection's coordinates (`key` names the projection),
     /// rebuilt lazily when the geometry or the projection changes. Points a projection can't show
     /// become NaN, which the renderer skips; features across a world projection's edge are cut
@@ -2308,6 +2315,7 @@ pub struct Map {
     /// The home project's offline area this map edits, independent of the tab title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_area_id: Option<String>,
+    #[serde(with = "raster::shared_files")]
     pub layers: Vec<Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_groups: Vec<ServiceGroup>,
@@ -5378,6 +5386,8 @@ mod tests {
         layer.selection.push(0);
         layer.definition_query = Some("@row_number = 1".into());
         assert_eq!(layer.visible_rows(), [false], "old window rows must not be renumbered before the read");
+        let table = |layer: &Layer| layout::table_listing(layer, Default::default(), &Default::default()).first(5);
+        assert!(table(&layer).is_empty(), "a layout table lists what the map draws (#3478)");
         layer.sync_source(&view, true);
         assert_eq!(layer.query_rows(&whole).unwrap(), [true, false]);
         assert_eq!(layer.dataset.features[0].id, other.id);

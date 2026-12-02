@@ -315,14 +315,15 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
 
 /// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416), and a
 /// sort field its layer no longer has (#3409), measured as [`super::text::text_fit_loss`] measures
-/// a text; nothing of another element.
+/// a text; nothing of another element. With a definition query on the table's layer, the count
+/// reads it over every feature, once, on the command's thread and without a look at Cancel, as
+/// drawing the table does on every draw of the page.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
     // The counts don't depend on the resolution: the box, its columns and its rows scale with it.
     // Nothing is drawn here, so a layer read in place counts the rows it holds now.
-    let mut cut = rustgis_render::layout::tables_cut(l, &s.project.maps, 300.0);
-    cut.retain(|t| t.id == id);
-    for note in rustgis_render::layout::table_notices(&cut) {
+    let cut = rustgis_render::layout::table_cut(l, id, &s.project.maps, 300.0);
+    for note in rustgis_render::layout::table_notices(cut.as_slice()) {
         s.warn(note);
     }
 }
@@ -397,6 +398,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     if kind != "legend" && gives(p, "sizes") {
         return Err(ONLY_LEGEND_SIZES.into());
+    }
+    if kind != "legend" && gives(p, "patchWidth") {
+        return Err(ONLY_LEGEND_PATCH_WIDTH.into());
+    }
+    if kind != "legend" && gives(p, "patchHeight") {
+        return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
     }
     if legend_names_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_NAMES.into());
@@ -531,6 +538,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let show_counts = legend_counts_param(p)?.map_or(FeatureCounts::Hidden, FeatureCounts::from_shown);
             let subtitle = legend_subtitle_param(p)?.unwrap_or_default();
             let sizes = legend_sizes_param(p)?.unwrap_or_default();
+            let patch_width = legend_patch_width_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_WIDTH_PT);
+            let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
             (
@@ -556,12 +565,14 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_counts,
                     subtitle,
                     sizes,
+                    patch_width,
+                    patch_height,
                 },
             )
         }
         "colorbar" => {
             let frame = frame_of(l, p)?;
-            let named = given_name(p, "layer", "a raster layer's name")?;
+            let named = given_layer_in(frame_map(s, l, frame)?, p, "a raster layer's name")?;
             let layer = colorbar_layer(s, l, frame, named)?;
             let title = match given_name(p, "title", "text")? {
                 Some(t) => crate::cmd::within("title", "a colorbar's title", t, 200)?,
@@ -1198,6 +1209,8 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "showLayerNames",
     "showCounts",
     "sizes",
+    "patchWidth",
+    "patchHeight",
     "color",
 ];
 
@@ -1722,7 +1735,7 @@ mod tests {
         let calls = [
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
-            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "color": "#112233"}),
+            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "color": "#112233"}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),

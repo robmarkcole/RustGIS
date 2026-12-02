@@ -1387,6 +1387,143 @@ class zipfile_qgz:
 
 # (After the annotations, which write `picture.png`.)
 attempt("layout sheets", layout_sheets)
+
+
+# A sheet with the surrounds tied to a map (piece 12b): scale bars in the styles RustGIS draws
+# (fitted to their box) and a numeric one, a north arrow following the map, and an overview map
+# outlining the main map's extent. QGIS's own export is written to `renders/` for comparing.
+def layout_surrounds():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemScaleBar, QgsLayoutItemMapOverview, QgsLayoutExporter, QgsFillSymbol, QgsTextFormat
+    from qgis.PyQt.QtGui import QFont
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Surrounds")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Surrounds")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 10, mm))
+    m.attemptResize(QgsLayoutSize(180, 130, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    ov = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(ov)
+    ov.attemptMove(QgsLayoutPoint(200, 10, mm))
+    ov.attemptResize(QgsLayoutSize(85, 65, mm))
+    ov.setExtent(QgsRectangle(2694000, 1259500, 2700000, 1264000))
+    ov.setFrameEnabled(True)
+    o = QgsLayoutItemMapOverview("Overview", ov)
+    ov.overviews().addOverview(o)
+    o.setLinkedMap(m)
+    o.setFrameSymbol(QgsFillSymbol.createSimple({"style": "no", "outline_color": "200,0,0,255", "outline_width": "0.6"}))
+    fmt = QgsTextFormat()
+    fmt.setFont(QFont("DejaVu Sans"))
+    fmt.setSize(9)
+    for i, style in enumerate(["Single Box", "Line Ticks Up", "stepped"]):
+        sb = QgsLayoutItemScaleBar(lay)
+        lay.addLayoutItem(sb)
+        sb.setLinkedMap(m)
+        sb.setStyle(style)
+        sb.setTextFormat(fmt)
+        sb.setUnits(Qgis.DistanceUnit.Meters)
+        sb.setUnitLabel("m")
+        sb.setNumberOfSegments(4)
+        sb.setNumberOfSegmentsLeft(0)
+        sb.setSegmentSizeMode(Qgis.ScaleBarSegmentSizeMode.FitWidth)
+        sb.setMinimumBarWidth(50)
+        sb.setMaximumBarWidth(60)
+        sb.attemptMove(QgsLayoutPoint(10 + i * 80, 150, mm))
+        sb.attemptResize(QgsLayoutSize(60, 15, mm))
+    num = QgsLayoutItemScaleBar(lay)
+    lay.addLayoutItem(num)
+    num.setLinkedMap(m)
+    num.setStyle("Numeric")
+    num.setTextFormat(fmt)
+    num.attemptMove(QgsLayoutPoint(10, 175, mm))
+    num.attemptResize(QgsLayoutSize(60, 10, mm))
+    na = QgsLayoutItemPicture(lay)
+    lay.addLayoutItem(na)
+    na.setLinkedMap(m)
+    na.setNorthMode(QgsLayoutItemPicture.NorthMode.GridNorth)
+    na.setPicturePath(":/images/north_arrows/layout_default_north_arrow.svg")
+    na.attemptMove(QgsLayoutPoint(230, 90, mm))
+    na.attemptResize(QgsLayoutSize(20, 25, mm))
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-surrounds")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Surrounds.png"), settings)
+
+
+attempt("layout surrounds", layout_surrounds)
+
+
+# A sheet with legends (piece 12b): one listing the project's layers, one with its own list (a
+# layer renamed, another left out, in two columns), and one filtered by its map. QGIS sizes a
+# legend as it draws it, so the sheet is exported (to `renders/`) before it is saved.
+def layout_legends():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemLegend, QgsLayoutExporter, QgsMarkerSymbol
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Legends")
+    pts, polys, lines = layer("points"), layer("polygons"), layer("lines")
+    # The points in two classes, as a legend lists them.
+    cats = [QgsRendererCategory(v, QgsMarkerSymbol.createSimple({"color": c, "size": "3"}), v.upper()) for v, c in (("a", "200,40,40,255"), ("b", "40,40,200,255"))]
+    pts.setRenderer(QgsCategorizedSymbolRenderer("kind", cats))
+    p.addMapLayers([pts, lines, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Legends")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 10, mm))
+    m.attemptResize(QgsLayoutSize(150, 120, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    legends = []
+    auto = QgsLayoutItemLegend(lay)
+    lay.addLayoutItem(auto)
+    auto.setLinkedMap(m)
+    auto.setTitle("All layers")
+    auto.attemptMove(QgsLayoutPoint(170, 10, mm))
+    legends.append(auto)
+    own = QgsLayoutItemLegend(lay)
+    lay.addLayoutItem(own)
+    own.setLinkedMap(m)
+    own.setTitle("Own list")
+    own.setAutoUpdateModel(False)
+    root = own.model().rootGroup()
+    root.findLayer(lines.id()).setCustomProperty("legend/title-label", "Paths")
+    root.removeLayer(polys)
+    own.setColumnCount(2)
+    own.attemptMove(QgsLayoutPoint(170, 90, mm))
+    legends.append(own)
+    filt = QgsLayoutItemLegend(lay)
+    lay.addLayoutItem(filt)
+    filt.setLinkedMap(m)
+    filt.setTitle("On the map")
+    filt.setLegendFilterByMapEnabled(True)
+    filt.attemptMove(QgsLayoutPoint(10, 140, mm))
+    legends.append(filt)
+    p.layoutManager().addLayout(lay)
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Legends.png"), settings)
+    for l in legends:
+        l.adjustBoxSize()
+    save_project(p, "layout-legends")
+
+
+attempt("layout legends", layout_legends)
 attempt("all styles project", all_styles)
 
 

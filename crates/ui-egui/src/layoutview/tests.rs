@@ -3650,11 +3650,11 @@ fn a_selected_element_is_formatted_in_its_pane() {
     assert_eq!(h.state().layout.selected, ids.get(1).copied());
     h.state_mut().run("ui.pane.format", json!({})).unwrap();
     h.run_steps(2);
-    // The layout out of sight, under the Model Builder or for the map: nothing to edit.
+    // The layout out of sight, under Model Designer or for the map: nothing to edit.
     let hint = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_by_label("Select an element to format it.").is_some();
     (h.state_mut().mb.open, h.state_mut().mb.active) = (true, true);
     h.run_steps(2);
-    assert!(hint(&h), "under the Model Builder");
+    assert!(hint(&h), "under Model Designer");
     (h.state_mut().mb.open, h.state_mut().mb.active) = (false, false);
     h.run_steps(2);
     assert!(!hint(&h));
@@ -4607,4 +4607,54 @@ fn a_legends_column_breaks_are_all_removed_from_the_pane() {
     assert_eq!(h.state().session.undo_depth(), depth + 1);
     assert!(!h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled());
     assert!(h.query_by_label("Remove Column Breaks").is_none());
+}
+
+/// A legend's patch width and height are typed in the Format pane through layout.update, each one
+/// undo step, and a value out of range settles on its limit (#3559).
+#[test]
+fn a_legend_takes_its_patch_size_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Patched", "template": "map"})).unwrap();
+    let legend = app.run("layout.addElement", json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
+    let li = app.session.active_layout.unwrap();
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let patch = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { patch_width, patch_height, .. } => (*patch_width, *patch_height),
+        _ => panic!("a legend"),
+    };
+    assert_eq!(patch(&h), (16.0, 9.0), "the defaults");
+    let type_in = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, label).focus();
+        h.run();
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+    };
+    let undo = h.state().session.undo_depth();
+    type_in(&mut h, "Patch width", "32");
+    assert_eq!(patch(&h), (32.0, 9.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+    type_in(&mut h, "Patch height", "18");
+    assert_eq!(patch(&h), (32.0, 18.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 2, "one step");
+    type_in(&mut h, "Patch width", "500");
+    type_in(&mut h, "Patch height", "1");
+    assert_eq!(patch(&h), (100.0, 3.0), "the limits");
 }

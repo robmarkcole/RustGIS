@@ -77,9 +77,11 @@ mod mapview;
 mod markerimages;
 mod markerpick;
 pub use markerpick::{MarkerImage, marker_file_too_large};
+#[cfg(all(test, target_os = "linux"))]
+mod layout_reach;
 mod matchcount;
 mod measure_units;
-mod modelbuilder;
+mod modeldesigner;
 mod navui;
 mod nldiui;
 mod opendataui;
@@ -105,6 +107,7 @@ pub enum Landed {
     NotRun(String),
 }
 mod annotation;
+mod annotation_classes;
 mod boxedit;
 mod circleedit;
 #[cfg(not(target_arch = "wasm32"))]
@@ -257,7 +260,7 @@ pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qg
 pub const GEOLIBRE_EXTS: &[&str] = &["geolibre", "json"];
 
 /// Extensions offered when opening a project item in the browser (`purpose == "item"`), kept in
-/// sync with [`OPEN_ITEMS`], `ui.reportLayoutFile`, and ModelBuilder's import picker.
+/// sync with [`OPEN_ITEMS`], `ui.reportLayoutFile`, and Model Designer's import picker.
 pub const ITEM_EXTS: &[&str] = &[
     "rgismap",
     "rgismpk",
@@ -425,7 +428,7 @@ pub(crate) struct UnderWay {
 
 /// Where a PDF download's bytes and drawn page land ([`UiState::page_reads`]).
 #[cfg(not(target_arch = "wasm32"))]
-type PageRead = Slot<Result<(Vec<u8>, rustgis_engine::data::raster::Raster), String>>;
+type PageRead = Slot<Result<(Vec<u8>, rustgis_engine::cmd::raster::DownloadRead), String>>;
 
 /// See [`UiState::window_reads`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -469,13 +472,12 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
 fn read_download(
     name: &str,
     bytes: &std::sync::Arc<Vec<u8>>,
-    page: Option<&str>,
-    place: bool,
+    (page, place, layers): (Option<&str>, bool, bool),
     left: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Result<rustgis_engine::data::raster::Raster, String> {
+) -> Result<rustgis_engine::cmd::raster::DownloadRead, String> {
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rustgis_engine::cmd::raster::read_download_shared_page(name, bytes.clone(), page, place)
+        rustgis_engine::cmd::raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
@@ -872,6 +874,8 @@ pub(crate) fn fetch_within(
     timeout: Option<std::time::Duration>,
     ceiling: Reach,
 ) -> Slot<Result<(Vec<u8>, Reach), String>> {
+    #[cfg(all(test, target_os = "linux"))]
+    crate::layout_reach::downloaded();
     let slot: Slot<Result<(Vec<u8>, Reach), String>> = Slot::default();
     let land = slot.clone();
     let done: cache::FetchedDone = Box::new(move |r| {
@@ -1194,7 +1198,7 @@ pub struct UiState {
     /// [`MAX_WINDOW_READS`] reads under way), oldest first: the download, its bytes, and its page
     /// to draw ([`rustgis_engine::cmd::raster::download_page`]).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) page_queue: Vec<(serviceui::Landed, Vec<u8>, (String, Option<String>, bool))>,
+    pub(crate) page_queue: Vec<(serviceui::Landed, Vec<u8>, (String, Option<String>, bool, bool))>,
     /// Service layers whose features are being read page by page (an ArcGIS layer's description
     /// first).
     pub service_pages: Vec<serviceui::PageRead>,
@@ -1640,8 +1644,8 @@ pub struct RustGisApp {
     /// Which layers hold edits their file lacks, for the Layers pane.
     #[cfg(not(target_arch = "wasm32"))]
     syncmark: syncmark::Marks,
-    /// ModelBuilder's view: the model on its canvas.
-    pub mb: modelbuilder::ModelBuilder,
+    /// Model Designer's view: the model on its canvas.
+    pub mb: modeldesigner::ModelDesigner,
     pub ws: workspacepanes::WorkspaceState,
     /// The time slider bar.
     pub time: timebar::TimeBarState,
@@ -2007,7 +2011,7 @@ impl RustGisApp {
             diskwatch: diskwatch::Watch::default(),
             #[cfg(not(target_arch = "wasm32"))]
             syncmark: syncmark::Marks::default(),
-            mb: modelbuilder::ModelBuilder::default(),
+            mb: modeldesigner::ModelDesigner::default(),
             ws: workspacepanes::WorkspaceState::default(),
             time: timebar::TimeBarState::default(),
             plugins: pluginsui::PluginsState::default(),
@@ -2242,7 +2246,13 @@ impl RustGisApp {
         // Which extensions are on, before the tabs they add are looked at.
         extensionsui::load(&mut self);
         self.ui.hidden_tabs = ribbon::current_hidden_tabs(list(self.services.load_pref.as_ref().and_then(|load| load("hidden_tabs"))));
-        self.ui.quick_access = list(self.services.load_pref.as_ref().and_then(|load| load("quick_access")));
+        self.ui.quick_access.clear();
+        for id in list(self.services.load_pref.as_ref().and_then(|load| load("quick_access"))) {
+            let id = keymap::current_id(&id).to_string();
+            if !self.ui.quick_access.contains(&id) {
+                self.ui.quick_access.push(id);
+            }
+        }
         // The browser's GeoLibre tools, loaded in an earlier visit: load them again (the runner
         // comes from the browser's cache).
         if self.services.load_pref.as_ref().and_then(|load| load("geolibre_web")).as_deref() == Some("on") {
@@ -2961,11 +2971,11 @@ impl RustGisApp {
             }
             let r = self.run_by_user(cmd, p);
             self.map.invalidate();
-            // A model file opens in ModelBuilder.
+            // A model file opens in Model Designer.
             if cmd == "model.import"
                 && let Ok(v) = &r
             {
-                modelbuilder::imported(self, v);
+                modeldesigner::imported(self, v);
             }
             return r;
         }
@@ -3763,7 +3773,7 @@ impl RustGisApp {
             if let Some(command) = archive {
                 return readjob::run(self, command, params);
             }
-            if (id == "edit.convertField" || params.get("table").is_some_and(|t| !t.is_null()))
+            if (matches!(id, "edit.convertField" | "edit.addField") || params.get("table").is_some_and(|t| !t.is_null()))
                 && let Some((command, _)) = rustgis_engine::cmd::edit::table_edit_in_background(id)
             {
                 return readjob::run(self, command, params);
@@ -4434,6 +4444,11 @@ impl RustGisApp {
             )?,
             "ui.annotationCancel" => annotation::cancel_read(self),
             "ui.annotationLayer" => annotation::select_layer(self, p)?,
+            "ui.annotationClassField" => annotation_classes::select_field(self, p)?,
+            "ui.annotationClass" => annotation_classes::select_class(self, p)?,
+            "ui.annotationCreateClassField" => annotation_classes::create_field(self)?,
+            "ui.annotationAssignClass" => annotation_classes::assign(self, p)?,
+            "ui.annotationClassColours" => annotation_classes::colours(self)?,
             "ui.pane.editing" => toggle_right(&mut self.ui, RightPane::Editing),
             "ui.pane.design" => toggle_right(&mut self.ui, RightPane::Design),
             "ui.pane.script" => toggle_right(&mut self.ui, RightPane::Script),
@@ -5826,8 +5841,9 @@ impl RustGisApp {
                     return self.run("presentation.export", json!({"presentation": i, "path": path}));
                 }
             }
-            "ui.modelBuilder" => modelbuilder::command(self, p)?,
-            "ui.importModel" => modelbuilder::import(self),
+            // `ui.modelBuilder` is its old id, which scripts may still call.
+            "ui.modelDesigner" | "ui.modelBuilder" => modeldesigner::command(self, p)?,
+            "ui.importModel" => modeldesigner::import(self),
             "ui.catalogView" => self.ws.catalog_view = p.get("on").and_then(Value::as_bool).unwrap_or(!self.ws.catalog_view),
             "ui.itemPopups" => self.ws.item_popups = p.get("on").and_then(Value::as_bool).unwrap_or(!self.ws.item_popups),
             "ui.linkCursors" => self.ws.link_cursors = p.get("on").and_then(Value::as_bool).unwrap_or(!self.ws.link_cursors),
@@ -5890,7 +5906,8 @@ impl RustGisApp {
                 }
             }
             "ui.quickAccess" => {
-                let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?.to_string();
+                let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?;
+                let id = keymap::current_id(id).to_string();
                 if self.ui.quick_access.contains(&id) {
                     self.ui.quick_access.retain(|c| *c != id);
                 } else if self.session.registry.get(&id).is_some() || id.starts_with("ui.") {
@@ -7035,12 +7052,17 @@ impl RustGisApp {
     ///
     /// [`download_page`]: rustgis_engine::cmd::raster::download_page
     #[cfg(not(target_arch = "wasm32"))]
-    fn draw_page(&mut self, landed: serviceui::Landed, bytes: Vec<u8>, (name, page, place): (String, Option<String>, bool)) -> bool {
+    fn draw_page(
+        &mut self,
+        landed: serviceui::Landed,
+        bytes: Vec<u8>,
+        (name, page, place, layers): (String, Option<String>, bool, bool),
+    ) -> bool {
         if self.ui.page_reads.len() + self.ui.window_reads.len() >= MAX_WINDOW_READS {
-            self.ui.page_queue.push((landed, bytes, (name, page, place)));
+            self.ui.page_queue.push((landed, bytes, (name, page, place, layers)));
             return false;
         }
-        let asked = (name.clone(), page.clone(), place);
+        let asked = (name.clone(), page.clone(), place, layers);
         let slot: PageRead = Slot::default();
         let land = slot.clone();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7052,7 +7074,7 @@ impl RustGisApp {
             let turn = window_turn(&leaving);
             let read = match turn {
                 // On a thread no command's catch reaches: a bug must not leave it running forever.
-                Some(_) => read_download(&name, &bytes, page.as_deref(), place, &leaving),
+                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &leaving),
                 None => Err(tl!("given up before it was read: it was cancelled, or its project was closed").to_string()),
             };
             let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone());
@@ -9586,10 +9608,10 @@ mod record_tests {
         bytes.resize(64, 0);
         let bytes = std::sync::Arc::new(bytes);
         let left = std::sync::Arc::new(AtomicBool::new(false));
-        let read = crate::read_download("t.grb", &bytes, None, true, &left).unwrap_err();
+        let read = crate::read_download("t.grb", &bytes, (None, true, false), &left).err().unwrap();
         assert!(!read.contains("cancel"), "{read}");
         left.store(true, Ordering::Relaxed);
-        let cancelled = crate::read_download("t.grb", &bytes, None, true, &left).unwrap_err();
+        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &left).err().unwrap();
         assert!(cancelled.to_lowercase().contains("cancel"), "{cancelled}");
     }
 
@@ -11402,7 +11424,7 @@ mod peer_output_tests {
                 _ => {}
             }
         }
-        for ext in std::iter::once(&"rgislayout").chain(modelbuilder::MODEL_EXTS.iter()) {
+        for ext in std::iter::once(&"rgislayout").chain(modeldesigner::MODEL_EXTS.iter()) {
             assert!(ITEM_EXTS.contains(ext), "ITEM_EXTS is missing .{ext}");
         }
     }

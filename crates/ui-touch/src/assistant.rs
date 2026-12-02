@@ -64,7 +64,7 @@ pub(crate) struct Chat {
     /// The system's text field that was open as the extension was turned off: what it still sends
     /// is not taken, and said once.
     retired: Option<String>,
-    /// The approval "Allow such actions for this conversation" is ticked for.
+    /// The approval "Don't ask again for exactly this action" is ticked for.
     always: Option<Asking>,
     /// The approval card in sight, and when it came: its buttons take taps only after
     /// [`SETTLE`], so a tap meant for what was there before lands on nothing.
@@ -264,7 +264,7 @@ fn doing(app: &RustGisApp) -> String {
     let last = messages.iter().rev().take_while(|e| !matches!(e, Entry::User(_))).find(|e| matches!(e, Entry::Tool { .. }));
     match last {
         Some(Entry::Tool { name, summary, error, .. }) if app.assistant.waiting() => {
-            let step = format!("{} {}", if *error { "✗" } else { "✓" }, plain(app, name, summary));
+            let step = format!("{} {}", if *error { "✗" } else { "✓" }, assistant::plain_call(app, name, summary));
             i18n::fmt("{step} · thinking…", &[("step", &step)])
         }
         _ if app.assistant.waiting() => tl!("Thinking…").to_string(),
@@ -274,42 +274,6 @@ fn doing(app: &RustGisApp) -> String {
             _ => tl!("Working…").to_string(),
         },
     }
-}
-
-/// A tool call in plain words: the command's name, or what the tool does. In logical order: the
-/// caller puts the line it goes into in display form once.
-fn plain(app: &RustGisApp, name: &str, summary: &str) -> String {
-    // A subagent's calls are marked as its.
-    let (mark, summary) = match summary.strip_prefix("↳ ") {
-        Some(rest) => ("↳ ", rest),
-        None => ("", summary),
-    };
-    let first = summary.split_whitespace().next().unwrap_or_default();
-    let words = match name {
-        "run_command" => match app.session.registry.get(first) {
-            // Without the dots of a label that opens a dialog: here it ran.
-            Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
-            None => first.to_string(),
-        },
-        "run_tool" => {
-            let args: serde_json::Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
-            match args.get("tool").and_then(serde_json::Value::as_str) {
-                Some(tool) => i18n::fmt_raw("Ran the tool {tool}", &[("tool", tool)]),
-                None => tl_raw!("Ran a tool").to_string(),
-            }
-        }
-        "list_layers" => tl_raw!("Looked at the layers").to_string(),
-        "view_map" => tl_raw!("Looked at the map").to_string(),
-        "search_commands" => tl_raw!("Looked for a command").to_string(),
-        "search_tools" => tl_raw!("Looked for a tool").to_string(),
-        "describe_tool" => tl_raw!("Read about a tool").to_string(),
-        "read_features" => tl_raw!("Read features").to_string(),
-        "search_docs" | "read_doc" => tl_raw!("Read the user guide").to_string(),
-        "load_skill" => tl_raw!("Loaded a skill").to_string(),
-        "delegate" => tl_raw!("Handed a task to a subagent").to_string(),
-        _ => summary.chars().take(60).collect(),
-    };
-    format!("{mark}{words}")
 }
 
 /// The sheet: its heading, then the provider's settings until one is set up (or while they are
@@ -359,7 +323,7 @@ fn heading(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, set_
                 state.settings = !settings;
             }
         }
-        if has_chat && !settings && icon_button(ui, t, "delete", tl!("New conversation")) {
+        if has_chat && !settings && icon_button(ui, t, "new", tl!("New conversation")) {
             assistant::new_conversation(app);
         }
     });
@@ -396,6 +360,16 @@ fn conversation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat)
     egui::ScrollArea::vertical().id_salt("touch_assistant_messages").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         messages(app, ui, t);
+        if assistant::can_continue(app) {
+            let ctx = ui.ctx().clone();
+            if action(ui, t, tl!("Continue"), ui.available_width(), true, true) {
+                assistant::resume(app, false, &ctx);
+            }
+            let limited = app.assistant.config().is_some_and(|c| c.pause_after().is_some());
+            if limited && action(ui, t, tl!("Continue and don't pause again"), ui.available_width(), false, true) {
+                assistant::resume(app, true, &ctx);
+            }
+        }
     });
 }
 
@@ -403,7 +377,7 @@ fn conversation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat)
 fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.assistant.messages().is_empty() && !app.assistant.waiting() {
         let hint = tl!(
-            "Ask about the map, or tell the Assistant what to do with it. It runs RustGIS's commands for you; every change it makes can be undone."
+            "Ask about the map, or tell the Assistant what to do with it. It runs RustGIS's commands for you. Changes to the project can be undone; files it writes can't."
         );
         ui.label(RichText::new(hint).size(15.0).color(t.text_dim));
         return;
@@ -428,7 +402,8 @@ fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             Entry::Tool { name, summary, result, error } => {
                 let (mark, ink) = if *error { ("✗", t.red) } else { ("✓", t.green) };
-                let head = RichText::new(i18n::display(&format!("{mark} {}", plain(app, name, summary)))).size(14.0).color(ink);
+                let head =
+                    RichText::new(i18n::display(&format!("{mark} {}", assistant::plain_call(app, name, summary)))).size(14.0).color(ink);
                 egui::CollapsingHeader::new(head).id_salt(("touch_assistant_tool", i)).show(ui, |ui| {
                     ui.label(RichText::new(summary).monospace().small());
                     let shown: String = result.chars().take(2000).collect();
@@ -445,6 +420,11 @@ fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.label(RichText::new(i18n::note(n)).size(13.0).italics().color(t.text_dim));
             }
         }
+    }
+    if !app.assistant.busy()
+        && let Some(line) = app.assistant.usage_line()
+    {
+        ui.label(RichText::new(line).size(13.0).color(t.text_dim));
     }
     if app.assistant.waiting() {
         match app.assistant.preview() {
@@ -463,7 +443,7 @@ fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// The approval waiting, as a card: what would run, Stop, Decline and Allow a finger's height,
-/// and "Allow such actions for this conversation" where the action may be. `room` is the sheet's
+/// and "Don't ask again for exactly this action" where the action may be. `room` is the sheet's
 /// body: the details scroll in what the card's other rows leave of it.
 ///
 /// Its widgets are its approval's own, and take taps only once it has been in sight a moment: a
@@ -495,7 +475,7 @@ fn card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, approva
                 }
                 let width = ui.available_width();
                 let mut always = approval.can_always && state.always.as_ref() == Some(&approval.asked);
-                if approval.can_always && toggle_chip(ui, t, tl!("Allow such actions for this conversation"), width, always) && settled {
+                if approval.can_always && toggle_chip(ui, t, tl!("Don't ask again for exactly this action"), width, always) && settled {
                     always = !always;
                     state.always = always.then(|| approval.asked.clone());
                 }
@@ -666,6 +646,29 @@ fn settings_form(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat
                     cfg.openrouter_private = !cfg.openrouter_private;
                 }
             }
+        }
+        let tokens = assistant::showing_tokens(app);
+        if toggle_chip(ui, t, tl!("Show the tokens each message uses"), ui.available_width(), tokens) {
+            assistant::show_tokens(app, !tokens);
+        }
+        label(ui, t, tl!("Pause long runs after this many steps"));
+        let after = cfg.pause_after();
+        // A number set elsewhere is offered among the usual ones.
+        let mut steps = vec![10, provider::METERED_STEPS, 200, 1000];
+        steps.extend(after);
+        steps.sort_unstable();
+        steps.dedup();
+        let mut list = vec![("off".to_string(), tl!("Never").to_string())];
+        list.extend(steps.iter().map(|n| (n.to_string(), n.to_string())));
+        let shown = after.map_or("off".to_string(), |n| n.to_string());
+        let mut chosen = shown.clone();
+        super::chips(ui, t, "touch_assistant_pause", &list, &mut chosen);
+        // A tap on the one chosen gives an empty value: the default, which follows the
+        // provider's billing.
+        if chosen.is_empty() {
+            cfg.pause = provider::Pause::ByBilling;
+        } else if chosen != shown {
+            assistant::pause_choice(&mut cfg, chosen.parse().ok());
         }
         if let Some(why) = cfg.missing() {
             ui.label(RichText::new(tl!(why)).size(14.0).color(t.amber));
@@ -851,8 +854,8 @@ mod tests {
         held.touch(&[corner]);
         assert_eq!(sheet(&held.ctx), Sheet::None);
         assert_eq!(held.app.session.map().camera, camera);
-        // ModelBuilder in the map's place has its own buttons there: Layers is on the bar then.
-        crate::run(&mut held.app, "ui.modelBuilder", json!({}));
+        // Model Designer in the map's place has its own buttons there: Layers is on the bar then.
+        crate::run(&mut held.app, "ui.modelDesigner", json!({}));
         assert_eq!(bar(&mut held), ["Layers", "Add Data", "Capture", "Assistant", "More"]);
         let back = held.find("Back to the map").unwrap().center();
         held.touch(&[back]);
@@ -1041,7 +1044,7 @@ mod tests {
         let before = i18n::current();
         i18n::set_current(i18n::Lang::from_code("fa").unwrap());
         let logical = tl_raw!("Add PostGIS Layer").to_string();
-        let words = plain(&held.app, "run_command", "pg.addLayer {}");
+        let words = assistant::plain_call(&held.app, "run_command", "pg.addLayer {}");
         let line = |step: &str| i18n::fmt("{step} · thinking…", &[("step", step)]);
         let (once, twice) = (line(&format!("✓ {words}")), line(&format!("✓ {}", i18n::display(&words))));
         i18n::set_current(before);
@@ -1083,6 +1086,38 @@ mod tests {
         held.frame(Vec::new());
         assert!(held.app.assistant.messages().iter().any(|e| matches!(e, Entry::User(t) if t == "Label the cities")));
         assert_eq!(held.app.assistant.input, "", "Enter sent it, adding no line");
+    }
+
+    #[test]
+    fn a_paused_run_goes_on_from_the_sheet() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        let ctx = held.ctx.clone();
+        let mut cfg = held.app.assistant.config().cloned().unwrap();
+        let before = (cfg.clone(), held.app.assistant.remember_key());
+        assistant::pause_choice(&mut cfg, Some(1));
+        assistant::apply_settings(&mut held.app, cfg, before, &ctx);
+        let step = |id| command(id, "map.zoomIn", json!({}));
+        answering(&mut held, vec![step("a"), step("b"), step("c"), say("Done zooming.")]);
+        raise(&held.ctx, Height::Full);
+        held.app.assistant.input = "Zoom in".into();
+        let send = held.find("Send").unwrap().center();
+        held.touch(&[send]);
+        held.frame(Vec::new());
+        assert!(held.find("Paused after 1 steps.").is_some());
+        let on = held.find("Continue").unwrap().center();
+        held.touch(&[on]);
+        held.frame(Vec::new());
+        // Paused again, until told not to.
+        assert!(assistant::can_continue(&held.app));
+        let on = held.find("Continue and don't pause again").unwrap().center();
+        held.touch(&[on]);
+        for _ in 0..4 {
+            held.frame(Vec::new());
+        }
+        assert_eq!(held.app.assistant.config().unwrap().pause_after(), None);
+        assert!(held.app.assistant.messages().iter().any(|e| matches!(e, Entry::Assistant(t) if t == "Done zooming.")));
+        assert!(held.find("Continue").is_none());
     }
 
     #[test]

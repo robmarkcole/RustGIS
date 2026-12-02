@@ -303,8 +303,9 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// The Workflow Manager: jobs with their status.
 pub fn jobs(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
     message(app, ui);
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.ws.job_name).hint_text(tl!("New job name")).desired_width(170.0));
+    ui.horizontal_wrapped(|ui| {
+        let width = crate::widgets::fit(ui, 170.0);
+        ui.add(egui::TextEdit::singleline(&mut app.ws.job_name).hint_text(tl!("New job name")).desired_width(width));
         if ui.button(tl!("Add Job")).on_hover_text(tl!("The job covers the map view")).clicked() {
             let name = app.ws.job_name.trim().to_string();
             if run(app, "job.new", json!({"name": name, "viewExtent": true})).is_some() {
@@ -1077,7 +1078,7 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         items.push(("run", tk.name.clone(), "Task", None));
     }
     for m in &p.models {
-        items.push(("modelbuilder", m.name.clone(), "Model", Some(json!({"cmd": "ui.modelBuilder", "name": m.name}))));
+        items.push(("modelbuilder", m.name.clone(), "Model", Some(json!({"cmd": "ui.modelDesigner", "name": m.name}))));
     }
     for f in &p.folders {
         items.push(("add_folder", f.clone(), "Folder", None));

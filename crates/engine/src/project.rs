@@ -101,6 +101,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
+    "raster-shared-files",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -131,6 +132,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-patch-size",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -160,6 +162,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-crs",
     "shaded-relief-generalize",
     PROJECT_OPEN_LAYOUT,
+    "label-obstacles",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -939,7 +942,7 @@ pub struct ProjectedCells {
 }
 
 /// A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer
-/// of step n (1-based). A model drawn in ModelBuilder keeps its `graph` too, which is what runs;
+/// of step n (1-based). A model drawn in Model Designer keeps its `graph` too, which is what runs;
 /// `steps` then holds the same tools in run order, for older versions and web tools.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -951,7 +954,7 @@ pub struct Model {
     pub graph: Option<ModelGraph>,
 }
 
-/// A model as ModelBuilder draws it: input, tool and output nodes joined by edges from an output
+/// A model as Model Designer draws it: input, tool and output nodes joined by edges from an output
 /// port to an input port (see `crate::model`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

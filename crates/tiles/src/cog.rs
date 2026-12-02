@@ -1281,8 +1281,9 @@ fn get_tile_at(
     // it to land, then reads the tile again (#2814), so no old tile reaches its overview.
     let header = Arc::as_ptr(&info) as usize;
     let joins = |reach: crate::address::Reach, from: usize| reach == started_reach && (from == header || !is_local_file(&url));
-    // A tile the file leaves out (GDAL's sparse files: no bytes) is empty: kept as any other, so
-    // a window over it is whole at once rather than asking for it at every draw.
+    // A tile the file leaves out (GDAL's sparse files: no bytes) holds 0, or no data where the file
+    // has a no-data value: kept as any other, so a window over it is whole at once rather than
+    // asking for it at every draw.
     if len == 0 {
         let key = (url.clone(), level, idx);
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
@@ -1297,7 +1298,7 @@ fn get_tile_at(
         let empty = match t.used(&key, started_reach) {
             Some(b) => b,
             None => {
-                let b: Bands = Arc::new(vec![vec![f32::NAN; per_band]; nb].into());
+                let b: Bands = Arc::new(vec![vec![info.layout.absent_value(); per_band]; nb].into());
                 // Kept only under the file's current header, as a decoded tile is (a local file
                 // written again since is read again).
                 let current = !is_local_file(&url)
@@ -1555,6 +1556,7 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         alpha: info.alpha.and_then(|a| shown.iter().rposition(|b| *b == a)),
         alpha_max: rustgis_data::raster::alpha_max(info.layout.data_type),
         palette: info.palette(look).map(<[[u8; 4]]>::to_vec),
+        invert: info.layout.white_is_zero,
         aef: look.aef,
         stretch: stretch.to_vec(),
     };
@@ -1581,6 +1583,8 @@ struct Pen {
     alpha_max: f32,
     /// A palette image's colours, by value (no stretch).
     palette: Option<Vec<[u8; 4]>>,
+    /// Grey is drawn the other way round (the file says 0 is white).
+    invert: bool,
     aef: bool,
     stretch: Vec<(f32, f32)>,
 }
@@ -1628,7 +1632,7 @@ fn paint(pen: &Pen, spots: &[Option<(u32, usize)>], wanted: &[u32], tiles: &[Pic
             if !g.is_finite() {
                 continue;
             }
-            let g = scale(0, g);
+            let g = if pen.invert { 255 - scale(0, g) } else { scale(0, g) };
             [g, g, g, a]
         };
         if let Some(out) = rgba.get_mut(k * 4..k * 4 + 4) {
@@ -2029,7 +2033,7 @@ const STRIP_RUNS_AT_ONCE: usize = 8;
 /// The chunks of `chunks` (in the order of the file's index) split into runs whose bytes follow
 /// one another in the file, or with at most `gap` bytes between two, of at most `max` bytes each
 /// (gaps counted) unless a chunk alone is larger: each run (a range of places in `chunks`) is one
-/// request. A chunk without bytes is in no run (no data).
+/// request. A chunk without bytes is in no run (see [`cog::Layout::absent_value`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn strip_runs(l: &Level, chunks: &[u32], max: u64, gap: u64) -> Vec<std::ops::Range<usize>> {
     let place = |c: u32| Some((*l.offsets.get(c as usize)?, *l.counts.get(c as usize)?));
@@ -2079,6 +2083,21 @@ fn read_strips(
         for (i, &b) in bands.iter().enumerate() {
             let (c, at) = info.layout.chunk(l, strip, b).ok_or_else(|| format!("no band {} in strip {strip}", b + 1))?;
             wanted.entry(c).or_default().push((i, at));
+        }
+    }
+    // Those the file leaves out (no bytes, as a tile is) are in no run: 0, or no data where the
+    // file has a no-data value.
+    let left_out = |c: u32| l.counts.get(c as usize) == Some(&0);
+    let fill = info.layout.absent_value();
+    if !fill.is_nan() && wanted.keys().any(|&c| left_out(c)) {
+        let blank: cog::Tile = vec![vec![fill; l.tile_width.max(1) as usize * th as usize]; info.layout.chunk_bands()].into();
+        for (&c, places) in wanted.iter().filter(|(c, _)| left_out(**c)) {
+            let strip = c % l.tiles().max(1);
+            for &(i, b) in places {
+                if let Some(out) = outs.get_mut(i) {
+                    window.copy(&blank, b, (0, strip.saturating_mul(th), l.tile_width.max(1), th), out);
+                }
+            }
         }
     }
     let chunks: Vec<u32> = wanted.keys().copied().collect();
@@ -2221,6 +2240,41 @@ mod tests {
         assert_eq!(bytes.load(Ordering::SeqCst) - header, strips, "only the window's strips are read");
         assert_eq!(asked.load(Ordering::SeqCst) - headers, 1, "in one request");
         assert!(strips < file.len() as u64 / 3);
+        crate::cache::clear_fetcher();
+        super::forget_file(url);
+    }
+
+    /// A strip the file leaves out (a sparse file's: no offset, no bytes) is read as 0 in a window,
+    /// the file giving no no-data value, as GDAL reads it, and isn't asked for (#2761).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_strip_a_sparse_file_leaves_out_is_0_in_a_window() {
+        let _turn = crate::cache::turn();
+        let mut file = cog::example_strips(300, 200, 2);
+        // Strip 30 (rows 60 and 61) left out: its offset and byte count set to 0.
+        let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(&file[..4], b"II*\0", "a little-endian classic TIFF");
+        let ifd = at32(&file, 4);
+        for e in (0..u16::from_le_bytes([file[ifd], file[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+            if [273u16, 279].contains(&u16::from_le_bytes([file[e], file[e + 1]])) {
+                let size = if file[e + 2] == 3 { 2 } else { 4 };
+                let table = at32(&file, e + 8);
+                file[table + 30 * size..table + 31 * size].fill(0);
+            }
+        }
+        let (_, asked) = serve_strips(Arc::new(file), Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://sparse-strips.invalid/scene.tif";
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let info = super::window_info_until(url, &never).unwrap();
+        assert_eq!(info.layout.nodata, None);
+        let before = asked.load(Ordering::SeqCst);
+        let values = super::read_values_blocking(&info, url, 0, 0, (40, 90), (51, 101)).unwrap();
+        for (i, v) in values.iter().enumerate() {
+            let (x, y) = (40 + i as i32 % 50, 51 + i as i32 / 50);
+            let want = if (60..62).contains(&y) { 0.0 } else { (7 * x - 3 * y) as f32 };
+            assert_eq!(*v, want, "cell ({x}, {y})");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst) - before, 2, "the strips before it and after it, not it");
         crate::cache::clear_fetcher();
         super::forget_file(url);
     }
@@ -3028,7 +3082,7 @@ mod tests {
         red[1] = f32::NAN;
         let tile: Picked = vec![(Arc::new(vec![red].into()), 0), (chunk(20.0), 0), (chunk(30.0), 0)];
         let spots: Vec<Option<(u32, usize)>> = (0..(SIZE * SIZE) as usize).map(|k| if k < 2 { Some((7, k)) } else { None }).collect();
-        let pen = Pen { rgb: true, alpha: None, alpha_max: 255.0, palette: None, aef: false, stretch: vec![(0.0, 40.0); 3] };
+        let pen = Pen { rgb: true, alpha: None, alpha_max: 255.0, palette: None, invert: false, aef: false, stretch: vec![(0.0, 40.0); 3] };
         let out = paint(&pen, &spots, &[7], &[tile]).unwrap();
         let px = &out[crate::cache::RAW.len() + 8..];
         assert_eq!(&px[..4], &[64, 128, 191, 255]);
@@ -3063,12 +3117,18 @@ mod tests {
         let px = |out: Vec<u8>| out[crate::cache::RAW.len() + 8..crate::cache::RAW.len() + 8 + 12].to_vec();
         // A 16-bit pan band and its 16-bit alpha band: opaque, half, hidden.
         let tile: Picked = vec![(chunk(vec![500.0, 1000.0, 1000.0, 0.0]), 0), (chunk(vec![65535.0, 32768.0, 0.0, 0.0]), 0)];
-        let pen = Pen { rgb: false, alpha: Some(1), alpha_max: 65535.0, palette: None, aef: false, stretch: vec![(0.0, 1000.0)] };
-        assert_eq!(px(paint(&pen, &spots, &[7], &[tile]).unwrap()), [128, 128, 128, 255, 255, 255, 255, 128, 0, 0, 0, 0]);
+        let pen =
+            Pen { rgb: false, alpha: Some(1), alpha_max: 65535.0, palette: None, invert: false, aef: false, stretch: vec![(0.0, 1000.0)] };
+        let drawn = |pen: &Pen| px(paint(pen, &spots, &[7], std::slice::from_ref(&tile)).unwrap());
+        assert_eq!(drawn(&pen), [128, 128, 128, 255, 255, 255, 255, 128, 0, 0, 0, 0]);
+        // 0 as white: the grey the other way round, not its alpha (#2761).
+        let white = Pen { invert: true, ..pen };
+        assert_eq!(drawn(&white), [127, 127, 127, 255, 0, 0, 0, 128, 0, 0, 0, 0]);
         // A palette image: each value its colour, a transparent one or one past the table nothing.
         let tile: Picked = vec![(chunk(vec![1.0, 2.0, 9.0, 0.0]), 0)];
         let table = vec![[0, 0, 0, 255], [200, 10, 20, 255], [0, 0, 0, 0]];
-        let pen = Pen { rgb: false, alpha: None, alpha_max: 255.0, palette: Some(table), aef: false, stretch: vec![(0.0, 255.0)] };
+        let pen =
+            Pen { rgb: false, alpha: None, alpha_max: 255.0, palette: Some(table), invert: false, aef: false, stretch: vec![(0.0, 255.0)] };
         let out = px(paint(&pen, &spots, &[7], &[tile]).unwrap());
         assert_eq!(&out[..4], &[200, 10, 20, 255]);
         assert_eq!(&out[4..8], &[0, 0, 0, 0], "a transparent colour");
@@ -3321,7 +3381,8 @@ mod tests {
             assert!(old_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err());
             let new = new_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             if reader == Reach::Public {
-                assert!(new.unwrap().iter().flatten().all(|v| v.is_nan()));
+                // No no-data value: 0, as GDAL reads it.
+                assert!(new.unwrap().iter().flatten().all(|v| *v == 0.0));
             } else {
                 assert!(new.is_err());
             }

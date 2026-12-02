@@ -247,6 +247,8 @@ pub struct Layout {
     /// a colour table too short for its pixels. One line each, for a window to say (AGENTS.md,
     /// Never silent); drawing in place shows the file grey without them, as before.
     pub lost: crate::loss::Notes,
+    /// The file says 0 is white, as [`super::Raster::white_is_zero`].
+    pub white_is_zero: bool,
     /// Who holds the rights to the picture (its Copyright tag), as [`super::Raster::copyright`].
     pub copyright: Option<String>,
     /// The file is in strips, not tiles (#2592): each level's tiles are its strips, as wide as the
@@ -266,6 +268,13 @@ impl Layout {
             pixel_height: self.transform.pixel_height * f64::from(fh) / f64::from(level.height.max(1)),
             ..self.transform
         }
+    }
+
+    /// What a tile or strip the file leaves out holds (a sparse file's: no offset, no bytes): its
+    /// no-data value, as decoded (NaN), or 0 where it gives none. GDAL writes a sparse file without
+    /// the blocks whose cells are all that value, and reads them back as it.
+    pub fn absent_value(&self) -> f32 {
+        if self.nodata.is_some() { f32::NAN } else { 0.0 }
     }
 
     /// How many bands one chunk (a tile's bytes) holds: one when they are stored apart.
@@ -356,6 +365,7 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     // An RGB image with more bands (shown to the decoder as grey, see `Unpaletted`): every band,
     // the first three red, green and blue.
     let wide_rgb = rd.first_is_wide_rgb();
+    let white_is_zero = rd.first_white_is_zero();
     let mut dec = Decoder::new(rd).map_err(err)?.with_limits(limits());
     let Some(geo) = super::geotiff::cog_geo(&mut dec)? else {
         return Ok(Parse::NotTiled("a rotated image, or one without coordinates, is read whole".into()));
@@ -365,7 +375,11 @@ fn read_layout(r: Sparse) -> Result<Parse> {
         ColorType::Gray(_) => (1, ColorHint::Gray),
         ColorType::GrayA(_) => (2, ColorHint::GrayAlpha),
         ColorType::RGB(_) => (3, ColorHint::Rgb { alpha: false }),
-        ColorType::YCbCr(_) if dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(7) => {
+        // A chunk's three bands are turned into colours together, so they are read together.
+        ColorType::YCbCr(_)
+            if super::geotiff::is_ycbcr_jpeg(&mut dec)
+                && dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok().flatten() != Some(2) =>
+        {
             (3, ColorHint::Rgb { alpha: false })
         }
         ColorType::RGBA(_) => (4, ColorHint::Rgb { alpha: true }),
@@ -411,7 +425,7 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     let copyright = match super::geotiff::copyright_of(tag(&mut dec, Tag::Copyright)?) {
         Ok(c) => c,
         Err(said) => {
-            lost.push(said);
+            lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedCopyright, said));
             None
         }
     };
@@ -658,6 +672,7 @@ fn read_layout(r: Sparse) -> Result<Parse> {
         palette,
         described,
         lost,
+        white_is_zero,
         copyright,
         strips,
     })))
@@ -760,6 +775,10 @@ pub fn decode_tile_counted(header: &Sparse, layout: &Layout, level: usize, index
                 }
             }
         }
+    }
+    // Each level by its own header, as the whole-file reader reads the level it picks (#2761).
+    if super::geotiff::is_ycbcr_jpeg(&mut dec) {
+        super::geotiff::ycbcr_to_rgb(&mut out);
     }
     if let Some(nd) = layout.nodata {
         let nd = nd as f32;
@@ -1142,6 +1161,16 @@ pub fn example_with(e: &Example) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// What a sparse file leaves out is 0, or no data where the file has a no-data value.
+    #[test]
+    fn a_left_out_tile_is_0_or_no_data() {
+        let file = example_with(&Example { size: 256, tile: 64, sparse: true, ..Example::default() });
+        let Ok(Parse::Done(mut l)) = layout(&Sparse::default().with(0, file)) else { panic!("not a COG") };
+        assert_eq!(l.absent_value(), 0.0);
+        l.nodata = Some(7.0);
+        assert!(l.absent_value().is_nan());
+    }
     /// ESA CCI Biomass's 1 km map (#2496): 18 bands interleaved in 512-pixel tiles, 4.7 million values
     /// a tile, open; a tile past the limit says what it takes, the limit and what to do.
     #[test]
@@ -1231,6 +1260,19 @@ pub(crate) mod tests {
         let file = super::super::cogwrite::write(&r, 0).unwrap();
         let credited = layout_of(file.clone());
         assert_eq!(credited.copyright.as_deref(), Some("Example Survey"));
+        // A supplied tag of the wrong TIFF type is omitted and classified on both read routes.
+        let mut bad = file.clone();
+        let ifd = u32::from_le_bytes(bad[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes(bad[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let entry = (0..n).map(|i| ifd + 2 + i * 12).find(|&e| bad[e..e + 2] == 33432u16.to_le_bytes()).unwrap();
+        bad[entry + 2..entry + 4].copy_from_slice(&1u16.to_le_bytes());
+        let omitted = layout_of(bad.clone());
+        assert!(omitted.copyright.is_none());
+        let full = super::super::geotiff::read(std::io::Cursor::new(bad), "bad").unwrap();
+        for notes in [&omitted.lost, &full.lost] {
+            let note = notes.iter().find(|n| n.text.starts_with("its Copyright tag:")).unwrap();
+            assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedCopyright));
+        }
         // Everything but the tag's own bytes held: the layout asks for them rather than say the
         // copyright is lost, and reads it once they are in.
         let at = file.windows(14).position(|w| w == b"Example Survey").unwrap();
