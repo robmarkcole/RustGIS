@@ -7764,8 +7764,10 @@ impl RustGisApp {
             && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
             && let Some(map) = self.session.project.maps.first_mut()
             && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
+            && map.basemap != basemap
         {
             map.basemap = basemap;
+            self.session.revision = self.session.revision.wrapping_add(1);
         }
         // The MCP relay: what attached agents sent runs here, on this session, before the frame
         // draws (Session lives on this thread; the listener only queues messages).
@@ -12490,9 +12492,12 @@ mod look_tests {
             [(None, Basemap::Paper), (Some(egui::Theme::Dark), Basemap::Midnight), (Some(egui::Theme::Light), Basemap::Midnight)]
         {
             let input = egui::RawInput { system_theme, ..Default::default() };
+            let basemap_changed = app.session.map().basemap != expected;
+            let revision = app.session.revision;
             let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
             output.textures_delta.clear();
             assert_eq!(app.session.map().basemap, expected);
+            assert_eq!(app.session.revision, revision.wrapping_add(u64::from(basemap_changed)));
         }
     }
 
