@@ -1178,7 +1178,7 @@ fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
     match id {
         "map.basemap" => {
             params.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case("blank"))
-                && params.get("color").and_then(Value::as_str).is_some()
+                && crate::cmd::opaque_color(params, "color").is_ok_and(|paper| paper.flatten().is_some())
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_blank_paper)),
         _ => false,
@@ -5414,6 +5414,7 @@ mod tests {
             (json!({"name": "blank", "color": "#F1EADF"}), true),
             (json!({"name": "Blank", "color": "#101820"}), true),
             (json!({"name": "blank", "color": "#ffffff"}), true),
+            (json!({"name": "blank", "color": "invalid"}), false),
             (json!({"name": "blank", "color": null}), false),
             (json!({"name": "blank"}), false),
             (json!({"name": "paper", "color": "#F1EADF"}), false),

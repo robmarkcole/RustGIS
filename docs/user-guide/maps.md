@@ -534,8 +534,8 @@ place names there. On the desktop, its optional `url` selects another Valhalla s
 </figure>
 
 **Home › Add › Basemap** offers five built-in basemaps drawn from a world outline (Paper, Midnight,
-Ocean, Atlas, Blank), which need no network. New maps start with Midnight in Dark mode and Paper
-in Light mode. Opening a saved map restores its basemap.
+Ocean, Atlas, Blank), which need no network. In the app, new maps start with Midnight in Dark mode
+and Paper in Light mode. In the CLI and Python, an additional map inherits the active map’s basemap. Opening a saved map restores its basemap.
 
 Blank uses the interface canvas colour around layers. To give a Blank map a fixed paper colour,
 including white, use **Paper color** in the basemap gallery

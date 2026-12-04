@@ -4060,7 +4060,12 @@ impl RustGisApp {
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
                 rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
             }
-            AppDispatch::Direct if id.starts_with("ui.") => self.run_ui(id, &params),
+            AppDispatch::Direct if id.starts_with("ui.") => {
+                let result = self.run_ui(id, &params);
+                // A relay can create a map directly in the session before the next frame.
+                self.session.new_map_basemap = Some(self.theme_basemap());
+                result
+            }
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
             AppDispatch::Direct => self.session.run(id, &params),
         };
@@ -8185,14 +8190,16 @@ impl RustGisApp {
         }
         self.flush_cjk_scan_notice();
         self.refresh_themes(ctx);
+        let system_theme = ctx.system_theme();
         if self.ui.dark_follows_system
-            && let Some(system) = ctx.system_theme()
+            && let Some(system) = system_theme
         {
             self.ui.dark = system == egui::Theme::Dark;
         }
         let basemap = self.theme_basemap();
         self.session.new_map_basemap = Some(basemap);
-        if self.startup_theme_project.take() == Some(self.session.opened)
+        if (!self.ui.dark_follows_system || system_theme.is_some())
+            && self.startup_theme_project.take() == Some(self.session.opened)
             && let Some(map) = self.session.project.maps.first_mut()
             && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
         {
@@ -12459,6 +12466,8 @@ mod look_tests {
         let mut app = app_with(&[]);
         for (dark, expected) in [(true, Basemap::Midnight), (false, Basemap::Paper)] {
             app.run("ui.theme", serde_json::json!({"dark": dark})).unwrap();
+            app.session.run("map.new", &serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected, "direct session commands see the theme immediately");
             app.run("project.new", serde_json::Value::Null).unwrap();
             assert_eq!(app.session.map().basemap, expected);
             app.run("map.basemap", serde_json::json!({"name": "blank", "color": "#ffffff"})).unwrap();
@@ -12479,11 +12488,13 @@ mod look_tests {
         let ctx = egui::Context::default();
         let mut app = app_with(&[]);
         app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            let input = egui::RawInput { system_theme: Some(theme), ..Default::default() };
+        for (system_theme, expected) in
+            [(None, Basemap::Paper), (Some(egui::Theme::Dark), Basemap::Midnight), (Some(egui::Theme::Light), Basemap::Midnight)]
+        {
+            let input = egui::RawInput { system_theme, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
             output.textures_delta.clear();
-            assert_eq!(app.session.map().basemap, Basemap::Midnight);
+            assert_eq!(app.session.map().basemap, expected);
         }
     }
 

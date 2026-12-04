@@ -1051,6 +1051,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
     let key = [
         other as f64,
+        // Pack the RGBA backdrop into the cache key so a theme switch redraws the split map.
         f64::from(u32::from_be_bytes(m.palette().0.0)),
         revision as f64,
         m.camera.center.x,
