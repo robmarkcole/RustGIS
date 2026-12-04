@@ -1318,6 +1318,7 @@ fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     let basemap = Basemap::from_code(n).ok_or_else(|| format!("unknown basemap '{n}'"))?;
     // The blank basemap's paper (#2532): absent keeps it, null takes it off (white).
     let paper = super::opaque_color(p, "color")?;
+    s.basemap_choices = s.basemap_choices.wrapping_add(1);
     let m = s.map_mut();
     m.basemap = basemap;
     // A built-in basemap takes the place of the web basemaps (tile overlays stay).

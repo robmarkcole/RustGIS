@@ -1720,7 +1720,7 @@ pub struct RustGisApp {
     frame_start: Option<web_time::Instant>,
     applied_theme: Option<(String, bool)>,
     /// A fresh startup project created before the window reported the system theme.
-    startup_theme_project: Option<u64>,
+    startup_theme_project: Option<(u64, u64)>,
     /// The themes the app can offer: built in, then the ones in the user's themes folder.
     pub themes: Vec<theme::Theme>,
     /// The theme files that did not load, with the reason.
@@ -3511,7 +3511,7 @@ impl RustGisApp {
             (Some(true), _) | (None, StartWith::Blank) => {
                 self.run("project.new", Value::Null)?;
                 if self.ui.dark_follows_system && self.applied_theme.is_none() {
-                    self.startup_theme_project = Some(self.session.opened);
+                    self.startup_theme_project = Some((self.session.opened, self.session.basemap_choices()));
                 }
                 false
             }
@@ -4069,9 +4069,6 @@ impl RustGisApp {
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
             AppDispatch::Direct => self.session.run(id, &params),
         };
-        if r.is_ok() && id == "map.basemap" {
-            self.startup_theme_project = None;
-        }
         r = self.deliver_gp_files(r);
         // A reload acknowledges what it read; a save into a watched file is RustGIS's own write.
         #[cfg(not(target_arch = "wasm32"))]
@@ -8199,7 +8196,7 @@ impl RustGisApp {
         let basemap = self.theme_basemap();
         self.session.new_map_basemap = Some(basemap);
         if (!self.ui.dark_follows_system || system_theme.is_some())
-            && self.startup_theme_project.take() == Some(self.session.opened)
+            && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
             && let Some(map) = self.session.project.maps.first_mut()
             && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
         {
@@ -12496,6 +12493,17 @@ mod look_tests {
             output.textures_delta.clear();
             assert_eq!(app.session.map().basemap, expected);
         }
+    }
+
+    #[test]
+    fn first_system_theme_preserves_an_explicit_basemap() {
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        app.session.run("map.basemap", &serde_json::json!({"name": "paper"})).unwrap();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        ctx.run_ui(input, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert_eq!(app.session.map().basemap, rustgis_engine::map::Basemap::Paper);
     }
 
     #[test]

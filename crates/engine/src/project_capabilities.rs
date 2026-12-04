@@ -471,6 +471,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
     ("blank-paper", command_uses_blank_paper),
+    ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
@@ -1172,15 +1173,23 @@ fn command_colours_the_page(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A `map.basemap` command that gives the blank basemap a paper colour (#2532): an older reader
-/// ignores `color` and draws white. An explicit colour, including white, is fixed paper.
+/// Explicit white has a separate capability because older commands clear it.
+fn command_uses_white_blank_paper(id: &str, params: &Value) -> bool {
+    command_sets_blank_paper(id, params, command_uses_white_blank_paper, true)
+}
+
 fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
+    command_sets_blank_paper(id, params, command_uses_blank_paper, false)
+}
+
+fn command_sets_blank_paper(id: &str, params: &Value, scan: fn(&str, &Value) -> bool, white: bool) -> bool {
     match id {
         "map.basemap" => {
             params.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case("blank"))
-                && crate::cmd::opaque_color(params, "color").is_ok_and(|paper| paper.flatten().is_some())
+                && crate::cmd::opaque_color(params, "color")
+                    .is_ok_and(|paper| paper.flatten().is_some_and(|color| (color == rustgis_map::Rgba::rgb(255, 255, 255)) == white))
         }
-        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_blank_paper)),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, scan)),
         _ => false,
     }
 }
@@ -3310,6 +3319,7 @@ mod tests {
             (&["layout-table-rows"], "layout.update", json!({"element": 1, "selectedOnly": true})),
             (&["layout-scale-bar-details"], "layout.update", json!({"element": 1, "subdivisions": 2})),
             (&["blank-paper"], "map.basemap", json!({"name": "blank", "color": "#112233"})),
+            (&["blank-paper-white"], "map.basemap", json!({"name": "blank", "color": "#FFFFFF"})),
             (&["layout-frame-border"], "layout.update", json!({"element": 1, "border": {}})),
             (&["layout-section"], "layout.update", json!({"element": 1, "section": {"name": "A", "y": 0}})),
             (&["layout-profile"], "layout.import", json!({"text": profile_layout})),
@@ -5410,14 +5420,14 @@ mod tests {
         assert!(clean["maps"][0].get("paper").is_none());
         // A saved command that gives the blank basemap a colour needs it too; null or
         // another basemap doesn't.
-        for (params, required) in [
-            (json!({"name": "blank", "color": "#F1EADF"}), true),
-            (json!({"name": "Blank", "color": "#101820"}), true),
-            (json!({"name": "blank", "color": "#ffffff"}), true),
-            (json!({"name": "blank", "color": "invalid"}), false),
-            (json!({"name": "blank", "color": null}), false),
-            (json!({"name": "blank"}), false),
-            (json!({"name": "paper", "color": "#F1EADF"}), false),
+        for (params, capability) in [
+            (json!({"name": "blank", "color": "#F1EADF"}), Some("blank-paper")),
+            (json!({"name": "Blank", "color": "#101820"}), Some("blank-paper")),
+            (json!({"name": "blank", "color": "#ffffff"}), Some("blank-paper-white")),
+            (json!({"name": "blank", "color": "invalid"}), None),
+            (json!({"name": "blank", "color": null}), None),
+            (json!({"name": "blank"}), None),
+            (json!({"name": "paper", "color": "#F1EADF"}), None),
         ] {
             let script = format!("# Paper\nmap.basemap= {params}");
             for (field, value) in [
@@ -5431,8 +5441,8 @@ mod tests {
                 let mut document = clean.clone();
                 document[field] = value;
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
-                if required {
-                    assert_eq!(saved["requires"], json!(["blank-paper"]), "{field} {params}");
+                if let Some(capability) = capability {
+                    assert_eq!(saved["requires"], json!([capability]), "{field} {params}");
                 } else {
                     assert!(saved.get("requires").is_none(), "{field} {params}");
                 }
