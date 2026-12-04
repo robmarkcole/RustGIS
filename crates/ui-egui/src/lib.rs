@@ -7750,6 +7750,23 @@ impl RustGisApp {
         // An extension turned off while the last frame was drawn stops its work first: the AI
         // Assistant's agent threads lose their relay access before the relay runs anything.
         extensionsui::persist(self);
+        // Apply the frame's theme before relay and bridge commands can create maps.
+        self.refresh_themes(ctx);
+        let system_theme = ctx.system_theme();
+        if self.ui.dark_follows_system
+            && let Some(system) = system_theme
+        {
+            self.ui.dark = system == egui::Theme::Dark;
+        }
+        let basemap = self.theme_basemap();
+        self.session.new_map_basemap = Some(basemap);
+        if (!self.ui.dark_follows_system || system_theme.is_some())
+            && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
+            && let Some(map) = self.session.project.maps.first_mut()
+            && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
+        {
+            map.basemap = basemap;
+        }
         // The MCP relay: what attached agents sent runs here, on this session, before the frame
         // draws (Session lives on this thread; the listener only queues messages).
         #[cfg(not(target_arch = "wasm32"))]
@@ -8186,22 +8203,6 @@ impl RustGisApp {
             }
         }
         self.flush_cjk_scan_notice();
-        self.refresh_themes(ctx);
-        let system_theme = ctx.system_theme();
-        if self.ui.dark_follows_system
-            && let Some(system) = system_theme
-        {
-            self.ui.dark = system == egui::Theme::Dark;
-        }
-        let basemap = self.theme_basemap();
-        self.session.new_map_basemap = Some(basemap);
-        if (!self.ui.dark_follows_system || system_theme.is_some())
-            && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
-            && let Some(map) = self.session.project.maps.first_mut()
-            && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
-        {
-            map.basemap = basemap;
-        }
         widgets::let_go_on_panel_press(ctx);
         widgets::note_escape(ctx);
         if self.applied_theme.as_ref() != Some(&(self.ui.theme_name.clone(), self.ui.dark)) {
@@ -12504,6 +12505,30 @@ mod look_tests {
         let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
         ctx.run_ui(input, |ui| app.logic(ui.ctx())).textures_delta.clear();
         assert_eq!(app.session.map().basemap, rustgis_engine::map::Basemap::Paper);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn theme_basemap_for_a_bridge_map_uses_this_frames_system_theme() {
+        use rustgis_engine::map::Basemap;
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = rustgis_assistant::filebridge::FileBridge::start_in(folder.path().into()).unwrap();
+        bridge.set_access(rustgis_assistant::AssistantAccess::Full);
+        let (wake, changed) = std::sync::mpsc::channel();
+        bridge.set_wake(Box::new(move || {
+            let _ = wake.send(());
+        }));
+        std::fs::write(bridge.command_path(), "map.new {}").unwrap();
+        changed.recv_timeout(std::time::Duration::from_secs(5)).expect("the bridge queued map.new");
+        app.file_bridge = Some(bridge);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.session.project.maps.len(), 2);
+        assert_eq!(app.session.map().basemap, Basemap::Midnight);
     }
 
     #[test]
