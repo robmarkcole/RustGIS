@@ -2958,9 +2958,9 @@ pub struct Labeling {
     pub default: LabelClass,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<LabelClass>,
-    /// How much labels keep off this layer's points (#3526): a label whose class's weight isn't
-    /// above it isn't placed over one. 0 to 10; 0: the layer is no obstacle. The layer's, not a
-    /// class's, and in force with its labels off too.
+    /// How much labels keep off this layer's points, lines or polygon outlines (#3526, #3613,
+    /// #3675): a label whose class's weight isn't above it isn't placed over one. 0 to 10; 0: the
+    /// layer is no obstacle. The layer's, not a class's, and in force with its labels off too.
     #[serde(default, skip_serializing_if = "is_no_obstacle")]
     pub obstacle_weight: u8,
 }
@@ -3555,7 +3555,7 @@ fn de_halo_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, 
 }
 
 /// A label's halo colour; one that isn't a colour is none, the automatic one.
-fn de_halo_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rgba>, D::Error> {
+pub(crate) fn de_halo_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rgba>, D::Error> {
     lenient::<D, Rgba>(d)
 }
 
@@ -3567,7 +3567,7 @@ fn de_letter_spacing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::E
 
 /// A value of type `T`, or none for anything else, so a damaged setting doesn't make the project
 /// unreadable.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Read<T> {

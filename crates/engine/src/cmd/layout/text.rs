@@ -150,10 +150,11 @@ pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, sc
 /// layout view and an export count them: on the series' current page, measured at 300 dpi as a
 /// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
 /// `lines` of false (a move or a turn, which change no line) says only the edge. For a scale bar
-/// `id`, whether its box is too short for its labels or one runs off the page (#2581).
+/// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
+/// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
 pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, lines: bool) {
     let bar = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
-        Some(ElementKind::Text { .. }) => false,
+        Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => false,
         Some(ElementKind::ScaleBar { .. }) => true,
         _ => return,
     };
@@ -189,17 +190,21 @@ pub(in crate::cmd::layout) fn first_frame_map(s: &Session, li: usize) -> Option<
     }
 }
 
-/// [`say_text_statistics`] for every text of the layout `li`, a publication's or an import's, which
-/// come with their texts already in it.
+/// What [`say_text_statistics`] says, for every text of the layout `li`, a publication's or an
+/// import's, which come with their texts already in it; their figures read together, one pass over
+/// each layer.
 pub(in crate::cmd::layout) fn say_layout_text_statistics(s: &mut Session, li: usize) {
-    let texts: Vec<u32> = s
-        .project
-        .layouts
-        .get(li)
-        .map(|l| l.elements.iter().filter(|e| matches!(e.kind, ElementKind::Text { .. })).map(|e| e.id).collect())
-        .unwrap_or_default();
-    for id in texts {
-        say_text_statistics(s, li, id);
+    let Some(l) = s.project.layouts.get(li) else { return };
+    let texts: Vec<&str> = l
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for w in rustgis_render::layout::statistic_notices_each(l, &s.project.maps, &texts).into_iter().flatten() {
+        s.warn(w);
     }
 }
 
@@ -345,11 +350,42 @@ pub(crate) fn text_block_settings(p: &Value, current: (TextVAlign, f64, TextCase
     Ok((valign, spacing, case))
 }
 
-/// What a `font` given for an element that draws no text of a chosen family is told.
-pub(in crate::cmd::layout) const ONLY_TEXT_FONT: &str = "only text elements, north arrows and scale bars take a font or a fallback";
+/// The keys a text's (#3690), scale bar's (#3633) or north arrow's (#3645) halo is given by.
+pub(in crate::cmd::layout) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
 
-/// Whether `p` gives a `font` or a `fallback`, which only text elements, north arrows and
-/// scale bars take.
+/// What halo keys given for an element that takes none are told.
+pub(in crate::cmd::layout) const ONLY_HALO: &str = "only texts, scale bars and north arrows take a halo";
+
+/// An element's halo from [`HALO_KEYS`] in `p` over `current`, its colour and width read as
+/// `labels.style` reads a label's: ""/null the automatic colour, a width held to its range and
+/// null the default one.
+pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<TextHalo, String> {
+    let on = match p.get("halo") {
+        None | Some(Value::Null) => current.on,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("halo is true or false".into()),
+    };
+    let color = match p.get("haloColor") {
+        None => current.color,
+        Some(Value::Null) => None,
+        Some(Value::String(c)) if c.trim().is_empty() => None,
+        Some(v) => Some(v.as_str().and_then(Rgba::from_hex).ok_or("haloColor must be #RRGGBB or #RRGGBBAA")?),
+    };
+    let range = rustgis_map::symbology::HALO_WIDTH;
+    let width = match p.get("haloWidth") {
+        None => current.width,
+        Some(Value::Null) => TEXT_HALO_PT,
+        Some(_) => f(p, "haloWidth").ok_or("haloWidth must be a number of points, or null")?.clamp(*range.start(), *range.end()),
+    };
+    Ok(TextHalo { on, color, width })
+}
+
+/// What a `font` given for an element that draws no text of a chosen family is told.
+pub(in crate::cmd::layout) const ONLY_TEXT_FONT: &str =
+    "only text elements, north arrows, scale bars and legends take a font or a fallback";
+
+/// Whether `p` gives a `font` or a `fallback`, which only text elements, north arrows,
+/// scale bars and legends take.
 pub(in crate::cmd::layout) fn gives_font(p: &Value) -> bool {
     ["font", "fallback"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }

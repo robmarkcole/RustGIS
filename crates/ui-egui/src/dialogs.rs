@@ -2357,12 +2357,35 @@ fn add_url(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             .labelled_by(input_label.id);
         ui.end_row();
     });
-    buttons(app, ui, "Add", |app| {
+    // What the address can be asked besides itself, as the engine lists it; the ticked ones are
+    // kept by key, so an option the address no longer has isn't sent.
+    let options = rustgis_engine::cmd::layer::url_options(&app.dialogs.text);
+    egui::CollapsingHeader::new(tl!("Advanced")).id_salt("url_advanced").show(ui, |ui| {
+        if options.is_empty() {
+            ui.label(egui::RichText::new(tl!("This address has no advanced options.")).weak());
+        }
+        for option in &options {
+            let mut on = app.dialogs.list.iter().any(|k| k == option.key);
+            if ui.checkbox(&mut on, tl!(option.label)).on_hover_text(tl!(option.help)).changed() {
+                app.dialogs.list.retain(|k| k != option.key);
+                if on {
+                    app.dialogs.list.push(option.key.to_string());
+                }
+            }
+        }
+    });
+    buttons(app, ui, "Add", move |app| {
         let url = app.dialogs.text.trim().to_string();
         if url.is_empty() {
             return Err(tl!("Give the file's web address").to_string());
         }
-        app.run("ui.addUrl", json!({"url": url, "name": app.dialogs.a.trim()})).map(|_| ())
+        let mut p = json!({"url": url, "name": app.dialogs.a.trim()});
+        for option in &options {
+            if app.dialogs.list.iter().any(|k| k == option.key) {
+                p[option.key] = option.value.clone();
+            }
+        }
+        app.run("ui.addUrl", p).map(|_| ())
     })
 }
 
@@ -2817,7 +2840,7 @@ fn gpkg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
 /// Add Tile Layer: an XYZ/TMS/WMS template, vector tiles or a MapLibre style by address.
 fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     use rustgis_engine::map::TileKind;
-    ui.label(egui::RichText::new(tl!("A tile service's address: raster tiles with {z}/{x}/{y} (or {-y}, {q}, {bbox-epsg-3857} for WMS), vector tiles (.pbf) or TileJSON, a MapLibre style, a PMTiles archive (a web address, or a file on this computer), or an MBTiles file on this computer.")).weak());
+    ui.label(egui::RichText::new(tl!("A tile service's address: raster tiles with {z}/{x}/{y} (or {-y}, {q}, {bbox-epsg-3857} for WMS), vector tiles (.pbf) or TileJSON, a MapLibre style (a web address, or a .json file on this computer), a PMTiles archive (a web address, or a file on this computer), or an MBTiles file on this computer.")).weak());
     egui::Grid::new("tiles").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         ui.label(tl!("Address"));
         ui.horizontal(|ui| {
@@ -2833,6 +2856,15 @@ fn add_tiles(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                 && let Some(path) = pick_open(&["pmtiles", "mbtiles"], tl!("Tile archive"))
             {
                 app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
+                app.dialogs.text = path;
+            }
+            // A MapLibre style saved on this computer, such as one exported from a style editor
+            // (#2388): its tiles still come from the web addresses it names.
+            if !cfg!(target_arch = "wasm32")
+                && ui.button(tl!("Style File…")).on_hover_text(tl!("A MapLibre style (.json) on this computer.")).clicked()
+                && let Some(path) = pick_open(&["json"], tl!("MapLibre style"))
+            {
+                app.dialogs.mode = "style";
                 app.dialogs.text = path;
             }
         });
@@ -5569,6 +5601,99 @@ mod tests {
         assert!(h.state().session.map().tiles.iter().all(|t| t.url != url), "Remove took the tile layer off the map");
         assert!(h.query_by_label("Add").is_some());
         assert!(h.query_by_label("Remove").is_none(), "nothing is left to remove");
+    }
+
+    /// Add Data From URL's Advanced section offers reading every page only for an address that can
+    /// be paged; ticked, the layer is read as a service's, its description first (#3618).
+    #[test]
+    fn add_data_from_url_offers_reading_every_page_under_advanced() {
+        use egui_kittest::kittest::Queryable;
+        const EVERY: &str = "Read every page (up to the limit)";
+        let _turn = crate::fetching::turn();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(move |url, _, done, _| {
+            log.lock().unwrap().push(url.to_string());
+            done(Err("not served".into()));
+        });
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.addUrl", Value::Null).unwrap();
+        app.dialogs.text = "https://x.org/zones.geojson".into();
+        let mut h = app_harness(app);
+        h.run_steps(4);
+        h.get_by_label("Advanced").click();
+        h.run_steps(8);
+        assert!(h.query_by_label(EVERY).is_none());
+        let url = "https://x.org/arcgis/rest/services/Z/FeatureServer/0/query?where=1%3D1&f=geojson";
+        h.state_mut().dialogs.text = url.into();
+        h.run_steps(4);
+        h.get_by_label(EVERY).click();
+        h.run_steps(4);
+        h.get_by_label("Add").click();
+        h.run_steps(4);
+        let asked = asked.lock().unwrap();
+        let first = asked.first().unwrap_or_else(|| panic!("nothing fetched: {:?}", h.state().dialogs.error));
+        assert!(first.contains("/FeatureServer/0?") && !first.contains("/query"), "{asked:?}");
+    }
+
+    /// A JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
+    /// stays a geotagged photo, and the tick isn't sent for another address (#3682).
+    #[test]
+    fn add_data_from_url_can_open_a_jpeg_as_a_scan() {
+        use base64::Engine as _;
+        use egui_kittest::kittest::Queryable;
+        const SCAN: &str = "Open as a scan (a picture with no coordinates)";
+        // A grey pixel with no EXIF, so no GPS position.
+        const PIXEL: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Aa//Z";
+        let _turn = crate::fetching::turn();
+        let pixel = base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap();
+        let point = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#;
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
+            use rustgis_engine::render::rustgis_tiles::{address::Origin, cache};
+            let bytes = if url.ends_with(".jpg") { pixel.clone() } else { point.to_vec() };
+            let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
+            done(Ok(cache::Fetched { bytes, origin }));
+        });
+        // (address the box is ticked at, address added, whether it lands as a scan)
+        let jpeg = "https://x.org/plan.jpg";
+        for (ticked_at, added, scan) in [(Some(jpeg), jpeg, true), (None, jpeg, false), (Some(jpeg), "https://x.org/plan.geojson", false)] {
+            let mut app = RustGisApp::with_sample();
+            app.run("ui.addUrl", Value::Null).unwrap();
+            app.dialogs.text = ticked_at.unwrap_or(added).into();
+            app.dialogs.a = "Plan".into();
+            let mut h = app_harness(app);
+            h.run_steps(4);
+            if ticked_at.is_some() {
+                h.get_by_label("Advanced").click();
+                h.run_steps(8);
+                h.get_by_label(SCAN).click();
+                h.run_steps(4);
+                h.state_mut().dialogs.text = added.into();
+                h.run_steps(4);
+            }
+            h.get_by_label("Add").click();
+            h.run_steps(4);
+            // The download lands in the app's logic, which this harness doesn't run.
+            let ctx = h.ctx.clone();
+            for _ in 0..4 {
+                h.state_mut().logic(&ctx);
+                h.run_steps(1);
+            }
+            let said: Vec<String> = h.state().session.notices.iter().map(|n| n.text.clone()).collect();
+            let layer = h.state().session.map().layer_by_name("Plan");
+            let georeferenced = layer.and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).map(|d| d.georeferenced);
+            if scan {
+                assert_eq!(georeferenced, Some(false), "{added}: {said:?}");
+            } else if added == jpeg {
+                assert!(
+                    layer.is_none() && said.iter().any(|t| t.contains("photo left out")),
+                    "{added}: a photo without a position is left out: {said:?}"
+                );
+            } else {
+                // `"as": "scan"` would refuse a GeoJSON: the leftover tick isn't sent.
+                assert!(layer.is_some(), "{added}: {:?} {said:?}", h.state().dialogs.error);
+            }
+        }
     }
 
     /// A service's feature layer, downloaded in the background, keeps the listed address as its

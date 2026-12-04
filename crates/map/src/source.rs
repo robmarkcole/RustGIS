@@ -132,6 +132,9 @@ pub struct SourceLayer {
     /// A Shapefile's source CRS override, reapplied when its path is reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shapefile_crs: Option<rustgis_data::raster::Crs>,
+    /// A Shapefile's dBASE encoding override, reapplied when its path is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbf_encoding: Option<String>,
     /// The original file, kept in the project when there is no path (a browser upload).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::raster::b64")]
     pub embedded: Option<Arc<Vec<u8>>>,
@@ -882,6 +885,13 @@ pub enum Polled {
     Failed(String),
 }
 
+/// Why a layer's file can't be reopened: a Parquet file that lost its geometry column since the
+/// layer was saved opens as a standalone table, whose rows have no place on the map (#3539).
+fn lost_geometry(src: &dyn FeatureSource) -> Option<&'static str> {
+    (src.info().format == rustgis_data::source::parquet::TABLE_FORMAT)
+        .then_some("the file has no geometry column any more, so it is a table: add it again with Add Data")
+}
+
 impl SourceLayer {
     /// Whether saving this source serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
     /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
@@ -891,6 +901,7 @@ impl SourceLayer {
             file_name: _,
             table: _,
             shapefile_crs,
+            dbf_encoding: _,
             embedded: _,
             handle: _,
             conversion_info: _,
@@ -1155,8 +1166,13 @@ impl SourceLayer {
         if self.embedded.is_some() || self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some() {
             return Err("the layer reads a database or data kept in the project: there's no file to repair".into());
         }
-        let mut new =
-            SourceLayer { shapefile_crs: self.shapefile_crs, limit: self.limit, byte_budget: self.byte_budget, ..Default::default() };
+        let mut new = SourceLayer {
+            shapefile_crs: self.shapefile_crs,
+            dbf_encoding: self.dbf_encoding.clone().filter(|_| path.to_ascii_lowercase().ends_with(".shp")),
+            limit: self.limit,
+            byte_budget: self.byte_budget,
+            ..Default::default()
+        };
         let mut conversion_notes = rustgis_data::loss::Notes::new();
         let declared_empty;
         let conversion_zm_dropped;
@@ -1620,7 +1636,7 @@ impl SourceLayer {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let overridden = self.shapefile_crs.filter(|_| p.to_ascii_lowercase().ends_with(".shp"));
+            let overridden = (self.shapefile_crs.is_some() || self.dbf_encoding.is_some()) && p.to_ascii_lowercase().ends_with(".shp");
             #[cfg(not(target_arch = "wasm32"))]
             if p.to_ascii_lowercase().ends_with(".fgb") {
                 let path = std::path::Path::new(p);
@@ -1644,10 +1660,15 @@ impl SourceLayer {
                     let path = std::path::Path::new(p);
                     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
                     ParquetSource::open_converted_path(path, name, original, None).map(|src| Box::new(src) as Box<dyn FeatureSource>)
-                } else if let Some(crs) = overridden {
+                } else if overridden {
                     let name = std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
-                    rustgis_data::source::shp::ShpSource::open_path_in(std::path::Path::new(p), name, Some(crs))
-                        .map(|src| Box::new(src) as Box<dyn FeatureSource>)
+                    rustgis_data::source::shp::ShpSource::open_path_with_encoding(
+                        std::path::Path::new(p),
+                        name,
+                        self.shapefile_crs,
+                        self.dbf_encoding.as_deref(),
+                    )
+                    .map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else {
                     rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
                 }
@@ -1680,6 +1701,10 @@ impl SourceLayer {
         } else {
             return Err("the layer has no source".into());
         };
+        let src = src.and_then(|s| match lost_geometry(s.as_ref()) {
+            Some(e) => Err(rustgis_data::DataError::Format(e.into())),
+            None => Ok(s),
+        });
         match src {
             Ok(s) => {
                 self.conversion_info = None;
@@ -1876,6 +1901,11 @@ impl SourceLayer {
     }
 
     fn opened(&mut self, r: Result<Arc<dyn FeatureSource>, String>) -> Result<(), String> {
+        // A file by its web address downloaded whole (`open_whole`) may have changed since.
+        let r = r.and_then(|s| match lost_geometry(s.as_ref()) {
+            Some(e) => Err(e.to_string()),
+            None => Ok(s),
+        });
         match r {
             Ok(s) => {
                 self.handle = Some(s);
@@ -2436,6 +2466,7 @@ impl SourceLayer {
             file_name: _,
             table: _,
             shapefile_crs: _,
+            dbf_encoding: _,
             embedded,
             handle: _,
             window: _,

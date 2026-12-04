@@ -84,6 +84,7 @@ fn bare(layer: &Layer) -> Layer {
         synced: _,
         connection,
         anonymous,
+        credit,
         instance_id,
         replacement_rev,
         // Caches, emptied below.
@@ -164,6 +165,7 @@ fn bare(layer: &Layer) -> Layer {
         synced: None,
         connection: connection.clone(),
         anonymous: *anonymous,
+        credit: credit.clone(),
         instance_id: *instance_id,
         replacement_rev: *replacement_rev,
         projected: projected.clone(),
@@ -263,6 +265,8 @@ impl LayerLook {
             synced: _,
             connection: _,
             anonymous: _,
+            // Shown in the map's credit line, drawn over the layers, not in the layer's picture.
+            credit: _,
             instance_id,
             replacement_rev,
             // Caches worked out from the rows, which are compared themselves.
@@ -351,7 +355,20 @@ fn same_time(a: Option<&crate::time::TimeBinding>, b: Option<&crate::time::TimeB
 
 /// Whether two datasets hold what a frame draws alike, their rows aside (compared by allocation).
 fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
-    let Dataset { name, geometry_type, fields, features: _, source, crs, crs_incomplete, zm_dropped, windowed, held_in, shown_in } = a;
+    let Dataset {
+        name,
+        geometry_type,
+        fields,
+        features: _,
+        source,
+        dbf_encoding: _,
+        crs,
+        crs_incomplete,
+        zm_dropped,
+        windowed,
+        held_in,
+        shown_in,
+    } = a;
     *name == b.name
         && *geometry_type == b.geometry_type
         && *fields == b.fields

@@ -28,7 +28,7 @@ A map service offered legend pictures that RustGIS does not show, so they were l
 
 A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.
 
-**Where you see it:** reading GeoRSS, GML, DXF or MapInfo data, or feature service answers in PBF; exporting polygons to GPX (their holes are left out).
+**Where you see it:** reading GeoRSS, GML, DXF or MapInfo data, or feature service answers in PBF; exporting polygons to GPX, or exporting 3D models and web scenes.
 
 **What to do:** Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.
 
@@ -58,11 +58,11 @@ A column was left out because its type cannot be held, its name repeats an earli
 
 ### `dropped.copyright` { #dropped.copyright }
 
-Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic.
+Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.
 
-**Where you see it:** reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters.
+**Where you see it:** reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters; exporting a map whose credits are longer than its credit line holds (500 characters).
 
-**What to do:** Keep the source credits and include the required attribution when sharing the raster.
+**What to do:** Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all.
 
 ### `dropped.value` { #dropped.value }
 
@@ -116,7 +116,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read or are not supported.
 
-**Where you see it:** reading GeoRSS, OpenStreetMap, spreadsheet, GRIB or point-cloud (LAS and LAZ) files.
+**Where you see it:** reading GeoRSS, OpenStreetMap, spreadsheet, GRIB or point-cloud (LAS and LAZ) files, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -124,17 +124,43 @@ Whole features, rows or items were left out because they could not be read or ar
 
 A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.
 
-**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; Repair Geometry.
+**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
+### `dropped.mask` { #dropped.mask }
+
+A layer's mask was cleared because the destination map has no compatible mask layer by that name.
+
+**Where you see it:** Paste Layers and Add Layer File.
+
+**What to do:** Copy or add the mask layer with the layer it masks.
+
+### `dropped.photo-position` { #dropped.photo-position }
+
+A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.
+
+**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, and opening a project that holds it.
+
+**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.
+
 ### `dropped.over-limit` { #dropped.over-limit }
 
-RustGIS read only part of the data because it is past a size limit.
+RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, or a raster with a very long list of class names.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator.
 
-**What to do:** Read less at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
+**What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
+
+### `dropped.glyph` { #dropped.glyph }
+
+Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.
+
+**Where you see it:** drawing maps, layouts and reports on screen or exporting them. A whole label
+may be left out, or a fallback shape may be used for a character marker.
+
+**What to do:** Make a font that covers those characters available to RustGIS and draw or export again.
+For Japanese, Chinese or Korean, try Noto Sans CJK.
 
 ## Changed
 
@@ -168,7 +194,7 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 Text was cut short to fit a format or a limit.
 
-**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names.
+**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File.
 
 **What to do:** Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
@@ -186,7 +212,7 @@ Text could not be represented in its source or destination encoding, so replacem
 
 **Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF; exporting copyright text in a GeoTIFF or COG.
 
-**What to do:** Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8. TIFF copyright tags hold ASCII only; keep the original credits with the exported file.
+**What to do:** For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file.
 
 ### `changed.rounded` { #changed.rounded }
 
@@ -224,6 +250,22 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
+### `approximated.overview` { #approximated.overview }
+
+An in-place raster's overview values were used instead of full-resolution samples.
+
+**Where you see it:** reading spectral points, spectral zones or surface elevations from an in-place raster.
+
+**What to do:** Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter.
+
+### `approximated.resolution` { #approximated.resolution }
+
+A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).
+
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
+
+**What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
+
 ## Assumed
 
 Assumed means RustGIS had to guess something the data did not say, so the result may be wrong if the guess is.
@@ -252,4 +294,4 @@ The file does not name its text encoding, or names one RustGIS does not read, so
 
 **Where you see it:** reading a Shapefile or dBASE file without a usable .cpg file, or a DXF drawing without a known code page.
 
-**What to do:** Give the file's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8.
+**What to do:** For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8.

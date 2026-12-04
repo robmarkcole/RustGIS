@@ -58,9 +58,9 @@ pub(crate) fn say_frame_shadows(app: &mut RustGisApp, said: &rustgis_engine::ren
     // carries a count that changes as the page is drawn again, and the map view and a page say
     // each kind once between them.
     for (i, e) in said.notices.iter().enumerate() {
-        let key = said.keys.get(i).cloned().unwrap_or_else(|| e.clone());
+        let key = said.keys.get(i).cloned().unwrap_or_else(|| e.text.clone());
         if app.map.tile_errors.insert(key) {
-            app.session.warn(e.clone());
+            app.session.say_warning(e.clone());
         }
     }
 }
@@ -799,14 +799,20 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own("title"), ElementKind::Chart { title, .. }) => title.clone(),
             (Field::Own("unitLabel"), ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             (Field::Label { layer, class }, kind @ ElementKind::Legend { .. }) => Some(format::legend_text(kind, layer, class.as_deref())),
+            (Field::Own("crs"), ElementKind::MapFrame { grid: Some(g), .. }) => Some(g.crs.clone().unwrap_or_default()),
+            (field, ElementKind::MapFrame { sections, .. }) => {
+                format::section_place(field).and_then(|i| sections.get(i)).map(|s| s.name.clone())
+            }
             _ => None,
         });
-        // A field with no value here (a section line's name, a grid's CRS, a chart's automatic
-        // title) stays being typed.
+        // A field with no value here (a chart's automatic title, a section line that is gone, a
+        // grid that is off) stays being typed.
         let Some(current) = current else { continue };
         let Some(text) = app.layout.typing.remove(&key) else { continue };
+        // The CRS box sends its text trimmed, so an untouched box sends nothing.
+        let text = if matches!(field, Field::Own("crs")) { text.trim().to_string() } else { text };
         if let Some(text) = format::send(app, &key, &current, text) {
-            let mut p = format::field_change(&key.2, text);
+            let mut p = format::field_change(&key.2, &current, text);
             p["layout"] = json!(key.0);
             p["element"] = json!(key.1);
             let _ = app.run("layout.update", p);
@@ -815,9 +821,8 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
 }
 
 /// Saves the text being typed, the field the Format pane shows included, for a command that
-/// draws the page before the pane runs this frame (the ribbon is drawn first). A section line's
-/// name, a grid's CRS and a chart's automatic title have no value in [`save_typed`] and stay
-/// being typed.
+/// draws the page before the pane runs this frame (the ribbon is drawn first). A chart's
+/// automatic title has no value in [`save_typed`] and stays being typed.
 pub(crate) fn commit_drafts(app: &mut RustGisApp) {
     follow_project(app);
     save_typed(app, None);

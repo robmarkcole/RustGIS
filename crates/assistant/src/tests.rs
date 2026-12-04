@@ -54,6 +54,8 @@ fn cfg(provider: &str) -> Config {
         client_id: String::new(),
         session: String::new(),
         reasoning: None,
+        effort: String::new(),
+        efforts: Vec::new(),
         openrouter_private: true,
         tool_output_token_limit: crate::tools::DEFAULT_OUTPUT_TOKENS,
         pause: Pause::ByBilling,
@@ -1562,6 +1564,58 @@ fn mcp_tells_relay_agents_the_user_is_watching() {
     assert!(text.starts_with(private["instructions"].as_str().unwrap()) && text.contains("watch the map"), "{text}");
 }
 
+/// The server's instructions teach the help first, what an "ignores" notice means and full paths, and
+/// name every built-in skill (#3393).
+#[test]
+fn mcp_instructions_teach_the_help_and_name_every_skill() {
+    let text = mcp::Server::default().instructions();
+    for rule in [
+        "read its params in search_commands",
+        "ignores",
+        "already ran without those keys",
+        "do not repeat the same change",
+        "~ is not expanded",
+    ] {
+        assert!(text.contains(rule), "{rule}: {text}");
+    }
+    for skill in crate::skills::built_in() {
+        assert!(text.contains(&skill.name), "{} is not named: {text}", skill.name);
+    }
+}
+
+/// Every skill is a resource, `rustgis://skills/<name>`, that a client can read for its model.
+#[test]
+fn mcp_resources_list_and_read_skills() {
+    let extra = crate::skills::parse("---\nname: mine\ndescription: d\n---\nbody text\n").unwrap();
+    let server = mcp::Server { skills: crate::skills::with(crate::skills::built_in(), vec![extra]), ..mcp::Server::default() };
+    let mut s = sample();
+    let list = rpc(&server, &mut s, "resources/list", json!({}));
+    let uris: Vec<&str> = list["resources"].as_array().unwrap().iter().filter_map(|r| r["uri"].as_str()).collect();
+    assert_eq!(uris.len(), docs::PAGES.len() + server.skills.len());
+    for skill in &server.skills {
+        let uri = format!("rustgis://skills/{}", skill.name);
+        assert!(uris.contains(&uri.as_str()), "{uri}");
+        let r = rpc(&server, &mut s, "resources/read", json!({"uri": uri}));
+        assert_eq!(r["contents"][0]["text"], skill.body, "{uri}");
+    }
+    for uri in ["rustgis://skills/nope", "rustgis://skills/", "rustgis://skills/\u{0}é"] {
+        assert_eq!(rpc(&server, &mut s, "resources/read", json!({"uri": uri}))["error"]["code"], -32002, "{uri}");
+    }
+}
+
+/// A skill's example gives an export path in full: a relative one is read from a working
+/// folder, which the model can't see (#3393).
+#[test]
+fn built_in_skills_give_export_paths_in_full() {
+    for skill in crate::skills::built_in() {
+        for value in skill.body.split("\"path\": \"").skip(1).filter_map(|r| r.split('"').next()) {
+            // `<folder>/…` stands for a full folder path, which the skill explains.
+            let absolute = value.starts_with(['/']) || value.starts_with("<folder>/") || value.as_bytes().get(1..3) == Some(b":/");
+            assert!(absolute, "{}: path {value:?} is not in full", skill.name);
+        }
+    }
+}
+
 /// `run` runs a script in one call and one undo step, and answers with the last command's
 /// result and the layers the script added.
 #[test]
@@ -1882,6 +1936,22 @@ fn mcp_limits_what_the_agent_may_do() {
 }
 
 #[test]
+fn mcp_access_levels_allow_replacing_a_private_project() {
+    use rustgis_engine::policy::AssistantAccess;
+    for level in [AssistantAccess::Ask, AssistantAccess::ProjectFolder, AssistantAccess::Full] {
+        let server = mcp::Server { access_level: Some(level), ..mcp::Server::default() };
+        let mut s = sample();
+        for command in ["project.new", "project.sample"] {
+            let (err, text) = call_tool(&server, &mut s, "run_command", json!({"command": command}));
+            assert!(!err, "{level:?}, {command}: {text}");
+        }
+        let attached = mcp::Server { users_project: true, ..server };
+        let (err, text) = call_tool(&attached, &mut s, "run_command", json!({"command": "project.new"}));
+        assert!(err && text.contains("approval"), "{level:?}: {text}");
+    }
+}
+
+#[test]
 fn mcp_serves_the_docs() {
     let (server, mut s) = (mcp::Server::default(), sample());
     let (err, text) = call_tool(&server, &mut s, "search_docs", json!({"query": "graduated colours"}));
@@ -1908,7 +1978,7 @@ fn mcp_serves_the_docs() {
     assert!(err);
 
     let list = rpc(&server, &mut s, "resources/list", json!({}));
-    assert_eq!(list["resources"].as_array().unwrap().len(), docs::PAGES.len());
+    assert_eq!(list["resources"].as_array().unwrap().len(), docs::PAGES.len() + server.skills.len());
     let r = rpc(&server, &mut s, "resources/read", json!({"uri": "rustgis://docs/user-guide/maps.md"}));
     assert!(r["contents"][0]["text"].as_str().unwrap().starts_with("# "));
 }
@@ -1962,6 +2032,8 @@ fn mcp_hostile_messages_never_panic() {
         json!({"name": "search_docs", "arguments": {"query": "é".repeat(5000), "limit": 1e30}}),
         json!({"name": "read_doc", "arguments": {"page": "", "section": "#"}}),
         json!({"uri": 3}),
+        json!({"uri": "rustgis://skills/"}),
+        json!({"uri": "rustgis://skills/\u{0}é"}),
         json!({"protocolVersion": []}),
     ];
     let methods = [
@@ -2687,6 +2759,149 @@ fn incomplete_responses_never_execute_or_replay_calls() {
         let Step::Send(next) = agent.ask("continue", &session) else { panic!("request") };
         assert!(!body(&next)["input"].as_array().unwrap().iter().any(|v| v["type"] == "function_call" || v["type"] == "reasoning"));
     }
+}
+
+#[test]
+fn the_effort_chosen_is_sent_where_the_model_takes_it() {
+    let response = HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: json!({"models": [
+            {"slug":"both", "visibility":"list", "supported_reasoning_levels":[{"effort":"low"}, {"effort":"medium"}, "high", {"x":1}, 3]},
+            {"slug":"high-only", "visibility":"list", "supported_reasoning_levels":["high"]},
+            {"slug":"unsaid", "visibility":"list"}
+        ]})
+        .to_string()
+        .into_bytes(),
+    };
+    let models = parse_catalog(&response).unwrap();
+    assert_eq!(models[0].efforts, ["low", "medium", "high"]);
+    let sent = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        body(&chat_request(&cfg, "hello", &[], &[]))["reasoning"]["effort"].as_str().unwrap().to_string()
+    };
+    assert_eq!([sent("both", ""), sent("both", "high"), sent("both", "gone")], ["medium", "high", "medium"]);
+    assert_eq!([sent("high-only", ""), sent("high-only", "low")], ["high", "high"]);
+    assert_eq!([sent("unsaid", ""), sent("unsaid", "typo")], ["medium", "medium"]);
+    // Asking for one that isn't sent is told; asking for nothing, or one sent, isn't.
+    let dropped = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        cfg.effort_dropped()
+    };
+    assert_eq!(
+        [dropped("both", "high"), dropped("both", ""), dropped("both", "gone"), dropped("high-only", "low")],
+        [false, false, true, true]
+    );
+}
+
+#[test]
+fn every_api_says_its_tokens_streamed_or_not() {
+    let http = |text: String| HttpResponse { status: 200, headers: vec![], body: text.into_bytes() };
+    let stream = |events: &[Value]| http(events.iter().map(|e| format!("data: {e}\n\n")).collect());
+    let usage = |api, r: HttpResponse| parse_reply(api, &r).unwrap().usage;
+    let want = Some(Usage { input: 120, output: 30, partial: false });
+
+    let counts = json!({"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150});
+    let mut plain = say("hi");
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    plain["usage"] = counts.clone();
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), want);
+    let chunk = json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}], "usage": null});
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk.clone(), json!({"choices": [], "usage": counts})])), want);
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk])), None);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 10, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}});
+    assert_eq!(usage(Api::Anthropic, stream(&[start, block, end, json!({"type": "message_stop"})])), want);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 120, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let odd = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": "many"}});
+    let got = usage(Api::Anthropic, stream(&[start, block, odd, json!({"type": "message_stop"})]));
+    assert!(got.is_some_and(|u| u.partial && u.input == 120), "an unreadable final count is short: {got:?}");
+
+    let gemini = json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "thoughtsTokenCount": 20}});
+    assert_eq!(usage(Api::Gemini, stream(&[gemini])), want);
+
+    let done = json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 120, "output_tokens": 30}}});
+    assert_eq!(usage(Api::Responses, stream(&[done])), want);
+
+    // One count without the other is short, not zero.
+    let mut half = say("hi");
+    half["usage"] = json!({"prompt_tokens": 120});
+    assert_eq!(usage(Api::OpenAi, http(half.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Both spellings of a count in one reply are counted once.
+    let mut both = say("hi");
+    both["usage"] = json!({"prompt_tokens": 120, "input_tokens": 120, "completion_tokens": 30, "output_tokens": 30});
+    assert_eq!(usage(Api::OpenAi, http(both.to_string())), Some(Usage { input: 120, output: 30, partial: false }));
+    // A count given but unreadable makes it short.
+    let mut odd = say("hi");
+    odd["usage"] = json!({"prompt_tokens": 120, "completion_tokens": "many"});
+    assert_eq!(usage(Api::OpenAi, http(odd.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Nonsense counts are none.
+    for bad in [json!(3), json!([]), json!({"prompt_tokens": -1, "completion_tokens": "many"})] {
+        plain["usage"] = bad;
+        assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    }
+    // Only OpenAI itself is asked for them.
+    let asks = |c: &Config| body(&chat_request(c, "s", &[], &[])).get("stream_options").is_some();
+    let elsewhere = Config { base_url: "https://proxy.example/v1".into(), ..cfg("openai") };
+    assert!(asks(&cfg("openai")) && !asks(&elsewhere) && !asks(&cfg("mistral")) && !asks(&cfg("custom")));
+}
+
+#[test]
+fn a_messages_tokens_add_up_with_its_subagents() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let with = |mut reply: Value, input: u64| {
+        reply["usage"] = json!({"prompt_tokens": input, "completion_tokens": 1});
+        ok(reply)
+    };
+    a.ask("look", &s);
+    assert_eq!(a.usage(), None);
+    a.receive(a.generation(), with(call("1", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("2", "list_layers", json!({})), 200), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: false }), "a subagent still at work counts");
+    a.receive(a.generation(), with(say("seen"), 300), &mut s);
+    a.receive(a.generation(), with(say("done"), 4000), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 4510, output: 4, partial: false }));
+    a.ask("again", &s);
+    assert_eq!(a.usage(), None, "counted by message");
+    // A request that doesn't say makes the total a lower bound.
+    a.receive(a.generation(), with(call("q", "list_layers", json!({})), 50), &mut s);
+    a.receive(a.generation(), ok(say("done")), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
+    a.ask("again", &s);
+    // A compaction starts the count afresh: the next message carries the summary's, not the
+    // answer before it.
+    a.stop();
+    assert!(matches!(a.compact(), Step::Send(_)));
+    a.receive(a.generation(), with(say("Summary: looked at the layers."), 40), &mut s);
+    a.ask("go on", &s);
+    assert!(a.usage().is_some_and(|u| u.input == 40 && !u.partial), "{:?}", a.usage());
+    a.clear();
+    // A request that fails makes the total a lower bound too.
+    a.ask("again", &s);
+    a.receive(a.generation(), with(call("f", "list_layers", json!({})), 70), &mut s);
+    a.receive(a.generation(), Err("the connection closed".into()), &mut s);
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 70));
+    a.stop();
+    a.ask("once more", &s);
+    // A request stopped on its way makes it a lower bound.
+    a.receive(a.generation(), with(call("g", "list_layers", json!({})), 30), &mut s);
+    a.stop();
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 30));
+    a.ask("and again", &s);
+    // A stop keeps what the subagent had taken.
+    a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
+    a.stop();
+    // Its request still out when stopped, the total is a lower bound.
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: true }));
 }
 
 #[test]
@@ -5055,6 +5270,23 @@ fn a_reasoning_refusal_is_the_model_it_was_sent_to() {
     assert_eq!(body(&back)["reasoning_effort"], "none");
 }
 
+/// #3386: a layer with a definition query lists what the map draws beside the table's totals, and
+/// the tool description says which is which.
+#[test]
+fn list_layers_gives_a_filtered_layers_shown_count_and_extent() {
+    let mut s = sample();
+    let call = ToolCall { id: "x".into(), name: "list_layers".into(), args: json!({"name_filter": "Cities", "include_fields": false}) };
+    let out: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    assert!(out["layers"][0].get("shown").is_none(), "{out}");
+    s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "pop_max > 1000000"})).unwrap();
+    let out: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    let cities = &out["layers"][0];
+    assert!(cities["shown"].as_u64().zip(cities["features"].as_u64()).is_some_and(|(shown, all)| 0 < shown && shown < all), "{out}");
+    assert!(cities["shownExtent"].as_array().is_some_and(|e| e.len() == 4), "{out}");
+    let described = tools::defs().into_iter().find(|d| d.name == "list_layers").map(|d| d.description);
+    assert!(described.is_some_and(|d| d.contains("shownExtent")));
+}
+
 #[test]
 fn list_layers_includes_web_tile_layers() {
     // #401: WMS overlays added from a service are tile layers, not map layers, and list_layers
@@ -5989,4 +6221,61 @@ fn content_part_notes_are_bounded() {
     // A few types give a note each and no fold.
     let notes = notes_for(json!([{"type":"a"}, {"type":"b"}]));
     assert_eq!(notes.len(), 2);
+}
+
+/// The chosen access holds from the next call: full access runs an export that asks by default,
+/// a subagent has its parent's level and loses it when the user goes back to asking, and neither
+/// installs a plugin without an approval.
+#[test]
+fn full_access_applies_from_the_next_call_to_the_assistant_and_its_subagent() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    assert_eq!(a.access(), crate::AssistantAccess::Ask);
+    let dir = tempfile::tempdir().unwrap();
+    let map = |name: &str| dir.path().join(name);
+    let export = |name: &str| calls("run_command", json!({"command": "share.exportMap", "params": {"path": map(name)}}));
+    assert!(matches!(a.ask("export maps", &s), Step::Send(_)));
+    a.set_access(crate::AssistantAccess::Full);
+    assert!(matches!(a.receive(a.generation(), ok(export("a.png")), &mut s), Step::Send(_)));
+    assert!(map("a.png").is_file());
+    let install = calls("run_command", json!({"command": "plugin.install", "params": {"path": map("plugin.zip")}}));
+    assert_eq!(a.receive(a.generation(), ok(install), &mut s), Step::Confirm);
+    assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+    // The subagent exports without asking, until the user goes back to asking.
+    let delegate = calls("delegate", json!({"task": "Export two maps"}));
+    assert!(matches!(a.receive(a.generation(), ok(delegate), &mut s), Step::Send(_)));
+    assert!(matches!(a.receive(a.generation(), ok(export("b.png")), &mut s), Step::Send(_)));
+    assert!(map("b.png").is_file());
+    a.set_access(crate::AssistantAccess::Ask);
+    assert_eq!(a.receive(a.generation(), ok(export("c.png")), &mut s), Step::Confirm);
+    assert!(!map("c.png").exists());
+    // A new conversation keeps the choice, which is the user's and not the conversation's.
+    a.set_access(crate::AssistantAccess::Full);
+    a.clear();
+    assert_eq!(a.access(), crate::AssistantAccess::Full);
+}
+
+/// Project folder access tells the model the saved project's folder and runs an export to a new
+/// file there, in a subagent too; a file elsewhere still asks.
+#[test]
+fn project_folder_access_says_the_folder_and_runs_new_files_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut s = sample();
+    s.run("project.saveAs", &json!({"path": project.join("atlas.rgis")})).unwrap();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.set_access(crate::AssistantAccess::ProjectFolder);
+    let export = |path: std::path::PathBuf| calls("run_command", json!({"command": "share.exportMap", "params": {"path": path}}));
+    let Step::Send(req) = a.ask("export maps", &s) else { panic!("expected a request") };
+    let sent = body(&req)["messages"][1]["content"].as_str().unwrap_or_default().to_string();
+    assert!(sent.contains("Project folder access") && sent.contains(&json!(project.canonicalize().unwrap()).to_string()), "{sent}");
+    assert!(matches!(a.receive(a.generation(), ok(export(project.join("a.png"))), &mut s), Step::Send(_)));
+    assert!(project.join("a.png").is_file());
+    let delegate = calls("delegate", json!({"task": "Export two maps"}));
+    assert!(matches!(a.receive(a.generation(), ok(delegate), &mut s), Step::Send(_)));
+    assert!(matches!(a.receive(a.generation(), ok(export(project.join("b.png"))), &mut s), Step::Send(_)));
+    assert!(project.join("b.png").is_file());
+    assert_eq!(a.receive(a.generation(), ok(export(dir.path().join("c.png"))), &mut s), Step::Confirm);
+    assert!(!dir.path().join("c.png").exists());
 }

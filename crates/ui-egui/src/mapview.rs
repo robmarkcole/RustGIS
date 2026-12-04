@@ -94,6 +94,8 @@ pub struct Popup {
     pub asks: Vec<Ask>,
     /// When it opened: it waits for the WMS layers' answers up to [`ASK_WAIT`] from then.
     since: web_time::Instant,
+    pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
+    pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
 }
 
 /// How long a pop-up waits for the WMS layers asked before it shows what was found: then their
@@ -156,7 +158,17 @@ impl Popup {
             let request = Some(url.to_string());
             asks.push(Ask { layer, also: Vec::new(), capabilities, request, slot });
         }
-        Popup { info, at, index: 0, map, opened, asks, since: web_time::Instant::now() }
+        Popup {
+            info,
+            at,
+            index: 0,
+            map,
+            opened,
+            asks,
+            since: web_time::Instant::now(),
+            pixel_read: None,
+            pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
+        }
     }
 
     /// Whether it waits for the WMS layers asked, to show their answers and what was found
@@ -164,6 +176,98 @@ impl Popup {
     /// place.
     fn asking(&self) -> bool {
         !self.asks.is_empty() && self.since.elapsed() < ASK_WAIT
+    }
+}
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        self.pixel_control.cancel();
+    }
+}
+
+pub(crate) fn start_pixel_read(app: &mut RustGisApp, ahead: rustgis_engine::cmd::reads::ReadAhead) {
+    let Some(popup) = &mut app.map.popup else {
+        return;
+    };
+    if !results_of(&popup.info).iter().any(|v| v["pixelState"] == "pending") {
+        return;
+    }
+    let slot = crate::Slot::default();
+    let out = slot.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let control = popup.pixel_control.clone();
+        let diagnostics = app.session.diagnostics.capture();
+        crate::work_off_frame("identify-pixels", &slot, move || {
+            let _diagnostics = diagnostics.enter();
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead.run(&control));
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    ahead.run_async(Box::new(move |answer| {
+        *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+    }));
+    popup.pixel_read = Some(slot);
+}
+
+fn fail_pixels(info: &mut Value, error: &str) {
+    if info["pixelState"] == "pending" {
+        info["pixelState"] = json!("failed");
+        info["pixelError"] = json!(error);
+    }
+    if let Some(results) = info.get_mut("results").and_then(Value::as_array_mut) {
+        for value in results {
+            fail_pixels(value, error);
+        }
+    }
+}
+
+pub(crate) fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
+    let Some(popup) = &mut app.map.popup else {
+        return;
+    };
+    let Some(slot) = &popup.pixel_read else {
+        return;
+    };
+    let answer = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some(answer) = answer else {
+        ctx.request_repaint_after(web_time::Duration::from_millis(100));
+        return;
+    };
+    popup.pixel_read = None;
+    if popup.opened != app.session.opened || popup.map != app.session.project.active_map {
+        app.map.popup = None;
+        return;
+    }
+    let answer = answer.and_then(|read| rustgis_engine::cmd::reads::read_land(&mut app.session, read));
+    match answer {
+        Ok(info) => {
+            // WMS answers may have arrived while the pixels were read. Replace only the
+            // placeholders, preserving those answers and their ordering.
+            let values = info.get("results").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&info));
+            let replace = |value: &mut Value| {
+                if value["pixelState"] == "pending"
+                    && let Some(answer) = values.iter().find(|v| v["layerId"] == value["layerId"])
+                {
+                    let results = value.as_object_mut().and_then(|o| o.remove("results"));
+                    let asks = value.as_object_mut().and_then(|o| o.remove("featureInfo"));
+                    *value = answer.clone();
+                    if let Some(results) = results {
+                        value["results"] = results;
+                    }
+                    if let Some(asks) = asks {
+                        value["featureInfo"] = asks;
+                    }
+                }
+            };
+            replace(&mut popup.info);
+            if let Some(results) = popup.info.get_mut("results").and_then(Value::as_array_mut) {
+                for value in results {
+                    replace(value);
+                }
+            }
+        }
+        Err(error) => fail_pixels(&mut popup.info, &error),
     }
 }
 
@@ -307,6 +411,7 @@ pub struct MapView {
     /// The label being moved with the Move Label tool.
     moving_label: Option<MovingLabel>,
     sketch: Vec<Coord>,
+    sketch_class: Option<crate::annotation_classes::SketchClass>,
     selection_gesture: Option<SelectionGesture>,
     radius_preview: Option<(Coord, f64, Vec<Option<Pos2>>)>,
     radius_text: String,
@@ -467,6 +572,7 @@ impl Default for MapView {
             drag: None,
             moving_label: None,
             sketch: Vec::new(),
+            sketch_class: None,
             selection_gesture: None,
             radius_preview: None,
             radius_text: String::new(),
@@ -590,9 +696,9 @@ impl MapView {
     }
 
     /// Whether an exact frame is being composed off the UI thread, or the frame shown waits for
-    /// tile pictures still to be drawn.
+    /// tile pictures or full-resolution popup values still to arrive.
     pub fn drawing(&self) -> bool {
-        self.tilt_settle.busy() || self.motion_frame.busy() || self.filling
+        self.tilt_settle.busy() || self.motion_frame.busy() || self.filling || self.popup.as_ref().is_some_and(|p| p.pixel_read.is_some())
     }
 
     /// egui's wgpu render state from the host (`frame.wgpu_render_state()`), for the GPU map
@@ -691,6 +797,7 @@ impl MapView {
     /// Drops unfinished map sketches, selection shapes and node previews without committing them.
     pub fn cancel_sketch(&mut self) {
         self.sketch.clear();
+        self.sketch_class = None;
         self.sketch_done = false;
         self.sketch_full_said = false;
         if self.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius)) {
@@ -2044,7 +2151,7 @@ fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
     for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
         if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
-            app.session.warn(e);
+            app.session.say_warning(e);
         }
     }
 }
@@ -3234,10 +3341,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     }
 
     let shift = ui.input(|i| i.modifiers.shift);
-    let annotation_selection = app.ui.right == Some(crate::RightPane::Annotation) && matches!(tool, Tool::Explore | Tool::Select);
+    let annotation_click = app.ui.right == Some(crate::RightPane::Annotation)
+        && matches!(tool, Tool::Explore | Tool::Select | Tool::CreatePoint | Tool::CreatePolygon);
     let middle = ui.input(|i| {
-        i.pointer.middle_down()
-            || ((matches!(tool, Tool::RotatedBox | Tool::Circle) || annotation_selection) && i.key_down(egui::Key::Space))
+        i.pointer.middle_down() || ((matches!(tool, Tool::RotatedBox | Tool::Circle) || annotation_click) && i.key_down(egui::Key::Space))
     });
     let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     // Dragging with the right button turns the map or the globe (to the right turns it
@@ -3526,8 +3633,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.last_interaction = time - 1.0;
     }
 
-    // Space-click in annotation selection is navigation, including over text graphics.
-    if annotation_selection && middle && (resp.clicked() || resp.double_clicked()) {
+    // Space-click navigates without placing a point, adding a vertex or opening a popup.
+    if annotation_click && middle && (resp.clicked() || resp.double_clicked()) {
         return;
     }
     // Clicks.
@@ -3628,7 +3735,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 }
             }
             Tool::Explore => {
-                let r = app.session.run("identify", &json!({"lon": c.x, "lat": c.y, "tolerancePx": 5}));
+                let params = json!({"lon": c.x, "lat": c.y, "tolerancePx": 5});
+                let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params);
+                let r = ahead.as_ref().map(|a| a.identify_candidates().cloned().unwrap_or(Value::Null));
                 app.map.popup = match r {
                     Ok(v) if !v.is_null() => {
                         select_first_found(app, &v);
@@ -3639,6 +3748,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                         None
                     }
                 };
+                match ahead {
+                    Ok(ahead) => start_pixel_read(app, ahead),
+                    Err(error) => app.session.notify(error, true),
+                }
             }
             Tool::Select => {
                 let mode = ui.input(|i| {
@@ -3678,7 +3791,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 }
             }
             Tool::CreatePoint => {
-                let _ = app.run("edit.addFeature", with_template(app, json!({"geometry": {"type": "Point", "coordinates": [c.x, c.y]}})));
+                create_point(app, c);
             }
             Tool::Graphic("point") => finish_graphic(app, "point", vec![c]),
             // Placed, selected and open in the Format pane, as a layout's text (#516).
@@ -3745,7 +3858,8 @@ fn finish_sketch(app: &mut RustGisApp) {
             if let Some(f) = coords.first().copied() {
                 coords.push(f);
             }
-            let _ = app.run("edit.addFeature", with_template(app, json!({"geometry": {"type": "Polygon", "coordinates": [coords]}})));
+            let sketch = app.map.sketch_class.take();
+            insert_annotation(app, json!({"type":"Polygon","coordinates":[coords]}), sketch);
             app.map.cancel_sketch();
         }
         Tool::CutPolygon | Tool::Reshape if pts.len() >= 2 => {
@@ -3767,6 +3881,15 @@ fn finish_sketch(app: &mut RustGisApp) {
 /// Adds a clicked vertex to the sketch: along the edge from the last vertex when Trace finds one,
 /// and never past the drawn-line limit of Cut Polygon and Reshape (a notice says so).
 fn add_vertex(app: &mut RustGisApp, tool: Tool, c: Coord) {
+    if tool == Tool::CreatePolygon && app.map.sketch.is_empty() && app.ui.right == Some(crate::RightPane::Annotation) {
+        match crate::annotation_classes::SketchClass::capture(app) {
+            Ok(captured) => app.map.sketch_class = Some(captured),
+            Err(error) => {
+                app.session.notify(error, true);
+                return;
+            }
+        }
+    }
     let limit = rustgis_engine::cmd::design::MAX_LINE;
     let capped = matches!(tool, Tool::CutPolygon | Tool::Reshape);
     if capped && app.map.sketch.len() >= limit {
@@ -3815,6 +3938,47 @@ fn snapped(app: &mut RustGisApp, c: Coord) -> Coord {
     match app.session.run("edit.snap", &json!({"lon": c.x, "lat": c.y})) {
         Ok(v) => Coord::new(v["lon"].as_f64().unwrap_or(c.x), v["lat"].as_f64().unwrap_or(c.y)),
         Err(_) => c,
+    }
+}
+
+pub(crate) fn cancel_stale_annotation(app: &mut RustGisApp) {
+    if let Some(reason) = app.map.sketch_class.as_ref().and_then(|sketch| sketch.check_target(app).err()) {
+        app.map.cancel_sketch();
+        app.session.notify(reason, false);
+    }
+}
+
+fn create_point(app: &mut RustGisApp, c: Coord) {
+    let sketch = if app.ui.right == Some(crate::RightPane::Annotation) {
+        match crate::annotation_classes::SketchClass::capture(app) {
+            Ok(captured) => Some(captured),
+            Err(error) => {
+                app.session.notify(error, true);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    insert_annotation(app, json!({"type":"Point","coordinates":[c.x,c.y]}), sketch);
+}
+
+fn insert_annotation(app: &mut RustGisApp, geometry: Value, sketch: Option<crate::annotation_classes::SketchClass>) {
+    let started_in_edit = sketch.is_none() && app.ui.right == Some(crate::RightPane::Annotation) && app.session.tool == Tool::CreatePolygon;
+    let params = if let Some(sketch) = sketch {
+        match sketch.attributes(app) {
+            Ok(attributes) => json!({"geometry":geometry,"attributes":attributes}),
+            Err(error) => {
+                app.session.notify(error, true);
+                return;
+            }
+        }
+    } else {
+        json!({"geometry":geometry})
+    };
+    if app.run("edit.addFeature", with_template(app, params)).is_ok() && started_in_edit {
+        app.session
+            .notify(tl!("This polygon was started in Edit. To apply the active class, choose Assign to selected annotation."), false);
     }
 }
 
@@ -4181,8 +4345,13 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     // A plugin's pick waiting for the map says what it waits for instead.
     let hint = crate::pluginpanel::pick_hint(app).or_else(|| hint.filter(|_| !measuring).map(|h| tl!(h).to_string()));
     if let Some(h) = hint {
-        let g = p.layout_no_wrap(h, regular(12.0), Color32::WHITE);
-        let bg = Rect::from_center_size(pos2(rect.center().x, rect.max.y - 26.0), g.size() + vec2(22.0, 10.0));
+        // Clear of the scale bar at the bottom left: between it and the same room on the right,
+        // wrapped to fit; on a map too narrow for that, above it.
+        let room = rect.width() - 2.0 * SCALE_BAR_ROOM;
+        let (wrap, bottom) = if room >= 160.0 { (room - 22.0, rect.max.y - 13.5) } else { (rect.width() - 62.0, rect.max.y - 48.0) };
+        let g = p.layout(h, regular(12.0), Color32::WHITE, wrap.max(60.0));
+        let size = g.size() + vec2(22.0, 10.0);
+        let bg = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, bottom - size.y), size);
         p.rect_filled(bg, CornerRadius::same(12), Color32::from_black_alpha(160));
         p.galley(bg.center() - g.size() / 2.0, g, Color32::WHITE);
     }
@@ -4273,6 +4442,10 @@ fn scale_bar(app: &RustGisApp, p: &egui::Painter, rect: Rect, t: &Tokens) {
         t.text,
     );
 }
+
+/// How far from the map's left edge the scale bar reaches at most, with a gap: its bar is up to 130
+/// points long, from 18 in, on a background 10 wider.
+const SCALE_BAR_ROOM: f32 = 168.0;
 
 /// The shortest map with room for the north arrow (top left, to 51 points down) and the scale
 /// bar (its 42 points at the bottom left) apart.
@@ -4510,6 +4683,8 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     }
     // Waiting for the WMS layers' answers, it shows none of the results yet.
     let asking = pp.asking();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pixel_control = pp.pixel_read.is_some().then(|| pp.pixel_control.clone());
     let results = if asking { 0 } else { pp.info["results"].as_array().map_or(0, Vec::len) };
     let index = pp.index.min(results.saturating_sub(1));
     let info = if asking {
@@ -4534,6 +4709,21 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         info["layer"].as_str().unwrap_or("").to_string()
     };
     let mut attrs = info["attributes"].as_object().cloned().unwrap_or_default();
+    match info["pixelState"].as_str() {
+        Some("pending") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("Reading full-resolution pixel…")));
+        }
+        Some("failed") => {
+            attrs.insert(tl!("Read failed").into(), json!(info["pixelError"].as_str().unwrap_or(tl!("The pixel could not be read"))));
+        }
+        Some("no-data") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("NoData at full resolution")));
+        }
+        _ => {}
+    }
+    if info["rounded"].as_u64().unwrap_or(0) > 0 {
+        attrs.insert(tl!("Precision").into(), json!(tl!("Values rounded to f32")));
+    }
     // A picture value (a photo's thumbnail) shows as the picture, not as its text.
     let picture_key = attrs.iter().find(|(_, v)| v.as_str().is_some_and(is_picture)).map(|(k, _)| k.clone());
     let picture = picture_key.and_then(|k| attrs.remove(&k)).and_then(|v| v.as_str().map(|s| picture_texture(app, ui.ctx(), s)));
@@ -4603,6 +4793,12 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             if ui.add(egui::Button::new(tl!("×")).frame(false)).clicked() {
                                 close = true;
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(control) = &pixel_control
+                                && ui.button(tl!("Cancel")).clicked()
+                            {
+                                control.cancel();
                             }
                             // A pixel of several bands: add it to the spectral profile.
                             if spectral.is_some() {
@@ -4935,9 +5131,21 @@ fn model_tab_name(app: &RustGisApp) -> Option<String> {
     app.mb.open.then(|| if app.mb.name.trim().is_empty() { tl!("Untitled model").to_string() } else { app.mb.name.trim().to_string() })
 }
 
-/// A view tab's width: its name, icon, padding and close button.
-fn view_tab_w(ui: &Ui, name: &str) -> f32 {
-    crate::widgets::text_w(ui, name, regular(12.0)) + 46.0 + TAB_CLOSE_W
+/// A view tab's width: its name, icon, padding and close button, but no wider than `most`, the
+/// strip, so a map too narrow for the whole name still shows the tab (its name cut short).
+fn view_tab_w(ui: &Ui, name: &str, most: f32) -> f32 {
+    (crate::widgets::text_w(ui, name, regular(12.0)) + 46.0 + TAB_CLOSE_W).min(most)
+}
+
+/// A view tab's name after its icon, cut short with an ellipsis where the tab is too narrow for it.
+fn paint_tab_name(ui: &Ui, tr: Rect, name: &str, is: bool, t: &Tokens) {
+    let (font, color) = if is { (semibold(12.0), t.text) } else { (regular(12.0), t.text_dim) };
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, color);
+    // From after the icon to a gap before the close button: a little more than the name measured
+    // in the regular face, as the tab in view draws it in semibold.
+    job.wrap = egui::text::TextWrapping::truncate_at_width((tr.width() - 28.0 - TAB_CLOSE_W - 6.0).max(0.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(pos2(tr.min.x + 28.0, tr.center().y - galley.size().y / 2.0), galley, color);
 }
 
 /// Takes the next view tab's room in the row, `w` wide, and returns its rectangle below the
@@ -4970,7 +5178,7 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let tabs = tabs.chain(p.layouts.iter().enumerate().map(|(i, l)| ((1, i), &l.name))).chain(model.iter().map(|n| ((2, 0), n)));
     let (mut start, mut span) = (0.0, (0.0, 0.0));
     for (tab, n) in tabs {
-        let w = view_tab_w(ui, n) + 2.0;
+        let w = view_tab_w(ui, n, room) + 2.0;
         if tab == in_view {
             span = (start, w);
         }
@@ -4986,7 +5194,7 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let strip_area = crate::ribbon::arrow_scroll_area(&mut tabs_ui, t, "view_tabs", area, tips, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-            close = view_tab_row(app, ui, t, follow);
+            close = view_tab_row(app, ui, t, follow, room);
         });
     });
     crate::widgets::yield_touch_drag(ui.ctx(), strip_area);
@@ -5007,16 +5215,16 @@ fn view_tabs(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The view tabs in a row: maps, layouts, then Model Designer. The one in view scrolls into sight
-/// while `follow` says so. The map or layout whose close button was clicked, to confirm.
-fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> Option<Deletion> {
+/// The view tabs in a row: maps, layouts, then Model Designer, each at most `most` wide. The one in
+/// view scrolls into sight while `follow` says so. The map or layout whose close button was clicked, to confirm.
+fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool, most: f32) -> Option<Deletion> {
     let names: Vec<String> = app.session.project.maps.iter().map(|m| m.name.clone()).collect();
     let active = if app.session.active_layout.is_some() || app.mb.shown() { usize::MAX } else { app.session.project.active_map };
     // A tab's close button asks to delete its map or layout.
     let mut close: Option<Deletion> = None;
     let mut map_tabs = Vec::with_capacity(names.len());
     for (i, n) in names.iter().enumerate() {
-        let tr = alloc_view_tab(ui, view_tab_w(ui, n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, n, most));
         let resp = ui.interact(tr, egui::Id::unique(("maptab", i)), crate::widgets::reorder_sense(ui, true));
         // Painted, so named for screen readers (and tests).
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
@@ -5040,13 +5248,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
             ui.painter().rect_filled(tr, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, t.hover);
         }
         icons::paint(ui.painter(), Rect::from_center_size(pos2(tr.min.x + 15.0, tr.center().y), vec2(15.0, 15.0)), "map", t.icon, t.accent);
-        ui.painter().text(
-            pos2(tr.min.x + 28.0, tr.center().y),
-            Align2::LEFT_CENTER,
-            n,
-            if is { semibold(12.0) } else { regular(12.0) },
-            if is { t.text } else { t.text_dim },
-        );
+        paint_tab_name(ui, tr, n, is, t);
         // Over the tab's fill, so painted after it.
         if tab_close(ui, t, tr, egui::Id::unique(("maptab_close", i)), is, !last, tip) {
             close = Some(Deletion::Map(n.clone()));
@@ -5067,7 +5269,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
     let layouts: Vec<String> = app.session.project.layouts.iter().map(|l| l.name.clone()).collect();
     let mut layout_tabs = Vec::with_capacity(layouts.len());
     for (i, n) in layouts.iter().enumerate() {
-        let tr = alloc_view_tab(ui, view_tab_w(ui, n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, n, most));
         let resp = ui.interact(tr, egui::Id::unique(("layouttab", i)), crate::widgets::reorder_sense(ui, true));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
         let dragging = drag_tab(ui, &resp, true, n);
@@ -5093,13 +5295,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
             t.icon,
             t.accent,
         );
-        ui.painter().text(
-            pos2(tr.min.x + 28.0, tr.center().y),
-            Align2::LEFT_CENTER,
-            n,
-            if is { semibold(12.0) } else { regular(12.0) },
-            if is { t.text } else { t.text_dim },
-        );
+        paint_tab_name(ui, tr, n, is, t);
         // Over the tab's fill, so painted after it.
         if tab_close(ui, t, tr, egui::Id::unique(("layouttab_close", i)), is, true, tl!("Delete Layout")) {
             close = Some(Deletion::Layout(n.clone()));
@@ -5116,7 +5312,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
     }
     // Model Designer, after the layouts.
     if let Some(n) = model_tab_name(app) {
-        let tr = alloc_view_tab(ui, view_tab_w(ui, &n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, &n, most));
         let resp = ui.interact(tr, egui::Id::unique("modeltab"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &n));
         let is = app.mb.shown();
@@ -5140,13 +5336,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
             t.icon,
             t.accent,
         );
-        ui.painter().text(
-            pos2(tr.min.x + 28.0, tr.center().y),
-            Align2::LEFT_CENTER,
-            &n,
-            if is { semibold(12.0) } else { regular(12.0) },
-            if is { t.text } else { t.text_dim },
-        );
+        paint_tab_name(ui, tr, &n, is, t);
         if tab_close(ui, t, tr, egui::Id::unique("modeltab_close"), is, true, tl!("Close Model Designer")) {
             let _ = app.run("ui.modelDesigner", json!({"close": true}));
         }
@@ -5905,6 +6095,258 @@ mod tests {
         assert_eq!(frame(&mut app, Tokens::dark()), Some((Tokens::dark().canvas, raster)));
     }
 
+    fn pixel_app() -> RustGisApp {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let raster = Raster::new(
+            "pixel",
+            1,
+            1,
+            vec![vec![7.]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
+        layer.in_place = true;
+        app.session.map_mut().add_raster("pixel", layer);
+        app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn successful_pixel_source(app: &mut RustGisApp) -> tempfile::NamedTempFile {
+        let raster = app.session.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().as_ref().clone();
+        let full = rustgis_engine::data::raster::Raster::new(
+            "full",
+            1,
+            1,
+            vec![vec![19.25]],
+            raster.transform,
+            raster.crs,
+            None,
+            rustgis_engine::data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let bytes = rustgis_engine::data::raster::cogwrite::write(&full, 0).unwrap();
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, file.path().to_str().unwrap());
+        layer.in_place = true;
+        app.session.map_mut().layers[0].raster = Some(layer);
+        file
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn generic_desktop_identify_opens_popup_and_lands_full_resolution() {
+        let mut app = pixel_app();
+        let _file = successful_pixel_source(&mut app);
+        app.reads_off_frame = true;
+        let answer = app.run("identify", json!({"lon":10.5,"lat":45.5})).unwrap();
+        assert_eq!(answer["pixelState"], "pending");
+        let slot = app.map.popup.as_ref().expect("generic Identify opens its popup").pixel_read.clone().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "pixel read did not finish");
+            std::thread::yield_now();
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(2);
+        let popup = h.state().map.popup.as_ref().unwrap();
+        assert!(popup.pixel_read.is_none());
+        assert_eq!(popup.info["pixelState"], "value", "{}", popup.info);
+        assert_eq!(popup.info["attributes"]["Band 1"], "19.25");
+    }
+
+    #[test]
+    fn generic_browser_identify_starts_pixel_read_unless_deferred() {
+        let mut app = pixel_app();
+        let params = json!({"lon":10.5,"lat":45.5,"mode":"visible"});
+        assert!(app.browser_identify("select.point", &params).is_none());
+        for defer in [json!(true), json!("true"), json!(1)] {
+            let mut deferred = params.clone();
+            deferred["defer"] = defer;
+            assert!(app.browser_identify("identify", &deferred).is_none());
+        }
+        assert!(app.map.popup.is_none());
+        for defer in [Value::Null, json!(false), json!("false"), json!(0)] {
+            let mut params = params.clone();
+            if !defer.is_null() {
+                params["defer"] = defer;
+            }
+            let answer = app.browser_identify("identify", &params).unwrap().unwrap();
+            assert_eq!(answer["pixelState"], "pending");
+            assert!(answer.get("attributes").is_none(), "the overview must not answer the point read");
+            let popup = app.map.popup.as_ref().unwrap();
+            assert_eq!(popup.info, answer);
+            assert!(popup.pixel_read.is_some(), "the popup owns asynchronous completion");
+        }
+    }
+
+    #[test]
+    fn generic_identify_preparation_errors_are_reported_once() {
+        let mut app = pixel_app();
+        let mark = app.session.notice_mark();
+        let error = app.identify_in_popup(&json!({})).unwrap_err();
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+        app.command_failed("ui.identify", &error, mark);
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    }
+
+    #[test]
+    fn generic_browser_identify_accepts_numeric_coordinate_strings() {
+        let mut app = pixel_app();
+        let answer = app.browser_identify("identify", &json!({"lon":" 10.5 ","lat":"45.5"})).unwrap().unwrap();
+        assert_eq!(answer["pixelState"], "pending");
+        let popup = app.map.popup.as_ref().expect("numeric coordinate strings still start the read");
+        assert_eq!(popup.at, Coord::new(10.5, 45.5));
+        assert!(popup.pixel_read.is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn full_resolution_pixel_completion_keeps_later_wms_answers() {
+        let mut app = pixel_app();
+        app.session
+            .run("map.addTiles", &json!({"url":"https://pixel-completion.example/{z}/{x}/{y}.png","name":"remote","overlay":true}))
+            .unwrap();
+        let params = json!({"lon":10.5,"lat":45.5});
+        let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
+        assert_eq!(pending["pixelState"], "pending");
+        assert!(pending.get("attributes").is_none());
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params).unwrap();
+        let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        let remote = json!({"tileLayer":"remote","attributes":{"name":"Later answer"}});
+        let mut info = pending.clone();
+        info["results"] = json!([pending, remote]);
+        let mut popup = Popup::new(info, Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap() = Some(answer);
+        popup.pixel_read = Some(slot);
+        app.map.popup = Some(popup);
+        assert!(app.map.drawing(), "a ready pixel answer still needs to land before a screenshot");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let rect = ui.max_rect();
+                app.logic(ui.ctx());
+                super::popup(app, ui, rect);
+            },
+            app,
+        );
+        h.run_steps(2);
+        assert!(!h.state().map.drawing(), "the popup frame lands its pixel answer before settling");
+        let info = &h.state().map.popup.as_ref().unwrap().info;
+        assert_eq!(info["pixelState"], "failed");
+        assert_eq!(info["results"][0]["pixelState"], "failed");
+        assert_eq!(info["results"][1], remote);
+        assert_eq!(info["results"].as_array().unwrap().len(), 2);
+        assert!(info.get("attributes").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn successful_pixel_completion_keeps_wms_answers_in_both_orders() {
+        for pixel_first in [true, false] {
+            let mut app = pixel_app();
+            let _file = successful_pixel_source(&mut app);
+            app.session
+                .run("map.addTiles", &json!({"url":"https://pixel-completion.example/{z}/{x}/{y}.png","name":"remote","overlay":true}))
+                .unwrap();
+            let params = json!({"lon":10.5,"lat":45.5});
+            let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
+            let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params).unwrap();
+            let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+            let remote = json!({"tileLayer":"remote","attributes":{"name":"Later answer"}});
+            let mut info = pending.clone();
+            info["results"] = if pixel_first { json!([pending, remote]) } else { json!([remote, pending]) };
+            let mut popup = Popup::new(info, Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+            let slot = crate::Slot::default();
+            *slot.lock().unwrap() = Some(answer);
+            popup.pixel_read = Some(slot);
+            app.map.popup = Some(popup);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                },
+                app,
+            );
+            h.run_steps(2);
+            let info = &h.state().map.popup.as_ref().unwrap().info;
+            let results = info["results"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            let pixel = &results[usize::from(!pixel_first)];
+            assert_eq!(pixel["pixelState"], "value");
+            assert_eq!(pixel["attributes"]["Band 1"], "19.25");
+            assert!(results.iter().all(|r| r["pixelState"] != "pending"));
+            assert_eq!(results[usize::from(pixel_first)], remote);
+        }
+    }
+
+    #[test]
+    fn pixel_completion_lands_with_overlays_hidden_or_backstage_open() {
+        for backstage in [false, true] {
+            let mut app = pixel_app();
+            app.ui.backstage = backstage;
+            let mut popup =
+                Popup::new(json!({"pixelState":"pending"}), Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+            let slot = crate::Slot::default();
+            popup.pixel_read = Some(slot.clone());
+            app.map.popup = Some(popup);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.map.hide_overlays = !backstage;
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(2);
+            assert!(h.state().map.drawing(), "an unfinished read keeps the frame unsettled");
+            *slot.lock().unwrap() = Some(Err("pixel read completed".into()));
+            h.run_steps(2);
+            assert!(!h.state().map.drawing(), "hidden popups must still consume completed reads");
+            let popup = h.state().map.popup.as_ref().unwrap();
+            assert!(popup.pixel_read.is_none());
+            assert_eq!(popup.info["pixelState"], "failed");
+            assert_eq!(popup.info["pixelError"], "pixel read completed");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_stale_project_closes_pending_pixel_popup() {
+        let mut app = pixel_app();
+        let id = app.session.map().layers[0].id;
+        let mut popup = Popup::new(
+            json!({"pixelState":"pending","layerId":id}),
+            Coord::new(0., 0.),
+            app.session.project.active_map,
+            app.session.opened,
+        );
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap() = Some(Err("late read".into()));
+        popup.pixel_read = Some(slot);
+        app.map.popup = Some(popup);
+        app.session.opened += 1;
+        follow_pixels(&mut app, &egui::Context::default());
+        assert!(app.map.popup.is_none());
+    }
+
     /// The graphics card running out of memory doesn't close the app (#1777): it's noted, and
     /// the map then leaves the GPU for the CPU with a notice, its GPU resources let go. Once:
     /// turned on again, running out again falls back again. With the map already on the CPU,
@@ -6136,21 +6578,26 @@ mod tests {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
             done(Ok(cache::Fetched { bytes: CAPS.as_bytes().to_vec(), origin }));
         });
-        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        let mut s = pixel_app().session;
         let template = "https://identify-refused.example/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=over&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image%2Fpng";
         s.run("map.addTiles", &json!({"url": template, "name": "Over", "overlay": true})).unwrap();
         // Listed by a document read from the internet.
         cache::restrict_to_public(template);
-        s.run("map.goToXY", &json!({"lon": 8.6, "lat": 46.65, "scale": 10000})).unwrap();
+        s.run("map.goToXY", &json!({"lon": 10.5, "lat": 45.5, "scale": 10000})).unwrap();
         let caps = rustgis_engine::data::ogc::wms_layer_of(template).unwrap().0;
         let (map, opened) = (s.project.active_map, s.opened);
         let mut app = RustGisApp::new(s);
         let info = json!({"featureInfo": [{"tileLayer": "Over", "capabilities": caps, "public": true}]});
-        app.map.popup = Some(Popup::new(info, Coord::new(8.6, 46.65), map, opened));
+        app.map.popup = Some(Popup::new(info, Coord::new(10.5, 45.5), map, opened));
         let mark = app.session.notice_mark();
         follow_asks(&mut app, &egui::Context::default());
         let told: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(told.iter().any(|t| t.contains("http://192.168.7.5/info") && t.contains("local network")), "{told:?}");
+        let mark = app.session.notice_mark();
+        app.run("ui.identify", json!({"lon":10.5,"lat":45.5})).unwrap();
+        let refused = app.session.notices_since(mark).iter().filter(|n| n.text.contains("wasn't asked what is here")).count();
+        assert_eq!(refused, 1, "popup preparation must hit-test and report its WMS refusal only once");
+        assert!(app.map.drawing(), "the pixel read has not landed yet");
     }
 
     /// Layers sharing capabilities have them asked once, within the narrowest of their reaches: one
@@ -6483,6 +6930,137 @@ mod tests {
 
     fn selection_rows(h: &egui_kittest::Harness<'_, RustGisApp>) -> Vec<usize> {
         h.state().session.map().layer_by_name("Points").unwrap().selection.clone()
+    }
+
+    #[test]
+    fn annotation_points_draw_select_reclassify_and_round_trip() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("ui.pane.annotation", Value::Null).unwrap();
+        h.state_mut().run("ui.annotationLayer", json!({"layer":"Points"})).unwrap();
+        h.state_mut().run("ui.annotationCreateClassField", Value::Null).unwrap();
+        h.state_mut().run("ui.annotationClass", json!({"value":"shrub"})).unwrap();
+        h.state_mut().run("ui.annotationClass", json!({"value":"tree"})).unwrap();
+        h.state_mut().run("map.zoomToExtent", json!({"extent":[-1,-1,5,5]})).unwrap();
+        for _ in 0..6 {
+            h.step();
+        }
+        assert!(h.query_by_label("Rotated Box").is_none());
+        h.get_by_label("Point").click();
+        h.step();
+        assert_eq!(h.state().session.tool, Tool::CreatePoint);
+        let depth = h.state().session.undo_depth();
+        selection_click(&mut h, [1., 1.]);
+        selection_click(&mut h, [3., 3.]);
+        assert_eq!(h.state().session.undo_depth(), depth + 2);
+        h.state_mut().run("tool.set", json!({"tool":"select"})).unwrap();
+        selection_click(&mut h, [1., 1.]);
+        assert_eq!(selection_rows(&h), [4]);
+        let geojson = |app: &RustGisApp| rustgis_engine::data::io::to_geojson(&app.session.map().layer_by_name("Points").unwrap().dataset);
+        let before = geojson(h.state());
+        let at = selection_screen(&h, [1., 1.]);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.run();
+        assert!(h.query_by_label("Convert to Shape…").is_none());
+        h.get_by_label("Change class").click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "shrub").click();
+        h.run();
+        assert_eq!(crate::annotation_classes::drawing_attributes(h.state()).unwrap(), json!({"class":"tree"}));
+        let after = geojson(h.state());
+        assert_eq!(after["features"][4]["geometry"], before["features"][4]["geometry"]);
+        assert_eq!(after["features"][4]["properties"]["class"], "shrub");
+        assert_eq!(after["features"][5]["properties"]["class"], "tree");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!(geojson(h.state()), before);
+        h.state_mut().run("edit.redo", Value::Null).unwrap();
+        assert_eq!(geojson(h.state()), after);
+        let (loaded, _) = rustgis_engine::data::io::read_geojson(&after.to_string(), "Reopened").unwrap();
+        assert_eq!(rustgis_engine::data::io::to_geojson(&loaded)["features"], after["features"]);
+        h.state_mut().run("layer.template", json!({"template":"polygons","name":"Areas"})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        h.state_mut().run("ui.annotationLayer", json!({"layer":"Points"})).unwrap();
+        assert_eq!(h.state().session.tool, Tool::Select);
+    }
+
+    #[test]
+    fn annotation_polygon_freezes_class_and_cancels_on_target_change() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        for name in ["First", "Second"] {
+            app.run("layer.template", json!({"template":"polygons","name":name})).unwrap();
+        }
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("ui.annotationLayer", json!({"layer":"First"})).unwrap();
+        app.run("ui.annotationCreateClassField", Value::Null).unwrap();
+        app.run("ui.annotationClass", json!({"value":"forest"})).unwrap();
+        app.run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        let triangle = |app: &mut RustGisApp| {
+            for (x, y) in [(0., 0.), (2., 0.), (1., 2.)] {
+                add_vertex(app, Tool::CreatePolygon, Coord::new(x, y));
+            }
+        };
+        triangle(&mut app);
+        app.run("ui.annotationClass", json!({"value":"lake"})).unwrap();
+        let depth = app.session.undo_depth();
+        finish_sketch(&mut app);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        let features = |app: &RustGisApp, name: &str| {
+            rustgis_engine::data::io::to_geojson(&app.session.map().layer_by_name(name).unwrap().dataset)["features"].clone()
+        };
+        let saved = features(&app, "First");
+        assert_eq!(saved[0]["properties"]["class"], "forest");
+        assert_eq!(saved[0]["geometry"]["type"], "Polygon");
+        triangle(&mut app);
+        app.map.cancel_sketch();
+        finish_sketch(&mut app);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        triangle(&mut app);
+        app.run("ui.annotationLayer", json!({"layer":"Second"})).unwrap();
+        assert!(app.map.sketch.is_empty());
+        app.run("ui.annotationLayer", json!({"layer":"First"})).unwrap();
+        finish_sketch(&mut app);
+        assert_eq!(features(&app, "First"), saved);
+        assert_eq!(features(&app, "Second"), json!([]));
+
+        app.run("ui.annotationClass", json!({"value":"forest"})).unwrap();
+        triangle(&mut app);
+        app.run("edit.deleteField", json!({"field":"class"})).unwrap();
+        let depth = app.session.undo_depth();
+        finish_sketch(&mut app);
+        assert_eq!(app.session.undo_depth(), depth);
+        assert_eq!(features(&app, "First").as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn annotation_reports_edit_sketch_handoff_and_editing_disabled() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("layer.template", json!({"template":"polygons","name":"Areas"})).unwrap();
+        app.run("tool.set", json!({"tool":"createPolygon"})).unwrap();
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 0.));
+        app.run("ui.pane.annotation", Value::Null).unwrap();
+        app.run("ui.annotationCreateClassField", Value::Null).unwrap();
+        app.run("ui.annotationClass", json!({"value":"lake"})).unwrap();
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(1., 0.));
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 1.));
+        let mark = app.session.notice_mark();
+        finish_sketch(&mut app);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("started in Edit")));
+        let data = &app.session.map().layer_by_name("Areas").unwrap().dataset;
+        assert_eq!(data.features.len(), 1);
+        assert!(data.value(0, data.field_index("class").unwrap()).is_null());
+        add_vertex(&mut app, Tool::CreatePolygon, Coord::new(0., 0.));
+        let mark = app.session.notice_mark();
+        app.run("edit.enable", json!({"on":false})).unwrap();
+        assert!(app.map.sketch.is_empty());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
     }
 
     #[test]
@@ -6956,6 +7534,19 @@ mod tests {
         h.state_mut().1 = false;
         h.run();
         assert!(h.query_by_label("Radius").is_some(), "normal selection keeps its editor");
+    }
+
+    #[test]
+    fn explore_identify_preparation_failure_is_reported_once() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        h.state_mut().session.registry.commands.retain(|c| c.id != "identify");
+        let mark = h.state().session.notice_mark();
+        selection_click(&mut h, [0.5, 0.5]);
+        let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(errors.len(), 1, "an Explore preparation failure must produce one error notice");
+        assert!(errors[0].text.contains("identify"), "the notice names the refused command");
+        assert!(h.state().map.popup.is_none());
     }
 
     /// A command refused after UI validation is reported once by the app dispatcher.

@@ -119,17 +119,18 @@ pub(super) fn places(sides: &[f32], line: f32) -> (f32, Vec<f32>, f32) {
 /// Draws a block ([`block`]) of the layer `l` from `y` down: its markers in the column of swatches
 /// `column` pixels wide from `x`, over one another from the largest, composited as one when the
 /// layer is see-through (`opacity`); then each one's leader, from its top to its label at
-/// `text_x`. A marker with no edge of its own gets one in the legend's `ink`, so that nested
-/// markers of one fill can be told apart. `size` times the default, `ppp` pixels a point.
+/// `text_x`, in `label_ink` and `face`. A marker with no edge of its own gets one in the legend's
+/// `ink`, so that nested markers of one fill can be told apart. `size` times the default, `ppp`
+/// pixels a point.
 pub(super) fn draw(
     pm: &mut Canvas,
     (x, y, column): (f32, f32, f32),
     (l, block): (&rustgis_map::Layer, &[(LegendEntry, Ink)]),
     (opacity, scale): (f32, f64),
     (size, ppp): (f32, f32),
-    (text_x, ink): (f32, Rgba),
+    (text_x, ink, label_ink, face, label): (f32, Rgba, Rgba, crate::text::Face, rustgis_map::layout::LegendLevel),
 ) {
-    let (base, middles, height) = places(&heights(block), LINE * size);
+    let (base, middles, height) = places(&heights(block), LINE * size * label.row_factor());
     let (cx, base) = (x + column / 2.0, y + base * ppp);
     let k = l.size_factor(scale);
     // Room round each marker's box for an edge it didn't have.
@@ -167,7 +168,7 @@ pub(super) fn draw(
         if let Some(path) = leader.finish() {
             pm.stroke_path(&path, &paint(ink, 1.0), &stroke, Transform::identity(), None);
         }
-        text::text_at(pm, &en.label, text_x, middle, LEGEND_LABEL_PT * size * 1.33 * ppp, ink, false, text::Align::Left, false);
+        super::legend_line(pm, &en.label, (text_x, middle), LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp, label_ink, face);
     }
 }
 

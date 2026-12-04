@@ -232,6 +232,11 @@ pub(super) fn long_commands(boundaries: bool) {
         .collect();
     std::fs::write(out("many.geojson"), json!({"type": "FeatureCollection", "features": many}).to_string()).unwrap();
     read(&s, "layer.addData", &json!({"path": out("many.geojson"), "stream": true}));
+    // A QGIS style beside a file is read after it on the same read, its checks part of the read's
+    // (#882 piece 15): a Cancel at any of them lands neither the layer nor its style.
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": out("styled.geojson")})).unwrap();
+    std::fs::write(out("styled.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
+    read(&s, "layer.addData", &json!({"path": out("styled.geojson")}));
     // Creating a class column also visits every feature, on the same field-edit worker.
     {
         let mut classes = Session::new(Project::default());
@@ -246,6 +251,17 @@ pub(super) fn long_commands(boundaries: bool) {
     }
     // Original TIFF headers share the read queue and both cancellation sweeps.
     read(&s, "raster.imageGrid", &json!({"layer": dem}));
+    {
+        let mut point = Session::new(s.project.clone());
+        let id = point.map().layers.iter().find(|l| l.name == dem).unwrap().id;
+        let layer = point.map_mut().layer_mut(id).unwrap();
+        let raster = layer.raster.as_mut().unwrap();
+        raster.in_place = true;
+        raster.path = Some(out("tile.tif"));
+        let r = raster.data.as_ref().unwrap();
+        let at = r.crs.transformer().unwrap().to_lonlat(r.transform.to_world(0.5, 0.5)).unwrap();
+        read(&point, "identify", &json!({"lon": at.x, "lat": at.y, "mode": "visible"}));
+    }
     // A PDF's page is read on the same queue: the file, then its drawing, Cancel looked at between
     // (#2336).
     // A small page: the sweep draws, measures and compares all its pixels at each check. At 50 mm it
@@ -253,6 +269,20 @@ pub(super) fn long_commands(boundaries: bool) {
     s.run("layout.new", &json!({"width": 50, "height": 50, "template": "map"})).unwrap();
     s.run("layout.export", &json!({"path": out("page.pdf"), "dpi": 36, "allPages": false})).unwrap();
     read(&s, "layer.addData", &json!({"path": out("page.pdf")}));
+    // A Parquet table's contents, decoded and read whole ahead (#3539).
+    {
+        use base64::Engine;
+        let mut table = rustgis_data::Dataset::new(
+            "t",
+            rustgis_data::GeometryType::None,
+            vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
+        );
+        for i in 0..64 {
+            table.features.push(rustgis_data::Feature { id: i + 1, geometry: None, attrs: vec![rustgis_data::Value::Int(i as i64)] });
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(rustgis_data::source::parquet::write(&table).unwrap());
+        read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
+    }
     read(&s, "table.statistics", &json!({"layer": "Cities", "field": "pop_max"}));
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // The topology worker evaluates the primary query before its geometric check.

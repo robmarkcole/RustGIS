@@ -81,9 +81,21 @@ pub(super) fn legend_text(kind: &ElementKind, layer: &str, class: Option<&str>) 
     text.cloned().unwrap_or_default()
 }
 
-/// The `layout.update` parameters giving `field` the text `text`.
-pub(super) fn field_change(field: &Field, text: String) -> Value {
+/// A section line's place among its frame's, for the name box `field` is.
+pub(super) fn section_place(field: &Field) -> Option<usize> {
     match field {
+        Field::Own(f) => SECTION_NAMES.iter().position(|n| n == f),
+        Field::Label { .. } => None,
+    }
+}
+
+/// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
+pub(super) fn field_change(field: &Field, current: &str, text: String) -> Value {
+    match field {
+        // A section line is told by its name; a grid's coordinate system is as the box sends it.
+        Field::Own(_) if section_place(field).is_some() => json!({"section": {"name": current, "newName": text}}),
+        // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
+        Field::Own("crs") => json!({"grid": {"crs": text.trim()}}),
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
         Field::Own(key) => json!({*key: text}),
@@ -564,12 +576,28 @@ fn fills_at(e: &Element, (x, y): (f64, f64)) -> impl Iterator<Item = rustgis_eng
 /// A row of a layout element's text size in points, within [`LAYOUT_TEXT_SIZE`], labelled `label`
 /// (#2581): the size it settles on when it differs from `current`.
 pub(super) fn text_size_row(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, key: egui::Id, current: f64) -> Option<f64> {
+    points_row(ui, label, key, current, LAYOUT_TEXT_SIZE, None)
+}
+
+/// A row of a length in points, within `range`, labelled `label` and with `hover` over its box:
+/// the value it settles on when it differs from `current`.
+pub(super) fn points_row(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+    key: egui::Id,
+    current: f64,
+    range: std::ops::RangeInclusive<f64>,
+    hover: Option<&str>,
+) -> Option<f64> {
     let input_label = ui.label(label);
     let mut pt = current;
     let drag = Dragged::lend(ui, key, &mut pt);
-    let r = ui
-        .add(egui::DragValue::new(&mut pt).update_while_editing(false).range(LAYOUT_TEXT_SIZE).speed(0.1).max_decimals(1).suffix(" pt"))
+    let mut r = ui
+        .add(egui::DragValue::new(&mut pt).update_while_editing(false).range(range).speed(0.1).max_decimals(1).suffix(" pt"))
         .labelled_by(input_label.id);
+    if let Some(hover) = hover {
+        r = r.on_hover_text(hover);
+    }
     let settled = drag.settled(ui, &r, &mut pt) && (pt - current).abs() > 1e-6;
     ui.end_row();
     settled.then_some(pt)

@@ -3,7 +3,7 @@
 //! conversation and what can be done with it are in [`crate::assistant`].
 
 use egui::{Align, Layout, RichText, Ui, vec2};
-use rustgis_assistant::{Config, Entry, PRESETS, chatgpt, provider};
+use rustgis_assistant::{AssistantAccess, Config, Entry, PRESETS, chatgpt, provider};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::assistant::pref;
@@ -25,6 +25,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     assistant::open(app, ui.ctx());
     let ctx = ui.ctx().clone();
     let busy = app.assistant.busy();
+    #[cfg(not(target_arch = "wasm32"))]
+    let short = ui.available_height() < SHORT_PANE;
     // The model and settings, at the top.
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -66,7 +68,25 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
+        // Connection setup starts from the conversation. Settings and a pending approval in a
+        // short pane need that row for the composer.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !app.assistant.settings && (!short || assistant::pending(app).is_none()) {
+            crate::connectui::entry(app, ui, t);
+        }
     });
+    // Its view takes the pane. The message box stays only while the assistant here works or
+    // waits: an approval is never out of sight.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.connect.view {
+        if busy || app.assistant.sending_when_ready() {
+            composer_panel(app, ui, t, busy, &ctx);
+        }
+        egui::ScrollArea::vertical().id_salt("assistant_connect_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| crate::connectui::view(app, ui, t));
+        });
+        return;
+    }
     // The composer first, so tall settings scroll above it instead of running under it.
     composer_panel(app, ui, t, busy, &ctx);
     // Closed settings look for the agents again when they next open.
@@ -75,18 +95,26 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.assistant.agents_found = None;
     }
     if app.assistant.settings {
+        // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
+        // less, so the settings keep most of it. An action waiting for approval is already
+        // below, so then they take the rest.
+        let room = ui.available_height();
+        let conversation = if assistant::pending(app).is_some() { 0.0 } else { CONVERSATION_ROOM.min(room * 0.3) };
         egui::ScrollArea::vertical()
             .id_salt("assistant_settings_scroll")
             .auto_shrink([false, true])
             .min_scrolled_height(0.0)
-            .max_height((ui.available_height() - 8.0).max(0.0))
+            .max_height((room - 8.0 - conversation).max(0.0))
             .show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| settings(app, ui, t));
             });
         ui.separator();
     }
     // The conversation in between.
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).min_scrolled_height(0.0).show(ui, |ui| {
+    // An empty conversation reads from its top; one with messages follows its newest.
+    let empty = app.assistant.messages().is_empty();
+    let area = egui::ScrollArea::vertical().id_salt(("assistant_transcript", empty)).stick_to_bottom(!empty);
+    area.auto_shrink([false, false]).min_scrolled_height(0.0).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
             // Text in a row (a list item, a quote, the user's message) wraps too, instead of widening the pane.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -95,10 +123,45 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
 }
 
+/// A pane under this height is short.
+#[cfg(not(target_arch = "wasm32"))]
+const SHORT_PANE: f32 = 400.0;
+
+/// Below this height, show the compact approval note while another view is open above it.
+const COMPACT_APPROVAL_ROOM: f32 = 312.0;
+/// The space reserved for the card's controls and the message box before sizing the details.
+const CARD_AND_BOX: f32 = 220.0;
+/// The card's frame, title, checkbox and answer buttons, without the scrolling details.
+const CARD_CONTROLS_ROOM: f32 = 100.0;
+const CARD_DETAILS_LEAST: f32 = 56.0;
+const CARD_DETAILS_MOST: f32 = 280.0;
+const CARD_DETAILS_KEPT: f32 = 140.0;
+
+/// The height the conversation keeps under open settings, at most: never over 30% of the pane.
+const CONVERSATION_ROOM: f32 = 96.0;
+
 fn composer_panel(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context) {
-    egui::Panel::bottom("assistant_composer")
-        .frame(egui::Frame::NONE.fill(t.pane).inner_margin(egui::Margin::symmetric(10, 8)))
-        .show(ui, |ui| composer(app, ui, t, busy, ctx));
+    // What the pane has under its heading, before the panel takes its part.
+    let room = ui.available_height();
+    let frame = egui::Frame::NONE.fill(t.pane).inner_margin(egui::Margin::symmetric(10, 8));
+    egui::Panel::bottom("assistant_composer").frame(frame).show(ui, |ui| {
+        if let Some(asked) = app.assistant.agent.as_ref().and_then(|agent| agent.asking()) {
+            // If even the smallest card and composer can't both fit, start at the card and let
+            // the user scroll to the message box. A new approval starts at the top again.
+            let height = (room - frame.total_margin().sum().y).max(0.0);
+            let salt = ("assistant_composer_scroll", &asked, covered(app));
+            if app.assistant.reset_approval_scroll {
+                reset_scroll(ui, salt);
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(salt)
+                .max_height(height)
+                .min_scrolled_height(height)
+                .show(ui, |ui| composer(app, ui, t, busy, ctx, room));
+        } else {
+            composer(app, ui, t, busy, ctx, room);
+        }
+    });
 }
 
 /// Edits provider settings and invalidates pending key reads as soon as a key changes.
@@ -120,13 +183,26 @@ fn settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         ui.label(RichText::new(tl!(why)).small().color(t.amber));
     }
+    let mut tokens = assistant::showing_tokens(app);
+    if ui
+        .checkbox(&mut tokens, tl!("Show the tokens each message uses"))
+        .on_hover_text(tl!("As the provider counts them, under the last reply. Some servers don't say."))
+        .changed()
+    {
+        assistant::show_tokens(app, tokens);
+    }
+    let mut every = assistant::showing_every_step(app);
+    if ui
+        .checkbox(&mut every, tl!("Show every step"))
+        .on_hover_text(tl!("Give each action of the assistant's a line of its own, instead of one line for those it takes in a row."))
+        .changed()
+    {
+        assistant::show_every_step(app, every);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     local_agents_setting(app, ui, t);
     #[cfg(not(target_arch = "wasm32"))]
     skills_setting(app, ui, t);
-    // Agents on this computer working on this map through the MCP relay (desktop).
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::connectui::section(app, ui, t);
     assistant::apply_settings(app, cfg, before, ui.ctx());
 }
 
@@ -229,6 +305,22 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
             });
         });
         ui.end_row();
+        if cfg.login() && !signed_out && cfg.reasoning != Some(false) && !cfg.efforts.is_empty() {
+            let effort_label = ui.label(tl!("Effort"));
+            egui::ComboBox::from_id_salt("assistant_effort")
+                .selected_text(cfg.effort_sent().to_string())
+                .show_ui(ui, |ui| {
+                    for effort in cfg.efforts.clone() {
+                        if ui.selectable_label(cfg.effort_sent() == effort, &effort).clicked() {
+                            cfg.effort = effort;
+                        }
+                    }
+                })
+                .response
+                .labelled_by(effort_label.id)
+                .on_hover_text(tl!("How much the model thinks before it answers. More is slower and uses more of your plan."));
+            ui.end_row();
+        }
         let preset = provider::preset(&cfg.provider);
         if !cfg.login() {
             let address_label = ui.label(tl!("Address"));
@@ -236,13 +328,14 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
                 .labelled_by(address_label.id);
             ui.end_row();
             let key_label = ui.label(tl!("API key"));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let hint = if preset.is_some_and(|p| p.keyless) { tl!("not needed") } else { tl!("paste your key") };
+                let width = crate::widgets::fit(ui, 150.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut cfg.key)
                         .id(egui::Id::unique(FIELDS[2]))
                         .password(!app.assistant.show_key)
-                        .desired_width(150.0)
+                        .desired_width(width)
                         .hint_text(hint),
                 )
                 .labelled_by(key_label.id);
@@ -479,8 +572,9 @@ fn waiting_for_browser(ui: &mut Ui, t: &Tokens, url: &str) -> (bool, bool) {
 /// the user's approval, unless they choose otherwise.
 #[cfg(not(target_arch = "wasm32"))]
 fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    assistant::notice_agent_access_upgrade(app);
     if let Some(a) = app.assistant.agent.as_mut() {
-        a.set_agents_auto(app.assistant.agents_auto);
+        a.set_agents_auto(app.assistant.agents_access == AssistantAccess::Full);
     }
     if ui.checkbox(&mut app.assistant.local_agents, tl!("Let the assistant hand tasks to agents on this computer")).changed() {
         app.assistant.agents_found = None;
@@ -499,18 +593,7 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let names: Vec<&str> = found.iter().map(|(spec, _)| spec.label).collect();
         let names = names.join(", ");
         let names = [("names", names.as_str())];
-        // "It asks you" isn't said beside the switch that turns asking off, when that is on.
-        if app.assistant.agents_auto {
-            crate::i18n::fmt(
-                "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work.",
-                &names,
-            )
-        } else {
-            crate::i18n::fmt(
-                "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work. It asks you before each action.",
-                &names,
-            )
-        }
+        crate::i18n::fmt("Found: {names}. Agent work is kept in Documents › RustGIS › Agent work.", &names)
     };
     ui.label(RichText::new(note).small().color(t.text_dim));
     if found.iter().any(|(spec, command)| {
@@ -532,21 +615,25 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .color(t.amber),
         );
     }
-    if app.assistant.local_agents && ui.checkbox(&mut app.assistant.agents_auto, tl!("Approve agents' actions without asking")).changed() {
-        // Publish the change before returning from the widget: a held ACP reply can arrive
-        // before the next frame polls threads.
-        app.assistant.threads.set_auto(app.assistant.agents_auto);
-        save_pref(app, "assistant_agents_auto", if app.assistant.agents_auto { "on" } else { "off" });
-        if let Some(a) = app.assistant.agent.as_mut() {
-            a.set_agents_auto(app.assistant.agents_auto);
+    if app.assistant.local_agents {
+        if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access) {
+            app.assistant.agents_access = level;
+            app.assistant.threads.set_access(level);
+            assistant::save_outside_access(app, assistant::AGENT_WINDOWS_ACCESS, level);
+            if let Some(a) = app.assistant.agent.as_mut() {
+                a.set_agents_auto(level == AssistantAccess::Full);
+            }
         }
-    }
-    if app.assistant.local_agents && app.assistant.agents_auto {
         ui.label(
-            RichText::new(tl!("Agents then run commands, change files and use the web on this computer without asking you."))
-                .small()
-                .color(t.red),
+            RichText::new(tl!("An agent's own shell, files and web access follow that agent's permissions.")).small().color(t.text_dim),
         );
+        if app.assistant.agents_access == AssistantAccess::Full {
+            ui.label(
+                RichText::new(tl!("Agent windows also automatically allow requests from the agent that offer a one-time approval."))
+                    .small()
+                    .color(t.red),
+            );
+        }
     }
 }
 
@@ -689,34 +776,165 @@ fn account_row(_app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, _cfg: &mut Config
     ui.label(RichText::new(tl!("Signing in with ChatGPT works in the desktop app.")).small().color(t.text_dim));
 }
 
+/// What the assistant runs without asking, above the message box, and while it has full access, a
+/// warning with the way back.
+fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let held = assistant::access(app);
+    let mut chosen = held;
+    // A pick saves even the level shown: Ask stands in for a saved value this version doesn't know.
+    let mut picked = false;
+    let mine = tl!("For the assistant in this pane. Connected agents and agent windows keep their own settings.");
+    let explain = |level| crate::i18n::fmt("{access}\n{scope}", &[("access", assistant::access_explanation(level)), ("scope", mine)]);
+    ui.horizontal(|ui| {
+        let label = ui.label(RichText::new(tl!("Access")).small().color(t.text_dim)).on_hover_text(mine);
+        let name = assistant::access_choices().into_iter().find(|(a, _)| *a == held).map_or("", |(_, name)| name);
+        egui::ComboBox::from_id_salt("assistant_access")
+            .selected_text(RichText::new(name).small())
+            .width((ui.available_width() - ui.spacing().button_padding.x * 2.0).clamp(0.0, 200.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (level, name) in assistant::access_choices() {
+                    picked |= ui.selectable_value(&mut chosen, level, name).on_hover_text(explain(level)).clicked();
+                }
+            })
+            .response
+            .labelled_by(label.id)
+            .on_hover_text(explain(held));
+    });
+    if let Some(note) = assistant::access_note(app) {
+        ui.add(egui::Label::new(RichText::new(note).small().color(t.amber)).wrap());
+    }
+    if held == AssistantAccess::Full {
+        egui::Frame::NONE.fill(t.red.gamma_multiply(0.12)).corner_radius(6).inner_margin(6).stroke(egui::Stroke::new(1.0, t.red)).show(
+            ui,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tl!("Built-in assistant has full access")).small().color(t.red))
+                        .on_hover_text(assistant::access_explanation(held));
+                    if ui.small_button(tl!("Back to Ask")).clicked() {
+                        chosen = AssistantAccess::Ask;
+                    }
+                });
+            },
+        );
+    }
+    if picked || chosen != held {
+        assistant::set_access(app, chosen);
+    }
+}
+
 /// The input box's least height (two lines), and how tall it grows with text before it scrolls.
 const INPUT_HEIGHT: f32 = 44.0;
 const INPUT_GROWS: f32 = 160.0;
 
-fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context) {
-    // Agent threads on this computer, working or waiting for a follow-up.
+/// Whether something is open over the conversation: the settings, or the connect view.
+fn covered(app: &RustGisApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    crate::agentthreads::list(app, ui, t);
-    // An action waiting for approval comes first.
-    if let Some(approval) = assistant::pending(app) {
+    if app.connect.view {
+        return true;
+    }
+    app.assistant.settings
+}
+
+/// Start at the top and discard any momentum saved by the old scroll area.
+fn reset_scroll(ui: &Ui, salt: impl egui::AsIdSalt) {
+    let id = ui.make_persistent_id(egui::IdSalt::new(salt));
+    ui.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+}
+
+/// In a pane too short for a whole approval card and what is open over the conversation: that an
+/// action waits, a way back to it, and Decline. It is never allowed unseen.
+fn waiting_note(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, asked: &rustgis_assistant::Asking, ctx: &egui::Context) {
+    egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8).stroke(egui::Stroke::new(1.0, t.amber)).show(
+        ui,
+        |ui| {
+            ui.label(RichText::new(tl!("An action is waiting for your approval.")).font(semibold(12.5)));
+            ui.push_id(("assistant_waiting_buttons", asked), |ui| {
+                ui.horizontal(|ui| {
+                    if crate::widgets::primary_button(ui, tl!("Review it"), true, vec2(70.0, 26.0)).clicked() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            app.connect.view = false;
+                        }
+                        if app.assistant.settings {
+                            assistant::toggle_settings(app);
+                        }
+                        app.assistant.reset_approval_scroll = true;
+                    }
+                    if ui.button(tl!("Decline")).clicked() {
+                        app.assistant.always = false;
+                        assistant::decide(app, asked, false, false, ctx);
+                    }
+                });
+            });
+        },
+    );
+}
+
+fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context, room: f32) {
+    let waiting = assistant::pending(app);
+    let reset_approval_scroll = std::mem::take(&mut app.assistant.reset_approval_scroll);
+    let approving = waiting.is_some();
+    // A long list of agent threads must leave room for the pending approval.
+    #[cfg(not(target_arch = "wasm32"))]
+    if approving && app.assistant.threads.count() > 0 {
+        egui::ScrollArea::vertical()
+            .id_salt("assistant_thread_list")
+            .max_height(ui.available_height() * 0.25)
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| crate::agentthreads::list(app, ui, t));
+    } else {
+        crate::agentthreads::list(app, ui, t);
+    }
+    let most = (ui.ctx().content_rect().height() * 0.5).max(INPUT_HEIGHT);
+    let covered = covered(app);
+    if let Some(approval) = waiting.as_ref().filter(|_| covered && room < COMPACT_APPROVAL_ROOM) {
+        waiting_note(app, ui, t, &approval.asked, ctx);
+        ui.add_space(6.0);
+    } else if let Some(approval) = waiting {
+        // An action waiting for approval comes first.
         let Approval { what, why, can_always, asked, .. } = &approval;
         // The tick is this approval's: another's, answered or not, isn't carried over to it.
         if app.assistant.always_for.as_ref() != Some(asked) {
             app.assistant.always = false;
             app.assistant.always_for = Some(asked.clone());
         }
+        // Budget the details after the thread rows and the resized message box. In a tight
+        // pane, the details may shrink further so the answer buttons still fit.
+        let room = ui.available_height();
+        let input_extra = app.assistant.input_height.clamp(INPUT_HEIGHT, most) - INPUT_HEIGHT;
+        let free = room - CARD_AND_BOX - input_extra;
+        let limit = if covered { CARD_DETAILS_KEPT } else { CARD_DETAILS_MOST };
+        // A short pane or tall message box needs the checkbox to scroll with the details,
+        // leaving room for the answer buttons and composer controls.
+        let tight = free < 0.0;
+        let controls_room = if tight { CARD_CONTROLS_ROOM - 28.0 } else { CARD_CONTROLS_ROOM };
+        let details = free.clamp(CARD_DETAILS_LEAST, limit).min((room - controls_room).max(24.0));
+        let remember = |ui: &mut Ui, always: &mut bool| {
+            if *can_always {
+                ui.checkbox(always, tl!("Don't ask again for exactly this action"));
+            }
+        };
+        // Plugin commands, scripts and replacing the project are asked about every time.
+        if !can_always {
+            app.assistant.always = false;
+        }
         egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8).stroke(egui::Stroke::new(1.0, t.amber)).show(
             ui,
             |ui| {
                 ui.label(RichText::new(tl!("Allow this action?")).font(semibold(12.5)));
-                egui::ScrollArea::vertical().max_height(280.0).id_salt(("assistant_approval", what, why)).show(ui, |ui| {
+                let salt = ("assistant_approval", what, why);
+                if reset_approval_scroll {
+                    reset_scroll(ui, salt);
+                }
+                egui::ScrollArea::vertical().max_height(details).min_scrolled_height(details).id_salt(salt).show(ui, |ui| {
                     approval_details(ui, app, &approval);
+                    if tight {
+                        remember(ui, &mut app.assistant.always);
+                    }
                 });
-                // Plugin commands, scripts and replacing the project are asked about every time.
-                if *can_always {
-                    ui.checkbox(&mut app.assistant.always, tl!("Don't ask again for exactly this action"));
-                } else {
-                    app.assistant.always = false;
+                if !tight {
+                    remember(ui, &mut app.assistant.always);
                 }
                 // The buttons are this approval's own: a click begun on another's isn't one on them.
                 ui.push_id(("assistant_approval_buttons", asked), |ui| {
@@ -737,6 +955,7 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     if app.assistant.config().is_some_and(|c| c.login() && !c.key.is_empty()) {
         plan_line(ui, t);
     }
+    access_row(app, ui, t);
     let id = egui::Id::unique("assistant_input");
     // Enter sends; Shift+Enter starts a new line.
     let focused = ui.memory(|m| m.has_focus(id));
@@ -762,7 +981,6 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     }
     crate::assistantpictures::chips(app, ui, t);
     // A grip above the box: dragging it up makes the box taller, up to half the window.
-    let most = (ui.ctx().content_rect().height() * 0.5).max(INPUT_HEIGHT);
     let (grip, drag) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), egui::Sense::drag());
     let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text(tl!("Drag to resize the message box"));
     if drag.dragged() {
@@ -771,14 +989,20 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     let color = if drag.hovered() || drag.dragged() { t.text } else { t.text_dim.gamma_multiply(0.6) };
     ui.painter().line_segment([grip.center() - vec2(14.0, 0.0), grip.center() + vec2(14.0, 0.0)], egui::Stroke::new(2.0, color));
     let height = app.assistant.input_height.clamp(INPUT_HEIGHT, most);
+    let mut limit = height.max(INPUT_GROWS).min(most);
+    if approving {
+        // Keep the composer footer visible and retain the preferred height for after approval.
+        const FOOTER_ROOM: f32 = 36.0;
+        limit = limit.min((ui.available_height() - FOOTER_ROOM).max(INPUT_HEIGHT));
+    }
     // The box grows with what is typed, past the height set, then scrolls.
-    egui::ScrollArea::vertical().id_salt("assistant_input_scroll").max_height(height.max(INPUT_GROWS).min(most)).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("assistant_input_scroll").min_scrolled_height(INPUT_HEIGHT).max_height(limit).show(ui, |ui| {
         ui.add(
             egui::TextEdit::multiline(&mut app.assistant.input)
                 .id(id)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
-                .min_size(vec2(0.0, height))
+                .min_size(vec2(0.0, height.min(limit)))
                 .font(regular(13.0))
                 .hint_text(tl!("Ask about the map, or tell it what to do…")),
         );
@@ -827,9 +1051,28 @@ pub fn approval_details(ui: &mut Ui, app: &RustGisApp, approval: &Approval) {
     }
 }
 
-/// A reply of the assistant's, its Markdown laid out (headings, lists, quotes, code, tables as text).
-pub fn reply(ui: &mut Ui, text: &str, t: &Tokens) {
-    markdown(ui, text, t);
+/// A reply of the assistant's, its Markdown laid out and its source available to copy; `i`
+/// is its place in the conversation (for one on its way, the place it will take).
+pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize, complete: bool) {
+    markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)));
+    if complete {
+        copy_button(ui, tl!("Copy reply"), text);
+    }
+}
+
+/// Expanded details of a tool call, shared by the desktop pane and phone sheet.
+pub fn tool_details(ui: &mut Ui, t: &Tokens, call: &str, summary: &str, result: &str) {
+    ui.label(crate::i18n::display(call));
+    ui.label(RichText::new(summary).monospace().small());
+    let mut chars = result.char_indices();
+    let end = chars.nth(2000).map_or(result.len(), |(end, _)| end);
+    ui.label(RichText::new(result.get(..end).unwrap_or(result)).monospace().small().color(t.text_dim));
+    if end < result.len() {
+        // The iterator has already stepped past the first omitted character.
+        let left = chars.count() + 1;
+        let more = crate::i18n::fmt("… and {n} more characters.", &[("n", &assistant::count_text(left as u64))]);
+        ui.label(RichText::new(more).small().italics().color(t.text_dim));
+    }
 }
 
 /// An error of the assistant's: what went wrong, a way out where there is one, and its diagnostics.
@@ -837,16 +1080,77 @@ pub fn error(ui: &mut Ui, e: &rustgis_assistant::Error, t: &Tokens) {
     show_error(ui, e, t);
 }
 
+/// One entry of the conversation, `i` its place in it.
+fn entry(app: &RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, e: &Entry) {
+    match e {
+        // A message of pictures alone: its notes say them.
+        Entry::User(text) if text.is_empty() => {}
+        Entry::User(text) => {
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                egui::Frame::NONE.fill(t.selection).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width() * 0.85);
+                    ui.add(egui::Label::new(RichText::new(text).color(t.text)).halign(Align::LEFT));
+                });
+            });
+            ui.add_space(4.0);
+        }
+        Entry::Assistant(text) => {
+            reply(ui, text, t, i, true);
+            ui.add_space(4.0);
+        }
+        Entry::Tool { name, summary, result, error } => {
+            let (mark, col) = if *error { ("✗", t.red) } else { ("✓", t.green) };
+            let call = assistant::plain_call(app, name, summary);
+            let head = format!("{mark} {call}");
+            // A call's header never wraps: it is cut to the room there is. Opened, it shows the whole call.
+            let head = header(ui, &crate::i18n::display(&head), col, egui::TextWrapMode::Truncate);
+            egui::CollapsingHeader::new(head).id_salt(("assistant_tool", i, name, summary.as_str())).show(ui, |ui| {
+                tool_details(ui, t, &call, summary, result);
+            });
+        }
+        Entry::Error(e) => show_error(ui, e, t),
+        Entry::Note(n) => {
+            ui.label(RichText::new(crate::i18n::note(n)).small().italics().color(t.text_dim));
+        }
+    }
+}
+
+/// The line calls share, which opens to a line for each.
+fn shared_steps(app: &RustGisApp, ui: &mut Ui, t: &Tokens, steps: &assistant::Steps<'_>) {
+    // Wrapped, so the counts are never cut off.
+    let head = header(ui, &assistant::steps_line(app, steps), t.text_dim, egui::TextWrapMode::Wrap);
+    // By the first call's place, which stays as more join.
+    let first = steps.calls.first().map(|(i, _)| *i);
+    egui::CollapsingHeader::new(head).id_salt(("assistant_steps", first)).show(ui, |ui| {
+        for (i, e) in &steps.calls {
+            entry(app, ui, t, *i, e);
+        }
+    });
+}
+
+/// A collapsing header's text, laid out in the room the header has.
+fn header(ui: &Ui, text: &str, color: egui::Color32, wrap: egui::TextWrapMode) -> std::sync::Arc<egui::Galley> {
+    let room = (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(0.0);
+    egui::WidgetText::from(RichText::new(text).small().color(color)).into_galley(ui, Some(wrap), room, egui::TextStyle::Button)
+}
+
+/// Suggestions while the conversation is empty; else its lines, the tokens line, the way on from a
+/// pause and the reply on its way.
 fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context) {
     if app.assistant.config().is_none() {
         return;
     }
     if app.assistant.messages().is_empty() {
+        // First, so a short pane shows it.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::connectui::offer(app, ui, t);
         ui.label(RichText::new(tl!("Ask a question about your data, or describe what to do with the map. The assistant runs RustGIS commands for you. Changes to the project can be undone; files it writes can't.")).color(t.text_dim));
         ui.add_space(8.0);
         let mut chosen = None;
         for s in SUGGESTIONS {
-            let b = egui::Button::new(RichText::new(tl!(s)).small()).corner_radius(12);
+            // Wrapped: a suggestion is wider than a narrow pane.
+            let b = egui::Button::new(RichText::new(tl!(s)).small()).corner_radius(12).wrap();
             if ui.add(b).clicked() {
                 chosen = Some(tl!(s).to_string());
             }
@@ -856,53 +1160,22 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
         }
         return;
     }
-    for e in app.assistant.messages() {
-        match e {
-            // A message of pictures alone: its notes say them.
-            Entry::User(text) if text.is_empty() => {}
-            Entry::User(text) => {
-                ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    egui::Frame::NONE.fill(t.selection).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() * 0.85);
-                        ui.add(egui::Label::new(RichText::new(text).color(t.text)).halign(Align::LEFT));
-                    });
-                });
-                ui.add_space(4.0);
-            }
-            Entry::Assistant(text) => {
-                markdown(ui, text, t);
-                ui.add_space(4.0);
-            }
-            Entry::Tool { name, summary, result, error } => {
-                let (mark, col) = if *error { ("✗", t.red) } else { ("✓", t.green) };
-                let head = format!("{mark} {}", assistant::plain_call(app, name, summary));
-                // A header never wraps: it is cut to the room there is. Opened, it shows the whole call.
-                let room = (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(0.0);
-                let head = egui::WidgetText::from(RichText::new(crate::i18n::display(&head)).small().color(col)).into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Truncate),
-                    room,
-                    egui::TextStyle::Button,
-                );
-                egui::CollapsingHeader::new(head).id_salt(("assistant_tool", name, summary.as_str(), result.len())).show(ui, |ui| {
-                    ui.label(RichText::new(summary).monospace().small());
-                    ui.label(RichText::new(result.chars().take(2000).collect::<String>()).monospace().small().color(t.text_dim));
-                });
-            }
-            Entry::Error(e) => {
-                show_error(ui, e, t);
-            }
-            Entry::Note(n) => {
-                ui.label(RichText::new(crate::i18n::note(n)).small().italics().color(t.text_dim));
-            }
+    for line in assistant::lines(app) {
+        match line {
+            assistant::Line::Entry(i, e) => entry(app, ui, t, i, e),
+            assistant::Line::Steps(steps) => shared_steps(app, ui, t, &steps),
         }
+    }
+    if !app.assistant.busy()
+        && let Some(line) = app.assistant.usage_line()
+    {
+        ui.label(RichText::new(line).small().color(t.text_dim));
     }
     paused(app, ui, ctx);
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
         if let Some(text) = app.assistant.preview() {
-            markdown(ui, text, t);
+            reply(ui, text, t, app.assistant.messages().len(), false);
             ui.spinner();
             return;
         }
@@ -914,82 +1187,363 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
 }
 
 // ---------------------------------------------------------------------------------------------
-// A small Markdown renderer: headings, lists, quotes, code blocks, tables (as text), **bold**,
-// *italic*, `code` and links (shown as text). Model output is text, never markup to run.
+// A small Markdown renderer: headings, lists, quotes, code blocks, rules, tables (in columns),
+// **bold**, *italic*, `code`, links (shown as text) and common TeX symbols such as `$\rightarrow$`.
+// Model output is text, never markup to run.
 
-fn markdown(ui: &mut Ui, text: &str, t: &Tokens) {
-    let mut code: Option<Vec<&str>> = None;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            match code.take() {
-                Some(lines) => code_block(ui, &lines.join("\n"), t),
-                None => code = Some(Vec::new()),
+/// `id` stays the same while a reply streams in, so its scroll areas keep their positions.
+fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
+    // A fence's length, language tag and the byte offset of its first line.
+    let mut code = None;
+    let mut blocks = 0;
+    let mut offset = 0;
+    // A table's rows are gathered and drawn together, so its columns line up.
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut header = false;
+    // Each table's place in the reply, so two keep scroll positions of their own.
+    let mut tables = 0;
+    for source in text.split_inclusive('\n') {
+        let start = offset;
+        offset += source.len();
+        let line = source.strip_suffix("\r\n").or_else(|| source.strip_suffix('\n')).unwrap_or(source);
+        let trimmed = line.trim_start();
+        if code.is_none() && trimmed.starts_with('|') {
+            // The divider under the first row makes that row the header; a row of dashes later
+            // (`| - |`) is data.
+            if rows.len() == 1 && !header && is_divider(line.trim()) {
+                header = true;
+            } else {
+                rows.push(table_cells(line.trim()));
             }
             continue;
         }
-        if let Some(lines) = code.as_mut() {
-            lines.push(line);
+        if !rows.is_empty() {
+            table(ui, &std::mem::take(&mut rows), header, id.with(("table", tables)), t);
+            header = false;
+            tables += 1;
+        }
+        let fence = trimmed.bytes().take_while(|&c| c == b'`').count();
+        if let Some((length, language, body)) = code {
+            if fence >= length && trimmed.get(fence..).is_some_and(|tail| tail.trim().is_empty()) {
+                let body = text.get(body..start).unwrap_or("");
+                let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
+                code_block(ui, body, language, t, id.with(("code", blocks)));
+                code = None;
+                blocks += 1;
+            }
             continue;
         }
-        let trimmed = line.trim_start();
+        if fence >= 3
+            && let Some(language) = trimmed.get(fence..)
+            && !language.contains('`')
+        {
+            code = Some((fence, language.trim(), offset));
+            continue;
+        }
         // A few levels at most: a reply indented further would push its text out of the pane.
         let indent = ((line.len() - trimmed.len()) as f32 * 4.0).min(48.0);
         if trimmed.is_empty() {
             ui.add_space(4.0);
-        } else if let Some(h) = ["### ", "## ", "# "].iter().find_map(|p| trimmed.strip_prefix(p)) {
+        } else if is_rule(trimmed) {
+            ui.separator();
+        } else if let Some((heading, size)) = heading(trimmed) {
             ui.add_space(2.0);
-            ui.label(inline(ui, h, t, 14.0, true));
+            inline_label(ui, heading, t, size, true);
         } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|p| trimmed.strip_prefix(p)) {
-            bullet(ui, indent, "•", item, t);
-        } else if let Some((num, item)) = numbered(trimmed) {
-            bullet(ui, indent, &format!("{num}."), item, t);
+            let (mark, item) = if let Some(item) = item.strip_prefix("[ ] ") {
+                ("□", item)
+            } else if let Some(item) = item.strip_prefix("[x] ").or_else(|| item.strip_prefix("[X] ")) {
+                ("☑", item)
+            } else {
+                ("•", item)
+            };
+            bullet(ui, indent, mark, item, t);
+        } else if let Some((mark, item)) = numbered(trimmed) {
+            bullet(ui, indent, mark, item, t);
         } else if let Some(q) = trimmed.strip_prefix("> ") {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.label(RichText::new("▎").color(t.border_strong));
-                ui.label(inline(ui, q, t, 13.0, false));
+                inline_label(ui, q, t, 13.0, false);
             });
-        } else if trimmed.starts_with('|') {
-            // Table rows as monospace text; the divider row is dropped.
-            if !trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
-                let cells: Vec<&str> = trimmed.trim_matches('|').split('|').map(str::trim).collect();
-                ui.label(RichText::new(cells.join("  │  ")).monospace().small());
-            }
         } else {
-            ui.label(inline(ui, trimmed, t, 13.0, false));
+            inline_label(ui, trimmed, t, 13.0, false);
         }
     }
-    if let Some(lines) = code {
-        code_block(ui, &lines.join("\n"), t);
+    if !rows.is_empty() {
+        table(ui, &rows, header, id.with(("table", tables)), t);
+    }
+    if let Some((_, language, body)) = code {
+        let body = text.get(body..).unwrap_or("");
+        let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
+        code_block(ui, body, language, t, id.with(("code", blocks)));
     }
 }
 
+/// `---`, `***` or `___` (three or more, spaces allowed) alone on a line.
+fn is_rule(s: &str) -> bool {
+    let mut marks = s.chars().filter(|c| *c != ' ');
+    let first = marks.next();
+    matches!(first, Some('-' | '*' | '_')) && marks.clone().count() >= 2 && marks.all(|c| Some(c) == first)
+}
+
+/// A table row's cells. One `|` at each end is the row's edge, so `||x|` is an empty cell and `x`;
+/// a `\|` is a `|` in its cell.
+fn table_cells(s: &str) -> Vec<String> {
+    let s = s.trim();
+    let s = s.strip_prefix('|').unwrap_or(s);
+    let s = if s.ends_with("\\|") { s } else { s.strip_suffix('|').unwrap_or(s) };
+    let mut cells = vec![String::new()];
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '|' {
+            cells.push(String::new());
+            continue;
+        }
+        let c = if c == '\\' && chars.peek() == Some(&'|') { chars.next().unwrap_or(c) } else { c };
+        if let Some(cell) = cells.last_mut() {
+            cell.push(c);
+        }
+    }
+    cells.iter().map(|c| c.trim().to_string()).collect()
+}
+
+/// The divider row under a table's header: each cell dashes, a `:` at either end allowed (`|---|:-:|`).
+fn is_divider(s: &str) -> bool {
+    table_cells(s).iter().all(|cell| {
+        let dashes = cell.strip_prefix(':').unwrap_or(cell);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        !dashes.is_empty() && dashes.chars().all(|c| c == '-')
+    })
+}
+
+/// A cell's room beside its text, each side.
+const CELL_PAD: f32 = 6.0;
+
+/// A table in columns, its lines drawn; a cell's text wraps when the table is wider than the pane.
+fn table(ui: &mut Ui, rows: &[Vec<String>], header: bool, id: egui::Id, t: &Tokens) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+    // Each column's width with its text on one line.
+    let natural: Vec<f32> = (0..cols)
+        .map(|c| {
+            let widest =
+                rows.iter().enumerate().filter_map(|(r, row)| row.get(c).map(|text| (r, text.as_str()))).fold(0.0, |w: f32, (r, text)| {
+                    let (mut job, _) = inline(ui, text, t, 13.0, header && r == 0);
+                    job.wrap.max_width = f32::INFINITY;
+                    w.max(ui.fonts_mut(|f| f.layout_job(job)).size().x)
+                });
+            widest + 2.0 * CELL_PAD
+        })
+        .collect();
+    // The frame's line takes a point each side.
+    let room = ui.available_width() - 2.0;
+    let widths = share_widths(&natural, room);
+    // Columns too many to fit even at their narrowest keep their own widths (none wider than the
+    // pane) and scroll sideways, rather than wrap a few characters a line or widen the pane.
+    if widths.iter().sum::<f32>() > room {
+        let widths: Vec<f32> = natural.iter().map(|w| w.min(room)).collect();
+        egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| table_grid(ui, rows, header, &widths, t));
+    } else {
+        table_grid(ui, rows, header, &widths, t);
+    }
+}
+
+fn table_grid(ui: &mut Ui, rows: &[Vec<String>], header: bool, widths: &[f32], t: &Tokens) {
+    let cols = widths.len();
+    let line = egui::Stroke::new(1.0, t.border);
+    egui::Frame::NONE.stroke(line).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        for (r, row) in rows.iter().enumerate() {
+            let head = header && r == 0;
+            let rect = ui
+                .horizontal_top(|ui| {
+                    for (c, w) in widths.iter().enumerate() {
+                        let text = row.get(c).map_or("", String::as_str);
+                        let fill = if head { t.input } else { egui::Color32::TRANSPARENT };
+                        egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(CELL_PAD as i8, 3)).show(ui, |ui| {
+                            ui.set_width((w - 2.0 * CELL_PAD).max(0.0));
+                            inline_label(ui, text, t, 13.0, head);
+                        });
+                    }
+                })
+                .response
+                .rect;
+            let mut x = rect.left();
+            for w in widths.iter().take(cols.saturating_sub(1)) {
+                x += w;
+                ui.painter().vline(x, rect.y_range(), line);
+            }
+            if r + 1 < rows.len() {
+                ui.painter().hline(rect.x_range(), rect.bottom(), line);
+            }
+        }
+    });
+}
+
+/// Column widths that fit `room`: a column narrower than an equal share keeps its width, and the
+/// others share what is left equally (never narrower than a few characters).
+fn share_widths(natural: &[f32], room: f32) -> Vec<f32> {
+    let mut widths = natural.to_vec();
+    if natural.iter().sum::<f32>() <= room {
+        return widths;
+    }
+    let mut left = room;
+    let mut open: Vec<usize> = (0..natural.len()).collect();
+    while !open.is_empty() {
+        let share = left / open.len() as f32;
+        let (fit, wide): (Vec<usize>, Vec<usize>) = open.iter().partition(|&&c| natural[c] <= share);
+        if fit.is_empty() {
+            for c in wide {
+                widths[c] = share.max(2.0 * CELL_PAD + 24.0);
+            }
+            break;
+        }
+        left -= fit.iter().map(|&c| natural[c]).sum::<f32>();
+        open = wide;
+    }
+    widths
+}
+
+/// The TeX between `$…$` with its symbol commands as characters (`\rightarrow 3` → `→ 3`), or
+/// None when there is no command or one this doesn't know, so `$5 and $10` stays as written.
+/// A `$…$` span of known TeX symbols at the start of `s`: its characters and the text after it.
+/// As in Pandoc: no space just inside either `$`, no digit just after the closing one, so
+/// `$5 \times 3 and $10` is money, not TeX.
+fn tex_span(s: &str) -> Option<(String, &str)> {
+    let end = s.strip_prefix('$')?.find('$')?;
+    let tex = s.get(1..1 + end)?;
+    let tail = s.get(end + 2..)?;
+    if tex.starts_with(char::is_whitespace) || tex.ends_with(char::is_whitespace) || tail.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((tex_symbols(tex)?, tail))
+}
+
+fn tex_symbols(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' {
+            let name: String = rest.get(1..).unwrap_or("").chars().take_while(char::is_ascii_alphabetic).collect();
+            let symbol = match name.as_str() {
+                "rightarrow" | "to" => "→",
+                "leftarrow" | "gets" => "←",
+                "leftrightarrow" => "↔",
+                "Rightarrow" | "implies" => "⇒",
+                "Leftarrow" => "⇐",
+                "Leftrightarrow" | "iff" => "⇔",
+                "uparrow" => "↑",
+                "downarrow" => "↓",
+                "times" => "×",
+                "div" => "÷",
+                "pm" => "±",
+                "cdot" => "·",
+                "le" | "leq" => "≤",
+                "ge" | "geq" => "≥",
+                "neq" | "ne" => "≠",
+                "approx" => "≈",
+                "infty" => "∞",
+                "degree" => "°",
+                _ => return None,
+            };
+            out.push_str(symbol);
+            any = true;
+            rest = rest.get(1 + name.len()..).unwrap_or("");
+        } else {
+            out.push(c);
+            rest = rest.get(c.len_utf8()..).unwrap_or("");
+        }
+    }
+    any.then(|| out.trim().to_string())
+}
+
+fn heading(s: &str) -> Option<(&str, f32)> {
+    let level = s.bytes().take_while(|&c| c == b'#').count();
+    let size = match level {
+        1 => 20.0,
+        2 => 17.0,
+        3..=6 => 14.0,
+        _ => return None,
+    };
+    Some((s.get(level..)?.strip_prefix(' ')?, size))
+}
+
 fn numbered(s: &str) -> Option<(&str, &str)> {
-    let (num, rest) = s.split_once(". ")?;
-    (!num.is_empty() && num.len() <= 3 && num.chars().all(|c| c.is_ascii_digit())).then_some((num, rest))
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let tail = s.get(digits..)?;
+    if !(1..=3).contains(&digits) || !(tail.starts_with(". ") || tail.starts_with(") ")) {
+        return None;
+    }
+    Some((s.get(..digits + 1)?, tail.get(2..)?))
 }
 
 fn bullet(ui: &mut Ui, indent: f32, mark: &str, item: &str, t: &Tokens) {
     ui.horizontal_top(|ui| {
         ui.add_space(4.0 + indent);
         ui.label(RichText::new(mark).color(t.text_dim));
-        ui.label(inline(ui, item, t, 13.0, false));
+        inline_label(ui, item, t, 13.0, false);
     });
 }
 
-fn code_block(ui: &mut Ui, code: &str, t: &Tokens) {
+fn copy_button(ui: &mut Ui, label: &str, text: &str) -> egui::Response {
+    let response = ui.add(egui::Button::new(RichText::new(label).small()).small().wrap());
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_string());
+    }
+    response
+}
+
+fn code_block(ui: &mut Ui, code: &str, language: &str, t: &Tokens, id: egui::Id) {
     egui::Frame::NONE.fill(t.input).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(6).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(code).monospace().small());
+        ui.horizontal_wrapped(|ui| {
+            copy_button(ui, tl!("Copy code"), code);
+            if !language.is_empty() {
+                ui.label(RichText::new(language).small().color(t.text_dim));
+            }
+        });
+        egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(code).monospace().small()).extend());
+        });
     });
 }
 
-/// A line with **bold**, *italic*, `code` and [links](url) (as their text) laid out.
-fn inline(ui: &Ui, text: &str, t: &Tokens, size: f32, heading: bool) -> egui::text::LayoutJob {
+fn inline_label(ui: &mut Ui, text: &str, t: &Tokens, size: f32, heading: bool) {
+    let (job, addresses) = inline(ui, text, t, size, heading);
+    if addresses.is_empty() {
+        ui.label(job);
+        return;
+    }
+    // In a list or quote the text and its action share a column beside the marker.
+    ui.vertical(|ui| {
+        ui.label(job);
+        let copy = tl!("Copy link address");
+        if let [address] = addresses.as_slice() {
+            copy_button(ui, copy, address).on_hover_text(*address);
+        } else {
+            let button = egui::Button::new(RichText::new(copy).small()).small().wrap();
+            egui::Popup::menu(&ui.add(button)).show(|ui| {
+                for address in addresses {
+                    if copy_button(ui, address, address).clicked() {
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// A line's layout and the addresses it offers to copy. All model text is displayed literally or
+/// styled in egui, including link destinations and HTML tags.
+fn inline<'a>(ui: &Ui, text: &'a str, t: &Tokens, size: f32, heading: bool) -> (egui::text::LayoutJob, Vec<&'a str>) {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     job.wrap.max_width = ui.available_width();
-    let base = |bold: bool, italic: bool, code: bool| {
+    let base = |bold: bool, italic: bool, strike: bool, code: bool| {
         let font = if code {
             egui::FontId::monospace(size - 1.0)
         } else if bold || heading {
@@ -1001,47 +1555,303 @@ fn inline(ui: &Ui, text: &str, t: &Tokens, size: f32, heading: bool) -> egui::te
             font_id: font,
             color: if code { t.accent_text } else { t.text },
             italics: italic,
+            strikethrough: if strike { egui::Stroke::new(1.0, t.text) } else { egui::Stroke::NONE },
             background: if code { t.input } else { egui::Color32::TRANSPARENT },
             ..Default::default()
         }
     };
-    let (mut bold, mut italic) = (false, false);
+    let (mut bold, mut italic, mut strike) = (false, false, false);
+    let mut addresses = Vec::new();
     let mut buf = String::new();
-    let flush = |job: &mut LayoutJob, buf: &mut String, bold: bool, italic: bool| {
+    // The line's pieces, each with its format; the colour squares go in once all are known.
+    let mut runs: Vec<(String, TextFormat)> = Vec::new();
+    let flush = |runs: &mut Vec<(String, TextFormat)>, buf: &mut String, bold: bool, italic: bool, strike: bool| {
         if !buf.is_empty() {
-            job.append(buf, 0.0, base(bold, italic, false));
-            buf.clear();
+            runs.push((std::mem::take(buf), base(bold, italic, strike, false)));
         }
     };
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if let Some(r) = rest.strip_prefix("**").or_else(|| rest.strip_prefix("__")) {
-            flush(&mut job, &mut buf, bold, italic);
+        if let Some((escaped, tail)) = markdown_escape(rest) {
+            flush(&mut runs, &mut buf, bold, italic, strike);
+            append_with_swatches(&mut job, std::mem::take(&mut runs));
+            job.append(escaped, 0.0, base(bold, italic, strike, false));
+            rest = tail;
+        } else if let Some(r) = rest.strip_prefix("~~")
+            && (strike || has_strike_end(r))
+        {
+            flush(&mut runs, &mut buf, bold, italic, strike);
+            strike = !strike;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("**").or_else(|| rest.strip_prefix("__")) {
+            flush(&mut runs, &mut buf, bold, italic, strike);
             bold = !bold;
             rest = r;
         } else if c == '`'
             && let Some(end) = rest.get(1..).and_then(|r| r.find('`'))
         {
-            flush(&mut job, &mut buf, bold, italic);
-            job.append(rest.get(1..1 + end).unwrap_or(""), 0.0, base(bold, italic, true));
+            flush(&mut runs, &mut buf, bold, italic, strike);
+            runs.push((rest.get(1..1 + end).unwrap_or("").to_string(), base(bold, italic, strike, true)));
             rest = rest.get(end + 2..).unwrap_or("");
-        } else if c == '*' && rest.get(1..).is_some_and(|r| !r.starts_with(' ')) {
-            flush(&mut job, &mut buf, bold, italic);
+        } else if c == '$'
+            && let Some((symbols, tail)) = tex_span(rest)
+        {
+            buf.push_str(&symbols);
+            rest = tail;
+        } else if c == '*'
+            && (rest.get(1..).is_some_and(|r| !r.starts_with(' '))
+                // An open italic closes at a `*` after text, whatever follows; `5 * 3` keeps its `*`.
+                || italic && !text.get(..text.len() - rest.len()).unwrap_or("").ends_with(char::is_whitespace))
+        {
+            // An opening `*` comes before a word; a closing one may come before a space (`*x* |`).
+            flush(&mut runs, &mut buf, bold, italic, strike);
             italic = !italic;
             rest = rest.get(1..).unwrap_or("");
-        } else if c == '['
-            && let Some(close) = rest.find("](")
-            && let Some(end) = rest.get(close..).and_then(|r| r.find(')'))
+        } else if let Some((image, label, address, tail)) = markdown_address(rest) {
+            let label = unescape_label(label);
+            if image {
+                buf.push_str(&crate::i18n::fmt("Image: {alt}", &[("alt", &label)]));
+            } else {
+                buf.push_str(&label);
+            }
+            // An empty address (`[Guide]()`) shows its text alone, with nothing to copy.
+            if !address.is_empty() {
+                flush(&mut runs, &mut buf, bold, italic, strike);
+                append_with_swatches(&mut job, std::mem::take(&mut runs));
+                let dim = TextFormat { color: t.text_dim, ..base(bold, italic, strike, false) };
+                job.append(&format!(" ({address})"), 0.0, dim);
+                addresses.push(address);
+            }
+            rest = tail;
+        } else if c == '<'
+            && let Some((tag, tail)) = inline_tag(rest)
         {
-            buf.push_str(rest.get(1..close).unwrap_or(""));
-            rest = rest.get(close + end + 1..).unwrap_or("");
+            if ["<br>", "<br/>", "<br />"].iter().any(|br| tag.eq_ignore_ascii_case(br)) {
+                buf.push('\n');
+            } else {
+                flush(&mut runs, &mut buf, bold, italic, strike);
+                append_with_swatches(&mut job, std::mem::take(&mut runs));
+                job.append(tag, 0.0, base(bold, italic, strike, false));
+            }
+            rest = tail;
         } else {
             buf.push(c);
             rest = rest.get(c.len_utf8()..).unwrap_or("");
         }
     }
-    flush(&mut job, &mut buf, bold, italic);
-    job
+    flush(&mut runs, &mut buf, bold, italic, strike);
+    append_with_swatches(&mut job, runs);
+    (job, addresses)
+}
+
+/// One escaped punctuation mark and the text after it. TeX commands start with letters.
+fn markdown_escape(s: &str) -> Option<(&str, &str)> {
+    let tail = s.strip_prefix('\\')?;
+    if !tail.as_bytes().first()?.is_ascii_punctuation() {
+        return None;
+    }
+    Some((tail.get(..1)?, tail.get(1..)?))
+}
+
+fn has_strike_end(mut s: &str) -> bool {
+    let length = s.len();
+    // Skips what the line takes whole (escapes, code, links, tags), as `inline` does.
+    while let Some(i) = s.find(['~', '\\', '`', '[', '!', '<', '$']) {
+        let Some(mark) = s.get(i..) else { break };
+        if mark.starts_with("~~") {
+            return mark.len() < length;
+        }
+        s = if let Some((_, tail)) = markdown_escape(mark) {
+            tail
+        } else if let Some((.., tail)) = markdown_address(mark) {
+            tail
+        } else if let Some((_, tail)) = inline_tag(mark) {
+            tail
+        } else if let Some((_, tail)) = tex_span(mark) {
+            tail
+        } else if let Some(code) = mark.strip_prefix('`')
+            && let Some((_, tail)) = code.split_once('`')
+        {
+            tail
+        } else {
+            mark.get(1..).unwrap_or("")
+        };
+    }
+    false
+}
+
+fn unescape_label(mut label: &str) -> std::borrow::Cow<'_, str> {
+    if !label.contains('\\') {
+        return label.into();
+    }
+    let mut text = String::with_capacity(label.len());
+    while let Some(c) = label.chars().next() {
+        if let Some((escaped, tail)) = markdown_escape(label) {
+            text.push_str(escaped);
+            label = tail;
+        } else {
+            text.push(c);
+            label = label.get(c.len_utf8()..).unwrap_or("");
+        }
+    }
+    text.into()
+}
+
+/// Flat links and images with bare, whitespace-free destinations. Parentheses within a destination
+/// may be balanced, as in a page name with a disambiguator.
+fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
+    let (image, s) = match s.strip_prefix('!') {
+        Some(tail) => (true, tail),
+        None => (false, s),
+    };
+    let s = s.strip_prefix('[')?;
+    let mut tail = s;
+    let address = loop {
+        let i = tail.find(['[', ']', '\\'])?;
+        tail = tail.get(i..)?;
+        match tail.as_bytes().first()? {
+            b']' => break tail.strip_prefix("](")?,
+            b'[' => return None,
+            _ => tail = markdown_escape(tail).map_or(tail.get(1..)?, |(_, rest)| rest),
+        }
+    };
+    let label = s.get(..s.len() - tail.len())?;
+    // `<address>`: the brackets are not part of it.
+    if let Some(inner) = address.strip_prefix('<') {
+        let close = inner.find(['<', '>', '\\', '\n'])?;
+        let after = inner.get(close..)?.strip_prefix('>')?;
+        return Some((image, label, inner.get(..close)?, title_then_close(after)?));
+    }
+    if let Some(after) = address.strip_prefix(')') {
+        return Some((image, label, "", after));
+    }
+    let mut depth = 0;
+    for (end, c) in address.char_indices() {
+        match c {
+            // An escaped mark in the address: left as written, so no cut address is offered.
+            '\\' => return None,
+            ')' if depth == 0 => return Some((image, label, address.get(..end)?, address.get(end + 1..)?)),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            // A bracketed host is valid in a URL. A new '[' elsewhere starts another link.
+            '[' if !address.get(..end)?.ends_with("://") => return None,
+            // An optional title after the address, in quotes: shown by neither line.
+            c if c.is_whitespace() && depth == 0 => {
+                return Some((image, label, address.get(..end)?, title_then_close(address.get(end..)?)?));
+            }
+            c if c.is_whitespace() => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// After a link's address: an optional quoted title, then `)`; the text after it.
+fn title_then_close(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    let rest = match rest.chars().next()? {
+        quote @ ('"' | '\'') => {
+            let title = rest.get(1..)?;
+            title.get(title.find(quote)? + 1..)?.trim_start()
+        }
+        _ => rest,
+    };
+    rest.strip_prefix(')')
+}
+
+/// Take a tag-shaped span literally, including punctuation inside quoted attributes.
+fn inline_tag(s: &str) -> Option<(&str, &str)> {
+    let tag = s.strip_prefix('<')?;
+    let lead = tag.strip_prefix('/').unwrap_or(tag);
+    if !lead.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '!' | '?')) {
+        return None;
+    }
+    let mut quote = None;
+    for (i, c) in tag.char_indices() {
+        match quote {
+            Some(q) if q == c => quote = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if c == '>' => return Some((s.get(..i + 2)?, s.get(i + 2..)?)),
+            None if c == '<' => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+/// Appends `runs` with a square of each `#RRGGBB` or `#RRGGBBAA` colour in them, before the colour.
+/// A `■` already just before it (spaces between, in any run: `■ **#D9CD86**`) takes the colour,
+/// rather than a second square being added.
+fn append_with_swatches(job: &mut egui::text::LayoutJob, runs: Vec<(String, egui::text::TextFormat)>) {
+    let mut out: Vec<(String, egui::text::TextFormat)> = Vec::new();
+    for (text, format) in runs {
+        let mut rest = text.as_str();
+        while let Some((at, color, len)) = find_color(rest) {
+            out.push((rest.get(..at).unwrap_or("").to_string(), format.clone()));
+            if !recolor_square(&mut out, color) {
+                out.push(("■ ".to_string(), swatch(&format, color)));
+            }
+            out.push((rest.get(at..at + len).unwrap_or("").to_string(), format.clone()));
+            rest = rest.get(at + len..).unwrap_or("");
+        }
+        out.push((rest.to_string(), format));
+    }
+    for (text, format) in out {
+        if !text.is_empty() {
+            job.append(&text, 0.0, format);
+        }
+    }
+}
+
+/// Gives `color` to a `■` at the end of `out` (only spaces after it), and says whether there was one.
+fn recolor_square(out: &mut Vec<(String, egui::text::TextFormat)>, color: egui::Color32) -> bool {
+    for i in (0..out.len()).rev() {
+        let (text, format) = &out[i];
+        let lead = text.trim_end();
+        if lead.is_empty() {
+            continue;
+        }
+        let Some(head) = lead.strip_suffix('■') else {
+            return false;
+        };
+        let pieces = [
+            (head.to_string(), format.clone()),
+            ("■".to_string(), swatch(format, color)),
+            (text.get(lead.len()..).unwrap_or("").to_string(), format.clone()),
+        ];
+        out.splice(i..=i, pieces);
+        return true;
+    }
+    false
+}
+
+/// A colour's square beside text in `format`: the size of the monospace face, in prose as in code.
+fn swatch(format: &egui::text::TextFormat, color: egui::Color32) -> egui::text::TextFormat {
+    let size = if format.font_id.family == egui::FontFamily::Monospace { format.font_id.size } else { format.font_id.size - 1.0 };
+    egui::text::TextFormat { color, font_id: egui::FontId::monospace(size), background: egui::Color32::TRANSPARENT, ..format.clone() }
+}
+
+/// The first `#RRGGBB` or `#RRGGBBAA` in `s` that stands alone, with no ASCII letter or digit either
+/// side (so `色#D9CD86` counts): where it starts, its colour and its length.
+fn find_color(s: &str) -> Option<(usize, egui::Color32, usize)> {
+    let mut from = 0;
+    while let Some(at) = s.get(from..).and_then(|r| r.find('#')).map(|i| i + from) {
+        from = at + 1;
+        let hex: String = s.get(at + 1..)?.chars().take_while(char::is_ascii_hexdigit).collect();
+        let before = s.get(..at)?.chars().next_back();
+        let after = s.get(at + 1 + hex.len()..)?.chars().next();
+        if !matches!(hex.len(), 6 | 8)
+            || before.is_some_and(|c| c.is_ascii_alphanumeric())
+            || after.is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0);
+        let alpha = if hex.len() == 8 { byte(6) } else { 255 };
+        return Some((at, egui::Color32::from_rgba_unmultiplied(byte(0), byte(2), byte(4), alpha), 1 + hex.len()));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1374,7 +2184,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn local_agents_harness(mut app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
         app.assistant.local_agents = true;
-        app.assistant.agents_auto = true;
+        app.assistant.agents_access = AssistantAccess::Full;
         app.assistant.agents_found = Some((Vec::new(), Vec::new()));
         let mut fonts = false;
         egui_kittest::Harness::builder().with_size(vec2(700.0, 350.0)).build_ui_state(
@@ -1389,6 +2199,209 @@ pub(crate) mod tests {
             },
             app,
         )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn agent_window_settings_retire_legacy_auto_approval_once() {
+        use std::sync::{Arc, Mutex};
+
+        let saved = Arc::new(Mutex::new(std::collections::HashMap::from([("assistant_agents_auto".to_string(), "on".to_string())])));
+        let mut app = plan_app();
+        let read = saved.clone();
+        app.services.load_pref = Some(Box::new(move |key| read.lock().unwrap().get(key).cloned()));
+        let write = saved.clone();
+        app.services.save_pref = Some(Box::new(move |key, value| {
+            write.lock().unwrap().insert(key.to_string(), value.to_string());
+        }));
+        let level = assistant::outside_access(&app, assistant::AGENT_WINDOWS_ACCESS);
+        assert_eq!(level, AssistantAccess::Ask);
+        let mut h = local_agents_harness(app);
+        h.state_mut().assistant.agents_access = level;
+        h.run();
+        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("Agent windows now start at Ask")).count();
+        assert_eq!(said(h.state()), 1);
+        assert_eq!(saved.lock().unwrap().get("assistant_agents_auto").map(String::as_str), Some("off"));
+        h.run();
+        assert_eq!(said(h.state()), 1);
+
+        // The old switch is cleared even when a saved level already supersedes it.
+        saved.lock().unwrap().insert("assistant_agents_auto".into(), "on".into());
+        assistant::save_outside_access(h.state(), assistant::AGENT_WINDOWS_ACCESS, AssistantAccess::ProjectFolder);
+        let saved = saved.lock().unwrap();
+        assert_eq!(saved.get("assistant_agents_auto").map(String::as_str), Some("off"));
+        assert_eq!(saved.get(assistant::AGENT_WINDOWS_ACCESS).map(String::as_str), Some("project"));
+    }
+
+    /// A model chosen that doesn't offer the effort asked for is said, once, and one that does
+    /// isn't.
+    #[test]
+    fn an_effort_the_model_doesnt_offer_is_said() {
+        let mut app = plan_app();
+        app.assistant.catalog = vec![
+            provider::Model { id: "both".into(), name: "Both".into(), reasoning: Some(true), efforts: vec!["low".into(), "high".into()] },
+            provider::Model { id: "low".into(), name: "Low".into(), reasoning: Some(true), efforts: vec!["low".into()] },
+        ];
+        let ctx = egui::Context::default();
+        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("isn't offered")).count();
+        let mut cfg = app.assistant.config().cloned().unwrap();
+        cfg.key = "token".into();
+        cfg.model = "both".into();
+        cfg.effort = "high".into();
+        let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, cfg.clone(), before, &ctx);
+        assert_eq!(said(&app), 0, "high is offered");
+        let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, Config { model: "low".into(), ..cfg }, before, &ctx);
+        assert_eq!(said(&app), 1, "high isn't, on low");
+        // Another model leaving it out with the same level in its place says nothing again.
+        app.assistant.catalog.push(provider::Model {
+            id: "low2".into(),
+            name: "Low 2".into(),
+            reasoning: Some(true),
+            efforts: vec!["low".into()],
+        });
+        let cfg = app.assistant.config().cloned().unwrap();
+        let before = (cfg.clone(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, Config { model: "low2".into(), ..cfg }, before, &ctx);
+        assert_eq!(said(&app), 1);
+    }
+
+    /// The tokens a message took show under it, until the setting turns them off, which is kept.
+    #[test]
+    fn the_tokens_line_follows_its_setting() {
+        use egui_kittest::kittest::Queryable;
+        use std::sync::{Arc, Mutex};
+        let mut app = plan_app();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        let mut agent = Agent::new(Config { model: "m".into(), ..Config::from_env("custom") }, &app.session);
+        agent.ask("hi", &app.session);
+        let body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1234, "completion_tokens": 5}});
+        let body = body.to_string().into_bytes();
+        agent.receive(agent.generation(), Ok(HttpResponse { status: 200, body, headers: vec![] }), &mut app.session);
+        app.assistant.agent = Some(agent);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Tokens for this message: 1 234 in, 5 out");
+        // Below the provider's settings, which leave the conversation its room: folded, they make
+        // room for it.
+        h.get_by_label("AI provider").click();
+        h.run_steps(4);
+        h.get_by_label("Show the tokens each message uses").click();
+        h.run_steps(4);
+        assert!(h.query_by_label("Tokens for this message: 1 234 in, 5 out").is_none());
+        assert!(saved.lock().unwrap().contains(&("assistant_show_tokens".into(), "off".into())));
+    }
+
+    /// Calls made in a row share a line saying how many, how many failed or were declined and,
+    /// while the run goes on, the latest. A request for approval and the reply stay outside it, and
+    /// the setting, which is kept, gives each call a line of its own.
+    #[test]
+    fn calls_in_a_row_share_a_line_until_every_step_is_asked_for() {
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        let mut app = plan_app();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        // Requests after the first are held back.
+        app.services.http = Some(Box::new(|_, _| {}));
+        let config =
+            Config { provider: "custom".into(), base_url: "http://localhost:1/v1".into(), model: "m".into(), ..Config::from_env("custom") };
+        let mut agent = Agent::new(config, &app.session);
+        agent.ask("hi", &app.session);
+        let call = |id: &str, name: &str, args: serde_json::Value| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}});
+        let answer = |message: serde_json::Value| {
+            let body = json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes();
+            Ok(HttpResponse { status: 200, body, headers: vec![] })
+        };
+        let calls = [
+            call("1", "list_layers", json!({})),
+            call("2", "run_command", json!({"command": "no.such", "params": {}})),
+            call("3", "run_command", json!({"command": "sql.query", "params": {"sql": "SELECT 1"}})),
+        ];
+        agent.receive(agent.generation(), answer(json!({"role": "assistant", "content": null, "tool_calls": calls})), &mut app.session);
+        app.assistant.agent = Some(agent);
+        // Open settings would leave the conversation no room to be clicked in.
+        app.assistant.settings = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        // Waiting for approval: the card is outside the line.
+        h.get_by_label("2 actions so far · 1 failed · ✗ no.such");
+        h.get_by_label("Allow this action?");
+        assert!(h.query_by_label("✓ Looked at the layers").is_none());
+        h.get_by_label("Decline").click();
+        h.run_steps(4);
+        h.get_by_label_contains("3 actions so far · 1 failed · 1 declined · ✗ ");
+        let app = h.state_mut();
+        let agent = app.assistant.agent.as_mut().unwrap();
+        agent.receive(agent.generation(), answer(json!({"role": "assistant", "content": "All checked."})), &mut app.session);
+        h.run_steps(4);
+        h.get_by_label("All checked.");
+        h.get_by_label("Worked through 3 actions · 1 failed · 1 declined").click();
+        h.run_steps(8);
+        h.get_by_label("✓ Looked at the layers");
+        h.get_by_label("✗ no.such");
+        toggle_settings(h.state_mut());
+        h.run_steps(4);
+        // Folded, the provider's settings leave the checkboxes below them in sight.
+        h.get_by_label("AI provider").click();
+        h.run_steps(4);
+        h.get_by_label("Show every step").click();
+        h.run_steps(4);
+        assert!(h.query_by_label_contains("Worked through").is_none());
+        h.get_by_label("✓ Looked at the layers");
+        assert!(saved.lock().unwrap().contains(&("assistant_show_every_step".into(), "on".into())));
+    }
+
+    /// A line of calls ends at a message, a note (a pause, a retry) and an error, and takes in
+    /// calls made either side of what the model said between them; one call alone keeps its own.
+    #[test]
+    fn a_line_of_calls_ends_at_messages_notes_and_errors() {
+        let mut app = plan_app();
+        let tool = || Entry::Tool { name: "list_layers".into(), summary: "list_layers {}".into(), result: "[]".into(), error: false };
+        app.assistant.agent.as_mut().unwrap().transcript = vec![
+            Entry::User("go".into()),
+            tool(),
+            Entry::Assistant("Now the rest.".into()),
+            tool(),
+            Entry::Note(rustgis_assistant::Note::new("Stopped.")),
+            tool(),
+            Entry::Error(String::from("no").into()),
+            tool(),
+            tool(),
+            Entry::Assistant("Done.".into()),
+        ];
+        let shape = |app: &RustGisApp| -> Vec<String> {
+            assistant::lines(app)
+                .iter()
+                .map(|line| match line {
+                    assistant::Line::Entry(i, _) => i.to_string(),
+                    assistant::Line::Steps(s) => format!("{:?}", s.calls.iter().map(|(i, _)| *i).collect::<Vec<_>>()),
+                })
+                .collect()
+        };
+        assert_eq!(shape(&app), ["0", "2", "[1, 3]", "4", "5", "6", "[7, 8]", "9"]);
+        app.assistant.every_step = true;
+        assert_eq!(shape(&app), ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
     }
 
     /// Steps in words: the command's name and its layer, what a search was for, a subagent's
@@ -1449,7 +2462,8 @@ pub(crate) mod tests {
                     return;
                 }
                 let ctx = ui.ctx().clone();
-                composer(app, ui, &Tokens::light(), true, &ctx);
+                let room = ui.available_height();
+                composer(app, ui, &Tokens::light(), true, &ctx, room);
             },
             app,
         );
@@ -1744,7 +2758,8 @@ pub(crate) mod tests {
             |ui, app: &mut RustGisApp| {
                 let ctx = ui.ctx().clone();
                 let busy = app.assistant.agent.as_ref().is_some_and(Agent::busy);
-                composer(app, ui, &Tokens::light(), busy, &ctx);
+                let room = ui.available_height();
+                composer(app, ui, &Tokens::light(), busy, &ctx, room);
             },
             app,
         );
@@ -1961,6 +2976,8 @@ pub(crate) mod tests {
                 client_id: String::new(),
                 session: String::new(),
                 reasoning: None,
+                effort: String::new(),
+                efforts: Vec::new(),
                 openrouter_private: true,
                 tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
                 pause: rustgis_assistant::provider::Pause::ByBilling,
@@ -1990,7 +3007,8 @@ pub(crate) mod tests {
                         return;
                     }
                     let ctx = ui.ctx().clone();
-                    composer(app, ui, &Tokens::light(), true, &ctx);
+                    let room = ui.available_height();
+                    composer(app, ui, &Tokens::light(), true, &ctx, room);
                 },
                 app,
             );
@@ -2125,7 +3143,8 @@ pub(crate) mod tests {
                 app,
             );
             h.run();
-            assert!(h.get_by_label("Send").rect().max.y <= height - 26.0);
+            let send = h.get_by_label("Send").rect();
+            assert!(send.max.y <= height - 26.0, "Send at {send:?} is outside the pane at {width} × {height}");
             let input_top = h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect().min.y;
             for shape in &h.output().shapes {
                 if let egui::epaint::Shape::Text(text) = &shape.shape
@@ -2446,6 +3465,8 @@ pub(crate) mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
             pause: rustgis_assistant::provider::Pause::ByBilling,
@@ -2469,6 +3490,8 @@ pub(crate) mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
             pause: rustgis_assistant::provider::Pause::ByBilling,
@@ -2504,6 +3527,171 @@ pub(crate) mod tests {
         assert!(app.assistant.inflight.is_none());
     }
 
+    /// The window at `size` with the assistant open, its settings too, and an SQL query waiting
+    /// for approval at the given access level, or the newest reply when `access` is `None`.
+    fn settings_open(size: egui::Vec2, access: Option<AssistantAccess>) -> egui_kittest::Harness<'static, RustGisApp> {
+        settings_open_with_sql(size, access, "SELECT name FROM Cities")
+    }
+
+    fn settings_open_with_sql(size: egui::Vec2, access: Option<AssistantAccess>, sql: &str) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.connect.detected = Some(Vec::new());
+        }
+        let mut config = Config::from_env("custom");
+        config.base_url = "https://provider.invalid/v1".into();
+        config.model = "synthetic".into();
+        let mut agent = Agent::new(config, &app.session);
+        if let Some(access) = access {
+            assistant::set_access(&mut app, access);
+            agent.set_access(access);
+            assert!(matches!(agent.ask("Review only", &app.session), Step::Send(_)));
+            let args = serde_json::json!({"command": "layer.addSql", "params": {"sql": sql}});
+            let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{
+                "id":"c","type":"function","function":{"name":"run_command","arguments":args.to_string()}
+            }]},"finish_reason":"tool_calls"}]})
+            .to_string()
+            .into_bytes();
+            let step = agent.receive(agent.generation(), Ok(HttpResponse { status: 200, body, headers: vec![] }), &mut app.session);
+            assert_eq!(step, Step::Confirm);
+        } else {
+            agent.transcript = vec![Entry::Assistant("The newest reply.".into())];
+        }
+        app.assistant.agent = Some(agent);
+        app.assistant.loaded = true;
+        app.run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        app.assistant.settings = true;
+        let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(8);
+        h
+    }
+
+    /// Whether the control named `label` lies whole in the window, over the status bar.
+    fn in_window(h: &egui_kittest::Harness<'_, RustGisApp>, label: &str) -> bool {
+        use egui_kittest::kittest::Queryable;
+        let rect = h.get_by_label(label).rect();
+        rect.min.y >= 0.0 && rect.max.y <= h.ctx.content_rect().max.y - 26.0
+    }
+
+    /// Open settings leave the conversation, an action waiting for approval and the message box
+    /// in view, down to the smallest window.
+    #[test]
+    fn open_settings_leave_the_conversation_and_the_approval_in_view() {
+        use egui_kittest::kittest::Queryable;
+        let input_in_window = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect().max.y <= h.ctx.content_rect().max.y - 26.0
+        };
+        // With nothing waiting, the newest reply shows under the settings.
+        let h = settings_open(vec2(1280.0, 720.0), None);
+        h.get_by_label("Provider");
+        assert!(in_window(&h, "The newest reply.") && input_in_window(&h));
+        let reply = h.get_by_label("The newest reply.").rect();
+        assert!(reply.min.y > h.get_by_label("Provider").rect().max.y);
+
+        let access_in_window = |h: &egui_kittest::Harness<'_, RustGisApp>, access| {
+            if access == AssistantAccess::Full {
+                assert!(in_window(h, "Built-in assistant has full access"));
+                assert!(in_window(h, "Back to Ask"));
+            } else {
+                assert!(h.query_by_label("Back to Ask").is_none());
+            }
+        };
+        for access in [AssistantAccess::Ask, AssistantAccess::Full] {
+            // A laptop's window has room for the whole card under the settings.
+            let h = settings_open(vec2(1280.0, 720.0), Some(access));
+            h.get_by_label("Provider");
+            access_in_window(&h, access);
+            assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
+
+            // The smallest window says an action waits, and shows it on request.
+            let mut h = settings_open(vec2(900.0, 560.0), Some(access));
+            h.get_by_label("Provider");
+            access_in_window(&h, access);
+            assert!(h.query_by_label("Allow").is_none(), "never allowed unseen");
+            assert!(in_window(&h, "Review it") && in_window(&h, "Decline") && input_in_window(&h));
+            h.get_by_label("Review it").click();
+            h.run_steps(8);
+            assert!(!h.state().assistant.settings);
+            assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h), "{access:?} after Review it");
+            access_in_window(&h, access);
+            assert!(
+                h.output().shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.text() == "SELECT name FROM Cities" && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+                }),
+                "the query fits in the visible part of the approval card"
+            );
+        }
+    }
+
+    #[test]
+    fn review_it_reopens_a_scrolled_approval_at_the_start_of_the_query() {
+        use egui_kittest::kittest::Queryable;
+        let sql = format!("SELECT name FROM Cities\n{}ORDER BY name", "UNION ALL SELECT name FROM Cities\n".repeat(20));
+        let mut h = settings_open_with_sql(vec2(900.0, 560.0), Some(AssistantAccess::Ask), &sql);
+        let first_line = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.output().shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return None };
+                if !text.galley.text().starts_with("SELECT name FROM Cities") {
+                    return None;
+                }
+                let point = text.pos + vec2(6.0, 4.0);
+                shape.clip_rect.contains(point).then_some(point)
+            })
+        };
+        h.get_by_label("Review it").click();
+        h.run_steps(8);
+        let top = first_line(&h).expect("start of SQL is visible on first open");
+        h.event(egui::Event::PointerMoved(top));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -200.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(8);
+        assert!(first_line(&h).is_none(), "scrolling hides the start of the SQL");
+
+        h.get_by_label("Assistant settings").click();
+        h.run_steps(8);
+        h.get_by_label("Review it").click();
+        h.run_steps(8);
+        assert!(first_line(&h).is_some(), "Review it brings the start of the SQL back into view");
+        assert!(in_window(&h, "Allow") && in_window(&h, "Decline"));
+    }
+
+    #[test]
+    fn a_short_pane_keeps_the_approval_buttons_in_view() {
+        use egui_kittest::kittest::Queryable;
+        for (window_height, input_height, has_footer_room) in [(400.0, INPUT_HEIGHT, false), (400.0, 200.0, false), (560.0, 280.0, true)] {
+            let mut h = settings_open(vec2(900.0, window_height), Some(AssistantAccess::Ask));
+            h.state_mut().assistant.settings = false;
+            h.state_mut().assistant.input_height = input_height;
+            h.run_steps(8);
+
+            let pane = right_pane(&h);
+            for label in ["Allow", "Decline"] {
+                let rect = h.get_by_label(label).rect();
+                assert!(pane.contains_rect(rect), "{label} {rect:?} is outside {pane:?}");
+            }
+            if has_footer_room {
+                assert!(pane.contains_rect(h.get_by_label("Stop").rect()));
+            }
+            h.get_by_label("Decline").click();
+            h.run_steps(3);
+            assert!(assistant::pending(h.state()).is_none(), "Decline can be clicked inside the pane");
+        }
+    }
+
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.
     fn pane_width(entries: Vec<Entry>, model: &str) -> f32 {
         let h = chat(entries, model);
@@ -2537,6 +3725,119 @@ pub(crate) mod tests {
             h.step();
         }
         h
+    }
+
+    /// Full access is picked by the message box, shown there and in the status bar, left by one
+    /// click on either, ended with the extension, and neither saved nor restored.
+    #[test]
+    fn full_access_is_chosen_shown_and_never_restored() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_assistant::AssistantAccess;
+        use std::sync::{Arc, Mutex};
+        let mut h = chat(Vec::new(), "m");
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        let app = h.state_mut();
+        app.services.load_pref = Some(Box::new(|key: &str| key.contains("access").then(|| "full".to_string())));
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        app.assistant.loaded = false;
+        app.assistant.agent = None;
+        h.run_steps(4);
+        let level = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let app = h.state();
+            (assistant::access(app), app.assistant.agent.as_ref().unwrap().access())
+        };
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask), "a launch never restores full access");
+        const SAID: &str = "Built-in assistant has full access";
+        assert!(h.query_by_label(SAID).is_none() && h.query_by_label("Assistant: full access").is_none());
+        let choose = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
+            h.run_steps(4);
+            h.get_by_label("Full access, for this session").click();
+            h.run_steps(4);
+        };
+        choose(&mut h);
+        assert_eq!(level(&h), (AssistantAccess::Full, AssistantAccess::Full));
+        h.get_by_label(SAID);
+        h.get_by_label("Back to Ask").click();
+        h.run_steps(4);
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
+        assert!(h.query_by_label(SAID).is_none());
+        // The status bar says it with the pane closed, and ends it.
+        choose(&mut h);
+        h.state_mut().run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label(SAID).is_none(), "the pane is closed");
+        h.get_by_label("Assistant: full access").click();
+        h.run_steps(4);
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
+        assert!(h.query_by_label("Assistant: full access").is_none());
+        // Turning the extension off ends it, and says so.
+        assistant::set_access(h.state_mut(), AssistantAccess::Full);
+        let mark = h.state().session.notice_mark();
+        h.state_mut().session.run("extension.disable", &serde_json::json!({"id": "assistant"})).unwrap();
+        h.run_steps(4);
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("full access ended")));
+        assert!(saved.lock().unwrap().iter().all(|(k, v)| !k.contains("access") || v == "ask"), "full access is never saved");
+    }
+
+    /// Project folder is chosen like the others, remembered for the next launch, says why it asks
+    /// while the project has no file, and is what full access returns to when it ends.
+    #[test]
+    fn project_folder_access_is_remembered_and_says_when_it_asks() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_assistant::AssistantAccess;
+        use std::sync::{Arc, Mutex};
+        let mut h = chat(Vec::new(), "m");
+        let saved = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+        let (read, write) = (saved.clone(), saved.clone());
+        let app = h.state_mut();
+        app.services.load_pref = Some(Box::new(move |k| read.lock().unwrap().get(k).cloned()));
+        app.services.save_pref = Some(Box::new(move |k, v| {
+            write.lock().unwrap().insert(k.to_string(), v.to_string());
+        }));
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
+        h.run_steps(4);
+        h.get_by_label("Project folder").click();
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
+        const UNSAVED: &str = "This project isn't saved, so it has no folder: the assistant asks, as at Ask.";
+        h.get_by_label(UNSAVED);
+        let dir = tempfile::tempdir().unwrap();
+        h.state_mut().session.run("project.saveAs", &serde_json::json!({"path": dir.path().join("atlas.rgis")})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label(UNSAVED).is_none());
+        // The next launch starts there.
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::ProjectFolder);
+        // Full access isn't remembered, and ending it with the extension goes back to the folder.
+        assistant::set_access(h.state_mut(), AssistantAccess::Full);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
+        h.state_mut().session.run("extension.disable", &serde_json::json!({"id": "assistant"})).unwrap();
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        // A level a newer RustGIS saved asks, and is left as it was.
+        saved.lock().unwrap().insert("assistant_access".into(), "websites".into());
+        h.state_mut().session.run("extension.enable", &serde_json::json!({"id": "assistant"})).unwrap();
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.state_mut().run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::Ask);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("websites"));
+        // Choosing Ask, the level already shown, is still a choice, and replaces it. The notice that
+        // full access ended can still be up on a slow machine, over the list: it goes first.
+        h.state_mut().map.toasts.clear();
+        h.run_steps(2);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
+        h.run_steps(4);
+        h.get_all_by_label("Ask").last().unwrap().click();
+        h.run_steps(4);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("ask"));
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the
@@ -2615,6 +3916,10 @@ pub(crate) mod tests {
             ("a list item", Entry::Assistant(format!("- {sentence}")), "m"),
             ("a numbered item", Entry::Assistant(format!("1. {sentence}")), "m"),
             ("a quote", Entry::Assistant(format!("> {sentence}")), "m"),
+            ("a table row", Entry::Assistant(format!("| **{sentence}** | `{sentence}` |")), "m"),
+            ("a table with a long cell", Entry::Assistant(format!("| a | b |\n|---|---|\n| {sentence} | {} |", "x".repeat(400))), "m"),
+            ("a table of many columns", Entry::Assistant(format!("|{}\n|{}", " column |".repeat(16), " value |".repeat(16))), "m"),
+            ("a link in a list", Entry::Assistant(format!("- [A guide](https://example.com/{})", "x".repeat(400))), "m"),
             ("a word with no spaces", Entry::Assistant(format!("- {}", "x".repeat(400))), "m"),
             ("a deeply indented item", Entry::Assistant(format!("{}- {sentence}", " ".repeat(200))), "m"),
             ("the user's message", Entry::User(sentence.clone()), "m"),
@@ -2635,5 +3940,331 @@ pub(crate) mod tests {
             }
         }
         assert!(widened.is_empty(), "the pane grew wider with {widened:?}");
+    }
+
+    /// A reply with a table, a rule and TeX arrows shows them laid out, not as markup: the table in
+    /// columns, each cell's text where its column starts.
+    #[test]
+    fn a_reply_shows_table_markup_rules_and_tex_arrows_laid_out() {
+        use egui_kittest::kittest::Queryable;
+        let reply = "| Class | Colour | County |\n\
+                     |---|---|---|\n\
+                     | **2-2** | `■ #D9CD86` (beige) | **Shelby, Tipton** |\n\
+                     | 1-3 | *young low, old high* | Fayette |\n\
+                     \n\
+                     ---\n\
+                     \n\
+                     1. Green axis (X): left to right (1 $\\rightarrow$ 3), more young people.";
+        let h = chat(vec![Entry::Assistant(reply.into())], "m");
+        // Each cell is a label of its own, its markup laid out (an italic ends before a space).
+        let columns =
+            [["Class", "2-2", "1-3"], ["Colour", "■ #D9CD86 (beige)", "young low, old high"], ["County", "Shelby, Tipton", "Fayette"]];
+        let mut lefts = Vec::new();
+        for column in columns {
+            let x: Vec<f32> = column.iter().map(|cell| h.get_by_label(cell).rect().left()).collect();
+            assert!(x.iter().all(|l| (l - x[0]).abs() < 0.5), "{column:?} start at {x:?}, not in a column");
+            lefts.push(x[0]);
+        }
+        assert!(lefts.windows(2).all(|w| w[0] < w[1]), "columns left to right: {lefts:?}");
+        assert!(h.query_by_label_contains("(1 → 3)").is_some(), "the TeX arrow as a character");
+        for markup in ["**", "`■", "$\\rightarrow", "---", "│", "|---"] {
+            assert!(h.query_by_label_contains(markup).is_none(), "{markup} is shown as written");
+        }
+    }
+
+    /// A reply's `■` before a colour in code, bold or italic is that colour's square, not one of two.
+    #[test]
+    fn a_square_before_a_coloured_code_span_is_not_doubled() {
+        use egui_kittest::kittest::Queryable;
+        let h =
+            chat(vec![Entry::Assistant("Legend: ■ `#4A90D9` blue, `#E07B39` orange, ■ **#D9CD86** beige, ■ *#00FF00* green".into())], "m");
+        assert!(
+            h.query_by_label_contains("Legend: ■ #4A90D9 blue, ■ #E07B39 orange, ■ #D9CD86 beige, ■ #00FF00 green").is_some(),
+            "one square each"
+        );
+    }
+
+    /// Dollars that are money stay as written; a `$…$` with a symbol in it is the symbol.
+    #[test]
+    fn money_stays_as_written_beside_tex() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("Price $5 \\times 3 and $10, arrow $\\to$ next".into())], "m");
+        assert!(h.query_by_label_contains("Price $5 \\times 3 and $10, arrow → next").is_some(), "money kept, TeX read");
+    }
+
+    /// A `*` after a space inside an italic is a literal one; the italic closes at the last.
+    #[test]
+    fn a_spaced_star_inside_an_italic_is_kept() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("*5 * 3* and *x* | y".into())], "m");
+        assert!(h.query_by_label_contains("5 * 3 and x | y").is_some(), "the middle star is shown");
+    }
+
+    /// A row of dashes after the divider is data, `||x|` is an empty first cell and `\|` a `|` in
+    /// its cell: each cell stays in its column.
+    #[test]
+    fn dash_rows_empty_cells_and_escaped_bars_stay_in_their_columns() {
+        use egui_kittest::kittest::Queryable;
+        let reply = "| Name | Count |\n|---|---|\n| - | - |\n|| beta |\n| alpha \\| gamma | 3 |";
+        let h = chat(vec![Entry::Assistant(reply.into())], "m");
+        let left = |label: &str| h.get_by_label(label).rect().left();
+        let (first, second) = (left("Name"), left("Count"));
+        let mut dashes: Vec<f32> = h.query_all_by_label("-").map(|n| n.rect().left()).collect();
+        dashes.sort_by(f32::total_cmp);
+        assert_eq!(dashes.len(), 2, "the row of dashes is shown");
+        assert!((dashes[0] - first).abs() < 0.5 && (dashes[1] - second).abs() < 0.5, "dashes at {dashes:?}");
+        assert!((left("beta") - second).abs() < 0.5, "beta in the second column");
+        assert!((left("alpha | gamma") - first).abs() < 0.5, "an escaped bar stays in its cell");
+        assert!((left("3") - second).abs() < 0.5, "3 in the second column");
+    }
+
+    /// `|` lines in a code block stay in the block, not a table.
+    #[test]
+    fn a_table_in_a_code_block_stays_code() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("```\n| a | b |\n|---|---|\n```".into())], "m");
+        assert!(h.query_by_label_contains("| a | b |\n|---|---|").is_some(), "the block as written");
+    }
+
+    /// A colour's square takes the colour: the reply's own `■` before it, or one added.
+    #[test]
+    fn colours_get_a_square_of_their_colour() {
+        let squares = |runs: &[&str]| {
+            let mut job = egui::text::LayoutJob::default();
+            append_with_swatches(&mut job, runs.iter().map(|r| (r.to_string(), egui::text::TextFormat::default())).collect());
+            let colored = job
+                .sections
+                .iter()
+                .filter(|s| s.format.color != egui::text::TextFormat::default().color)
+                .map(|s| (job.text.get(s.byte_range.start.0..s.byte_range.end.0).unwrap_or("").to_string(), s.format.color))
+                .collect::<Vec<_>>();
+            (job.text, colored)
+        };
+        let beige = egui::Color32::from_rgb(0xD9, 0xCD, 0x86);
+        assert_eq!(squares(&["■ #D9CD86 (米黃)"]), ("■ #D9CD86 (米黃)".into(), vec![("■".into(), beige)]));
+        assert_eq!(squares(&["米黃 #D9CD86"]), ("米黃 ■ #D9CD86".into(), vec![("■ ".into(), beige)]));
+        assert_eq!(squares(&["issue #3671"]), ("issue #3671".into(), vec![]));
+        // The `■` in one run, the colour in the next (`■ **#D9CD86**`).
+        assert_eq!(squares(&["■ ", "", "#D9CD86"]), ("■ #D9CD86".into(), vec![("■".into(), beige)]));
+        // A colour after another's square gets one of its own.
+        let red = egui::Color32::from_rgb(0xFF, 0, 0);
+        assert_eq!(squares(&["■ #D9CD86", " #FF0000"]), ("■ #D9CD86 ■ #FF0000".into(), vec![("■".into(), beige), ("■ ".into(), red)]));
+    }
+
+    #[test]
+    fn rules_tables_and_tex_symbols_are_read() {
+        for rule in ["---", "***", "___", "- - -", "* * *", "-----"] {
+            assert!(is_rule(rule), "{rule}");
+        }
+        for not_rule in ["--", "-*-", "- item", "**bold**", "--- x"] {
+            assert!(!is_rule(not_rule), "{not_rule}");
+        }
+        assert_eq!(table_cells("| a | **b** |"), vec!["a", "**b**"]);
+        // One bar at each end is the edge: an empty first cell is kept; `\|` is a bar in its cell.
+        assert_eq!(table_cells("||x|"), vec!["", "x"]);
+        assert_eq!(table_cells("| a \\| b | c |"), vec!["a | b", "c"]);
+        assert_eq!(table_cells("| a \\|"), vec!["a |"]);
+        assert_eq!(table_cells("| |"), vec![""]);
+        for divider in ["|---|:-:|", "| - |", "|:--|--:|"] {
+            assert!(is_divider(divider), "{divider}");
+        }
+        // A row of empty cells, or of words, is a row, not the divider.
+        for row in ["| |", "| a |", "| : |", "| - | x |"] {
+            assert!(!is_divider(row), "{row}");
+        }
+        // A table that fits keeps its widths; a wide one shares the room, narrow columns kept whole.
+        assert_eq!(share_widths(&[50.0, 80.0], 200.0), vec![50.0, 80.0]);
+        assert_eq!(share_widths(&[50.0, 400.0, 300.0], 350.0), vec![50.0, 150.0, 150.0]);
+        assert_eq!(tex_symbols("\\rightarrow").as_deref(), Some("→"));
+        assert_eq!(tex_symbols("1 \\times 3 \\leq 4").as_deref(), Some("1 × 3 ≤ 4"));
+        // Dollars that aren't TeX, and commands this doesn't know, stay as written.
+        assert_eq!(tex_symbols("5 and "), None);
+        assert_eq!(tex_symbols("\\frac{1}{2}"), None);
+        assert_eq!(tex_symbols("\\left"), None);
+        // Colours: six or eight hex digits standing alone; issue numbers and longer runs are not.
+        assert_eq!(find_color("色#D9CD86。"), Some((3, egui::Color32::from_rgb(0xD9, 0xCD, 0x86), 7)));
+        assert_eq!(find_color("#FF000080").map(|(_, c, n)| (c.a(), n)), Some((0x80, 9)));
+        for not_color in ["#3671", "#D9CD8", "#D9CD86F", "a#D9CD86", "#D9CD86x", "#GGGGGG"] {
+            assert_eq!(find_color(not_color), None, "{not_color}");
+        }
+    }
+
+    #[test]
+    fn reply_display_lays_out_more_markdown() {
+        use egui_kittest::kittest::Queryable;
+        let reply = "# First\n## Second\n### Third\n#### Fourth\n##### Fifth\n###### Sixth\n\
+                     - [ ] To do\n- [X] Done\n1) One\n2. Two\n\
+                     ~~Old name~~\n\
+                     Start<br>End <span title=\"a > b\">**bold**</span>\n\
+                     \\* \\_ \\# \\` \\[\n\
+                     `\\*\\_`\n\
+                     Ordinary text, 5 * 3 and issue #3677.";
+        let h = chat(vec![Entry::Assistant(reply.into())], "m");
+        let heights = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth"].map(|heading| h.get_by_label(heading).rect().height());
+        assert!(heights[0] > heights[1] && heights[1] > heights[2], "{heights:?}");
+        assert!(heights[2..].iter().all(|height| (*height - heights[2]).abs() < 0.5), "{heights:?}");
+        for label in [
+            "□",
+            "☑",
+            "To do",
+            "Done",
+            "1)",
+            "One",
+            "2.",
+            "Two",
+            "Old name",
+            "* _ # ` [",
+            "\\*\\_",
+            "Ordinary text, 5 * 3 and issue #3677.",
+        ] {
+            h.get_by_label(label);
+        }
+        let html = h.get_by_label("Start\nEnd <span title=\"a > b\">bold</span>");
+        assert!(html.rect().height() > h.get_by_label("Ordinary text, 5 * 3 and issue #3677.").rect().height());
+    }
+
+    #[test]
+    fn reply_display_copies_literal_addresses_without_opening_or_loading_them() {
+        use egui_kittest::kittest::Queryable;
+        const SITE: &str = "https://example.com/Atlas_(maps)";
+        const IMAGE: &str = "https://example.com/atlas.png";
+        let reply = format!(
+            "See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})\nRead [the notes]({IMAGE} \"Notes\" ).\nOpen [the map](<{SITE}>)."
+        );
+        let mut h = chat(vec![Entry::Assistant(reply)], "m");
+        for (index, (label, value)) in [
+            (format!("See the guide * ({SITE})."), SITE),
+            (format!("Image: Map preview ({IMAGE})"), IMAGE),
+            (format!("Read the notes ({IMAGE})."), IMAGE),
+            (format!("Open the map ({SITE})."), SITE),
+        ]
+        .iter()
+        .enumerate()
+        {
+            h.get_by_label(label);
+            let no_navigation = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+                assert!(!h.output().platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::OpenUrl(_))));
+            };
+            no_navigation(&h);
+            h.query_all_by_label("Copy link address").nth(index).unwrap().click();
+            h.step();
+            assert!(
+                h.output()
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == value))
+            );
+            no_navigation(&h);
+        }
+    }
+
+    /// A `~~` inside a link's address neither opens nor closes a strike.
+    #[test]
+    fn reply_display_keeps_a_strike_out_of_a_link_address() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("~~Keep [ref](https://example.com/~~) this".into())], "m");
+        assert!(h.query_by_label_contains("~~Keep ref").is_some(), "the opening marker stays as written");
+    }
+
+    /// A `~~` inside a TeX span neither opens nor closes a strike.
+    #[test]
+    fn reply_display_keeps_a_strike_out_of_a_tex_span() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("~~a $\\to~~$ b".into())], "m");
+        assert!(h.query_by_label_contains("~~a →~~ b").is_some(), "the opening marker stays as written");
+    }
+
+    /// A link with no address shows its text alone, with nothing to copy.
+    #[test]
+    fn reply_display_shows_an_empty_link_as_its_text() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("See [Guide]() here.".into())], "m");
+        assert!(h.query_by_label("See Guide here.").is_some());
+        assert!(h.query_by_label("Copy link address").is_none());
+    }
+
+    /// A link whose address holds an escape stays as written: no cut address is offered to copy.
+    #[test]
+    fn reply_display_offers_no_cut_address_for_an_escaped_destination() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("See [Guide](https://example.com/a\\)b).".into())], "m");
+        assert!(h.query_by_label("Copy link address").is_none());
+    }
+
+    #[test]
+    fn reply_display_keeps_wide_code_on_one_line_and_copies_the_source() {
+        use egui_kittest::kittest::Queryable;
+        let code = format!("  SELECT {} FROM Cities;\n\n  -- Keep indentation", "population, ".repeat(40));
+        let reply = format!("```sql\n{code}\n```\nOrdinary text.");
+        let mut h = chat(vec![Entry::Assistant(reply.clone())], "m");
+        h.get_by_label("sql");
+        let pane = right_pane(&h);
+        let block = h.get_by_label(&code).rect();
+        assert!(block.height() < 60.0, "three unwrapped lines: {block:?}");
+        assert!(h.get_by_label("Ordinary text.").rect().right() < pane.right());
+        for (button, value) in [("Copy code", code), ("Copy reply", reply)] {
+            h.get_by_role_and_label(egui::accesskit::Role::Button, button).click();
+            h.step();
+            assert!(
+                h.output()
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == &value))
+            );
+        }
+    }
+
+    #[test]
+    fn reply_display_explains_a_tool_call_and_counts_omitted_characters() {
+        use egui_kittest::kittest::Queryable;
+        let shown = format!("{}é", "a".repeat(1_999));
+        let summary = "map.zoomIn {}";
+        let tool = |result: String| Entry::Tool { name: "run_command".into(), summary: summary.into(), result, error: false };
+        let mut h = chat(vec![tool(format!("{shown}{}", "é".repeat(12_345)))], "m");
+        h.get_by_label("✓ Fixed Zoom In").click();
+        h.run_steps(5);
+        let plain = h.get_by_label("Fixed Zoom In").rect();
+        let raw = h.get_by_label(summary).rect();
+        assert!(plain.bottom() <= raw.top(), "the explanation comes first");
+        h.get_by_label(&shown);
+        h.get_by_label("… and 12 345 more characters.");
+        let mut h = chat(vec![tool(shown.clone())], "m");
+        h.get_by_label("✓ Fixed Zoom In").click();
+        h.run_steps(5);
+        h.get_by_label(&shown);
+        assert!(h.query_by_label_contains("more characters").is_none());
+    }
+
+    #[test]
+    fn reply_display_streams_an_open_fence_and_partial_link_in_place() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = chat(Vec::new(), "m");
+        let app = h.state_mut();
+        let agent = app.assistant.agent.as_mut().unwrap();
+        agent.config.provider = "custom".into();
+        assert!(matches!(agent.ask("Show a query", &app.session), rustgis_assistant::Step::Send(_)));
+        let push = |h: &mut egui_kittest::Harness<'_, RustGisApp>, text: &str| {
+            let agent = h.state_mut().assistant.agent.as_mut().unwrap();
+            let chunk = serde_json::json!({"choices": [{"delta": {"content": text}}]});
+            assert!(agent.stream(agent.generation(), format!("data: {chunk}\n\n").as_bytes()));
+            h.run_steps(4);
+        };
+        push(&mut h, "An example.\n\n```sql\nSELECT");
+        assert!(h.query_by_label("Copy reply").is_none());
+        h.get_by_label("SELECT");
+        let code_top = h.get_by_label("Copy code").rect().top();
+        let pane = right_pane(&h);
+        push(&mut h, &format!(" {}\n```\n[Guide](https://example.com/", "population, ".repeat(80)));
+        assert!(h.query_by_label("[Guide](https://example.com/").is_some());
+        assert!(h.query_by_label("Copy link address").is_none());
+        assert_eq!(right_pane(&h), pane);
+        assert!((h.get_by_label("Copy code").rect().top() - code_top).abs() < 0.5);
+        push(&mut h, "atlas)");
+        h.get_by_label("Guide (https://example.com/atlas)");
+        h.get_by_label("Copy link address");
+        assert_eq!(right_pane(&h), pane);
+        assert!((h.get_by_label("Copy code").rect().top() - code_top).abs() < 0.5);
     }
 }

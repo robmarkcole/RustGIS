@@ -1,6 +1,7 @@
 //! Legends and colorbars.
 
 use super::*;
+use rustgis_map::layout::LEGEND_LEVEL_SIZE;
 
 pub(in crate::cmd::layout) const ONLY_LEGEND_COLUMNS: &str = "only legends have columns";
 /// A legend's layer names given to another element.
@@ -116,8 +117,9 @@ pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u3
 
 /// Whether a legend `kind`, after a command with `p`, says what it loses in its box (#2581): the
 /// one rule `layout.addElement` and `layout.update` both take. Told when it is given what sets
-/// what it needs of its box (its columns, its missing-value row, its fit, its layer names, or its
-/// text size, `null` included, which gives the default back) or labels (text chosen for the box),
+/// what it needs of its box (its columns, its missing-value row, its fit, its layer names, its
+/// title, which wraps to the box and takes the rows' room (#3129), or its text size, `null`
+/// included, which gives the default back) or labels (text chosen for the box),
 /// and, in columns, at a text size of its own or under a fit, which can stop fitting, when its box
 /// or what it lists changes. A move changes neither.
 pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) -> bool {
@@ -130,11 +132,15 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
         || fit.kept() != LegendFit::Manual;
     let refitted =
         ["w", "h", "title", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels"].iter().any(|k| given(k));
-    ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts", "subtitle", "sizes", "oneRow"]
+    ["columns", "showNoData", "labels", "classLabels", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes", "oneRow"]
         .iter()
         .any(|k| given(k))
         || given("patchWidth")
         || given("patchHeight")
+        // A weight changes how wide the rows are, a size how tall too; `null` too, which gives a level
+        // its own.
+        || LEGEND_LEVEL_KEYS.iter().any(|(bold, _, size)| p.get(*bold).is_some() || p.get(*size).is_some())
+        || super::text::gives_font(p)
         || p.get("textSize").is_some()
         || (watched && refitted)
         || given("columnBreaks")
@@ -142,7 +148,7 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
 
 /// Says what a legend loses in its box, as `layout.publication` does for its own, or that it can't
 /// tell. A manual legend is measured in its own columns at its own size; a fitted one by the
-/// drawing's own fit ([`crate::render::layout::legend_fitted_mm`]), in the room its title leaves,
+/// drawing's own fit ([`crate::render::layout::legend_fitted_mm`]), in the room its wrapped title leaves,
 /// so it says nothing when the page draws it whole and what it tried when it can't.
 pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
@@ -168,6 +174,9 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         sizes,
         patch_width,
         patch_height,
+        font,
+        font_name,
+        styles,
         ..
     } = &e.kind
     else {
@@ -177,7 +186,11 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         Some(ElementKind::MapFrame { map, center, scale, .. }) => Some((map.clone(), *center, *scale)),
         _ => None,
     };
-    let room = (e.w, e.h - crate::render::layout::legend_head_mm(title, subtitle, *text_size));
+    // The title wraps to the box (#3129), and a subtitle takes a row under it: the rows have what is left.
+    let head =
+        crate::render::layout::legend_title_block_in_mm(title, (e.w, e.h), *text_size, ((*font, font_name.as_deref()), styles.title))
+            + crate::render::layout::legend_head_mm("", subtitle, *text_size);
+    let room = (e.w, e.h - head);
     let (all_classes, hide_other, show_no_data, exclude, columns, labels, text_size) =
         (*all_classes, *hide_other, *show_no_data, exclude.clone(), *columns, labels.clone(), *text_size);
     let (fit, layer_names, class_labels) = (fit.kept(), show_layer_names.shown(), class_labels.clone());
@@ -186,6 +199,8 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     let column_breaks = column_breaks.clone();
     let sizes = *sizes;
     let patch = (*patch_width, *patch_height);
+    let (font, font_name) = (*font, font_name.clone());
+    let styles = *styles;
     let one_row = *one_row;
     let found = shown
         .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
@@ -209,6 +224,8 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         show_counts,
         sizes,
         patch,
+        font: (font, font_name.as_deref()),
+        styles,
     };
     // Broken into columns or in one row, how many it draws is the drawing's to say.
     let measured = if fit == LegendFit::Manual && column_breaks.is_empty() && !one_row {
@@ -292,6 +309,16 @@ pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 12] = [
     "fallback",
 ];
 
+/// What a legend given a font is told when it isn't drawn as asked: its labels are regular, and
+/// its title and the names over its classes bold, so both faces are looked at.
+pub(in crate::cmd::layout) fn legend_font_warning(
+    font: rustgis_map::layout::FontFamily,
+    name: Option<&str>,
+    fallback_given: bool,
+) -> Option<String> {
+    [false, true].into_iter().find_map(|bold| super::text::font_warning(font, name, fallback_given, (bold, false)))
+}
+
 /// The `"columns"` a legend is given, refused outside 1 to [`MAX_LEGEND_COLUMNS`]: the one reader
 /// the commands and the `layout-legend-fit` capability check share.
 pub(crate) fn legend_columns_param(p: &Value) -> Result<Option<usize>, String> {
@@ -368,6 +395,56 @@ fn patch_param(p: &Value, key: &str, range: &std::ops::RangeInclusive<f64>) -> R
             .map(Some)
             .ok_or_else(|| format!("{key} is a number of points, {} to {}", range.start(), range.end())),
     }
+}
+
+/// The keys a legend's levels of text are styled by (#3676): each one's weight, colour and size,
+/// in the order of [`LegendStyles`].
+pub(crate) const LEGEND_LEVEL_KEYS: [(&str, &str, &str); 3] = [
+    ("titleBold", "titleColor", "titleSizeFactor"),
+    ("layerNameBold", "layerNameColor", "layerNameSizeFactor"),
+    ("labelBold", "labelColor", "labelSizeFactor"),
+];
+
+/// The refusal for the first of [`LEGEND_LEVEL_KEYS`], a weight, a colour or a size, given to an
+/// element other than a legend.
+pub(in crate::cmd::layout) fn only_legend_levels(p: &Value) -> Result<(), String> {
+    let mut keys = LEGEND_LEVEL_KEYS.iter().flat_map(|&(bold, color, size)| [bold, color, size]);
+    keys.find(|k| p.get(*k).is_some_and(|v| !v.is_null())).map_or(Ok(()), |k| Err(format!("only legends take {k}")))
+}
+
+/// A legend's levels from [`LEGEND_LEVEL_KEYS`] in `p` over `current`: `null`, and "" for a
+/// colour, give a level its own again. The one reader the commands and the
+/// `layout-legend-level-style` capability check share.
+pub(crate) fn legend_styles_param(p: &Value, current: LegendStyles) -> Result<LegendStyles, String> {
+    let level = |(bold, color, size): (&str, &str, &str), current: LegendLevel| -> Result<LegendLevel, String> {
+        let weight = match p.get(bold) {
+            None => current.bold,
+            Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(format!("{bold} is true or false, or null")),
+        };
+        let ink = match p.get(color) {
+            None => current.color,
+            Some(Value::Null) => None,
+            Some(Value::String(c)) if c.trim().is_empty() => None,
+            Some(v) => Some(v.as_str().and_then(Rgba::from_hex).ok_or_else(|| format!("{color} must be #RRGGBB or #RRGGBBAA"))?),
+        };
+        let times = match p.get(size) {
+            None => current.size,
+            Some(Value::Null) => None,
+            Some(v) => LegendLevel::own_size(v.as_f64().filter(|v| LEGEND_LEVEL_SIZE.contains(v)).ok_or_else(|| {
+                format!("{size} is a number of times its usual size, {} to {}", LEGEND_LEVEL_SIZE.start(), LEGEND_LEVEL_SIZE.end())
+            })?),
+        };
+        Ok(LegendLevel { bold: weight, color: ink, size: times })
+    };
+    let [title, layer, label] = LEGEND_LEVEL_KEYS;
+    Ok(LegendStyles {
+        title: level(title, current.title)?,
+        layer: level(layer, current.layer)?,
+        label: level(label, current.label)?,
+        ..current
+    })
 }
 
 /// The refusal for `sizes` on an element other than a legend.

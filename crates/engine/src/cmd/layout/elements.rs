@@ -405,6 +405,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "patchHeight") {
         return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
     }
+    if kind != "legend" {
+        only_legend_levels(p)?;
+    }
     if legend_names_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_NAMES.into());
     }
@@ -424,7 +427,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
-    if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar") && gives_font(p) {
+    if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar" | "legend") && gives_font(p) {
         return Err(ONLY_TEXT_FONT.into());
     }
     if kind != "rectangle" && p.get("radius").is_some_and(|v| !v.is_null()) {
@@ -453,6 +456,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "scaleBar" && (gives_scale_bar_details(p) || p.get("unitLabel").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
     }
+    if kind == "northArrow" && gives(p, "color") {
+        return Err(NORTH_ARROW_NO_COLOR.into());
+    }
     if !matches!(
         kind,
         "text"
@@ -480,6 +486,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let shape = matches!(kind, "northArrow" | "rectangle" | "ellipse" | "circle");
     if gives(p, "fill") && !shape && kind != "scaleBar" {
         return Err(ONLY_FILL.into());
+    }
+    if kind == "scaleBar" && gives(p, "outline") {
+        return Err(SCALE_BAR_NO_OUTLINE.into());
     }
     if gives(p, "outline") && !shape {
         return Err(ONLY_OUTLINE.into());
@@ -542,6 +551,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
+            let (font, font_name) = text_font(p, (rustgis_map::layout::FontFamily::Sans, None))?;
+            let styles = legend_styles_param(p, Default::default())?;
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -567,6 +578,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     sizes,
                     patch_width,
                     patch_height,
+                    font,
+                    font_name,
+                    styles,
                 },
             )
         }
@@ -625,6 +639,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 valign,
                 line_spacing,
                 case,
+                halo: text_halo(p, TextHalo::default())?,
             };
             (if kind == "text" { "Text" } else { "Dynamic Text" }, place(p, l, (15.0, 12.0, 120.0, (size * 0.5).max(8.0)))?, k)
         }
@@ -847,6 +862,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         ElementKind::ScaleBar { font, font_name, .. } if gives_font(p) => {
             font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (false, false))
         }
+        ElementKind::Legend { font, font_name, .. } if gives_font(p) => {
+            legend_font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()))
+        }
         _ => None,
     };
     // A colorbar with nothing to show says why, as a notice the app shows.
@@ -869,7 +887,13 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         say_chart_losses(s, i, id);
     }
     say_table_cut(s, i, id);
-    say_text_fit(s, i, id, true);
+    // A legend's title lines its box has no height for are said when it is given a title or a
+    // subtitle (#3129), as `layout.update` does; a legend given neither says nothing, as before.
+    if kind != "legend"
+        || ["title", "subtitle", "titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        say_text_fit(s, i, id, true);
+    }
     say_text_statistics(s, i, id);
     if let Some(said) = empty_colorbar {
         s.warn(said);
@@ -882,6 +906,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         held.extend(held_rows(p));
     }
     say_held(s, "Add Element", held);
+    if kind == "chart"
+        && let Some(v) = p.get("barOutline")
+        && let Some(said) = nested_ignored_keys("layout.addElement barOutline", v, OUTLINE_STYLE_KEYS)
+    {
+        s.warn(said);
+    }
     say_name_ignored(s, p, kind);
     say_frame_ignored(s, p, kind);
     let mut out = json!({"element": id});
@@ -1051,6 +1081,9 @@ pub(in crate::cmd::layout) fn say_section_not_drawn(s: &mut Session, li: usize, 
     }
 }
 
+/// Keys read by [`outline_style`] (`border` and `barOutline`).
+pub(in crate::cmd::layout) const OUTLINE_STYLE_KEYS: &[&str] = &["color", "width"];
+
 /// An outline's colour and width (points, kept within `range`) from `color` and `width` in `p`,
 /// each keeping `current`'s when not given.
 pub(in crate::cmd::layout) fn outline_style(p: &Value, (c, w): (Rgba, f64), range: (f64, f64)) -> Result<(Rgba, f64), String> {
@@ -1102,6 +1135,9 @@ pub(in crate::cmd::layout) const ONLY_COLOR_ADDED: &str = "only text, lines, arr
 scale bars, legends, colorbars, tables and charts take a color";
 pub(in crate::cmd::layout) const ONLY_COLOR_UPDATED: &str =
     "only text, lines, arrows, rectangles, ellipses, circles, scale bars, legends, colorbars, tables and charts take a color";
+/// A refusal that names the keys the kind does take (#3393), ahead of the general ones.
+pub(in crate::cmd::layout) const NORTH_ARROW_NO_COLOR: &str = "a north arrow takes fill and outline, not color";
+pub(in crate::cmd::layout) const SCALE_BAR_NO_OUTLINE: &str = "a scale bar takes color and fill, not outline";
 pub(in crate::cmd::layout) const ONLY_FILL: &str = "only north arrows, rectangles, ellipses, circles and scale bars take a fill";
 pub(in crate::cmd::layout) const ONLY_OUTLINE: &str = "only north arrows, rectangles, ellipses and circles take an outline";
 
@@ -1112,6 +1148,33 @@ pub(in crate::cmd::layout) fn gives(p: &Value, k: &str) -> bool {
 
 /// Keys read by `layout.addElement` for an extent indicator (#2890).
 pub(in crate::cmd::layout) const ADD_EXTENT_INDICATOR_KEYS: &[&str] = &["layout", "kind", "frame", "of", "color", "width"];
+
+/// Keys read by [`grid_params`] (`layout.update`'s `"grid"` object and `layout.publication`'s).
+pub(in crate::cmd::layout) const GRID_OPTION_KEYS: &[&str] = &[
+    "type",
+    "crs",
+    "step",
+    "short",
+    "mgrs",
+    "color",
+    "width",
+    "labels",
+    "labelSize",
+    "style",
+    "tickLength",
+    "format",
+    "hemisphere",
+    "edges",
+    "labelOrientation",
+];
+
+/// What `name` ("layout.update border") says of keys in `v` (when it is an object) that aren't in
+/// `known`, as [`crate::ignored_keys`] says a command's own unread parameters (#3412).
+pub(in crate::cmd::layout) fn nested_ignored_keys(name: &str, v: &Value, known: &[&str]) -> Option<String> {
+    let given = v.as_object()?;
+    let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+    crate::ignored_keys(name, unknown, known)
+}
 
 /// Keys read by `layout.addElement` for a grid (#2890).
 pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
@@ -1152,8 +1215,24 @@ pub fn add_element_reads_frame(kind: &str) -> bool {
 }
 
 /// Keys read by `layout.addElement` for a north arrow (#3074).
-const ADD_NORTH_ARROW_KEYS: &[&str] =
-    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline", "font", "fallback"];
+const ADD_NORTH_ARROW_KEYS: &[&str] = &[
+    "layout",
+    "kind",
+    "frame",
+    "x",
+    "y",
+    "w",
+    "h",
+    "background",
+    "style",
+    "fill",
+    "outline",
+    "font",
+    "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
+];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
 const ADD_SCALE_BAR_KEYS: &[&str] = &[
@@ -1180,6 +1259,9 @@ const ADD_SCALE_BAR_KEYS: &[&str] = &[
     "fill",
     "font",
     "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
 ];
 
 /// Keys read by `layout.addElement` for a legend (#3074).
@@ -1211,6 +1293,17 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "sizes",
     "patchWidth",
     "patchHeight",
+    "titleBold",
+    "titleColor",
+    "titleSizeFactor",
+    "layerNameBold",
+    "layerNameColor",
+    "layerNameSizeFactor",
+    "labelBold",
+    "labelColor",
+    "labelSizeFactor",
+    "font",
+    "fallback",
     "color",
 ];
 
@@ -1258,6 +1351,9 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "valign",
     "lineSpacing",
     "case",
+    "halo",
+    "haloColor",
+    "haloWidth",
 ];
 
 /// Keys read by `layout.addElement` for a picture (#3074).
@@ -1665,7 +1761,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback, halo, haloColor, haloWidth)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();
@@ -1735,7 +1831,7 @@ mod tests {
         let calls = [
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
-            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "color": "#112233"}),
+            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),
@@ -1783,5 +1879,122 @@ mod tests {
             assert!(!err.chars().any(char::is_control) && err.chars().count() < 600, "{kind}: {err}");
         }
         assert_eq!(s.project.layouts[0], before_layout);
+    }
+
+    #[test]
+    fn nested_object_unknown_keys_are_said_and_clean_ones_say_nothing() {
+        let (mut s, frame) = sample_layout();
+        let inset = s.run("layout.addFrame", &json!({"x": 10, "y": 10, "w": 60, "h": 40})).unwrap()["element"].as_u64().unwrap() as u32;
+        s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": inset, "of": frame})).unwrap();
+
+        let ignores = |s: &Session, mark: u64| -> Vec<String> {
+            s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains(" ignores ")).collect()
+        };
+
+        // extentIndicator: unknown keys warn; valid keys emit nothing; failing calls emit nothing.
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": inset, "extentIndicator": {"widht": 5}})).unwrap();
+        assert_eq!(ignores(&s, mark), ["layout.update extentIndicator ignores 'widht' (it reads of, color, width, remove)"]);
+
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": inset, "extentIndicator": {"of": frame, "remvoe": true}})).unwrap();
+        assert_eq!(ignores(&s, mark), ["layout.update extentIndicator ignores 'remvoe' (it reads of, color, width, remove)"]);
+        assert_eq!(s.project.layouts[0].element(inset).unwrap().kind.extent_indicators().len(), 1);
+
+        let mark = s.notice_mark();
+        s.run(
+            "layout.update",
+            &json!({"element": inset, "extentIndicator": {"of": frame, "color": "#112233", "width": 2.0, "remove": false}}),
+        )
+        .unwrap();
+        assert!(ignores(&s, mark).is_empty());
+
+        let mark = s.notice_mark();
+        assert!(s.run("layout.update", &json!({"element": inset, "extentIndicator": {"of": 999, "remvoe": true}})).is_err());
+        assert!(ignores(&s, mark).is_empty());
+
+        // border: unknown keys warn; clean keys emit nothing.
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": frame, "border": {"widht": 2}})).unwrap();
+        assert_eq!(ignores(&s, mark), ["layout.update border ignores 'widht' (it reads color, width)"]);
+
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": frame, "border": {"color": "#112233", "width": 1.0}})).unwrap();
+        assert!(ignores(&s, mark).is_empty());
+
+        // grid: unknown keys warn; clean keys emit nothing.
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": frame, "grid": {"stpe": 5}})).unwrap();
+        assert_eq!(
+            ignores(&s, mark),
+            [
+                "layout.update grid ignores 'stpe' (it reads type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation)"
+            ]
+        );
+
+        let mark = s.notice_mark();
+        s.run(
+            "layout.update",
+            &json!({
+                "element": frame,
+                "grid": {
+                    "type": "graticule",
+                    "step": 10,
+                    "color": "#222222",
+                    "width": 0.5,
+                    "labels": true,
+                    "labelSize": 8,
+                    "style": "lines",
+                    "tickLength": 2,
+                    "format": "decimal",
+                    "hemisphere": true,
+                    "edges": ["bottom", "left"],
+                    "labelOrientation": "horizontal"
+                }
+            }),
+        )
+        .unwrap();
+        assert!(ignores(&s, mark).is_empty());
+
+        // barOutline in layout.addElement and layout.update.
+        let mark = s.notice_mark();
+        let chart = s
+            .run(
+                "layout.addElement",
+                &json!({"kind": "chart", "frame": frame, "layer": "Countries", "field": "pop_est", "barOutline": {"widht": 1}}),
+            )
+            .unwrap()["element"]
+            .as_u64()
+            .unwrap() as u32;
+        assert_eq!(ignores(&s, mark), ["layout.addElement barOutline ignores 'widht' (it reads color, width)"]);
+
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": chart, "barOutline": {"colr": "#000000"}})).unwrap();
+        assert_eq!(ignores(&s, mark), ["layout.update barOutline ignores 'colr' (it reads color, width)"]);
+
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": chart, "barOutline": {"color": "#000000", "width": 1}})).unwrap();
+        assert!(ignores(&s, mark).is_empty());
+
+        // panels[i] in layout.publication.
+        let mark = s.notice_mark();
+        s.run("layout.publication", &json!({"style": "mosaic", "panels": [{"extent": [0, 0, 10, 10], "lable": "A"}]})).unwrap();
+        assert_eq!(ignores(&s, mark), ["layout.publication panels[0] ignores 'lable' (it reads extent, bookmark, label, scale)"]);
+
+        let mark = s.notice_mark();
+        s.run("layout.publication", &json!({"style": "mosaic", "panels": [{"extent": [0, 0, 10, 10], "label": "A", "scale": 10_000_000}]}))
+            .unwrap();
+        assert!(ignores(&s, mark).is_empty());
+
+        // Many or control-character keys stay bounded and sanitized.
+        let mut junk = serde_json::Map::new();
+        for i in 0..200 {
+            junk.insert(format!("{i:03}\u{1b}[31m{}", "k".repeat(200)), Value::Null);
+        }
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": frame, "border": Value::Object(junk)})).unwrap();
+        let got = ignores(&s, mark);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].len() < 500 && got[0].contains("195 more") && !got[0].chars().any(char::is_control), "{got:?}");
     }
 }

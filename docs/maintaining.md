@@ -118,6 +118,7 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `terrain-block-walls-top` (the band along the top of its walls from a second layer),
 `layer-raster-mask` (a layer masked by a raster's values, stored as `raster_mask` or set by a saved
 `layer.mask` step whose `"mask"` is an object),
+`layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
 `layer.addLayerFile`, `map.import` or `project.openText` step whose inline text has it),
@@ -211,9 +212,9 @@ Likewise a label class keeping other than 2 points free round its labels (`label
 step: an older reader would place the labels 2 points apart and save them again without the
 clearances, or run the step without it.
 
-A layer whose points are obstacles for labels (`labels.placement` with an `obstacleWeight` other
+A layer whose features are obstacles for labels (`labels.placement` with an `obstacleWeight` other
 than 0) requires `label-obstacles`, in a layer, a saved style or a saved `labels.placement` step:
-an older reader would place the labels over the points and save the layer again without the weight,
+an older reader would place the labels over the features and save the layer again without the weight,
 or run the step without it.
 
 A label class removing duplicates (`labels.placement` with a `removeDuplicates` distance) requires
@@ -310,6 +311,11 @@ Projects saved with a layout open (`open_layout`) require `project-open-layout`,
 reader refuses them instead of saving them again without it (#3446). A project saved on the map
 view has no such key and requires nothing for it.
 
+Projects with a dBASE encoding override in a layer, table or saved command that may read
+dBASE text require `dbf-encoding`. Older readers refuse the project before they can drop the
+setting or read a linked Shapefile with a different decoder. An override on a command whose
+source names a format that ignores it adds no requirement.
+
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
 older reader refuses them instead of drawing the whole table and saving it again without (#3409).
@@ -339,6 +345,24 @@ north arrow with a font other than the sans require it too. A saved `layout.impo
 `report.existingTemplate` carrying such an arrow requires it as well, as does a saved
 `project.openText` whose project needs it. A saved `layout.update` doesn't: it names no element
 kind, and an older reader refuses a font on a north arrow when the step runs.
+
+Projects with a layout scale bar whose halo is on (`halo.on` on a scale bar) require
+`layout-scale-bar-halo`, so an older reader refuses them instead of drawing the labels bare and
+saving the bar again without (#3633). Saved `layout.addElement` commands for a scale bar with
+`"halo": true` require it too, as do a saved `layout.import` or `report.existingTemplate` carrying
+such a bar and a saved `project.openText` whose project needs it. A saved `layout.update` doesn't,
+for the reason given for a north arrow's font. A halo turned off keeps its colour and width without
+requiring it: an older reader draws the same bar and, saving it again, forgets only those.
+
+Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow) require
+`layout-north-arrow-halo`, so an older reader refuses them instead of drawing the `N` bare and
+saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
+saved `layout.update` doesn't, for the reason given for a north arrow's font.
+
+Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
+an older reader refuses them instead of drawing the text bare and saving it again without
+(#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
+for the reason given for a north arrow's font.
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
@@ -407,6 +431,32 @@ Projects with a legend whose line and polygon patches aren't at their default si
 default and saving the legend again without the size (#3559). Saved `layout.addElement` and
 `layout.update` commands whose `patchWidth` or `patchHeight` is a number other than the default
 require it too; `null` and the defaults need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose title, layer names or class labels have a weight or a colour of their
+own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses
+them instead of drawing the usual weights in the legend's ink and saving the legend again without
+them (#3676). Saved `layout.addElement` and `layout.update` commands whose `titleBold`,
+`titleColor`, `layerNameBold`, `layerNameColor`, `labelBold` or `labelColor` is set require it too;
+`null`, and `""` for a colour, need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose title, layer names or class labels have a size of their own
+(`styles.<level>.size` on a legend element) require `layout-legend-level-size` too, so a reader that
+knows only their weight and colour refuses them instead of drawing the usual sizes and saving the
+legend again without them (#3676). Saved `layout.addElement` and `layout.update` commands whose
+`titleSizeFactor`, `layerNameSizeFactor` or `labelSizeFactor` is a number other than 1 require it;
+`null` and 1 need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as
+well.
+
+Projects with a legend in a font of its own (`font` other than the sans, or `font_name`, on a
+legend element) require `layout-legend-font`, so an older reader refuses them instead of drawing
+its texts in the sans and saving the legend again without the font (#3639). Saved
+`layout.addElement` commands that add a legend with a `font` other than the sans require it too. A
+saved `layout.update` isn't told what kind of element it changes, so it requires nothing: an older
+reader refuses a font on a legend when the step runs. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 

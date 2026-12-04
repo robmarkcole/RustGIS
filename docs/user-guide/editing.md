@@ -243,8 +243,10 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
 ### Annotating an image
 
 **Analyze → Annotate** opens the annotation pane. It is also available from **View → Windows**
-and Command Search. Add a GeoTIFF and a polygon feature layer first, then choose the **Image**
-and **Target layer** in the pane, enable editing, and choose Circle or Rotated Box.
+and Command Search. Choose an optional GeoTIFF as the **Image**, choose an editable **Target layer**, and enable editing.
+For a point layer, choose **Point** and click to place each feature. For a polygon layer, choose
+**Polygon** and click vertices, then double-click to finish or press Escape to cancel.
+Polygon layers also offer **Circle** and **Rotated Box**. Only these constrained tools use the construction grid.
 The ordinary tools remain available under Edit and share these settings.
 
 Selecting an image defaults the **New shape grid** to **Original image pixels**. RustGIS reads
@@ -296,7 +298,7 @@ Cancel; wait for it before choosing a class. If cancelled, use **Retry class fie
 On GeoPackage/PostGIS editing layers, a new local field does not create a database column.
 Save Edits reports fields with no matching column and keeps their local values. Save the project
 or export GeoJSON to preserve them, or create the database column before annotating.
-Each new circle or rotated box captures that class when the drag starts;
+A point captures its class on click, a polygon at its first vertex, and a circle or rotated box when the drag starts;
 changing the default afterwards affects subsequent shapes. Other template defaults are kept.
 **No class default** leaves the class to the normal template/default rules.
 
@@ -307,8 +309,9 @@ Reopened/imported polygons remain ordinary polygons: right-click and **Convert t
 exact circle or box, or use Edit Vertices. Selection never converts a polygon automatically.
 
 Select one annotation, choose the desired active class, then **Assign to selected annotation**.
-This edits only its class property, preserves its ID, geometry and constrained handles, and is
-undoable. Class defaults reset when changing target layer, project or map; a removed class field
+This edits only its class property and preserves its ID, geometry and constrained handles.
+To undo the class change, choose **Edit → Manage Edits → Undo**, or press **⌘Z** on macOS or **Ctrl+Z** on Windows.
+Class defaults reset when changing target layer, project or map; a removed class field
 must be restored or another field chosen before drawing with that default.
 Alternatively, right-click an annotation and choose **Change class** for a direct, undoable
 assignment from the same styled/recent classes. This changes only the clicked annotation and

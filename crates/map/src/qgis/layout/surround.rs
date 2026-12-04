@@ -105,6 +105,21 @@ counts!(
     data_defined,
     translucent,
     not_exported,
+    table_names,
+    table_columns,
+    table_headings,
+    table_sorts,
+    table_rows,
+    table_rows_raised,
+    table_text_sizes,
+    table_styles,
+    table_grid,
+    table_cells,
+    table_layout,
+    table_filters,
+    table_grow,
+    table_frames,
+    table_no_text,
 );
 
 /// The QGIS layout's map items that will come in, by (uuid, layout): those with an id, an extent
@@ -172,15 +187,22 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
             (Link::FirstFrame, _) => match target.layout.first_frame() {
                 Some(of) => {
                     if let Some(e) = target.layout.element_mut(l.element)
-                        && let ElementKind::Legend { frame, .. } = &mut e.kind
+                        && let ElementKind::Legend { frame, .. } | ElementKind::Table { frame, .. } = &mut e.kind
                     {
                         *frame = of;
                     }
                     counts.add_to(tally);
                 }
                 None => {
+                    // A table on a page whose map a full layout left out is said as one on a page
+                    // without a map.
+                    let table = target.layout.element(l.element).is_some_and(|e| matches!(e.kind, ElementKind::Table { .. }));
                     target.layout.remove(l.element);
-                    tally.unlinked += 1;
+                    if table {
+                        tally.tables_mapless += 1;
+                    } else {
+                        tally.unlinked += 1;
+                    }
                 }
             },
             // A legend whose map a full layout left out: its page's first map instead, every class
@@ -492,14 +514,14 @@ fn text_style(item: Node, counts: &mut Counts) -> (f64, Rgba, Option<String>) {
 }
 
 /// A property of a symbol held under `tag` (its first layer switched on's `key`).
-fn symbol_prop(item: Node, tag: &str, key: &str) -> Option<String> {
+pub(super) fn symbol_prop(item: Node, tag: &str, key: &str) -> Option<String> {
     let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
     let layer = first_enabled(symbol)?;
     super::super::prop(&super::super::props(layer), key).map(|v| v.trim().to_string())
 }
 
 /// A number of a symbol held under `tag` (its first layer switched on's property `key`).
-fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
+pub(super) fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
     symbol_prop(item, tag, key)?.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
@@ -511,7 +533,7 @@ fn first_enabled<'a, 'i>(symbol: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
 /// Whether a symbol held under `tag` is more than a plain colour: several layers switched on, or
 /// its layer not a simple fill or line, or patterned or dashed (a `style` or `line_style` other
 /// than solid or none, a dash of its own), or a fill with an outline of its own.
-fn symbol_not_plain(item: Node, tag: &str) -> bool {
+pub(super) fn symbol_not_plain(item: Node, tag: &str) -> bool {
     let Some(symbol) = child(item, tag).and_then(|t| t.descendants().find(|d| d.has_tag_name("symbol"))) else { return false };
     let mut on = symbol.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
     let Some(layer) = on.next() else { return false };
@@ -528,7 +550,7 @@ fn symbol_not_plain(item: Node, tag: &str) -> bool {
 /// The colour of a symbol held under `tag` (its first layer's fill or line colour, of those
 /// switched on), faded by the symbol's own opacity (`alpha`); a symbol with none switched on draws
 /// nothing: transparent.
-fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
+pub(super) fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
     let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
     let Some(layer) = first_enabled(symbol) else { return Some(Rgba::new(0, 0, 0, 0)) };
     let props = super::super::props(layer);

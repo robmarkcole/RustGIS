@@ -88,6 +88,7 @@ pub const CAPABILITIES: &[&str] = &[
     "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
+    "tile-style-file",
     "field-origin",
     "slope-percent",
     "shaded-relief-light",
@@ -116,6 +117,9 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-colorbar-labels",
     "layout-north-arrow-font",
     "layout-scale-bar-font",
+    "layout-scale-bar-halo",
+    "layout-north-arrow-halo",
+    "layout-text-halo",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -133,6 +137,9 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
+    "layout-legend-font",
+    "layout-legend-level-style",
+    "layout-legend-level-size",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -140,6 +147,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-column-breaks",
     "layout-legend-one-row",
     "layout-picture-source",
+    DBF_ENCODING,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -149,6 +157,7 @@ pub const CAPABILITIES: &[&str] = &[
     "svg-markers",
     "label-duplicates",
     "layer-raster-mask",
+    "layer-credit",
     "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
@@ -177,6 +186,8 @@ pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
 pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
+/// A layer or table keeping the explicit encoding used to read its dBASE text.
+pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// The most entries a document's `requires` may list: past it the document is refused without
@@ -460,6 +471,10 @@ pub struct Project {
     /// Read-time adjustments (labels, diagrams, layouts), consumed by the session and never saved.
     #[serde(skip)]
     pub(crate) read_notices: Vec<(ReadPart, NoticeText)>,
+    /// Legends a read left levels of unset ([`STYLES_UNREAD`]), consumed by the session with
+    /// `read_notices` and never saved.
+    #[serde(skip)]
+    pub(crate) styles_unread: usize,
     /// The format read from disk; serialization always declares the current writer's format.
     #[serde(default = "format", serialize_with = "write_format")]
     pub format: u32,
@@ -629,6 +644,8 @@ struct TableFile {
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
+    dbf_encoding: Option<String>,
+    #[serde(default)]
     crs: Option<rustgis_data::raster::Crs>,
     #[serde(default)]
     crs_incomplete: bool,
@@ -642,7 +659,7 @@ struct TableFile {
 impl From<TableFile> for Table {
     /// Loads stored data under a fresh runtime identity, never one supplied by the file.
     fn from(t: TableFile) -> Self {
-        let TableFile { id, name, geometry_type, fields, features, source, crs, crs_incomplete, zm_dropped, held_in } = t;
+        let TableFile { id, name, geometry_type, fields, features, source, dbf_encoding, crs, crs_incomplete, zm_dropped, held_in } = t;
         Table {
             id,
             instance_id: next_table_instance(),
@@ -652,6 +669,7 @@ impl From<TableFile> for Table {
                 fields,
                 features: features.into(),
                 source,
+                dbf_encoding,
                 crs,
                 crs_incomplete,
                 zm_dropped,
@@ -1360,6 +1378,7 @@ impl Project {
         Project {
             first_layer: FirstLayerSeen::default(),
             read_notices: Vec::new(),
+            styles_unread: 0,
             format: FORMAT,
             name: name.into(),
             origin_id: String::new(),
@@ -1627,6 +1646,7 @@ impl Project {
         let mut repairs = Vec::new();
         for l in &mut self.layouts {
             let r = l.clamp();
+            self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
             if !r.is_empty() {
                 repairs.push((l.name.clone(), r));
             }
@@ -1762,7 +1782,7 @@ impl Project {
             // The time slider's window and dated tile addresses, before the addresses are checked.
             m.apply_time();
             for t in &mut m.tiles {
-                if let Some(f) = t.archive_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
+                if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
                     t.error = Some(rustgis_map::paths::unknown_folder(f));
                 }
             }
@@ -2854,6 +2874,10 @@ impl Repaired {
     }
 }
 
+/// The loss said for legends whose levels a read left unset (#3676), counted.
+pub(crate) const STYLES_UNREAD: &str =
+    "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
+
 /// One notice per kind of change [`Project::repair`] made to the layouts of a project read from
 /// its file: layouts beyond the limit, elements brought into range or removed, page settings.
 pub(crate) fn layout_notices(
@@ -2949,6 +2973,7 @@ impl Durable for Project {
         let Self {
             first_layer: _,
             read_notices: _,
+            styles_unread: _,
             format: _,
             name: _,
             origin_id: _,
@@ -3037,6 +3062,7 @@ impl Durable for Table {
             fields: _,
             features: _,
             source: provenance,
+            dbf_encoding: _,
             crs: _,
             crs_incomplete: _,
             zm_dropped: _,

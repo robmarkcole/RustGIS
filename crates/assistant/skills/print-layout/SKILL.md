@@ -26,7 +26,7 @@ description: Make a printable page layout — map frame, title, legend, north ar
    (`"auto"`, the default, or 0–3 fixed with the thousands set apart, as a chart's), `"textSize"` (4–100 pt, its
    labels' size) and `"fit"` (`"adjustDivisionValue"`, `"adjustDivision"`, `"adjustWidth"`). A `"legend"` can take
    `"columns"` (1–6), `"fit"` (`"manual"`, `"adjustSize"`, `"adjustColumns"`, `"adjustColumnsAndSize"`: shrink its
-   text or add columns to fit its box), `"subtitle"` (one line under its title), `"patchWidth"` (4 to 100) and `"patchHeight"` (3 to 100) (points; the size of a line, polygon or raster class row's patch, default 16 and 9), `"sizes": "nested"` (a point layer's marker sizes one inside another on a common base), `"showCounts": true` (each class row ends in its number of features; none for a layer read from a database, over the web or a view at a time from other files),
+   text or add columns to fit its box), `"subtitle"` (one line under its title), `"patchWidth"` (4 to 100) and `"patchHeight"` (3 to 100) (points; the size of a line, polygon or raster class row's patch, default 16 and 9), `"titleBold"`/`"titleColor"`, `"layerNameBold"`/`"layerNameColor"` and `"labelBold"`/`"labelColor"` (the weight and colour of its title, of its layers' names and of its classes' labels; unset, the title and the names over classes are bold, a one-symbol layer's name and the class labels regular, all in the legend's ink), `"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"` (0.5 to 3; how many times its usual size each is drawn at), `"font"` (`"sans"`, the default, `"serif"` or a family's name, kept and drawn in its `"fallback"` where it isn't installed; all the legend's texts), `"sizes": "nested"` (a point layer's marker sizes one inside another on a common base), `"showCounts": true` (each class row ends in its number of features; none for a layer read from a database, over the web or a view at a time from other files),
    `"showLayerNames": false`, `"layerOrder": ["<layer>"]` (those layers first, the map unchanged), `"columnBreaks": ["<layer>"]` (each starts a column; no `"columns"` above 1 beside them), `"oneRow": true` (every entry side by side in one row, however many; no `"columns"` above 1 or `"columnBreaks"` beside it) and `"classLabels"` (`{"<layer>": {"<class label>": "<text>"}}`: its own text for a
    class, the layer keeping its label).
    A `"picture"` takes a `"path"` (a PNG or JPEG file; it remembers the file) or an `"image"` (base64);
@@ -36,7 +36,7 @@ description: Make a printable page layout — map frame, title, legend, north ar
    (`"style": "ticks"` for neatline ticks, `"format": "dms"`, `"edges"`).
 5. Adjust with `layout.update` (`{"element": id, "x", "y", "w", "h", "text", "size", "bold", "valign", "lineSpacing", "case", "path", "image"}`). The ids come from the
    results of the earlier calls.
-6. `layout.export` `{"path": "map.pdf"}`, or `.png` with a `dpi` (300 for print). Exporting writes a file, so the
-   user is asked first. `layout.close` goes back to the map.
+6. `layout.export` `{"path": "<folder>/map.pdf"}`, or `.png` with a `dpi` (300 for print). Exporting writes a file, so the
+   user is asked first. Give the path in full (`<folder>` stands for a full folder path, such as `C:/Users/me/Documents` or `/home/me/Documents`); a relative path is read from the working folder. `layout.close` goes back to the map.
 
 Tell the user the page size and what's on it, and where the file is.

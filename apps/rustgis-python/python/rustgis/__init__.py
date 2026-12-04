@@ -320,6 +320,19 @@ class Layer:
         self.session.run("layer.transparency", layer=self.id, value=value)
         return self
 
+    def set_credit(self, credit: Optional[str]) -> "Layer":
+        """Sets who the layer's data is from, shown in the map's credits and map exports.
+
+        Args:
+            credit: Text of at most 500 characters; ``""`` for none; None for what the file
+                says (a GeoTIFF's copyright).
+
+        Returns:
+            The layer.
+        """
+        self.session.run("layer.credit", layer=self.id, credit=credit)
+        return self
+
     def filter(self, where: Optional[str]) -> "Layer":
         """Shows only the features matching a SQL where clause (a definition query).
 
@@ -697,7 +710,14 @@ class _Api:
         """The active map's layers, top first."""
         return iter([Layer._of(self, int(entry["id"])) for entry in self.layers()])
 
-    def add_data(self, path: PathLike, name: Optional[str] = None, **params: Any) -> Any:
+    def add_data(
+        self,
+        path: PathLike,
+        name: Optional[str] = None,
+        *,
+        encoding: Optional[Union[str, int]] = None,
+        **params: Any,
+    ) -> Any:
         """Adds a file as a layer, or as a standalone table when it has no geometry.
 
         Args:
@@ -707,6 +727,8 @@ class _Api:
             name: The layer's name (the file's name when left out). Native multi-layer imports
                 apply it only to the first layer. GDAL or DuckDB files split into several layers keep
                 their generated names and report the ignored name in a notice.
+            encoding: A dBASE code page name or number (e.g. ``"Shift_JIS"`` or ``932``) for
+                Shapefiles and dBASE tables, including ZIP members. Overrides file metadata.
             **params: More ``layer.addData`` parameters, e.g. ``layer=`` for one table of a
                 GeoPackage, ``x=`` and ``y=`` for a CSV's coordinate columns.
 
@@ -717,6 +739,8 @@ class _Api:
         command, args = self._data_command(path)
         if name is not None:
             params["name"] = name
+        if encoding is not None:
+            params["encoding"] = encoding
         return self._outputs(self.run(command, {**args, **params}))
 
     def add_geojson(self, data: Union[Dict[str, Any], str, PathLike], name: str = "GeoJSON") -> Any:

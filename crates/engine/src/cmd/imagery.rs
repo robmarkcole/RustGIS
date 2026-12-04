@@ -245,6 +245,7 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, bands: Vec<Vec<f32>>) 
         o.wavelength = i.wavelength;
     }
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     Ok(out)
 }
 
@@ -1422,6 +1423,28 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
         (false, false) => None,
     };
     let v = spectral_read(s, p, &r, zone)?;
+    let count = v
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map_or(1, |profiles| profiles.iter().filter(|profile| profile.get("pixel").is_some_and(|pixel| !pixel.is_null())).count());
+    if count > 0 && r.overview.is_some() {
+        let kind = if zone.is_some() { "spectral zone" } else { "spectral point" };
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedOverview,
+            crate::notice_text::NoticeText::format(
+                if count == 1 {
+                    "{layer}: {count} {kind} read uses the overview's values, not full-resolution samples"
+                } else {
+                    "{layer}: {count} {kind} reads use the overview's values, not full-resolution samples"
+                },
+                [
+                    ("layer", s.map().layer(s.layer_id(p)?).map(|l| l.name.clone()).unwrap_or_else(|| r.name.clone()).into()),
+                    ("kind", crate::notice_text::NoticeText::term(kind)),
+                    ("count", count.to_string().into()),
+                ],
+            ),
+        );
+    }
     if let Some(what) = left_out {
         let read = if zone.is_some() { "the zone's mean is read" } else { "points are read" };
         s.notify(format!("{}: {what} left out: {read}", r.name), false);
@@ -1431,6 +1454,7 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
 
 /// [`spectral`]'s answer: the mean in the polygon layer `zone` when given, else the points'
 /// profiles, else one point's.
+/// Values use `Raster::value`: non-finite measurements are excluded, unlike Identify's raw pixel text.
 fn spectral_read(s: &mut Session, p: &Value, r: &Arc<Raster>, zone: Option<&str>) -> CmdResult {
     let all: Vec<usize> = (0..r.band_count()).collect();
     let names: Vec<String> = r.bands.iter().map(|b| b.name.clone()).collect();
@@ -2019,6 +2043,7 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     let color = if matches!(r.color, ColorHint::Palette(_)) { ColorHint::Gray } else { r.color.clone() };
     let mut out = Raster::new(out, w, h, bands, gt, r.crs, nodata, color, r.data_type.clone()).map_err(|e| e.to_string())?;
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     // A block's mean is of the same band: its name and wavelength are the input's.
     out.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
         o.name = i.name.clone();
@@ -2112,6 +2137,7 @@ fn resample_in_blocks(
         let mut res =
             Raster::new(out, w, h, res, t.transform, t.crs, t.nodata, t.color.clone(), t.data_type.clone()).map_err(|e| e.to_string())?;
         res.white_is_zero = t.white_is_zero;
+        res.sample_bits = t.sample_bits;
         res.bands.iter_mut().zip(&t.bands).for_each(|(o, i)| {
             o.name.clone_from(&i.name);
             o.wavelength = i.wavelength;
@@ -2282,6 +2308,7 @@ fn resampled_as(read: &rustgis_data::raster::PartRead, k: u32, out: &str) -> Res
         o.wavelength = i.wavelength;
     });
     t.white_is_zero = r.white_is_zero;
+    t.sample_bits = r.sample_bits;
     Ok(t)
 }
 
@@ -2520,6 +2547,7 @@ impl Tiles {
         });
         out.copyright = first.copyright.clone();
         out.white_is_zero = first.white_is_zero;
+        out.sample_bits = first.sample_bits.filter(|bits| rs.iter().all(|r| r.sample_bits == Some(*bits)));
         // The first input's metadata accompanies its pixels; report other credits rather than
         // silently dropping them or attributing every input to the first one's owner.
         let credits = rs
@@ -2761,6 +2789,7 @@ fn clip_window(
         band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
     }
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     // Some of the values rounded when the file was read may be in the window: how many isn't known.
     out.keep_rounded_mark(r);
     // What reading the input left out was said, with its code, when the input was read: a clip,
@@ -2936,6 +2965,7 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
         o.wavelength = i.wavelength;
     });
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     // The edit may have overwritten some of the values rounded when the file was read.
     out.keep_rounded_mark(&r);
     replace(s, &layer, out)?;
@@ -3345,6 +3375,7 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
             .map_err(|e| e.to_string())?;
         out.bands.iter_mut().zip(&wavelengths).for_each(|(band, w)| band.wavelength = *w);
         out.white_is_zero = imgs.iter().all(|r| r.white_is_zero);
+        out.sample_bits = imgs.first().and_then(|first| first.sample_bits).filter(|bits| imgs.iter().all(|r| r.sample_bits == Some(*bits)));
         // What the result says is said in the app too.
         let name = w.name.clone();
         let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {
@@ -3774,4 +3805,29 @@ fn a_resampled_pixel_with_alpha_is_weighted_by_it() {
     assert_eq!(resample_mean(&r, 1, a, 2..4, -1.0), 7.0, "all see-through: the plain mean");
     let grey = Raster::new("grey", 4, 1, vec![vec![0.0, 4.0, 8.0, 0.0]], gt, Crs::LonLat, Some(0.0), ColorHint::Gray, "UInt8").unwrap();
     assert_eq!(resample_mean(&grey, 0, alpha_band(&grey), all(), -1.0), 6.0, "no alpha: no-data left out");
+}
+
+/// The overview used to style a file-backed resample keeps the scan's bit depth; the float
+/// file itself has no sub-byte samples when reopened independently.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_written_resample_overview_keeps_one_bit_style() {
+    use rustgis_data::raster::cogwrite::{Samples, TileStream};
+    use rustgis_map::raster::Colorizer;
+    use rustgis_map::{RasterRenderer, RasterStyle, Stretch};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let mut template = Raster::new("scan", 2, 1, vec![vec![0.0, 1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+    template.sample_bits = Some(1);
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut stream = TileStream::new(&template, 2, 1, Samples::Floats, &mut file).unwrap().keeping(2);
+    stream.put(&[0.0, 1.0]).unwrap();
+    let (_, overview) = stream.finish().unwrap();
+    let overview = overview.unwrap();
+    assert_eq!(overview.sample_bits, Some(1));
+    let style = RasterStyle::default_for(&overview);
+    assert!(matches!(style.renderer, RasterRenderer::Stretch { band: 0, .. }) && style.stretch == Stretch::MinMax, "{style:?}");
+    let c = Colorizer::new(&style, &overview, None);
+    assert_eq!([0.0, 1.0].map(|v| c.color(&[v], None).unwrap()), [[0, 0, 0, 255], [255, 255, 255, 255]]);
+    let reopened = raster::geotiff::read(std::io::Cursor::new(file.into_inner()), "reopened").unwrap();
+    assert_eq!((reopened.data_type.as_str(), reopened.sample_bits), ("Float32", None));
 }

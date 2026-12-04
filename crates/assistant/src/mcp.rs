@@ -12,7 +12,7 @@
 //! network use left is drawing web tile layers that the project the user opened already has.
 
 use rustgis_engine::Session;
-use rustgis_engine::policy::{AgentAccess, Effects, Outcome, Permit, Scope};
+use rustgis_engine::policy::{AgentAccess, AssistantAccess, Effects, Outcome, Permit, Scope};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -36,15 +36,19 @@ const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one Rust
 - Geoprocessing: search_tools, then describe_tool for its parameters, then run_tool; its output is a new layer, or a standalone table.\n\
 - read_features reads attribute rows of a layer or a standalone table, with a where clause.\n\
 - search_docs and read_doc look things up in the RustGIS documentation.\n\
+- Before you use a command for the first time, read its params in search_commands, and pass only the keys it lists.\n\
+- A notice \"<command> ignores …\" in a result's notices means the command already ran without those keys: do not repeat the same change, and pass only the keys it lists in later calls. Read every result's notices.\n\
+- File paths: give them in full. ~ is not expanded, and a relative path is read from the working folder.\n\
+- Skills are step-by-step guides. Read one before a task it covers, with prompts/get or the resource rustgis://skills/<name>: thematic-map (style a layer by its data and export the map), explore-data (questions about a layer's data), print-layout (for a printable layout, read this first), geoprocessing (run and chain tools), add-data (open files, web addresses and databases), share-web-map (web maps, layers and images as files).\n\
 Open data with the layer.addData command ({\"path\": …}) and save with project.saveAs ({\"path\": \"*.rgis\"}); \
-file and network access works only when the server was started with --yes.";
+the server checks access before running operations.";
 
 /// Added to [`INSTRUCTIONS`] on the desktop app's relay, where the session is the user's own.
 const LIVE: &str = "\nThis is the project the user has open in RustGIS, and they watch the map change as you work.\n\
 - Call list_layers before acting on a project you haven't seen; name layers in your commands rather than relying on the one the user has selected.\n\
 - Call view_map after any visual change and check it before you say it worked.\n\
 - Each command is a step in the user's own undo history; don't undo what you didn't do.\n\
-- Replacing the project (project.new, project.open…) is the user's to do.\n\
+- The desktop app sets what can run without asking. When a call waits for approval, let the user answer in RustGIS.\n\
 - A long geoprocessing run keeps the app busy: say what you are about to run first.";
 
 /// The server: the session's access policy. The session itself is the caller's.
@@ -61,6 +65,8 @@ pub struct Server {
     /// user's own automation (scripts, tasks, models, plugin commands and management) included,
     /// as from a scripting console.
     pub full_access: bool,
+    /// Explicit access level for a standalone stdio server. Approvals require the desktop app.
+    pub access_level: Option<AssistantAccess>,
 }
 
 impl Default for Server {
@@ -119,7 +125,7 @@ impl ArchiveBatch {
     /// admission: the queue may run user work or other reads first.
     pub(crate) fn begin_landing(&mut self, s: &Session) {
         if let Some((_, completion)) = &mut self.pending {
-            *completion = tools::CommandCompletion::capture(s);
+            completion.resume(s);
         }
     }
     pub(crate) fn finish(mut self, s: &mut Session, result: Result<Value, String>) -> ArchiveStep {
@@ -162,7 +168,8 @@ impl ArchiveBatch {
                     || !matches!(
                         args.get("command").and_then(Value::as_str).map(str::trim),
                         Some(
-                            "map.reloadTiles"
+                            "identify"
+                                | "map.reloadTiles"
                                 | "map.repairTiles"
                                 | "table.statistics"
                                 | "data.similar"
@@ -179,12 +186,13 @@ impl ArchiveBatch {
             })();
             if let Some((id, call)) = archive {
                 let permit = self.permits.iter().position(|(key, _)| key == &request).map(|i| self.permits.remove(i).1);
-                let completion = tools::CommandCompletion::capture(s);
+                let mut completion = tools::CommandCompletion::capture(s);
                 let admitted = tools::policy_call(&call)
                     .and_then(|call| call.ok_or_else(|| "missing archive adapter".to_string()))
                     .and_then(|call| s.start_scoped_archive_read(self.scope.clone(), &call, permit));
                 match admitted {
                     Ok(ahead) => {
+                        completion.prepared(s);
                         self.pending = Some((id, completion));
                         self.ahead = Some(ahead);
                         return ArchiveStep::Read(Box::new(self));
@@ -227,7 +235,7 @@ impl Server {
     /// A server with the built-in skills. `rustgis-cli mcp` and the desktop's relay replace them
     /// with the skills switched on (`skills::installed`): the user's, the plugins' and shared ones.
     pub fn new(allow_access: bool) -> Self {
-        Self { allow_access, skills: crate::skills::built_in(), users_project: false, full_access: false }
+        Self { allow_access, skills: crate::skills::built_in(), users_project: false, full_access: false, access_level: None }
     }
 
     /// Handles one message (a line of JSON): the reply to send, or `None` for a notification or
@@ -342,13 +350,17 @@ impl Server {
                 let permit = permits.iter().position(|(id, _)| id == request).map(|i| permits.remove(i).1);
                 Ok(self.call_tool(s, name, args, scope.clone(), permit, request))
             }
-            "resources/list" => Ok(json!({"resources": resource_list()})),
+            "resources/list" => Ok(json!({"resources": self.resource_list()})),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or((INVALID_PARAMS, "uri is required".to_string()))?;
-                let page =
-                    uri.strip_prefix("rustgis://docs/").and_then(docs::page).ok_or((RESOURCE_NOT_FOUND, format!("no resource '{uri}'")))?;
-                Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": page.text}]}))
+                // A skill's body, or a documentation page.
+                let text = match uri.strip_prefix("rustgis://skills/") {
+                    Some(name) => self.skills.iter().find(|s| s.name == name).map(|s| s.body.clone()),
+                    None => uri.strip_prefix("rustgis://docs/").and_then(docs::page).map(|p| p.text.to_string()),
+                }
+                .ok_or((RESOURCE_NOT_FOUND, format!("no resource '{uri}'")))?;
+                Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}))
             }
             // Skills, as prompts: a client offers them to its user, or reads them for its model.
             "prompts/list" => Ok(
@@ -416,13 +428,18 @@ impl Server {
 
     /// What the model is told about the server when it connects.
     pub fn instructions(&self) -> String {
-        if self.users_project { format!("{INSTRUCTIONS}{LIVE}") } else { INSTRUCTIONS.to_string() }
+        if self.users_project {
+            format!("{INSTRUCTIONS}{LIVE}")
+        } else if self.access_level.is_some() {
+            format!(
+                "{INSTRUCTIONS}\nThis server uses the access level selected at startup. It refuses operations that need interactive approval."
+            )
+        } else {
+            INSTRUCTIONS.to_string()
+        }
     }
 
-    /// Why this server won't run a call, if it won't. With [`Server::full_access`] there is no
-    /// refusal at all, by design: the user opted in to agents doing anything they could, project
-    /// commands, files and the network included. A refusal added below is lifted by it too, so a
-    /// rule that must hold even then belongs before this check.
+    /// Why this server will not run the call without approval under its configured policy.
     pub fn refusal(&self, s: &Session, call: &ToolCall) -> Option<String> {
         match tools::policy_call(call) {
             Err(e) => Some(e),
@@ -436,14 +453,39 @@ impl Server {
     }
     /// Captures this server's named ingress; nested work inherits it through Session::run.
     fn scope(&self, s: &Session) -> Scope {
-        let access = if self.full_access {
+        let access = if let Some(level) = self.access_level {
+            AgentAccess::Level(level)
+        } else if self.full_access {
             AgentAccess::Full
         } else if self.allow_access {
-            AgentAccess::Allow
+            if self.users_project { AgentAccess::Allow } else { AgentAccess::CliYes }
         } else {
             AgentAccess::Refuse
         };
         Scope::agent(access, self.users_project, "stdio", s.actor.clone(), Arc::new(FixedLive))
+    }
+
+    /// The documentation pages and the skills, as resources a client can read for its model.
+    fn resource_list(&self) -> Vec<Value> {
+        let docs = docs::PAGES.iter().map(|p| {
+            json!({
+                "uri": format!("rustgis://docs/{}", p.path),
+                "name": p.path,
+                "title": p.title(),
+                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
+                "mimeType": "text/markdown",
+            })
+        });
+        let skills = self.skills.iter().map(|s| {
+            json!({
+                "uri": format!("rustgis://skills/{}", s.name),
+                "name": format!("skills/{}", s.name),
+                "title": s.name,
+                "description": format!("RustGIS skill: {}", s.description),
+                "mimeType": "text/markdown",
+            })
+        });
+        docs.chain(skills).collect()
     }
 }
 
@@ -482,13 +524,13 @@ fn read_only(name: &str) -> bool {
 }
 
 /// The tools `tools/list` offers: the assistant's, with MCP's own wording where the server's
-/// rules differ (`--yes`), and MCP's own tool (`snapshot`).
+/// rules differ, and MCP's own tool (`snapshot`).
 fn tool_list() -> Vec<Value> {
     let mut out: Vec<Value> = tools::defs()
         .into_iter()
         .map(|d| {
             let description = match d.name {
-                "run_command" => "Run a RustGIS command by id with JSON parameters (see search_commands for ids and parameters). Each run that changes the project is one undo step (edit.undo undoes it). Commands that read or write files or use the network run only when the server was started with --yes. A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess.".to_string(),
+                "run_command" => "Run a RustGIS command by id with JSON parameters (see search_commands for ids and parameters). Each run that changes the project is one undo step (edit.undo undoes it). File and network commands follow the desktop access level and approval prompts, or the standalone server's --access level (or legacy --yes grant). A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess.".to_string(),
                 "read_doc" => {
                     let pages: Vec<&str> = docs::PAGES.iter().map(|p| p.path).collect();
                     format!("Read a RustGIS documentation page or section as Markdown. Use next_offset to continue budgeted results. Pages: {}.", pages.join(", "))
@@ -500,7 +542,7 @@ fn tool_list() -> Vec<Value> {
         .collect();
     out.push(json!({
         "name": "snapshot",
-        "description": "The map as a PNG image with JSON metadata (mode, size, lon/lat extent, centre, scale, projection, render_settled). mode \"screen\" is exactly what the user sees in the RustGIS window, after waiting up to wait_s for drawing and tiles to finish (desktop app relay only); \"render\" draws the same layers, view and styling offscreen at max_width, which works while the window is hidden; \"auto\" (default) captures the screen when the map is on it. save_path also writes the PNG to a file (needs --yes).",
+        "description": "The map as a PNG image with JSON metadata (mode, size, lon/lat extent, centre, scale, projection, render_settled). mode \"screen\" is exactly what the user sees in the RustGIS window, after waiting up to wait_s for drawing and tiles to finish (desktop app relay only); \"render\" draws the same layers, view and styling offscreen at max_width, which works while the window is hidden; \"auto\" (default) captures the screen when the map is on it. save_path writes the PNG to a file and follows the desktop access level and approval prompts, or the standalone server's --access level (or legacy --yes grant).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -520,26 +562,6 @@ fn annotations(name: &str) -> Value {
     let ro = read_only(name);
     // Commands can delete features, overwrite files and replace the project.
     json!({"readOnlyHint": ro, "destructiveHint": !ro, "idempotentHint": ro, "openWorldHint": !ro})
-}
-
-fn resource_list() -> Vec<Value> {
-    docs::PAGES
-        .iter()
-        .map(|p| {
-            json!({
-                "uri": format!("rustgis://docs/{}", p.path),
-                "name": p.path,
-                "title": p.title(),
-                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
-                "mimeType": "text/markdown",
-            })
-        })
-        .collect()
-}
-
-/// Where a snapshot is to be saved, if anywhere.
-fn save_path(a: &Value) -> Option<&str> {
-    a.get("save_path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty())
 }
 
 /// How long a screen snapshot may wait for drawing to finish (`wait_s`, clamped).
@@ -578,7 +600,7 @@ pub(crate) fn snapshot_result_checked(
 ) -> Result<Value, String> {
     use base64::Engine;
     scope.check_live(Effects::NONE)?;
-    let saved = match save_path(a) {
+    let saved = match rustgis_engine::policy::snapshot_save_path(a) {
         Some(path) => {
             scope.check_live(Effects::NONE.with(rustgis_engine::policy::Effect::Files))?;
             std::fs::write(path, png).map_err(|e| format!("could not save the snapshot to '{path}': {e}"))?;
@@ -663,5 +685,53 @@ struct FixedLive;
 impl rustgis_engine::policy::Revocation for FixedLive {
     fn allows(&self, _: Effects) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod identify_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_identify_preserves_preparation_notices_and_excludes_wait_notices() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let mut wms = rustgis_engine::map::tiles::TileLayer::new(
+            "refused WMS",
+            rustgis_engine::map::tiles::TileKind::Raster,
+            "https://point-reader.example/wms",
+        );
+        wms.feature_info = Some(rustgis_engine::data::ogc::FeatureInfo {
+            url: "http://127.0.0.1:9/wms".into(),
+            layer: "refused".into(),
+            formats: vec!["application/json".into()].into(),
+            ..Default::default()
+        });
+        wms.feature_info_public = true;
+        s.map_mut().tiles.push(wms);
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let mark = s.notice_mark();
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"identify","params":{"lon":10.5,"lat":45.5,"mode":"visible"}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "test") else {
+            panic!("Identify must pause for its admitted read");
+        };
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.len(), 1, "one WMS reach refusal");
+        let refusal = notices[0].text.clone();
+        assert!(refusal.contains("refused WMS"), "{refusal}");
+        s.notify("unrelated while reading", false);
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&refusal), "{text}");
+        assert!(!text.contains("unrelated while reading"), "{text}");
+        assert_eq!(text.matches(&refusal).count(), 1);
     }
 }

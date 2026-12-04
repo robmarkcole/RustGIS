@@ -64,6 +64,8 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   A problem no field can fix, such as a definition query that keeps no features, needs fixing
   first. Closing the pane or selecting another layer drops the retry.
 - **Proportional Symbols**: point size grows with a numeric field, chosen as for Graduated Colors.
+  On a point layer with **Marks**, each feature's marks scale with its size, as under a **Size**
+  expression, and the legend's size rows draw them at each size.
 
 A point layer of Unique Values or Graduated Colors can also be sized by a number field, its classes
 keeping their colours: **Size by**, under **Rotation**, picks the field. Choose **Use field range**
@@ -695,23 +697,37 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   win over the towns' without moving the river layer above them, which would change what draws
   on top (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
   past 0 or 10 brought to it, with a notice; `null` is 5).
-- **Obstacle weight**: how much labels keep off a layer's points (0 to 10, 0 to start with: no
-  obstacle). A label whose class's **Weight** isn't above it isn't placed over one of those
-  points: it tries its other places where its class has them or its callout, else it is left out
-  and shows in View Unplaced. A heavier label goes over them. A label never keeps off its own
-  feature's point, nor, for a point's label, one in the same place on the screen in any layer (an
-  annotation goes over the point it came from); it keeps off the other points, of its layer too.
-  Only the points drawn count (a clustered or heat map layer draws none), whether or not their
-  layer's labels are on; vector tile labels keep off them too. Points that show nothing (a wholly
-  transparent layer or symbol) are none. Points in one point of the screen count as one, so a
-  dense layer takes room as the view does, not as its rows do, and a marker counts as no more
-  than 32 points from its centre. A frame holds only as many obstacles as memory allows (never
-  fewer than 250,000): past that, the layer's remaining points aren't kept off, and a notice says
-  how many. Points a layer mask hides still count. The points of a graphics layer (its text and
-  images) are no obstacle. A label moved by hand, one with Show all labels and locked labels are
-  drawn where they go, over them or not. Layers with points only for now, set by command
-  (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is rounded and a
-  number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
+- **Obstacle weight** (Labeling pane › Position, under Weight, for a layer with points, lines or
+  polygons): how much labels keep off a layer's points, lines and polygon outlines (0 to 10, 0 to
+  start with: no obstacle). A label whose class's **Weight** isn't above it isn't placed over one
+  of them: it tries its other places where its class has them or its callout, else it is left out
+  and shows in View Unplaced. A heavier label goes over them. A line counts as wide as its stroke,
+  along its drawn length and as far as 512 points from the view; a line with no visible stroke is
+  none. A stroke shifted sideways counts where it is drawn, on its side of the line, a dashed one
+  across its gaps, and a stroke of marks only where each mark is drawn. A polygon counts by its
+  outline, every ring of it, as wide as the outline is drawn: one with a clear outline or none of
+  any width is no obstacle (a wireframe view outlines them all). Labels still go inside a polygon,
+  filled or not, unless it is under 8 points across: off the globe, and where no layer mask or
+  swipe applies to its layer, that one counts as one obstacle over all of it. An extruded polygon
+  counts by its roof's edge only while the roof isn't raised further than that edge reaches (no
+  height, or a scale at which it hardly shows): raised past it, it is no obstacle. The globe, and a
+  tilted view while it moves, draw polygons flat. A label never keeps off its own feature's point,
+  line or outline (a border it shares with a neighbour is the neighbour's too, so it keeps off
+  that), nor, for a point's label, a point in the same place on the screen in any layer (an
+  annotation goes over the point it came from); it keeps off the other features, of its layer too.
+  Only the features drawn count (a clustered or heat map layer draws none), whether or not their
+  layer's labels are on; vector tile labels keep off them too. Features that show nothing (a wholly
+  transparent layer, symbol or stroke) are none. Obstacles in one point of the screen count as one,
+  so a dense layer takes room as the view does, not as its rows do, and a marker or a stroke counts
+  as no more than 32 points from its centre. A frame holds only as many obstacles as memory allows
+  (never fewer than 250,000), and walks no more than 8 million samples of its lines and outlines:
+  past either, the layer's remaining features aren't kept off, and a notice says how many. Points a
+  layer mask hides still count; the stretches of a line or outline a mask or the swipe divider
+  hides don't. The elements of a graphics layer are no obstacle. A label moved by hand, one with
+  Show all labels and locked labels are drawn where they go, over them or not. The row is the same
+  for every class of the layer, and a command sets it too (`labels.placement={"layer": "Hospitals",
+  "obstacleWeight": 5}`; a fraction is rounded and a number past 0 or 10 brought to it, with a
+  notice; `0` or `null` turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
@@ -954,6 +970,12 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
   system, extent and fields; for a raster, its size, bands, statistics and coordinate system), with
   the actions on the source that the layer's menu has, where they apply: **Load All Features**,
   **Repair Data Source…**, **Reload Data** (desktop) and **Define Projection…**.
+  **Credit** says who the data is from: the map's credit line, PNG, SVG and PDF map exports and
+  layout map frames show it after the tile layers' credits, and a GeoTIFF of the view keeps it in
+  its Copyright tag. A credit too long for the credit line (500 characters) is left out of it,
+  and the export says so. A GeoTIFF's copyright fills it until you type one; left
+  empty, the layer shows none, and **Use the File's Credit** goes back to the file's
+  (`layer.credit`).
 - **Display**: the visibility range (**Out Beyond**, **In Beyond**, **Clear Limits**),
   **Transparency**, **Masking**, a raster's **Layer Blend** or a feature layer's **Reference
   scale**, and the **Depth priority** that View › Scene › Raise and Lower Priority change (a

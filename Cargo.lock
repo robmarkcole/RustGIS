@@ -5445,6 +5445,7 @@ dependencies = [
  "objc2-uniform-type-identifiers 0.3.2",
  "png",
  "rustgis-engine",
+ "rustgis-plugins",
  "rustgis-ui-egui",
  "rustgis-ui-touch",
  "serde_json",
@@ -5566,6 +5567,7 @@ name = "rustgis-ui-touch"
 version = "0.9.0"
 dependencies = [
  "egui",
+ "egui_kittest",
  "rustgis-ui-egui",
  "serde_json",
  "web-time",

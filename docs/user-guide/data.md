@@ -167,16 +167,28 @@ and **Data › Layer Templates** adds empty layers with ready-made schemas to dr
 Dates and date-times remain typed when reading Shapefile, GeoPackage, GeoParquet, local
 FlatGeobuf, FileGDB, workbook date cells and GPX timestamps. Ordinary spreadsheet text that
 looks like a date stays text. A workbook column mixing date cells with ordinary text is read
-entirely as text; clean that column in the workbook before using date operations.
+entirely as text; clean that column in the workbook before using date operations. Empty cells and
+`<Null>` cells don't count as text there: they are read as empty values.
 Invalid dates become empty values with a notice naming the fields
 and counting the values; dates cover years 1–9999. Fractional seconds are kept to microseconds:
-digits past the sixth (nanosecond timestamps in Parquet, text read from a GeoPackage or FlatGeobuf, or
-converted by Convert Field) are rounded to the nearest microsecond, and a read says how many values it
-rounded and in which fields. Text typed in, kept in a project, read from GPX or compared in a
-where clause isn't rounded: with more digits than that it isn't a date. Floating-point serial dates in workbooks and FileGDB are rounded
-the same way, with a notice when rounding is needed. A workbook's 1900-02-29 (serial 60, a day
+digits past the sixth (nanosecond timestamps in Parquet, text read from a GeoPackage, FlatGeobuf,
+GPX timestamps or workbook date cells, or converted by Convert Field) are rounded to the nearest
+microsecond, and a read says how many values it rounded and in which fields. Text typed in, kept in a
+project or compared in a where clause isn't rounded: with more digits than that it isn't a date.
+Floating-point serial dates in workbooks and FileGDB are rounded the same way, with a notice only
+when the serial holds more than a microsecond can say (a whole minute or second isn't reported).
+A FileGDB serial is a binary number: it counts as holding no more than its microsecond when it is
+the nearest such number to it, or what a program computes for it (days plus the day's fraction,
+or seconds or milliseconds since 1970 turned into days). A workbook's serial may also be the
+number's 15-digit text, which holds a time to only a few microseconds: a whole second or
+millisecond written that way reads as itself, not the nearest microsecond, so a time stored to the
+microsecond near a whole second or millisecond may read as that second or millisecond, without a
+notice. How near depends on the day: about 4 microseconds before 2173, up to about 43 to the year
+4637, and up to about 432 after. A workbook's 1900-02-29 (serial 60, a day
 that never existed) is read as empty and counted, in a column of dates or any other.
-Times without a day stay text; Parquet clocks retain `Z` when declared UTC.
+Times without a day stay text. In a workbook of the 1904 date system, though, a time-only cell
+reads as a date-time on 1904-01-01: the reader can't tell a time format from a date format there.
+Parquet clocks retain `Z` when declared UTC.
 
 GeoParquet exports use native dates and microsecond timestamps. Zoned date-times are written
 as UTC instants, with a notice when their displayed offsets change; unzoned times stay unzoned.
@@ -304,7 +316,17 @@ code-only identifiers and GeoTIFF's coordinate transformation 17 don't name the 
 nothing. The datum's ellipsoid is retained for datum transformations and
 exported coordinate system definitions.
 
-Shapefile text uses a supported `.cpg` encoding, otherwise the `.dbf` code page, with UTF-8 as
+For a loose Shapefile on the desktop, enter a **dBASE encoding** in the Add Data dialog to
+override the file's encoding. Leave it blank to use the file metadata. The `encoding` command
+parameter also works for standalone dBASE tables and Shapefiles or dBASE tables inside a ZIP.
+For example, add a Japanese Shapefile without encoding metadata using
+`layer.addData {"path":"places.shp","encoding":932}` or Python
+`project.add_data("places.shp", encoding="Shift_JIS")`. For a browser upload, pass `encoding`
+to `layer.addDataBytes` with the dBASE file or zipped Shapefile. For a web address, use
+`layer.addUrl {"url":"https://example.org/places.dbf","encoding":932}`. An app completing a
+download can pass the same option to `layer.addDownload`. Saved projects keep the choice.
+
+Without an override, Shapefile text uses a supported `.cpg` encoding, otherwise the `.dbf` code page, with UTF-8 as
 the fallback. Keep the sidecar files together. RustGIS does not decode using `.cst`. When neither
 a usable `.cpg` nor a supported DBF language driver declares the encoding, an accompanying
 `.cst` produces an advisory: if you trust its encoding label, write that label to a
@@ -1201,8 +1223,17 @@ fetches one tile instead of requesting capabilities: `0/0/0`, or `1/0/0` for a q
 the root tile has an empty key. A missing tile (HTTP 404 or an empty response) is not a pass:
 check the URL and the layer's zoom range. A direct `connection.test` returns
 `result: {kind: "xyz", tile: [z,x,y], status: "received"|"missing"}`; a probe returns `fetch`
-and the sample's `tile: {zoom, vector}`. **Test** does not add a layer. Use
-**Home › Add › Basemap › Add Tile Layer…** (`map.addTiles`) to add the template to the map.
+and the sample's `tile: {zoom, vector}`. **Test** does not add a layer.
+
+An **XYZ tiles** connection (kind `xyz`) keeps a tile template and its login. A
+**Web service (detected)** address that is a tile template is saved as one, and its address must
+be a template the test recognises. Click it in **Connections** to add its tiles to the map over
+your layers, read with its login (log in first when it has one); it lists one entry, its tiles,
+which double-click or right-click › **Add** adds too. `connection.browse` lists that entry without
+reading anything, with `map.addTiles {url, name, overlay, connection}` as its `add`. A connection
+of another web kind whose address is a tile template, such as one saved before this kind existed,
+browses the same way. **Home › Add › Basemap › Add Tile Layer…** (`map.addTiles`) still adds a
+template without saving it.
 An API key embedded in a `;key=…` path component is saved as typed, not in the credential
 store. If the provider supports a query or header login, keep the key out of the address and
 use the connection's login instead.

@@ -2,6 +2,162 @@
 
 use super::*;
 
+/// How far a layout element's halo reaches beyond its letters unless set, in points.
+pub const TEXT_HALO_PT: f64 = 1.0;
+
+/// The halo behind a layout element's text (#3633), as a map label's. Off, it keeps its colour
+/// and width.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextHalo {
+    #[serde(default, deserialize_with = "de_halo_on")]
+    pub on: bool,
+    /// None picks one that stands out from the text ([`crate::symbology::auto_halo`]).
+    #[serde(default, deserialize_with = "crate::symbology::de_halo_color", skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+    /// Points beyond the letters, within [`crate::symbology::HALO_WIDTH`].
+    #[serde(default = "text_halo_pt", deserialize_with = "de_text_halo_width")]
+    pub width: f64,
+}
+
+impl Default for TextHalo {
+    fn default() -> Self {
+        TextHalo { on: false, color: None, width: TEXT_HALO_PT }
+    }
+}
+
+impl TextHalo {
+    /// The colour and width drawn behind text of colour `text`; `None` when nothing shows. Clear
+    /// text takes none, rather than showing as a halo alone.
+    pub fn drawn(&self, text: Rgba) -> Option<(Rgba, f64)> {
+        let color = self.color.unwrap_or_else(|| crate::symbology::auto_halo(text));
+        (self.on && self.width > 0.0 && color.a() > 0 && text.a() > 0).then_some((color, self.width))
+    }
+}
+
+fn text_halo_pt() -> f64 {
+    TEXT_HALO_PT
+}
+
+fn de_halo_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(crate::symbology::lenient::<D, bool>(d)?.unwrap_or(false))
+}
+
+fn de_text_halo_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let range = crate::symbology::HALO_WIDTH;
+    let width = crate::symbology::lenient::<D, f64>(d)?.filter(|w| w.is_finite());
+    Ok(width.map_or(TEXT_HALO_PT, |w| w.clamp(*range.start(), *range.end())))
+}
+
+/// An element's halo; one that can't be read (a damaged file's) is none, so the project opens.
+pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextHalo, D::Error> {
+    Ok(crate::symbology::lenient::<D, TextHalo>(d)?.unwrap_or_default())
+}
+
+/// How one level of a legend's texts is drawn (#3676); unset, as that level always has been.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct LegendLevel {
+    /// None keeps the level's own weight: bold for the title and the names over classes, regular
+    /// for a one-symbol layer's name and for the class labels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    /// None draws it in the legend's ink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+    /// How many times its usual size it is drawn at, within [`LEGEND_LEVEL_SIZE`]; None once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+}
+
+/// The sizes a legend's level may be drawn at, in times its usual one (#3676).
+pub const LEGEND_LEVEL_SIZE: std::ops::RangeInclusive<f64> = 0.5..=3.0;
+
+impl LegendLevel {
+    /// The size a level keeps for `size` times its usual one: none for 1, which is the usual.
+    pub fn own_size(size: f64) -> Option<f64> {
+        (size != 1.0).then_some(size)
+    }
+
+    /// How many times its usual size the level's text is drawn at.
+    pub fn factor(self) -> f32 {
+        self.size.map_or(1.0, |s| s as f32)
+    }
+
+    /// How many times its usual height the level's rows take: a larger text's grow with it, a
+    /// smaller one's keep theirs.
+    pub fn row_factor(self) -> f32 {
+        self.factor().max(1.0)
+    }
+}
+
+/// A legend's levels of text (#3676): its title, its layers' names and its classes' labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct LegendStyles {
+    #[serde(skip_serializing_if = "is_default")]
+    pub title: LegendLevel,
+    #[serde(skip_serializing_if = "is_default")]
+    pub layer: LegendLevel,
+    #[serde(skip_serializing_if = "is_default")]
+    pub label: LegendLevel,
+    /// A value read from a file could not be read and was left unset: [`Layout::clamp`] clears
+    /// this and counts the legend in [`LayoutRepairs::styles_unread`].
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub damaged: bool,
+}
+
+impl LegendStyles {
+    /// Brings each level's size into [`LEGEND_LEVEL_SIZE`].
+    pub(super) fn clamp_sizes(&mut self) {
+        for level in [&mut self.title, &mut self.layer, &mut self.label] {
+            level.size = level.size.map(|s| s.clamp(*LEGEND_LEVEL_SIZE.start(), *LEGEND_LEVEL_SIZE.end()));
+        }
+    }
+}
+
+/// A legend's levels as a file holds them. What can't be read (a damaged file's) is unset, so the
+/// project opens, and marks them [`LegendStyles::damaged`].
+pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LegendStyles, D::Error> {
+    use serde_json::Value;
+    let mut styles = LegendStyles::default();
+    let levels = match Value::deserialize(d)? {
+        Value::Null => return Ok(styles),
+        Value::Object(levels) => levels,
+        _ => return Ok(LegendStyles { damaged: true, ..styles }),
+    };
+    let LegendStyles { title, layer, label, damaged } = &mut styles;
+    let named = [("title", title), ("layer", layer), ("label", label)];
+    // A key not read here, at either depth, is a value left out too: the file's own count of
+    // unknown keys doesn't look under a value read as this one is.
+    *damaged |= levels.keys().any(|k| named.iter().all(|(key, _)| key != k));
+    for (key, level) in named {
+        let mut values = match levels.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Object(values)) => values.clone(),
+            Some(_) => {
+                *damaged = true;
+                continue;
+            }
+        };
+        match values.remove("bold") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(bold)) => level.bold = Some(bold),
+            Some(_) => *damaged = true,
+        }
+        if let Some(size) = values.remove("size").filter(|s| !s.is_null()) {
+            match size.as_f64() {
+                Some(size) => level.size = LegendLevel::own_size(size),
+                None => *damaged = true,
+            }
+        }
+        if let Some(color) = values.remove("color").filter(|c| !c.is_null()) {
+            level.color = serde_json::from_value(color).ok();
+            *damaged |= level.color.is_none();
+        }
+        *damaged |= !values.is_empty();
+    }
+    Ok(styles)
+}
+
 /// Where a text element's lines sit across it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
@@ -326,6 +482,14 @@ pub(super) fn is_legend_text_pt(size: &f64) -> bool {
 
 /// A table's text, in points, unless set.
 pub const TABLE_TEXT_PT: f64 = 8.0;
+
+/// A table's columns' width, in layout points, at [`TABLE_TEXT_PT`]; in proportion at another size.
+pub const TABLE_COLUMN_PT: f64 = 90.0;
+
+/// A table column's width in millimetres at text size `pt`, held within a layout's text sizes.
+pub fn table_column_mm(pt: f64) -> f64 {
+    TABLE_COLUMN_PT * layout_text_in_range(pt, TABLE_TEXT_PT) / TABLE_TEXT_PT / super::PT_PER_MM
+}
 
 pub(super) fn table_text_pt() -> f64 {
     TABLE_TEXT_PT

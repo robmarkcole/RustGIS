@@ -286,6 +286,15 @@ pub struct MapSeries {
     pub page: usize,
 }
 
+/// What a map series' frame shows of a page's feature extent `e` (longitude/latitude): it with
+/// `margin` of its width and height on each side. A lone point, which has no size to take a
+/// margin of, gets 0.01° around it; a feature of any size gets its margin alone, however small it
+/// is.
+pub fn series_extent(e: &rustgis_geom::Extent, margin: f64) -> rustgis_geom::Extent {
+    let point = e.width() <= 0.0 && e.height() <= 0.0;
+    e.padded(margin, if point { 0.01 } else { 0.0 })
+}
+
 /// The index layer currently cannot resolve map series rows.
 #[derive(Clone, Debug)]
 pub struct IncompleteSeriesIndex<'a> {
@@ -554,6 +563,7 @@ impl Layout {
         let mut next = self.elements.iter().map(|e| e.id).filter(|id| *id <= MAX_ID).max().unwrap_or(0).saturating_add(1);
         let mut changed = Vec::with_capacity(self.elements.len());
         let mut mgrs_off = 0usize;
+        let mut styles_unread = 0usize;
         for e in &mut self.elements {
             // A picture's image (often large) is never changed here, so it isn't copied.
             let mut before = Element {
@@ -601,6 +611,10 @@ impl Layout {
                 e.h = finite_or(e.h, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
                 e.x = finite_or(e.x, 0.0).clamp(-5000.0, 5000.0);
                 e.y = finite_or(e.y, 0.0).clamp(-5000.0, 5000.0);
+            }
+            // Counted by `styles_unread` and said as a loss: not an adjusted element too.
+            if let ElementKind::Legend { styles, .. } = &mut before.kind {
+                styles.damaged = false;
             }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
@@ -687,8 +701,11 @@ impl Layout {
                     sizes,
                     patch_width,
                     patch_height,
+                    styles,
                     ..
                 } => {
+                    styles_unread = styles_unread.saturating_add(usize::from(std::mem::take(&mut styles.damaged)));
+                    styles.clamp_sizes();
                     *patch_width = finite_or(*patch_width, LEGEND_PATCH_WIDTH_PT)
                         .clamp(*LEGEND_PATCH_WIDTH_RANGE.start(), *LEGEND_PATCH_WIDTH_RANGE.end());
                     *patch_height = finite_or(*patch_height, LEGEND_PATCH_HEIGHT_PT)
@@ -886,6 +903,7 @@ impl Layout {
             page_adjusted: usize::from(page_adjusted),
             series_removed: usize::from(series_removed),
             mgrs_off,
+            styles_unread,
         }
     }
 }
@@ -906,6 +924,8 @@ pub struct LayoutRepairs {
     pub page_adjusted: usize,
     /// Whether the map series was removed, its map frame missing (0 or 1).
     pub series_removed: usize,
+    /// Legends whose title, layer-name or label weight or colour couldn't be read, left unset.
+    pub styles_unread: usize,
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.
     pub mgrs_off: usize,

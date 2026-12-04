@@ -350,7 +350,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     add_relations(s, &project, &came_in, &mut report);
     go_to_view(s, &project, degrees);
     add_bookmarks(s, &project, &mut report);
-    let layouts = add_layouts(s, &mut project, dir.as_deref(), &mut pictures, &mut report, !on_copy)?;
+    let layouts = add_layouts(s, &mut project, dir.as_deref(), &came_in, &mut pictures, &mut report, !on_copy)?;
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
     if !report.notes.is_empty() {
         let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
@@ -535,14 +535,15 @@ fn add_layer(
                 let why = if table.is_some() { "not read" } else { "not read: a file with several layers adds them all" };
                 report.approximated(name, format!("its source options {} ({why})", ignored.join(", ")));
             }
-            let mut q = json!({"path": path, "name": name});
+            // The project's own style is applied to it, not a style beside its file.
+            let mut q = json!({"path": path, "name": name, "qgisStyle": false});
             if let Some(t) = table {
                 q["layer"] = json!(t);
             }
             s.run_part("layer.addData", &q)?;
         }
         Source::Csv { path, x, y, wkt, crs } => {
-            let mut q = json!({"path": path, "name": name});
+            let mut q = json!({"path": path, "name": name, "qgisStyle": false});
             for (k, v) in [("x", x), ("y", y), ("wkt", wkt), ("crs", crs)] {
                 if let Some(v) = v {
                     q[k] = json!(v);
@@ -1282,6 +1283,7 @@ fn add_layouts(
     s: &mut Session,
     project: &mut qgis::Project,
     dir: Option<&str>,
+    came_in: &[CameIn],
     pictures: &mut Pictures,
     report: &mut Report,
     number: bool,
@@ -1295,6 +1297,10 @@ fn add_layouts(
     let (mut unplaced, mut over, mut too_many, mut unread, mut past_failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
     let (mut scaled, mut cut_names) = (0usize, 0usize);
+    let mut tables = Tables::default();
+    let mut series = Series::default();
+    // Whether the atlas of the last first page with a series landed, its next page's not yet.
+    let mut stepping = false;
     // What the pictures that came in are drawn as otherwise than QGIS draws them, kind by kind.
     let mut picture_notes: Vec<(&'static str, usize)> = Vec::new();
     let mut first_error: Option<String> = None;
@@ -1373,6 +1379,19 @@ fn add_layouts(
                 }
             }
         }
+        land_tables(s.map(), &mut layout, &read.tables, came_in, &mut tables)?;
+        if let Some(r) = &read.series {
+            let name = project.layers.get(r.layer).map_or("", |l| l.name.as_str());
+            let landed = land_series(s.map(), &mut layout, (r, name), came_in, &mut series);
+            // An atlas's pages land one after another, its first first: a second page's series
+            // landing after it steps on its own.
+            if r.first {
+                stepping = landed;
+            } else if landed && stepping {
+                series.paged += 1;
+                stepping = false;
+            }
+        }
         if number {
             let (named, cut) = layout_named(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
             layout.name = named;
@@ -1384,6 +1403,7 @@ fn add_layouts(
         repairs.elements_cut += r.elements_cut;
         repairs.elements_removed += r.elements_removed;
         repairs.page_adjusted += r.page_adjusted;
+        repairs.series_removed += r.series_removed;
         names.push(layout.name.clone());
         s.project.layouts.push(layout);
     }
@@ -1417,6 +1437,8 @@ fn add_layouts(
     if too_many > 0 {
         report.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
     }
+    tables.say(report);
+    series.say(report);
     if cut_names > 0 {
         report.approximated("", names_cut(cut_names));
     }
@@ -1431,10 +1453,285 @@ fn add_layouts(
             report.approximated("", format!("its print layouts' {what} ({n})"));
         }
     }
+    if repairs.series_removed > 0 {
+        report.skipped("", format!("its print layouts' map series whose map frame was left out ({})", repairs.series_removed));
+    }
     if repairs.elements_removed > 0 {
         report.skipped("", format!("its print layouts' elements past what a layout holds ({})", repairs.elements_removed));
     }
     Ok(names)
+}
+
+/// What landing the layouts' attribute tables on the map's layers left out ([`land_tables`]).
+#[derive(Default)]
+struct Tables {
+    /// Tables whose layer isn't a feature layer of the map: left out.
+    unlayered: usize,
+    /// Columns that aren't a field of their layer (an expression, a field it doesn't have) or show
+    /// one again: left out.
+    columns: usize,
+    /// Tables left with no column: left out.
+    fieldless: usize,
+    /// Tables sorted by what isn't a field of their layer: in their layer's order.
+    sorts: usize,
+    /// Tables widened to hold their columns as RustGIS draws them.
+    widened: usize,
+    /// Columns past what their table's page holds: listed, but not drawn.
+    unfitted: usize,
+}
+
+impl Tables {
+    fn say(&self, report: &mut Report) {
+        // What they list of their layers' data, said with its code.
+        let skipped = [
+            (self.unlayered, LossCode::DroppedFeature, "attribute tables of a layer that didn't come in as a feature layer"),
+            (
+                self.columns,
+                LossCode::DroppedColumn,
+                "attribute tables' columns of an expression, of a field their layer hasn't (such as a GeoPackage's fid) or of a field shown again",
+            ),
+            (self.fieldless, LossCode::DroppedFeature, "attribute tables with no column of a field of their layer"),
+            (self.unfitted, LossCode::DroppedColumn, "attribute tables' columns past what their page holds, not drawn"),
+        ];
+        for (n, code, what) in skipped {
+            if n > 0 {
+                report.lost("", NoteKind::Skipped, code, format!("its print layouts' {what} ({n})"));
+            }
+        }
+        let approximated = [
+            (self.sorts, "attribute tables sorted by an expression or a field their layer hasn't, in their layer's order"),
+            (
+                self.widened,
+                "attribute tables widened to hold their columns as RustGIS draws them (QGIS sizes a table's columns to their text)",
+            ),
+        ];
+        for (n, what) in approximated {
+            if n > 0 {
+                report.approximated("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+    }
+}
+
+/// The QGIS layout's attribute tables against the layers of `map` they list: a column that isn't
+/// a field of its layer is left out, a field kept as the layer spells it; a table of a layer that
+/// isn't a feature layer of the map, or with no column left, is left out; a sort by what isn't a
+/// field is dropped; a table narrower than its columns as RustGIS draws them (QGIS sizes its
+/// columns to their text, and its frame to them) is widened to hold them, within its page. Each
+/// counted in `tables`. Cancel is looked at before each table.
+fn land_tables(
+    map: &rustgis_map::Map,
+    layout: &mut rustgis_map::layout::Layout,
+    read: &[qgis::LayoutTable],
+    came_in: &[CameIn],
+    tables: &mut Tables,
+) -> Result<(), String> {
+    use rustgis_map::layout::ElementKind;
+    let ids: Vec<u32> = layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Table { .. })).map(|e| e.id).collect();
+    let page = layout.width;
+    for id in ids {
+        // The feature layer its QGIS layer came in as: of those added for it, the one of its name,
+        // else the topmost (a file of several layers adds them all). None when it didn't come in,
+        // even with another layer of its name on the map.
+        let from = read.iter().find(|t| t.element == id).and_then(|t| came_in.iter().find(|c| c.index == t.layer));
+        let Some(e) = layout.element_mut(id) else { continue };
+        let (x, w) = (e.x, e.w);
+        let ElementKind::Table { layer, fields, sort, descending, text_size, .. } = &mut e.kind else { continue };
+        let added = || from.into_iter().flat_map(|c| c.ids.iter()).filter_map(|i| map.layer(*i)).filter(|l| !l.is_raster());
+        let came = added().find(|l| l.name == *layer).or_else(|| added().next());
+        // The layer a table of its name lists, as it is drawn (the topmost of the name): another
+        // of the same name, listing the first, is said where it is read; one that isn't a
+        // feature layer leaves it out.
+        let Some(shown) = came.and_then(|c| map.layer_by_name(&c.name)).filter(|l| !l.is_raster()) else {
+            tables.unlayered += 1;
+            layout.remove(id);
+            continue;
+        };
+        layer.clone_from(&shown.name);
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let ds = &shown.dataset;
+        // The layer's fields by name, spelled exactly, else in any ASCII case, as `table_field`
+        // finds one (each name's first field): looked up once a column.
+        let mut exact: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut any_case: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (i, f) in ds.fields.iter().enumerate() {
+            exact.entry(f.name.as_str()).or_insert(i);
+            any_case.entry(f.name.to_ascii_lowercase()).or_insert(i);
+        }
+        let named = |name: &str| exact.get(name).or_else(|| any_case.get(&name.to_ascii_lowercase())).and_then(|i| ds.fields.get(*i));
+        // A column as QGIS wrote it: a field of that name, else one named in double quotes.
+        let field = |name: &str| named(name).or_else(|| qgis::unquoted_field(name).and_then(|n| named(&n)));
+        let mut kept: Vec<String> = Vec::new();
+        let mut shown = std::collections::HashSet::new();
+        let mut dropped = 0usize;
+        for name in fields.iter() {
+            match field(name) {
+                Some(f) if shown.insert(f.name.as_str()) => kept.push(f.name.clone()),
+                _ => dropped += 1,
+            }
+        }
+        // Left out with no column of a field: said as that alone.
+        if kept.is_empty() {
+            tables.fieldless += 1;
+            layout.remove(id);
+            continue;
+        }
+        tables.columns += dropped;
+        if let Some(by) = sort.as_deref() {
+            match field(by) {
+                Some(f) => *sort = Some(f.name.clone()),
+                None => {
+                    tables.sorts += 1;
+                    (*sort, *descending) = (None, false);
+                }
+            }
+        }
+        // A hair over, so the columns' count isn't lost to rounding where it is drawn.
+        let column = rustgis_map::layout::table_column_mm(*text_size) * 1.001;
+        let need = column * kept.len() as f64;
+        let count = kept.len();
+        *fields = kept;
+        if w + 1e-6 < need {
+            // Up to the page's right edge (no narrower than it is): the columns past it are listed
+            // but not drawn (the renderer draws those that fit, at least one).
+            let room = (page - x).max(w);
+            tables.widened += usize::from(room > w + 1e-6);
+            // As the renderer fits them: by a column's own width (the hair over is for `need`).
+            let fit = ((room + 1e-6) / rustgis_map::layout::table_column_mm(*text_size)).floor().max(1.0) as usize;
+            tables.unfitted += count.saturating_sub(fit);
+            e.w = need.min(room);
+        }
+    }
+    Ok(())
+}
+
+/// What landing the layouts' map series on the map's layers left out or approximated
+/// ([`land_series`]).
+#[derive(Default)]
+struct Series {
+    /// Of a layer that didn't come in as a feature layer, read in place, or with no feature:
+    /// left out.
+    unlayered: usize,
+    in_place: usize,
+    empty: usize,
+    /// Pages named by what isn't a field of the layer: by their numbers.
+    names: usize,
+    /// Of points: zoomed to an area around each.
+    points: usize,
+    /// Texts printing the page of an atlas left out, printing a first page.
+    texts: usize,
+    /// Maps following an atlas whose first feature, with its margin, is smaller than a frame
+    /// shows at its largest scale: shown at that scale. Counted for each map (each page's frame
+    /// fits it to its own size), as the reader counts maps following an atlas.
+    small: usize,
+    /// Whose first feature has no geometry, or none the map can place: its map kept at QGIS's
+    /// saved extent.
+    unplaced: usize,
+    /// Landed over several pages, each page's series stepping on its own where QGIS draws every
+    /// page for the same feature.
+    paged: usize,
+}
+
+impl Series {
+    fn say(&self, report: &mut Report) {
+        let skipped = [
+            (self.unlayered, "atlases whose coverage layer didn't come in as a feature layer"),
+            (self.in_place, "atlases whose coverage layer is read in place, which a map series can't step through"),
+            (self.empty, "atlases whose coverage layer has no features"),
+        ];
+        for (n, what) in skipped {
+            if n > 0 {
+                report.skipped("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+        let approximated = [
+            (self.names, "atlases naming their pages by an expression or a field their layer hasn't, named by their numbers"),
+            (self.points, "atlases of points, zoomed to an area around each where QGIS keeps its map's scale"),
+            (self.texts, qgis::ATLAS_TEXTS_LEFT),
+            (self.small, "maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1"),
+            (
+                self.unplaced,
+                "atlases whose first feature has no geometry, or none the map can place, their map at its extent in QGIS until a page with one",
+            ),
+            (self.paged, "atlases over several pages, a map series on each page stepping through their features on its own"),
+        ];
+        for (n, what) in approximated {
+            if n > 0 {
+                report.approximated("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+    }
+}
+
+/// The QGIS layout's atlas as the layout's map series, `name` the project's name for its coverage
+/// layer: stepping through that layer as it came in (as it is drawn, the topmost of its name), its
+/// pages named by the field the atlas's page name expression names, its frame shown on its first
+/// page as a series shows it. Left out when the layer didn't come in as a feature layer, is read
+/// in place or has no feature, its texts printing its page counted. An atlas (its pages' series
+/// alike: the same layer and page names) is counted in `series` on its first page. Whether it
+/// landed.
+fn land_series(
+    map: &rustgis_map::Map,
+    layout: &mut rustgis_map::layout::Layout,
+    (read, name): (&qgis::LayoutSeries, &str),
+    came_in: &[CameIn],
+    series: &mut Series,
+) -> bool {
+    use rustgis_map::layout::ElementKind;
+    let once = usize::from(read.first);
+    // Left out: its texts printing its page print a first page of one, unnamed.
+    let left = |series: &mut Series, layout: &rustgis_map::layout::Layout| series.texts += qgis::atlas_texts(layout);
+    // As `land_tables` finds a table's layer.
+    let from = came_in.iter().find(|c| c.index == read.layer);
+    let added = || from.into_iter().flat_map(|c| c.ids.iter()).filter_map(|i| map.layer(*i)).filter(|l| !l.is_raster());
+    let came = added().find(|l| l.name == name).or_else(|| added().next());
+    let Some(shown) = came.and_then(|c| map.layer_by_name(&c.name)).filter(|l| !l.is_raster()) else {
+        series.unlayered += once;
+        left(series, layout);
+        return false;
+    };
+    if rustgis_map::layout::require_series_index(shown).is_err() {
+        series.in_place += once;
+        left(series, layout);
+        return false;
+    }
+    if shown.dataset.features.is_empty() {
+        series.empty += once;
+        left(series, layout);
+        return false;
+    }
+    let ds = &shown.dataset;
+    // A field of that name, spelled exactly, else in any ASCII case, else one named in double quotes.
+    let named = |n: &str| {
+        ds.fields.iter().find(|f| f.name == n).or_else(|| ds.fields.iter().find(|f| f.name.eq_ignore_ascii_case(n))).map(|f| f.name.clone())
+    };
+    let name_field = if read.name.is_empty() {
+        String::new()
+    } else {
+        named(&read.name).or_else(|| qgis::unquoted_field(&read.name).and_then(|n| named(&n))).unwrap_or_else(|| {
+            series.names += once;
+            String::new()
+        })
+    };
+    series.points += once * usize::from(shown.geometry_type() == rustgis_data::geometry::GeometryType::Point);
+    // Its first page's feature with the margin, as `layout.seriesPage` frames it (one without
+    // geometry leaves the frame where it is). A series whose frame is gone is removed by the
+    // layout's clamp, said there.
+    if let Some(e) = layout.element_mut(read.frame) {
+        let extent = shown.rows_extent([0]);
+        let padded = rustgis_map::layout::series_extent(&extent, read.margin);
+        let fit = (!extent.is_empty()).then(|| rustgis_map::layout::fit_scale(map, &padded, e.w, e.h)).flatten();
+        series.unplaced += once * usize::from(fit.is_none());
+        if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
+            *center = c;
+            *scale = sc;
+            // Brought up to a frame's largest scale (one fitting it exactly is said alike).
+            series.small += usize::from(sc <= rustgis_map::layout::MIN_FRAME_SCALE);
+        }
+    }
+    layout.series =
+        Some(rustgis_map::layout::MapSeries { frame: read.frame, layer: shown.name.clone(), name_field, margin: read.margin, page: 0 });
+    true
 }
 
 /// `name` numbered as [`super::numbered`] numbers a name `taken` (`Plan 2`), a page's number kept
@@ -2466,6 +2763,112 @@ fn ahead_key(id: u32) -> String {
     format!("style.importQgis:{id}")
 }
 
+/// A QGIS style file found beside a data file and read (`roads.qml` beside `roads.shp`), which Add
+/// Data applies to the layers it adds from that file, as QGIS applies it when it opens the file
+/// (#882 piece 15). Its notes name the file's base name until they are given each layer's.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct StyleBeside {
+    file: String,
+    stem: String,
+    read: StyleRead,
+}
+
+/// The `.qml` of `path`'s base name beside it (`landuse.tif` → `landuse.qml`), when there is one,
+/// as QGIS looks for it. Not for a folder (a File Geodatabase) or an archive of files (a ZIP or
+/// KMZ, whose members QGIS would look for inside it), nor for files that are styles or projects
+/// themselves.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(path);
+    if !takes_style_beside(path) {
+        return None;
+    }
+    let qml = path.with_extension("qml");
+    (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
+}
+
+/// Whether a file of `path`'s kind takes a style beside it ([`style_beside`]): not an archive, a
+/// style or a project, whose layers keep their own.
+pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| !["zip", "kmz", "qml", "qgs", "qgz", "rgislyr"].contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Reads the style beside `path` ([`style_beside`]), when there is one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
+    let qml = style_beside(path)?;
+    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = qml.display().to_string();
+    let read = read_style_file(&json!({"path": &file}), &stem);
+    Some(StyleBeside { file, stem, read })
+}
+
+/// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
+/// Data made from that file, as Import QGIS Style applies it to one, and says so; one that can't
+/// be read is said instead, leaving the layers as they were added. Gives what goes in Add Data's
+/// answer: the style file and its notes, layer by layer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &[u32]) -> Value {
+    let StyleBeside { file, stem, read } = beside;
+    let (style, read_report) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            let text = crate::notice_text::NoticeText::format(
+                "The QGIS style beside the file ({file}) wasn't applied: {error}",
+                [("file", file.clone().into()), ("error", e.clone().into())],
+            );
+            s.notify_text(text, true);
+            return json!({"file": file, "error": e});
+        }
+    };
+    let mut report = Report::default();
+    let mut applied = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for &id in layers {
+        let Some(name) = s.map().layer(id).map(|l| l.name.clone()) else { continue };
+        // The notes made as it was read name the file's base name: each layer's own name here.
+        let mut own = read_report.clone();
+        for note in &mut own.notes {
+            if note.layer == stem {
+                note.layer.clone_from(&name);
+            }
+        }
+        // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
+        // name it as styled.
+        match apply_style(s, id, &name, &style, &mut own) {
+            Ok(true) => applied.push(name),
+            Ok(false) => {}
+            Err(e) => failed.push((name, e)),
+        }
+        report.notes.append(&mut own.notes);
+    }
+    // Said once for all the layers it failed on, with the first reason.
+    if let Some((_, error)) = failed.first() {
+        let names: Vec<String> = failed.iter().map(|(name, _)| name.clone()).collect();
+        let text = crate::notice_text::NoticeText::format(
+            "The QGIS style beside the file ({file}) wasn't applied to the layers it added ({count}: {layers}): {error}",
+            [
+                ("file", file.clone().into()),
+                ("count", failed.len().to_string().into()),
+                ("layers", super::layer::first_names(&names).into()),
+                ("error", error.clone().into()),
+            ],
+        );
+        s.notify_text(text, true);
+    }
+    if !applied.is_empty() {
+        let text = crate::notice_text::NoticeText::format(
+            "Applied the QGIS style beside the file ({file}) to {layers}",
+            [("file", file.clone().into()), ("layers", super::layer::first_names(&applied).into())],
+        );
+        s.notify_text(text, false);
+    }
+    notify_report(s, &report);
+    json!({"file": file, "notes": report.notes.iter().map(note_json).collect::<Vec<_>>()})
+}
+
 /// What an import read ahead is taken by.
 #[cfg(not(target_arch = "wasm32"))]
 const IMPORT_AHEAD: &str = "project.importQgis";
@@ -2817,23 +3220,33 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
         Some(_) => return Err("the layer was renamed while its style was read: import it again".into()),
         None => read_style_file(p, &name)?,
     };
+    apply_style(s, id, &name, &style, &mut report)?;
+    notify_report(s, &report);
+    Ok(json!({"notes": report.notes.iter().map(note_json).collect::<Vec<_>>()}))
+}
+
+/// Applies a QGIS style read for the layer `id` (called `name`), noting in `report` what it
+/// couldn't carry over to that layer: a raster's colouring onto a raster, symbols, labels and
+/// the rest onto a feature layer, each layer's opacity and scale range onto either.
+fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.raster.is_some() {
         // A style that doesn't fit leaves the raster as it was, its opacity and scale range too.
         if let Some(why) = l.raster.as_ref().and_then(|r| style.raster_misfit(r)) {
-            report.skipped(&name, why);
+            report.skipped(name, why);
+            return Ok(false);
         } else {
             // Pixels still on their way (a remote raster) can't be checked: the style is applied,
             // and a band it reads that the file hasn't is drawn from the file's last band.
             if style.raster.is_some() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
                 report.approximated(
-                    &name,
+                    name,
                     "its raster colouring, applied before the raster's bands could be checked (a band the file hasn't is drawn from its last)",
                 );
             }
             if style.raster.is_none() && style.renderer.is_some() {
                 report.skipped(
-                    &name,
+                    name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
                 );
             }
@@ -2841,18 +3254,18 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
         }
     } else {
         if style.raster.is_some() && style.renderer.is_none() {
-            report.skipped(&name, "a raster's colouring, which a feature layer hasn't (only its opacity and scale range are taken)");
+            report.skipped(name, "a raster's colouring, which a feature layer hasn't (only its opacity and scale range are taken)");
         }
         // Its symbols' own fills are drawn, as with Apply Style; a style without symbols leaves
         // No Fill on.
         let no_fill_dropped = style.renderer.as_ref().and_then(|_| super::layer::end_no_fill_for_new_renderer(l));
         style.apply(l);
-        check_fields(l, &name, &style.rules, style.categories_by.as_ref(), &style.bool_classes, &mut report);
+        check_fields(l, name, &style.rules, style.categories_by.as_ref(), &style.bool_classes, report);
         if style.diagram.is_some() {
-            style.check_diagram_fields(l, &name, &mut report);
+            style.check_diagram_fields(l, name, report);
         }
         // Bound: the layer shows the slider's window at once (nothing changes while it is off).
-        if bind_time(l, &name, style.time.as_deref(), &mut report) {
+        if bind_time(l, name, style.time.as_deref(), report) {
             s.map_mut().apply_time();
         }
         // Last: `l` borrows `s`, so the notice waits until the layer's last use.
@@ -2860,13 +3273,24 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
             s.notify(notice, false);
         }
     }
-    notify_report(s, &report);
-    Ok(json!({"notes": report.notes.iter().map(note_json).collect::<Vec<_>>()}))
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A style beside a file of many tables names the first few layers in its notice and counts
+    /// the rest.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_style_notice_names_a_few_layers_and_counts_the_rest() {
+        let names: Vec<String> = (1..=7).map(|i| format!("t{i}")).collect();
+        let first_names = crate::cmd::layer::first_names;
+        assert_eq!(first_names(&names[..2]), "t1, t2");
+        assert_eq!(first_names(&names[..5]), "t1, t2, t3, t4, t5");
+        assert_eq!(first_names(&names), "t1, t2, t3, t4, t5 and 2 more");
+    }
 
     /// A layout picture read is held by its element, not kept again for the import: each use
     /// reads and counts its own; a failure is kept, not read again.
@@ -2916,10 +3340,10 @@ mod tests {
             );
             list.push(qgis::LayoutPicture { element, source: path.display().to_string(), notes: Vec::new() });
         }
-        project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list });
+        project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list, tables: Vec::new(), series: None });
         let mut s = Session::new(crate::Project::default());
         let mut report = Report::default();
-        add_layouts(&mut s, &mut project, None, &mut pictures, &mut report, true).unwrap();
+        add_layouts(&mut s, &mut project, None, &[], &mut pictures, &mut report, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         // 600 bytes each: two are read (1,200 bytes, past the 1 KiB of tests), two aren't.
         assert_eq!(pictures.failed, 1200);
@@ -2963,10 +3387,12 @@ mod tests {
                 layout,
                 frames: Vec::new(),
                 pictures: vec![qgis::LayoutPicture { element, source, notes: vec![turned] }],
+                tables: Vec::new(),
+                series: None,
             });
             let mut s = Session::new(crate::Project::default());
             let mut report = Report::default();
-            add_layouts(&mut s, &mut project, None, &mut Pictures::default(), &mut report, true).unwrap();
+            add_layouts(&mut s, &mut project, None, &[], &mut Pictures::default(), &mut report, true).unwrap();
             let said = |part: &str| report.notes.iter().any(|n| n.text.contains(part));
             assert_eq!(said(&format!("{turned} (1)")), comes_in, "{:?}", report.notes);
             assert!(!said("someone"), "{:?}", report.notes);
@@ -2989,10 +3415,12 @@ mod tests {
                 layout: rustgis_map::layout::Layout::new(format!("Q{i}"), 210.0, 297.0),
                 frames: Vec::new(),
                 pictures: Vec::new(),
+                tables: Vec::new(),
+                series: None,
             });
         }
         let mut report = Report::default();
-        let names = add_layouts(&mut s, &mut read, None, &mut Pictures::default(), &mut report, false).unwrap();
+        let names = add_layouts(&mut s, &mut read, None, &[], &mut Pictures::default(), &mut report, false).unwrap();
         assert_eq!(names.len(), crate::project::MAX_LAYOUTS);
         let note = format!("its print layouts past the {} a project holds (1)", crate::project::MAX_LAYOUTS);
         assert!(report.notes.iter().any(|n| n.text.contains(&note)), "{:?}", report.notes);
@@ -3003,11 +3431,13 @@ mod tests {
             layout: rustgis_map::layout::Layout::new("R".to_string(), 210.0, 297.0),
             frames: Vec::new(),
             pictures: Vec::new(),
+            tables: Vec::new(),
+            series: None,
         });
         let mut s = Session::new(crate::Project::default());
         s.project.layouts =
             (0..crate::project::MAX_LAYOUTS).map(|i| rustgis_map::layout::Layout::new(format!("L{i}"), 210.0, 297.0)).collect();
-        assert!(add_layouts(&mut s, &mut again, None, &mut Pictures::default(), &mut report, true).unwrap().is_empty());
+        assert!(add_layouts(&mut s, &mut again, None, &[], &mut Pictures::default(), &mut report, true).unwrap().is_empty());
     }
 
     #[test]

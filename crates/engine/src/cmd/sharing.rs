@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::exports::{Output, Parts};
-use super::ps;
+use super::{InputSource, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// The kinds of share: (kind, extension, label).
@@ -171,7 +171,7 @@ pub fn commands() -> Vec<C> {
             .when(need_items)
             .params(r#"{"item"?: id|name (default: the last web layer), "layer"?: name|id of the layer replacing it (default: the one it was made from)}"#),
         C::new("share.dataStore", "Data Stores", "Publish › Manage", data_store).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"name"?, "path"?: folder, "remove"?: name (no parameters: list them)}"#),
-        C::new("share.upload", "Upload File", "Publish › Manage", upload).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": file, "store"?: name (default: the first data store)}"#),
+        C::new("share.upload", "Upload File", "Publish › Manage", upload).inputs(upload_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": file, "store"?: name (default: the first data store)}"#),
         C::new("share.saveWebScene", "Save Web Scene", "Publish › Manage", |s, p| update_item(s, p, "webScene", ps(p, "map"))).inputs(update_web_scene_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_items).params(MANAGE),
         C::new("share.saveWebLinkChart", "Save Web Link Chart", "Publish › Manage", |s, p| update_item(s, p, "linkChart", ps(p, "relationship"))).inputs(update_links_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .when(need_items)
@@ -246,7 +246,7 @@ pub(crate) fn share_output(
         }
         _ => Vec::new(),
     };
-    let (name, bytes, source) = super::share::saying_shadows(s, what, |s| share_bytes_inner(s, kind, p, out))?;
+    let (name, bytes, source) = super::share::saying_shadows(s, what, |s| share_bytes_inner(s, kind, p, out, MAX_FEATURES))?;
     Ok((name, bytes, source, notes))
 }
 
@@ -277,7 +277,14 @@ impl Unplaced {
 }
 
 /// Build the saved payload for each share kind; web tools carry capabilities of their steps.
-fn share_bytes_inner(s: &mut Session, kind: &str, p: &Value, out: Output<'_>) -> Result<(String, Vec<u8>, String), String> {
+fn share_bytes_inner(
+    s: &mut Session,
+    kind: &str,
+    p: &Value,
+    out: Output<'_>,
+    feature_limit: usize,
+) -> Result<(String, Vec<u8>, String), String> {
+    use rustgis_data::loss::LossCode;
     // The features read whole so far, which a download's reads are held to together.
     let mut held = 0;
     match kind {
@@ -286,10 +293,13 @@ fn share_bytes_inner(s: &mut Session, kind: &str, p: &Value, out: Output<'_>) ->
             m.layers.iter_mut().filter(|l| shared_layer("webMap", l)).try_for_each(|l| load_whole(s, l, out, &mut held))?;
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
-            let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited))?;
+            let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, feature_limit))?;
             unplaced.say(s, "The web map");
             if limited > 0 {
-                s.notify(format!("{limited} feature(s) left out of the web map: the {MAX_FEATURES} feature limit was reached"), false);
+                s.notify_loss(
+                    LossCode::DroppedOverLimit,
+                    format!("{limited} feature(s) left out of the web map: the {feature_limit} feature limit was reached").into(),
+                );
             }
             Ok((m.name.clone(), html, m.name))
         }
@@ -298,12 +308,13 @@ fn share_bytes_inner(s: &mut Session, kind: &str, p: &Value, out: Output<'_>) ->
             load_whole(s, &mut l, out, &mut held)?;
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
-            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out)?;
+            let zip = web_layer_zip(s, &l, &mut unplaced, &mut limited, out, feature_limit)?;
             unplaced.say(s, "The web layer");
             if limited > 0 {
-                s.notify(
-                    format!("{limited} feature(s) left out of the web layer's viewer page: the {MAX_FEATURES} feature limit was reached"),
-                    false,
+                s.notify_loss(
+                    LossCode::DroppedOverLimit,
+                    format!("{limited} feature(s) left out of the web layer's viewer page: the {feature_limit} feature limit was reached")
+                        .into(),
                 );
             }
             Ok((l.name.clone(), zip, l.name.clone()))
@@ -319,10 +330,13 @@ fn share_bytes_inner(s: &mut Session, kind: &str, p: &Value, out: Output<'_>) ->
                 p.get("fields").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
             let mut unplaced = Unplaced::default();
             let mut limited = 0usize;
-            let loc = locator(&l, fields.as_deref(), &mut unplaced, &mut limited, out)?;
+            let loc = locator(&l, fields.as_deref(), &mut unplaced, &mut limited, out, feature_limit)?;
             unplaced.say(s, "The locator");
             if limited > 0 {
-                s.notify(format!("{limited} feature(s) left out of the locator: the {MAX_FEATURES} feature limit was reached"), false);
+                s.notify_loss(
+                    LossCode::DroppedOverLimit,
+                    format!("{limited} feature(s) left out of the locator: the {feature_limit} feature limit was reached").into(),
+                );
             }
             Ok((l.name.clone(), out.json(&loc)?, l.name.clone()))
         }
@@ -567,24 +581,41 @@ fn data_store(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"stores": s.project.data_stores}))
 }
 
-/// `share.upload`: copies a file into a data store, never over a file there. Refused where files
-/// are downloaded.
-fn upload(s: &mut Session, p: &Value) -> CmdResult {
-    if s.downloads_files() {
+/// Resolves the same destination for approval and the upload itself.
+fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<(PathBuf, String), String> {
+    if input.downloads_files() {
         return Err("the web app can't copy files into a folder; upload files to a data store in the desktop app".into());
     }
     let src = ps(p, "path").ok_or("path is required")?;
-    let file = Path::new(src).file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("path must name a file")?;
+    let file = Path::new(src).file_name().ok_or("path must name a file")?;
     let store = match ps(p, "store") {
-        Some(n) => s.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no data store '{n}'"))?,
-        None => s.project.data_stores.first().ok_or("register a data store first (Publish › Manage › Data Stores)")?,
-    }
-    .clone();
-    usable(&store)?;
-    let dest = PathBuf::from(&store.path).join(&file);
+        Some(n) => {
+            input.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no data store '{n}'"))?
+        }
+        None => input.project.data_stores.first().ok_or("register a data store first (Publish › Manage › Data Stores)")?,
+    };
+    usable(store)?;
+    Ok((Path::new(&store.path).join(file.to_string_lossy().as_ref()), store.name.clone()))
+}
+
+fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let (dest, name) = upload_target(input, p)?;
+    let mut inputs = super::Inputs::layers(std::iter::empty());
+    inputs.review_places.push(dest.display().to_string());
+    inputs.state = json!({"path": dest, "store": name});
+    let src = ps(p, "path").ok_or("path is required")?;
+    inputs.file_places = Some(vec![src.into(), dest]);
+    Ok(inputs)
+}
+
+/// `share.upload`: copies a file into a data store, never over a file there.
+fn upload(s: &mut Session, p: &Value) -> CmdResult {
+    let (dest, store) = upload_target(&s.input_context(), p)?;
+    let src = ps(p, "path").ok_or("path is required")?;
+    let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
     // A file of that name in the store (another upload, or a share) is never overwritten.
     if dest.exists() {
-        return Err(format!("{} already has a file named {file}", store.name));
+        return Err(format!("{store} already has a file named {file}"));
     }
     // create_new is the real guard (the check above only gives a clearer message): the file is
     // created new, never through an existing file or link. A copy that fails part way is removed,
@@ -708,9 +739,16 @@ fn styled_features(
 /// Mercator, with pan, zoom, a layer list and pop-ups. No libraries or server. Its layers are
 /// written to `page` as they are made, so a page held to a limit stops there.
 /// Visible features past the page's feature limit are counted in `limited`.
-fn write_web_map(page: &mut dyn std::io::Write, m: &Map, title: &str, unplaced: &mut Unplaced, limited: &mut usize) -> Result<(), String> {
+fn write_web_map(
+    page: &mut dyn std::io::Write,
+    m: &Map,
+    title: &str,
+    unplaced: &mut Unplaced,
+    limited: &mut usize,
+    feature_limit: usize,
+) -> Result<(), String> {
     let failed = |e: std::io::Error| e.to_string();
-    let mut budget = MAX_FEATURES;
+    let mut budget = feature_limit;
     let mut pictures = 0usize;
     let mut separator = "";
     write!(
@@ -1070,7 +1108,14 @@ fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], unplaced
 }
 
 /// A web layer: the layer as an OGC API Features collection, its style, and a viewer page.
-fn web_layer_zip(s: &Session, l: &Layer, unplaced: &mut Unplaced, limited: &mut usize, out: Output<'_>) -> Result<Vec<u8>, String> {
+fn web_layer_zip(
+    s: &Session,
+    l: &Layer,
+    unplaced: &mut Unplaced,
+    limited: &mut usize,
+    out: Output<'_>,
+    feature_limit: usize,
+) -> Result<Vec<u8>, String> {
     let mut parts = out.parts();
     ogc_entries(&mut parts, &l.name, &[&l.dataset], unplaced)?;
     parts.make("style.json".into(), |w| serde_json::to_writer_pretty(w, &web_style(l)).map_err(|e| e.to_string()))?;
@@ -1091,19 +1136,17 @@ fn web_layer_zip(s: &Session, l: &Layer, unplaced: &mut Unplaced, limited: &mut 
         m.camera.clamp();
     }
     // The page's features are the same, already counted by the collection.
-    parts.make("index.html".into(), |w| write_web_map(w, &m, &l.name, &mut Unplaced::default(), limited))?;
+    parts.make("index.html".into(), |w| write_web_map(w, &m, &l.name, &mut Unplaced::default(), limited, feature_limit))?;
     parts.zip()
 }
 
-/// Whether `g` has no coordinates at all (an empty extent), found from its parts without reading
-/// every vertex.
-fn geometry_is_empty(g: &Geometry) -> bool {
-    match g {
-        Geometry::Point(_) => false,
-        Geometry::MultiPoint(points) => points.is_empty(),
-        Geometry::Line(parts) => parts.iter().all(Vec::is_empty),
-        Geometry::Polygon(polygons) => polygons.iter().all(|rings| rings.iter().all(Vec::is_empty)),
-    }
+/// Where a row's locator entries point (see `locator`).
+enum Place {
+    /// No coordinates to point at.
+    None,
+    /// Coordinates its layer's system can't give in longitude/latitude.
+    Unconverted,
+    At(Coord),
 }
 
 /// A locator: searchable place names and where they are.
@@ -1115,7 +1158,14 @@ pub struct Locator {
     pub entries: Vec<(String, f64, f64)>,
 }
 
-fn locator(l: &Layer, fields: Option<&[String]>, unplaced: &mut Unplaced, limited: &mut usize, out: Output<'_>) -> Result<Locator, String> {
+fn locator(
+    l: &Layer,
+    fields: Option<&[String]>,
+    unplaced: &mut Unplaced,
+    limited: &mut usize,
+    out: Output<'_>,
+    feature_limit: usize,
+) -> Result<Locator, String> {
     let ds = &l.dataset;
     let fis: Vec<usize> = match fields {
         Some(fs) => {
@@ -1127,34 +1177,69 @@ fn locator(l: &Layer, fields: Option<&[String]>, unplaced: &mut Unplaced, limite
         return Err("pick the fields to search (the layer has no text fields)".into());
     }
     let lonlat = ds.lonlat_conversion()?;
-    let mut entries = Vec::new();
-    // The entries' text so far, less than the file they make comes to.
-    let mut held = 0usize;
-    let mut taken = 0usize;
-    for (row, ft) in ds.features.iter().enumerate() {
-        if taken >= MAX_FEATURES {
-            // Rows with no geometry or an empty one were never going to be in the locator. Told
-            // apart by their parts, not their vertices, so this pass stays cheap. It has no Cancel
-            // check, like the rest of `share.locator`, which runs on the UI thread (not in
-            // `exports::IN_BACKGROUND`).
-            *limited = ds.features.rows().skip(row).filter(|ft| ft.geometry().is_some_and(|g| !geometry_is_empty(g))).count();
-            break;
-        }
-        let Some(g) = &ft.geometry else { continue };
+    // Where a row's entries point: a point's place, or the centre of a line's or polygon's extent,
+    // in longitude/latitude, the entries' system. An empty extent (no coordinates, or a point with
+    // a NaN one) has none. The identity keeps the place as it is; a place another system can't
+    // convert is left out, and counted, as a NaN entry would make the locator unreadable.
+    let place = |g: &Geometry| {
         let e = g.extent();
         if e.is_empty() {
-            continue;
+            return Place::None;
         }
         let c = match g {
             Geometry::Point(p) => *p,
             _ => e.center(),
         };
-        // In longitude/latitude, the entries' system. The identity keeps the place as it is, as
-        // before; a place another system can't convert is left out, and counted, as a NaN entry
-        // would make the locator unreadable.
-        let Some(c) = (if lonlat.is_identity() { Some(c) } else { lonlat.point(c) }) else {
-            unplaced.add(&l.name, 1);
-            continue;
+        match if lonlat.is_identity() { Some(c) } else { lonlat.point(c) } {
+            Some(c) => Place::At(c),
+            None => Place::Unconverted,
+        }
+    };
+    let mut entries = Vec::new();
+    // The entries' text so far, less than the file they make comes to.
+    let mut held = 0usize;
+    let mut taken = 0usize;
+    for (row, ft) in ds.features.iter().enumerate() {
+        if taken >= feature_limit {
+            // A row without a place (`place`, as below) or a search term has no locator entry to
+            // omit. Each row is looked at as the rows before the limit were, so the count is what
+            // the limit cut. Like the rest of share.locator, this pass runs on the UI thread (not
+            // in exports::IN_BACKGROUND) and has no Cancel check.
+            let mut unconverted = 0;
+            *limited = ds
+                .features
+                .rows()
+                .enumerate()
+                .skip(row)
+                .filter(|(i, ft)| {
+                    ft.geometry().is_some_and(|g| match place(g) {
+                        Place::At(_) => true,
+                        // Counted as unplaced, as it is before the limit.
+                        Place::Unconverted => {
+                            unconverted += 1;
+                            false
+                        }
+                        Place::None => false,
+                    }) && fis.iter().any(|&fi| match ds.value(*i, fi) {
+                        rustgis_data::Value::Null => false,
+                        rustgis_data::Value::Text(text) => !text.trim().is_empty(),
+                        _ => true,
+                    })
+                })
+                .count();
+            if unconverted > 0 {
+                unplaced.add(&l.name, unconverted);
+            }
+            break;
+        }
+        let Some(g) = &ft.geometry else { continue };
+        let c = match place(g) {
+            Place::None => continue,
+            Place::Unconverted => {
+                unplaced.add(&l.name, 1);
+                continue;
+            }
+            Place::At(c) => c,
         };
         taken += 1;
         for &fi in &fis {
@@ -1233,8 +1318,7 @@ struct SceneBytes {
 
 impl SceneBytes {
     /// The same counted explanations accompany a usable scene and an empty-result error. Features
-    /// left out are losses, with their codes; rings and line parts with too few vertices hold no
-    /// area or length to lose, and fanned caps and held heights say how the scene draws them.
+    /// and nonempty geometry parts left out are losses, with their codes.
     fn notes(&self) -> Vec<rustgis_data::loss::Note> {
         use rustgis_data::loss::{LossCode, Note};
         let mut notes = Vec::new();
@@ -1260,13 +1344,19 @@ impl SceneBytes {
             ));
         }
         if self.skipped_outer > 0 {
-            notes.push(Note::plain(format!("Skipped {} polygon(s) whose outer ring has fewer than 3 vertices", self.skipped_outer)));
+            notes.push(Note::loss(
+                LossCode::DroppedGeometry,
+                format!("Skipped {} polygon(s) whose outer ring has fewer than 3 vertices", self.skipped_outer),
+            ));
         }
         if self.holes_dropped > 0 {
-            notes.push(Note::plain(format!("Dropped {} hole(s) with fewer than 3 vertices", self.holes_dropped)));
+            notes.push(Note::loss(LossCode::DroppedRing, format!("Dropped {} hole(s) with fewer than 3 vertices", self.holes_dropped)));
         }
         if self.single_vertex_lines > 0 {
-            notes.push(Note::plain(format!("Skipped {} line part(s) with a single vertex", self.single_vertex_lines)));
+            notes.push(Note::loss(
+                LossCode::DroppedGeometry,
+                format!("Skipped {} line part(s) with a single vertex", self.single_vertex_lines),
+            ));
         }
         for (layer, n) in &self.held {
             notes.push(Note::plain(format!(
@@ -1401,10 +1491,10 @@ fn gltf(m: &Map, view: (f64, f64), out: Output<'_>) -> Result<SceneBytes, String
                         // A polygon whose outer ring is degenerate is skipped (a hole never
                         // stands in for it); degenerate holes are dropped.
                         let Some(outer) = open.first().filter(|r| r.len() >= 3) else {
-                            scene.skipped_outer += 1;
+                            scene.skipped_outer += usize::from(open.iter().any(|r| !r.is_empty()));
                             continue;
                         };
-                        scene.holes_dropped += open.iter().skip(1).filter(|r| r.len() < 3).count();
+                        scene.holes_dropped += open.iter().skip(1).filter(|r| !r.is_empty() && r.len() < 3).count();
                         let open: Vec<Vec<(f64, f64)>> =
                             std::iter::once(outer.clone()).chain(open.iter().skip(1).filter(|r| r.len() >= 3).cloned()).collect();
                         let Some(outer) = open.first() else { continue };
@@ -2011,4 +2101,32 @@ fn style_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
 /// Binds the locator's feature layer and effective locator destination.
 fn locator_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     share_kind_inputs(input, p, "locator")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value as Attr};
+
+    #[test]
+    fn web_shares_and_locator_code_their_feature_limits() {
+        let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        for (i, text) in ["First", "Second", "Third", "  ", ""].into_iter().enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Attr::Text(text.into())]);
+        }
+        ds.push(Some(Geometry::Point(Coord::new(5.0, 0.0))), vec![Attr::Null]);
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(ds);
+        for (kind, output, omitted) in [("webMap", "web map", 4), ("webLayer", "web layer's viewer page", 4), ("locator", "locator", 1)] {
+            let params = json!({"layer": "Places"});
+            let mark = s.notice_mark();
+            share_bytes_inner(&mut s, kind, &params, Output::UNLIMITED, 6).unwrap();
+            assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedOverLimit)), "{kind}");
+            share_bytes_inner(&mut s, kind, &params, Output::UNLIMITED, 2).unwrap();
+            let name = format!("{omitted} feature(s) left out of the {output}: the 2 feature limit was reached");
+            let notices = s.notices_since(mark);
+            assert_eq!(notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedOverLimit) && n.text == name).count(), 1, "{notices:?}");
+        }
+    }
 }

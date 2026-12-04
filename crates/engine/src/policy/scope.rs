@@ -46,6 +46,24 @@ pub enum AgentAccess {
     Refuse,
     Review,
     Allow,
+    /// Standalone MCP’s original --yes grant, subject to the level policy’s file and SQL limits.
+    CliYes,
+    Full,
+    /// Apply the same levels as the built-in assistant, with agent undo ownership.
+    Level(AssistantAccess),
+}
+/// How much an assistant or connected agent does through RustGIS without asking.
+/// Never saved with a project; a new [`Scope::assistant`] asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssistantAccess {
+    /// Project edits run; files and the internet ask, and may be remembered; the rest asks.
+    #[default]
+    Ask,
+    /// Also adds data from files in the saved project's folder and exports to new files there
+    /// ([`crate::Session::assistant_project_folder`]); without a folder, as [`Self::Ask`].
+    ProjectFolder,
+    /// Files, the internet, scripts and installed plugins run too. SQL and protected files still ask. Installing plugins and
+    /// other programs, sign-ins, saved credentials, app settings and replacing the project still ask.
     Full,
 }
 /// Live authority, checked at dispatch and at the actual start and application of late work.
@@ -62,7 +80,7 @@ pub struct Scope {
 #[derive(Clone)]
 pub(super) enum Kind {
     User,
-    Assistant,
+    Assistant(AssistantAccess),
     Agent { access: AgentAccess, users_project: bool, actor: Option<String> },
     Plugin { pin: PluginPin, within: Box<Kind> },
     Item { kind: &'static str, name: String, within: Box<Kind> },
@@ -74,6 +92,13 @@ pub(super) struct Owner {
     pub id: String,
 }
 impl Scope {
+    /// The access level shared by assistant and agent ingress.
+    pub(super) fn access_level(&self) -> Option<AssistantAccess> {
+        match self.kind {
+            Kind::Assistant(level) | Kind::Agent { access: AgentAccess::Level(level), .. } => Some(level),
+            _ => None,
+        }
+    }
     /// Undo attribution follows the initiating agent through plugin/item narrowing.
     pub(super) fn actor(&self) -> Option<String> {
         fn actor(kind: &Kind) -> Option<&str> {
@@ -85,9 +110,19 @@ impl Scope {
         }
         actor(&self.kind).map(str::to_owned)
     }
-    /// Names one assistant conversation and its revocable lifetime.
+    /// Names one assistant conversation and its revocable lifetime. It asks
+    /// ([`AssistantAccess::Ask`]) unless [`Scope::with_access`] says otherwise.
     pub fn assistant(conversation: u64, live: Arc<dyn Revocation>) -> Self {
-        Self { kind: Kind::Assistant, owner: Owner { kind: "assistant", id: conversation.to_string() }, live: Some(live) }
+        let kind = Kind::Assistant(AssistantAccess::Ask);
+        Self { kind, owner: Owner { kind: "assistant", id: conversation.to_string() }, live: Some(live) }
+    }
+    /// The assistant's scope at the access the user has chosen, read afresh for each call. Other
+    /// callers' scopes are left as they are.
+    pub fn with_access(mut self, access: AssistantAccess) -> Self {
+        if let Kind::Assistant(held) = &mut self.kind {
+            *held = access;
+        }
+        self
     }
     /// Names an explicit ingress grant, actor and access setting; payload JSON cannot create it.
     pub fn agent(access: AgentAccess, users_project: bool, grant: &str, actor: Option<String>, live: Arc<dyn Revocation>) -> Self {
@@ -101,7 +136,7 @@ impl Scope {
     pub fn principal(&self) -> Principal {
         match &self.kind {
             Kind::User => Principal::User,
-            Kind::Assistant => Principal::Assistant,
+            Kind::Assistant(_) => Principal::Assistant,
             Kind::Agent { access, users_project, .. } => Principal::Agent { access: *access, users_project: *users_project },
             Kind::Plugin { pin, .. } => Principal::Plugin { id: pin.0.manifest.id.clone() },
             Kind::Item { kind, name, .. } => Principal::Item { kind, name: name.clone() },
@@ -185,9 +220,9 @@ impl Pending {
     pub fn remember(&self) -> Option<Remembered> {
         self.review.remember.then(|| Remembered { plan: self.plan.clone() })
     }
-    /// Compares the complete raw plan, independently of the queued request id.
+    /// Reuses an exact remembered plan only when this review still offers remembered consent.
     pub fn covered_by(&self, remembered: &Remembered) -> bool {
-        self.plan == remembered.plan
+        self.review.remember && self.plan == remembered.plan
     }
 }
 /// Engine-owned authority for an already authorized operation. Never reconstructed from JSON.

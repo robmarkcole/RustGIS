@@ -4,17 +4,15 @@
 use super::*;
 use rustgis_map::layout::ExtentIndicator;
 
-/// The most panels a mosaic takes: past six, A4's cells are too small to read.
-const MAX_PANELS: usize = 6;
-
 /// The share of the map area's longer side the key map takes.
 pub(super) const KEY_MAP_SHARE: f64 = 0.55;
 
 /// What a mosaic sheet given no list of panels, or one of the wrong length, is told.
-pub(super) const PANELS_WANTED: &str = "a mosaic sheet takes panels: a list of 1 to 6 extents, each [west, south, east, north] in degrees, or an object with an \"extent\" or a \"bookmark\"";
-
-/// The most characters a panel's label takes.
-const MAX_LABEL: usize = 80;
+pub(super) fn panels_wanted() -> String {
+    format!(
+        "a mosaic sheet takes panels: a list of 1 to {PUBLICATION_MAX_PANELS} extents, each [west, south, east, north] in degrees, or an object with an \"extent\" or a \"bookmark\""
+    )
+}
 
 /// One detail map of a mosaic: what it shows, its label, and the scale it is drawn at when given
 /// (#3579).
@@ -24,12 +22,21 @@ pub(super) struct Panel {
     pub(super) scale: Option<f64>,
 }
 
+/// Keys read by [`panel_of`] when a mosaic panel is given as an object.
+const PANEL_KEYS: &[&str] = &["extent", "bookmark", "label", "scale"];
+
+/// Warnings for unread keys in `"panels"` objects (#3412).
+pub(super) fn panel_ignored_keys(p: &Value) -> Vec<String> {
+    let Some(list) = p.get("panels").and_then(Value::as_array) else { return Vec::new() };
+    list.iter().enumerate().filter_map(|(i, v)| nested_ignored_keys(&format!("layout.publication panels[{i}]"), v, PANEL_KEYS)).collect()
+}
+
 /// The `"panels"` of a mosaic sheet; `None` when not given. Each is an extent `[west, south, east,
 /// north]`, or an object with an `"extent"` or a `"bookmark"` (of the map), and a `"label"` and a
 /// `"scale"` if it has them.
 pub(super) fn publication_panels(s: &Session, p: &Value) -> Result<Option<Vec<Panel>>, String> {
     let Some(v) = p.get("panels").filter(|v| !v.is_null()) else { return Ok(None) };
-    let list = v.as_array().filter(|a| (1..=MAX_PANELS).contains(&a.len())).ok_or(PANELS_WANTED)?;
+    let list = v.as_array().filter(|a| (1..=PUBLICATION_MAX_PANELS).contains(&a.len())).ok_or_else(panels_wanted)?;
     list.iter().enumerate().map(|(i, v)| panel_of(s, i, v)).collect::<Result<_, _>>().map(Some)
 }
 
@@ -51,7 +58,7 @@ fn panel_of(s: &Session, i: usize, v: &Value) -> Result<Panel, String> {
             let text = l.as_str().ok_or_else(|| format!("panels[{i}].label is text"))?;
             // Whitespace, line breaks included, is one space: a break would make the label two lines.
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let text = crate::cmd::within(&format!("panels[{i}].label"), "a panel's label", &text, MAX_LABEL)?;
+            let text = crate::cmd::within(&format!("panels[{i}].label"), "a panel's label", &text, PUBLICATION_MAX_PANEL_LABEL)?;
             (!text.is_empty()).then_some(text)
         }
     };

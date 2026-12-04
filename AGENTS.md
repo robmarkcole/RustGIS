@@ -18,9 +18,13 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 ## Never silent
 - A reader, writer, tool or command that drops, truncates or approximates data says what, how
   much and where: Z values dropped, field names cut, a CRS assumed, features skipped.
-- Report through `Session::notify` (app, CLI, Python `take_notices`) or `ToolResult::messages`,
-  one notice per kind with a count; `eprintln!` alone doesn't count. Unusable results are errors.
-- Test both ways: lossy input gives the notice, clean input none. Existing silent losses are bugs.
+- Report a loss with a `LossCode` (`Session::notify_loss` or `notify_counted` in the engine,
+  `Note::loss` in readers and writers, `ToolResult::losses` in tools), so `--strict`, Python and
+  MCP see it; a loss no code fits gets a new one. Plain `Session::notify` is for what isn't a
+  loss, such as an ignored parameter or a "may". One notice per kind with a count; `eprintln!`
+  alone doesn't count. Unusable results are errors.
+- Test both ways: lossy input gives the notice and its code, clean input none. Existing silent
+  losses are bugs.
 - A file or setting from a newer RustGIS is refused or kept unchanged, never saved again without
   what this version couldn't read; a reader checks the version it is given
   ([saved files](docs/maintaining.md#saved-files-and-settings)).
@@ -192,12 +196,15 @@ command leaves the lists that name it, such as `ON_A_COPY`, the policy tables an
 at nothing. A literal that isn't a command goes in its `EXEMPT` list with a reason (file and host names
 ending in a `NOT_IDS` word need none), and an `EXEMPT` entry the source no longer
 holds fails it too.
-The tests `every_control_can_be_reached_*` (`crates/ui-egui/src/layout_reach.rs`, Linux) show each ribbon tab, Workflows section
-and listed pane, dialog and main view with English labels 40% longer (labels that hold a placeholder, and text
-that isn't passed through `tl!` or `tl_raw!`, keep their length), at 1280×720 and the smallest window,
-and fail on a control that lies on another or that scrolling doesn't bring into view: let the row wrap, scroll or
-shrink rather than listing it. `KNOWN` holds the problems there are; take lines out, don't add them. A new pane,
-dialog or main view goes in the test's lists, with how to tell it is shown.
+The tests `every_control_can_be_reached_*` (`crates/ui-egui/src/layout_reach/desktop.rs`, and the phone's in
+`crates/ui-touch/src/layout_reach.rs`; Linux) show each ribbon tab, Workflows section and listed pane, dialog and
+main view, and each of the phone's sheets, with every English word 40% longer (labels that hold a placeholder, and
+text that isn't passed through `tl!` or `tl_raw!`, keep their length), at 1280×720 and the smallest window (360×760
+and 800×360 on the phone). They open each menu, list and context menu on them in turn, and fail on a control that
+lies on another or that scrolling doesn't bring into view, and on text painted on other text: let the row wrap,
+scroll or shrink rather than listing it. `KNOWN` holds the problems there are; take lines out, don't add them. A
+new pane, dialog, main view or sheet goes in the test's lists, with how to tell it is shown; a control drawn by
+hand gives itself a role and name (`widget_info`), or the test can't see it.
 While you work, `cargo xtask changed` runs the same checks on only the packages your branch changes
 and those that depend on them (and `test-hygiene` on the whole workspace, and formatting, `layers`,
 `attribution` and `rows` when packages are checked; `attribution` also when only non-code files change), or everything when a

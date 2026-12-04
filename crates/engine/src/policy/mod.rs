@@ -7,8 +7,12 @@ mod dispatch;
 pub(crate) mod downloads;
 pub use downloads::WINDOW_KEYS;
 mod effects;
+mod folder;
+pub use folder::NoProjectFolder;
 pub mod handler;
 mod plan;
+#[cfg(not(target_arch = "wasm32"))]
+mod protected_files;
 mod provenance;
 mod scope;
 
@@ -22,7 +26,7 @@ pub use handler::Handler;
 pub use plan::{Call, Review, ReviewDetail};
 pub(crate) use plan::{Node, PluginPin, ToolPin};
 pub(crate) use provenance::Trust;
-pub use scope::{AgentAccess, Deferred, Outcome, Pending, Permit, Principal, Remembered, Revocation, Scope};
+pub use scope::{AgentAccess, AssistantAccess, Deferred, Outcome, Pending, Permit, Principal, Remembered, Revocation, Scope};
 pub(crate) use scope::{Continuation, Narrow};
 
 /// Compatibility projection for native metadata consumers; policy itself keeps additive effects.
@@ -51,4 +55,9 @@ pub(crate) fn imported_heuristic(id: &str, p: &serde_json::Value) -> bool {
 /// Raw in-memory source identity for an executor-owned clipboard snapshot; never a display copy.
 pub(crate) fn input_source(layer: &rustgis_map::Layer) -> serde_json::Value {
     plan::private_source(layer)
+}
+
+/// The output path used by the MCP snapshot adapter and its engine plan.
+pub fn snapshot_save_path(params: &serde_json::Value) -> Option<&str> {
+    params.get("save_path").and_then(serde_json::Value::as_str).map(str::trim).filter(|path| !path.is_empty())
 }

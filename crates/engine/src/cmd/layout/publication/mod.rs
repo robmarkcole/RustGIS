@@ -188,7 +188,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         );
     }
     let panels = match panels? {
-        None if mosaic => return Err(PANELS_WANTED.into()),
+        None if mosaic => return Err(panels_wanted()),
         panels => panels.unwrap_or_default(),
     };
     // White is the page's own colour, kept as none, as `layout.page` keeps it.
@@ -196,12 +196,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let kicker = one("kicker")?;
     let headlines = headline_figures(p)?;
     // Where the coverage grid the placement searches is written as an image (#1379).
-    let coverage_path = match p.get("coverage") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(path)) if path.trim().to_ascii_lowercase().ends_with(".png") => Some(path.trim().to_string()),
-        Some(_) => return Err("coverage is the path of a .png file to write the coverage grid to".into()),
-    };
-    if let Some(path) = coverage_path.as_deref().filter(|_| s.downloads_files()) {
+    let coverage_path = publication_coverage_path(p)?;
+    if let Some(path) = coverage_path.filter(|_| s.downloads_files()) {
         return Err(format!("{path}: the web app can't write the coverage image to a path; leave out coverage, or use the desktop app"));
     }
     // No orientation asked: the one the area's map comes out larger on, from its extents east to
@@ -2096,6 +2092,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 })
                 && crate::render::layout::frame_plain_under(s.map_mut(), center, scale, (fw, fh), (r.0 - fx, r.1 - fy, r.2, r.3), 384)
         });
+    let mut legend_id = None;
     if let Some(r) = legend_rect {
         let (lw, lh) = (r.2, r.3);
         l.add(
@@ -2115,21 +2112,25 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         let bar_need = bar.as_deref().map_or(0.0, |title| colorbar_mm(title, iw));
         let bar_fit = colorbar_fit(bar_need, ih, ch + bar_gap, over_map);
         let rows_h = (ih - bar_fit - if bar.is_some() { bar_gap } else { 0.0 }).max(0.0);
-        let (mut too_wide, too_tall) = overflows((cw, ch), (iw, rows_h));
-        // A title wider than the box is named: the width past it is the title's, unless the rows
-        // are wider still.
+        // A title wraps to the box (#3129), and the lines it draws past its first take the rows'
+        // room, which `ch` (one line of title) doesn't hold. A line the box has no height for is
+        // left out, takes none, and is the text-loss notice's to say, not the rows'.
         let title = legend.as_ref().map(|l| l.title.as_str()).filter(|t| ch > 0.0 && !t.is_empty());
+        let title_extra = title.map_or(0.0, |t| {
+            let drawn = crate::render::layout::legend_title_block_mm(t, (iw, rows_h), legend_pt);
+            (drawn - crate::render::layout::legend_title_mm(legend_pt)).max(0.0)
+        });
+        let (mut too_wide, too_tall) = overflows((cw, ch + title_extra), (iw, rows_h));
+        // `cw` holds the title's width too: where the title is the widest, the rows are measured
+        // on their own, so they are not blamed for it. Rows of unknown size aren't said to be wider.
         let title_w = title.map_or(0.0, |t| crate::render::layout::legend_title_width_mm(t, legend_pt));
-        if title_w > iw + LEGEND_FIT_MM {
-            warnings.push("the legend's title is wider than its box: shorten it".into());
-            // `cw` holds the title's width too: where the title is the widest, the rows are
-            // measured on their own. Rows of unknown size aren't said to be wider.
-            if let Some(legend) = legend.as_ref().filter(|_| cw <= title_w + LEGEND_FIT_MM) {
-                let at = crate::render::layout::frame_render_scale(s.map(), center, scale);
-                let rows = sizes.and_then(|_| legend.rows_sizes(s.map_mut(), at, &context, legend_pt));
-                let column = legend_cols.min(PUBLICATION_LEGEND_COLUMNS) - 1;
-                too_wide = rows.is_some_and(|rows| rows[column].0 > iw + LEGEND_FIT_MM);
-            }
+        if title_w > iw + LEGEND_FIT_MM
+            && let Some(legend) = legend.as_ref().filter(|_| cw <= title_w + LEGEND_FIT_MM)
+        {
+            let at = crate::render::layout::frame_render_scale(s.map(), center, scale);
+            let rows = sizes.and_then(|_| legend.rows_sizes(s.map_mut(), at, &context, legend_pt));
+            let column = legend_cols.min(PUBLICATION_LEGEND_COLUMNS) - 1;
+            too_wide = rows.is_some_and(|rows| rows[column].0 > iw + LEGEND_FIT_MM);
         }
         warnings.extend(legend_fit_warnings(LegendFit::Manual, legend_cols, (too_wide, too_tall)));
         let short = bar_need > bar_fit + LEGEND_FIT_MM;
@@ -2143,7 +2144,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             }
         }
         if let Some(legend) = legend.as_ref().filter(|_| ch > 0.0 && rows_h >= 1.0) {
-            l.add(
+            legend_id = Some(l.add(
                 "Legend",
                 (ix, iy, iw, rows_h),
                 ElementKind::Legend {
@@ -2168,8 +2169,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     sizes: Default::default(),
                     patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                    font: Default::default(),
+                    font_name: None,
+                    styles: Default::default(),
                 },
-            );
+            ));
         }
         if let Some(layer) = &bar {
             l.add(
@@ -2241,7 +2245,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // why a surround moved (#1379). The layout is made by then (nothing below refuses it): a file
     // that can't be written is said, and the layout kept.
     let mut coverage_written = Value::Null;
-    if let Some(path) = &coverage_path {
+    if let Some(path) = coverage_path {
         let rects: Vec<Rect> = placed.iter().map(|(_, r)| *r).collect();
         let png = coverage
             .as_ref()
@@ -2260,11 +2264,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     for cut in [name_cut, locator_cut].into_iter().flatten() {
         s.notify(cut, false);
     }
+    if mosaic {
+        for said in panel_ignored_keys(p) {
+            s.warn(said);
+        }
+    }
     say_layout_text_statistics(s, i);
     // What a scale bar or a grid asked for in other than its default look loses or has to say.
     let asked = |key: &str| p.get(key).is_some_and(Value::is_object);
     if let Some(bar) = bar_id.filter(|_| asked("scaleBar")) {
         say_text_fit(s, i, bar, true);
+    }
+    // A legend title's lines its box has no height for (#3129), as `layout.add` says them.
+    if let Some(id) = legend_id.filter(|_| legend.as_ref().is_some_and(|l| !l.title.is_empty())) {
+        say_text_fit(s, i, id, true);
     }
     if let Some(crs) = p.get("grid").and_then(|g| g.get("crs")).and_then(Value::as_str) {
         crate::cmd::say_crs_note(s, crs);

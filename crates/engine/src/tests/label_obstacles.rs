@@ -1,4 +1,4 @@
-//! A point layer's points as obstacles for labels (#3526): `labels.placement`'s `obstacleWeight`,
+//! A layer's points, lines or polygon outlines as obstacles for labels (#3526, #3613, #3675): `labels.placement`'s `obstacleWeight`,
 //! how it is saved, and what requires `label-obstacles`.
 
 use super::*;
@@ -55,14 +55,17 @@ fn a_point_layer_takes_an_obstacle_weight() {
 }
 
 #[test]
-fn only_a_layer_with_points_is_an_obstacle() {
+fn only_a_layer_that_draws_its_features_is_an_obstacle() {
     let mut s = world();
-    let rivers = s.map().layer_by_name("Rivers").unwrap().id;
-    let err = s.run("labels.placement", &json!({"layer": "Rivers", "obstacleWeight": 5})).unwrap_err();
-    assert!(err.to_string().contains("point"), "{err}");
-    assert_eq!(weight(&s, rivers), 0);
-    // Off is taken anywhere.
-    s.run("labels.placement", &json!({"layer": "Rivers", "obstacleWeight": 0})).unwrap();
+    // A line layer takes it (#3613), and a polygon layer, for its outlines (#3675), undoably.
+    for name in ["Rivers", "Countries"] {
+        let id = s.map().layer_by_name(name).unwrap().id;
+        s.run("labels.placement", &json!({"layer": name, "obstacleWeight": 5})).unwrap();
+        assert_eq!(weight(&s, id), 5, "{name}");
+        assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-obstacles"]), "{name}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(weight(&s, id), 0, "{name}");
+    }
     // A graphics layer's points are its text and images, a cluster's or heat map's aren't drawn:
     // no obstacle either, so it isn't taken only to do nothing.
     let cities = s.map().layer_by_name("Cities").unwrap().id;

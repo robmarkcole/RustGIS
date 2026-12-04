@@ -407,7 +407,7 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
 use rustgis_map::layout::TextAlign;
-use rustgis_map::{Camera, Globe, LabelPlacement, LineStroke, Map, Marker, Rgba, Symbol};
+use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
 /// The image type pages and maps are drawn into.
 pub use tiny_skia::Pixmap;
@@ -578,7 +578,7 @@ pub struct Rendered {
     pub labels: Vec<PlacedLabel>,
     /// Labels that didn't fit, when the map shows unplaced labels (drawn in red).
     pub unplaced: Vec<PlacedLabel>,
-    /// The credits the map's tile layers ask for.
+    /// The credits the map's tile layers ask for, and its other layers drawn give (`Layer::credit_shown`).
     pub attribution: Vec<String>,
     /// Tiles are still on their way: drawing again later shows more.
     pub tiles_pending: bool,
@@ -597,9 +597,28 @@ pub struct Rendered {
     pub pending_in_place: Vec<u32>,
     /// The frame kept as vectors, when it was recorded ([`render_complete_recorded`]).
     pub(crate) recorded: Option<Canvas>,
-    /// When recorded, each of `labels`' map layer, by id and name (`u32::MAX` and no name for
-    /// a label of no layer's), for [`draw_labels`]; else empty.
-    pub(crate) label_layers: Vec<(u32, String)>,
+    /// For exports, the layer that supplied each label, for [`draw_labels`].
+    pub(crate) label_layers: LabelLayers,
+}
+
+#[derive(Default)]
+pub(crate) struct LabelLayers {
+    /// `u32::MAX` marks graphics text and graticule labels, which have no label layer.
+    placed: Vec<u32>,
+    unplaced: Vec<u32>,
+}
+
+impl LabelLayers {
+    fn of(placement: &Placement, keep: bool) -> Self {
+        if !keep {
+            return Self::default();
+        }
+        let fixed = placement.labels.len().saturating_sub(placement.keys.len());
+        Self {
+            placed: std::iter::repeat_n(u32::MAX, fixed).chain(placement.keys.iter().map(|(key, _)| key.0)).collect(),
+            unplaced: placement.unplaced_layers.clone(),
+        }
+    }
 }
 
 /// Which rasteriser [`render_backend`] targets: the tiny-skia CPU pixmap (the default, and the
@@ -1267,7 +1286,8 @@ impl Ctx<'_> {
             self.ring_path(&mut pb, part, false);
         }
         let Some(path) = pb.finish() else { return };
-        let st = Stroke { width: (w * self.ppp).max(0.5), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        let st =
+            Stroke { width: (w * self.ppp).max(MIN_STROKE_PX), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
         pm.stroke_path(&path, p, &st, Transform::identity(), None);
     }
 
@@ -1334,7 +1354,7 @@ impl Ctx<'_> {
                 o => shifted.iter().find(|(x, _)| *x == o).and_then(|(_, p)| p.as_ref()),
             };
             let Some(drawn) = drawn else { continue };
-            let stroke = line_stroke(st, (w * self.ppp).max(0.5));
+            let stroke = line_stroke(st, (w * self.ppp).max(MIN_STROKE_PX));
             let steps = st.dash.and_then(|d| self.dash(&d, drawn));
             solid |= st.dash.is_some() && steps.is_none();
             let period: f32 = steps.iter().flatten().sum();
@@ -1367,6 +1387,8 @@ impl Ctx<'_> {
 
     /// A line's parts in device pixels, for markers along it: each broken where the projection
     /// can't show a point, as the line is drawn.
+    /// The runs of every part are built whole, with no Cancel check, however many vertices they
+    /// have.
     fn marker_runs(&self, parts: &[Vec<Coord>]) -> Vec<line_markers::Run> {
         let ppp = self.view.pixels_per_point;
         let mut runs = Vec::new();
@@ -1502,7 +1524,7 @@ impl Ctx<'_> {
         }
         let (stroke, width, fill) = match g {
             Geometry::Point(_) | Geometry::MultiPoint(_) => return false,
-            Geometry::Line(_) => (s.stroke, (s.stroke_width * self.ppp).max(0.5), None),
+            Geometry::Line(_) => (s.stroke, (s.stroke_width * self.ppp).max(MIN_STROKE_PX), None),
             Geometry::Polygon(_) if self.wireframe => (s.stroke.with_alpha(255), s.stroke_width.max(1.0) * self.ppp, None),
             Geometry::Polygon(_) => (s.stroke, if s.stroke.a() > 0 { s.stroke_width.max(0.0) * self.ppp } else { 0.0 }, Some(s.fill)),
         };
@@ -2805,7 +2827,7 @@ impl Candidate {
 }
 
 /// A point labels keep off (#3526): a feature of a layer with an obstacle weight, where its
-/// marker is drawn. Whatever moves the labels on their way to the screen moves it too.
+/// marker is drawn, or a sample along its line (#3613). Whatever moves the labels on their way to the screen moves it too.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Obstacle {
     /// Its layer and feature, as a label's key names them: its own label may go over it.
@@ -2829,6 +2851,8 @@ struct Gathered {
     /// Where each layer's `obstacles` are in the view, as its bands add to them (a tilted view's
     /// bands overlap, and share what the frame may hold).
     merges: std::collections::HashMap<u32, ObstacleMerge>,
+    /// The samples a tilted view's bands walked of their lines so far (`MAX_LINE_SAMPLES`).
+    line_samples: usize,
 }
 
 impl From<Vec<Candidate>> for Gathered {
@@ -2979,6 +3003,18 @@ enum Labels<'a> {
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
+/// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
+/// and draw at `scale`, each once and on one line: a credit typed or read with line breaks is
+/// drawn as its words.
+fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scale: f64, which: impl Fn(&rustgis_map::Layer) -> bool) {
+    for credit in map.layers.iter().filter(|l| which(l) && map.draws_at(l, scale)).filter_map(rustgis_map::Layer::credit_shown) {
+        let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !attribution.contains(&credit) {
+            attribution.push(credit);
+        }
+    }
+}
+
 /// A tilted view, on the CPU: the ground it shows is drawn flat in bands
 /// ([`Camera::tilt_bands`]), sharp near and coarser toward the horizon (so far tiles come at
 /// lower zoom), then each screen pixel takes its colour from the band under it, fading into fog
@@ -3102,6 +3138,10 @@ fn render_tilted(
             draw_icon(&mut pm, icon, view.pixels_per_point as f32);
         }
     }
+    // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
+    // the layers drawn at that scale too.
+    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |_| true);
+    let label_layers = LabelLayers::of(&placed, full_res_rasters);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     let absent = absences.finish();
     tile_errors.extend(absent.iter().cloned());
@@ -3117,7 +3157,7 @@ fn render_tilted(
         partial,
         pending_in_place,
         recorded: None,
-        label_layers: Vec::new(),
+        label_layers,
     })
 }
 
@@ -3719,6 +3759,9 @@ fn gpu_turned(
         cmds.push(DrawCmd::Points { origin, instances: std::sync::Arc::new(instances) });
         clips.push(CmdClip { upright: true, ..CmdClip::ALL });
     }
+    // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
+    // the layers drawn at that scale too.
+    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |_| true);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     Some(GpuScene {
         clear,
@@ -3743,7 +3786,7 @@ fn gpu_turned(
 /// text and where they land, to a few points. Extruded
 /// features' labels go up onto their roofs, and on terrain every label onto the ground's relief.
 fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, ground: Option<&terrain::Ground>) -> Placement {
-    let Gathered { mut candidates, mut obstacles, raised, merges: _ } = gathered.into();
+    let Gathered { mut candidates, mut obstacles, raised, merges: _, line_samples: _ } = gathered.into();
     let mut seen = std::collections::HashSet::new();
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
@@ -5348,6 +5391,12 @@ fn render_frame(
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
     let mut obstacle_room: Option<usize> = None;
+    // The samples this frame walked of its obstacle layers' lines (`max_line_samples`), with the
+    // bands before it in a tilted view.
+    let mut line_samples = match &labels_to {
+        Labels::Tilted(_, out) => out.line_samples,
+        _ => 0,
+    };
     // What the bands before this one in a tilted view left in its list: this band's room is the rest.
     let obstacles_before = match &labels_to {
         Labels::Tilted(_, out) => out.obstacles.len(),
@@ -5615,23 +5664,34 @@ fn render_frame(
                 let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
-                    Some(a) => match raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light) {
-                        Ok(pending) => {
-                            tile_out.pending |= pending;
-                            if pending && !tile_out.pending_in_place.contains(&layer.id) {
-                                tile_out.pending_in_place.push(layer.id);
+                    Some(a) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let result =
+                            if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get) {
+                                raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
+                            } else {
+                                raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
+                            };
+                        #[cfg(target_arch = "wasm32")]
+                        let result = raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light);
+                        match result {
+                            Ok(pending) => {
+                                tile_out.pending |= pending;
+                                if pending && !tile_out.pending_in_place.contains(&layer.id) {
+                                    tile_out.pending_in_place.push(layer.id);
+                                }
+                            }
+                            Err(e) => {
+                                let e = format!("{}: {e}", layer.name);
+                                if !tile_out.errors.contains(&e) {
+                                    tile_out.errors.push(e.clone());
+                                }
+                                if !tile_out.partial.iter().any(|(id, _)| *id == layer.id) {
+                                    tile_out.partial.push((layer.id, e));
+                                }
                             }
                         }
-                        Err(e) => {
-                            let e = format!("{}: {e}", layer.name);
-                            if !tile_out.errors.contains(&e) {
-                                tile_out.errors.push(e.clone());
-                            }
-                            if !tile_out.partial.iter().any(|(id, _)| *id == layer.id) {
-                                tile_out.partial.push((layer.id, e));
-                            }
-                        }
-                    },
+                    }
                     None => raster::draw(pm, data, &rl.style, stats, view, opacity, full_res_rasters, place, light),
                 };
                 if offscreen {
@@ -6052,7 +6112,7 @@ fn render_frame(
             let mut drawn_here = true;
             if !gpu_done {
                 let dest = if direct { &mut pm } else { &mut target };
-                let aggregate = layer.aggregation.filter(|_| layer.geometry_type() == GeometryType::Point);
+                let aggregate = layer.aggregation.filter(|_| layer.bins_points());
                 let extrude = layer.extrusion.as_ref().filter(|_| layer.geometry_type() == GeometryType::Polygon && globe.is_none());
                 if let Some(a) = aggregate {
                     bins.add((w, h), ctx, &geoms, &rows, a);
@@ -6341,17 +6401,19 @@ fn render_frame(
                 return Ok(());
             }
             let (first_label, first_obstacle) = (label_candidates.len(), label_obstacles.len());
-            // Its points as obstacles for labels (#3526), whether or not it labels them: those
-            // drawn, as far as their markers reach. (Clusters and heat maps draw no points.)
-            // (A layer standing up over a tilted view has them from the markers drawn there.)
+            // Its points, lines and polygon outlines as obstacles for labels (#3526, #3613, #3675),
+            // whether or not it labels them: those drawn, as far as their markers or strokes reach.
+            // (Clusters and heat maps draw no points.)
             // (A graphics layer's points are its text and images, no obstacle: its symbols draw none.)
             // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
             // not gathered, nor kept, so that a kept frame gathers them when it shows again.
             let unseen = opacity <= 0.0;
+            // (A layer standing up over a tilted view has its points from the markers drawn there, and
+            // draws no lines in it, so none of those is an obstacle.)
             if labels.obstacle_weight > 0
                 && !unseen
                 && !display.paused
-                && layer.aggregation.is_none()
+                && !layer.bins_points()
                 && !layer.graphics
                 && !upright.contains(&lid)
             {
@@ -6364,16 +6426,36 @@ fn render_frame(
                 // The system is asked for the memory left only by a frame with that many obstacles.
                 let ask_from = obstacle_check_from();
                 let mut left_out = 0usize;
+                // Whether the frame took all it may hold: a line or outline left is only checked for a
+                // stretch near the view, to count it.
+                let mut full = false;
+                // Adds an obstacle within what a frame may hold.
+                let mut add = |o: Obstacle| {
+                    let limit = if obstacles_before + label_obstacles.len() < ask_from {
+                        usize::MAX
+                    } else {
+                        obstacle_room.get_or_insert_with(obstacle_limit).saturating_sub(obstacles_before)
+                    };
+                    obstacle_cells.add(&mut label_obstacles, o, limit)
+                };
+                // An extruded layer's roofs, as this frame's drawing raises them: not on the globe,
+                // nor in the drape of a moving tilted view, which draw its polygons flat.
+                let roofs = layer
+                    .extrusion
+                    .as_ref()
+                    .filter(|_| globe.is_none() && layer.geometry_type() == GeometryType::Polygon && !matches!(labels_to, Labels::Shared))
+                    .map(|x| (x, x.columns(ds_ptr), view.pixels_per_point / (map_ground_res(view, &flat) * body)));
+                let tilted_roofs = matches!(labels_to, Labels::Tilted(..));
                 for (row, g) in geoms.iter().enumerate() {
                     // A stopped frame goes no further, as the drawing loop below does (see `cancel`).
                     if row % cancel::EVERY == 0 && row > 0 && cancel::requested() {
                         break;
                     }
                     let Some(g) = g else { continue };
-                    let points = match g {
-                        Geometry::Point(c) => std::slice::from_ref(c),
-                        Geometry::MultiPoint(v) => v.as_slice(),
-                        _ => continue,
+                    let (points, outlined) = match g {
+                        Geometry::Point(c) => (std::slice::from_ref(c), false),
+                        Geometry::MultiPoint(v) => (v.as_slice(), false),
+                        Geometry::Line(_) | Geometry::Polygon(_) => (&[][..], true),
                     };
                     if rows.get(row) != Some(&true) || (globe.is_none() && extents.get(row).is_some_and(|e| !e.intersects(&reach_cull))) {
                         continue;
@@ -6389,6 +6471,198 @@ fn render_frame(
                                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                         });
+                    }
+                    if outlined {
+                        // What the drawing strokes: the view's thinned copy where it uses one, so a line
+                        // or outline costs here what it costs there, and an obstacle follows what shows.
+                        // (An extrusion is drawn from the whole copy.)
+                        let raised = roofs.as_ref().filter(|_| matches!(g, Geometry::Polygon(_)));
+                        let Some(Some(shape)) = (if raised.is_some() { geoms.get(row) } else { drawn.get(row) }) else { continue };
+                        // Its stretches near the view, as far as its stroke reaches. Once the frame is
+                        // full, it is only checked for a stretch near the view, to count it.
+                        let (sym, strokes) = styler.style(row);
+                        // (Stacked strokes are a line's: a polygon is outlined with its symbol's.)
+                        let (strokes, lanes) = match (shape, raised) {
+                            // An extruded polygon's roof edge counts only while the roof isn't raised
+                            // further than that edge reaches: raised past it, nothing shows on the
+                            // polygon.
+                            (Geometry::Polygon(_), Some(&(x, columns, px_per_m))) => {
+                                let lane = roof_obstacle_lane(&sym, tilted_roofs, ctx.ppp);
+                                let (base, height) = effects::raise(x, ds_ptr, row, columns, px_per_m);
+                                let up = (base + height) / ctx.view.pixels_per_point as f32;
+                                (&[][..], lane.into_iter().filter(|&(_, reach)| up <= reach * size_factor).collect())
+                            }
+                            (Geometry::Polygon(_), None) => (&[][..], outline_obstacle_lane(&sym, ctx.wireframe, ctx.ppp)),
+                            _ => (strokes, line_obstacle_lanes(&sym, strokes, ctx.ppp)),
+                        };
+                        if lanes.is_empty() && !strokes.iter().any(|s| mark_obstacle_reach(&sym, s).is_some()) {
+                            continue;
+                        }
+                        // Only a line the drawing takes: by its extent, grown by how far its stacked
+                        // strokes reach, in the cull of whoever drew the layer.
+                        let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
+                        let stacked = if strokes.is_empty() { 0.0 } else { line_markers::reach(strokes, sym.stroke_width) };
+                        let grown = f64::from(stacked * ctx.ppp) * map_per_px;
+                        let culled = |e: &Extent| {
+                            !Extent::new(e.min_x - grown, e.min_y - grown, e.max_x + grown, e.max_y + grown).intersects(drawn_cull)
+                        };
+                        if globe.is_none() && extents.get(row).is_some_and(culled) {
+                            continue;
+                        }
+                        // On a globe, only lines it may show, as the drawing has it.
+                        if globe.is_some() && !visible(&g.extent()) {
+                            continue;
+                        }
+                        let (owner, weight) = ((lid, label_id(row)), labels.obstacle_weight);
+                        let rect = [-near, -near, right, bottom];
+                        // Where a mask (or the swipe divider) hides the line, it keeps nothing off.
+                        let px_per_point = ctx.view.pixels_per_point;
+                        let (mut kept_all, mut shows) = (true, false);
+                        let mut take = |x: f32, y: f32, r: f32| {
+                            // A line refused once takes no more: a later stroke's merging into what
+                            // is kept wouldn't make it whole.
+                            if !kept_all {
+                                return false;
+                            }
+                            // Every sample walked counts, shown or not.
+                            line_samples += 1;
+                            if line_samples > max_line_samples() {
+                                // The frame walks no more of this line: said, whatever the rest shows.
+                                (shows, kept_all) = (true, false);
+                                return false;
+                            }
+                            if let Some(m) = mask {
+                                // Reading a mask round a wide sample costs by what it reads.
+                                let (shown, read) = mask_shows(m, x, y, r, px_per_point);
+                                line_samples = line_samples.saturating_add(read / MASK_PIXELS_A_SAMPLE);
+                                if !shown {
+                                    return true;
+                                }
+                            }
+                            shows = true;
+                            // A full frame's line is walked no further than its first stretch near the view.
+                            kept_all = !full && add(Obstacle { owner, x, y, r, weight });
+                            kept_all
+                        };
+                        let parts = match shape {
+                            Geometry::Line(parts) => parts,
+                            Geometry::Polygon(polys) => {
+                                if let Some(&(_, reach)) = lanes.first() {
+                                    let size = extents.get(row).map_or(f64::INFINITY, |e| e.width().max(e.height()) / ctx.view.camera.res);
+                                    let middle = extents.get(row).map(|e| Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0));
+                                    // (A mask may hide all of a small one's outline and show its
+                                    // middle: walked along its rings, each place is asked.)
+                                    if globe.is_none()
+                                        && mask.is_none()
+                                        && size < SMALL_OBSTACLE_POLYGON
+                                        && let Some((x, y)) = middle.and_then(|c| ctx.screen(c))
+                                    {
+                                        // A small one is one obstacle over all of it: a dense layer of
+                                        // them would otherwise be a sample in nearly every point.
+                                        // As far as half its box's diagonal, however the view is turned:
+                                        // a turned view gathers north up and turns the places after.
+                                        let half =
+                                            extents.get(row).map_or(0.0, |e| e.width().hypot(e.height()) / 2.0 / ctx.view.camera.res);
+                                        take(x as f32, y as f32, half as f32 + reach * size_factor);
+                                    } else {
+                                        // Along its rings as the drawing paths them: cut to a box well
+                                        // round the picture, and on a globe to what faces the viewer.
+                                        // (One polygon's path is built whole, with no Cancel check, as
+                                        // the drawing builds it; the walk along it checks.)
+                                        let r = reach * size_factor;
+                                        let step = f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
+                                        // (The oblique extrusion draws each part's outer ring alone.)
+                                        let path = if raised.is_some() && !tilted_roofs {
+                                            let mut pb = PathBuilder::new();
+                                            for ring in polys.iter().filter_map(|p| p.first()) {
+                                                ctx.ring_path(&mut pb, ring, true);
+                                            }
+                                            pb.finish()
+                                        } else {
+                                            ctx.polygon_path(polys)
+                                        };
+                                        if let Some(path) = path {
+                                            let rings = path_rings(&path, ctx.view.pixels_per_point);
+                                            // Short of the box the path is cut by, whose edges are no
+                                            // outline: nearer than `near` in a small view.
+                                            let short = near.min(-ctx.clip_box().min_x / ctx.view.pixels_per_point - 1.0);
+                                            let (w, h) = (ctx.view.width + short, ctx.view.height + short);
+                                            let rect = [-short, -short, w, h];
+                                            sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
+                                        }
+                                    }
+                                }
+                                if shows && !kept_all {
+                                    left_out += 1;
+                                    full = true;
+                                }
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        // Its marks, where each is drawn.
+                        let mut runs = None;
+                        for stroke in strokes {
+                            let Some(reach) = mark_obstacle_reach(&sym, stroke) else { continue };
+                            let Some(m) = stroke.markers else { continue };
+                            let runs = runs.get_or_insert_with(|| ctx.marker_runs(parts));
+                            let r = reach * size_factor;
+                            let ppp = ctx.view.pixels_per_point as f32;
+                            // At the size the layer is drawn at, on a picture the size of the view.
+                            let picture = (ctx.view.width * f64::from(ppp), ctx.view.height * f64::from(ppp));
+                            let (_, width) = stroke.resolve(&sym);
+                            let width = if width.is_nan() { 0.0 } else { width };
+                            for (x, y) in line_markers::mark_places(runs, &m, width, stroke.offset, ppp * size_factor, picture) {
+                                if !take((x / f64::from(ppp)) as f32, (y / f64::from(ppp)) as f32, r) {
+                                    break;
+                                }
+                            }
+                        }
+                        // Its solid strokes, each along where it is drawn.
+                        for &(offset, reach) in &lanes {
+                            let (offset, r) = (offset * size_factor, reach * size_factor);
+                            // As far apart as an obstacle reaches, which is no more than the cap, and at
+                            // least a point: obstacles in one point of the screen are one.
+                            let step = f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
+                            let mut take = |x: f32, y: f32| take(x, y, r);
+                            let on_screen = |c: Coord| Some((c.x, c.y));
+                            // On a globe, along the arcs it is drawn in, and a shifted stroke along its
+                            // shifted line, both a part at a time: a stopped frame goes no further, and
+                            // one part's copy is held at once. (A part is bent or shifted whole, with no
+                            // Cancel check, as the drawing has it.)
+                            if ctx.globe.is_none() && offset == 0.0 {
+                                sample_line(parts, &|c| ctx.screen(c), step, rect, &mut take);
+                            } else {
+                                for part in parts {
+                                    if cancel::requested() {
+                                        break;
+                                    }
+                                    let runs = match &ctx.globe {
+                                        Some(onto) => globe_runs(onto, part),
+                                        None => part
+                                            .iter()
+                                            .map(|&c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32)))
+                                            .collect::<Vec<_>>()
+                                            .split(Option::is_none)
+                                            .map(|run| run.iter().flatten().copied().collect())
+                                            .collect(),
+                                    };
+                                    let drawn_at: Vec<Vec<Coord>> = runs
+                                        .into_iter()
+                                        .map(|run| if offset == 0.0 { run } else { offset_polyline(&run, offset) })
+                                        .map(|run| run.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect())
+                                        .collect();
+                                    if !sample_line(&drawn_at, &on_screen, step, rect, &mut take) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if shows && !kept_all {
+                            left_out += 1;
+                            full = true;
+                        }
+                        continue;
                     }
                     let near_frame = |&(_, (x, y)): &(Coord, (f64, f64))| x >= -near && y >= -near && x <= right && y <= bottom;
                     let mut here = points.iter().filter_map(|&c| ctx.screen(c).map(|xy| (c, xy))).filter(near_frame).peekable();
@@ -6408,14 +6682,9 @@ fn render_frame(
                     let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
-                        let o = Obstacle { owner, x: x as f32, y: y as f32, r, weight };
-                        let limit = if obstacles_before + label_obstacles.len() < ask_from {
-                            usize::MAX
-                        } else {
-                            obstacle_room.get_or_insert_with(obstacle_limit).saturating_sub(obstacles_before)
-                        };
-                        if !obstacle_cells.add(&mut label_obstacles, o, limit) {
+                        if !add(Obstacle { owner, x: x as f32, y: y as f32, r, weight }) {
                             left_out += 1;
+                            full = true;
                         }
                     }
                 }
@@ -7684,6 +7953,7 @@ fn render_frame(
         label_obstacles.retain(|o| !unseen.contains(&o.owner.0));
     }
     if let Labels::Tilted(to, out) = &mut labels_to {
+        out.line_samples = line_samples;
         // At their places in the tilted view; those behind the camera, under the sky or too far
         // to read are left out.
         let (from, to) = (*view, **to);
@@ -7766,16 +8036,8 @@ fn render_frame(
         lock.is_some(),
         display.show_unplaced,
     );
-    // Each placed label's map layer, for a recording to keep each layer's labels together: the
-    // fixed labels (graphics text) come first, then one for each key.
-    let label_layers: Vec<(u32, String)> = if pm.is_recording() {
-        let fixed = placed.labels.len().saturating_sub(placed.keys.len());
-        let names: std::collections::HashMap<u32, String> = map.layers.iter().map(|l| (l.id, layer_name(l))).collect();
-        let name = |id: u32| names.get(&id).cloned().unwrap_or_default();
-        std::iter::repeat_n((u32::MAX, String::new()), fixed).chain(placed.keys.iter().map(|((id, ..), _)| (*id, name(*id)))).collect()
-    } else {
-        Vec::new()
-    };
+    let keep_label_layers = full_res_rasters || pm.is_recording();
+    let mut label_layers = LabelLayers::of(&placed, keep_label_layers);
     // (The lock is never taken from a tilted view: its labels' places out of sight are dropped,
     // so the numbers of the places they take aren't those of their class's.)
     if display.locked && map.label_lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
@@ -7805,7 +8067,6 @@ fn render_frame(
         post::apply(pm.pixels(), &map.view.effects, vision, &lonlat);
     }
     let mut labels = placed.labels;
-    let mut label_layers = label_layers;
     // The MGRS graticule's names (#1042), over the placed labels and apart from their collisions,
     // with no layer of their own in a recording, in the graticule's color made opaque. A tilted
     // view's bands draw none: their places would repeat from band to band. Paused labels pause
@@ -7848,12 +8109,14 @@ fn render_frame(
                 glyphs: Vec::new(),
                 background: None,
             });
-            if pm.is_recording() {
-                label_layers.push((u32::MAX, String::new()));
+            if keep_label_layers {
+                label_layers.placed.push(u32::MAX);
             }
         }
     }
-    let attribution = tile_out.attribution;
+    // The credits of the map's tile layers, then those of its other layers drawn at this scale.
+    let mut attribution = tile_out.attribution;
+    add_layer_credits(&mut attribution, map, scale, |_| true);
     let tiles_pending = tile_out.pending;
     let absent = tile_out.absent;
     let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(absent.iter().cloned()).collect();
@@ -8986,6 +9249,7 @@ fn halo_for(text: Rgba) -> Rgba {
 struct Placement {
     labels: Vec<PlacedLabel>,
     unplaced: Vec<PlacedLabel>,
+    unplaced_layers: Vec<u32>,
     /// The key of each placed label, and the place it took.
     keys: Vec<(rustgis_map::LabelKey, rustgis_map::LockedPlace)>,
     line_anchors: Vec<(rustgis_map::LabelKey, Coord)>,
@@ -9134,7 +9398,8 @@ fn place_labels_with_previews(
         let (text, icon) = label_boxes(l);
         text.iter().chain(&icon).for_each(|b| grid.insert(*b));
     }
-    let mut out = Placement { labels: fixed, unplaced: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
+    let mut out =
+        Placement { labels: fixed, unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
     let outside = |b: &[f32; 4]| b[2] < 0.0 || b[3] < 0.0 || b[0] > w || b[1] > h;
     let (mut searches, mut spots) = (MAX_CALLOUT_SEARCHES, MAX_CALLOUT_SPOTS);
     // Same work bound as 20,000 heads with eight positions, shared across all bands.
@@ -9288,8 +9553,7 @@ fn place_labels_with_previews(
             }
             if !show_text && !show_icon {
                 if show_unplaced && has_text && unplaced.len() < 2000 && pending.is_none() {
-                    pending =
-                        Some((grouped.then_some(key), PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l }));
+                    pending = Some((key, grouped, PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l }));
                 }
                 continue;
             }
@@ -9322,10 +9586,11 @@ fn place_labels_with_previews(
             out.labels.push(l);
             out.keys.push((key, rustgis_map::LockedPlace { place: u8::try_from(i).unwrap_or(u8::MAX), callout: moved_by }));
         }
-        if let Some((key, preview)) = pending
-            && key.is_none_or(|k| !placed_groups.contains(&k))
+        if let Some((key, grouped, preview)) = pending
+            && (!grouped || !placed_groups.contains(&key))
         {
             unplaced.push(preview);
+            out.unplaced_layers.push(key.0);
         }
     }
     out.unplaced = unplaced;
@@ -9542,6 +9807,11 @@ const SAME_PLACE: f32 = 1.0;
 /// The widest an image marker is drawn, in pixels (`picture_marker`): past it, the circle.
 const PICTURE_MARKER_MAX_PX: f32 = 1e5;
 
+/// Whether a marker has no shape to draw: a space no font here shapes (`marker_path`).
+fn blank_marker(marker: Marker) -> bool {
+    matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
+}
+
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
 /// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
 /// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
@@ -9550,8 +9820,7 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) 
     if !marks.is_empty() {
         return Some(point_marks::reach(sym, marks));
     }
-    // A space has no shape: the drawing makes it nothing.
-    if matches!(sym.marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none()) {
+    if blank_marker(sym.marker) {
         return None;
     }
     // An image wider than `picture_marker` draws (100,000 pixels) is the circle, too.
@@ -9561,10 +9830,219 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) 
     (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
 }
 
+/// How far each mark of a stroke of markers reaches from where it is drawn, in points, as far as
+/// its corners however it's turned, its outline half the stroke past them. None where it shows
+/// nothing (as `line_markers::draw` has it), or the stroke has no marks.
+fn mark_obstacle_reach(sym: &Symbol, stroke: &LineStroke) -> Option<f32> {
+    let m = stroke.markers?;
+    let (color, width) = stroke.resolve(sym);
+    let width = if width.is_nan() { 0.0 } else { width.max(0.0) };
+    let color = color.a() > 0;
+    let outline = m.outline.is_some_and(|c| c.a() > 0) && width > 0.0;
+    let (shows, past) = match m.mark {
+        LineMark::Marker(shape) => {
+            let past = m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape));
+            ((color || outline) && !blank_marker(shape), past + if outline { width / 2.0 } else { 0.0 })
+        }
+        LineMark::Hash => (color && width > 0.0, m.size.max(0.0) / 2.0 + width / 2.0),
+    };
+    (shows || line_markers::drawn_picture(&m).is_some()).then_some(past).filter(|r| *r > 0.0 && r.is_finite())
+}
+
+/// The least a line is drawn wide, in pixels (`Ctx::line`).
+pub(crate) const MIN_STROKE_PX: f32 = 0.5;
+
+/// The solid strokes a line is drawn with, as obstacles: each one's shift from the line (points,
+/// to the right of its direction) and how far it reaches from there, half its width. Strokes of
+/// one shift are one, the widest; marks are gathered where each is drawn
+/// ([`mark_obstacle_reach`]). Empty where nothing solid shows (a clear colour). Like a marker's, a
+/// reach counts as no more than [`MAX_OBSTACLE_REACH`].
+fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Vec<(f32, f32)> {
+    // (A stroke is drawn at least half a pixel wide, as `Ctx::line` has it.)
+    let half = |w: f32| w.max(MIN_STROKE_PX / px_per_point) / 2.0;
+    let usable = |(offset, reach): (f32, f32)| (offset.is_finite() && reach.is_finite() && reach > 0.0).then_some((offset, reach));
+    if strokes.is_empty() {
+        return (sym.stroke.a() > 0).then(|| (0.0, half(sym.stroke_width))).and_then(usable).into_iter().collect();
+    }
+    let mut lanes: Vec<(f32, f32)> = Vec::new();
+    for s in strokes.iter().filter(|s| s.markers.is_none()) {
+        // As `stacked_path` has it: none of no width or a clear colour.
+        let (color, width) = s.resolve(sym);
+        if color.a() == 0 || width.is_nan() || width <= 0.0 {
+            continue;
+        }
+        let Some((offset, reach)) = usable((s.offset, half(width))) else { continue };
+        match lanes.iter_mut().find(|(o, _)| *o == offset) {
+            Some((_, r)) => *r = r.max(reach),
+            None => lanes.push((offset, reach)),
+        }
+    }
+    lanes
+}
+
+/// A polygon under this many points across is one obstacle over it, not samples along its outline.
+const SMALL_OBSTACLE_POLYGON: f64 = 8.0;
+
+/// A polygon's outline as an obstacle, as [`line_obstacle_lanes`] has a line's strokes: how far it
+/// reaches from its rings. Empty where it isn't drawn: a clear colour or no width, but for a
+/// wireframe view, which outlines every polygon (`Ctx::feature`).
+fn outline_obstacle_lane(sym: &Symbol, wireframe: bool, px_per_point: f32) -> Vec<(f32, f32)> {
+    let (shown, width) = match wireframe {
+        true => (true, sym.stroke_width.max(1.0)),
+        false => (sym.stroke.a() > 0, sym.stroke_width),
+    };
+    let reach = width.max(MIN_STROKE_PX / px_per_point) / 2.0;
+    (shown && width > 0.0 && reach.is_finite()).then_some((0.0, reach)).into_iter().collect()
+}
+
+/// An extruded polygon's roof edge as an obstacle, as [`outline_obstacle_lane`] has a flat one's:
+/// the oblique view strokes it with the symbol's outline, half a point wide at least
+/// (`effects::extrude`); a tilted view edges every roof 0.6 points wide (`effects::extrude_tilted`).
+fn roof_obstacle_lane(sym: &Symbol, tilted: bool, px_per_point: f32) -> Option<(f32, f32)> {
+    let (shown, width) = if tilted { (true, 0.6) } else { (sym.stroke.a() > 0, sym.stroke_width.max(0.5)) };
+    let reach = width.max(MIN_STROKE_PX / px_per_point) / 2.0;
+    (shown && reach.is_finite()).then_some((0.0, reach))
+}
+
+/// The rings of a polygon's path (`Ctx::polygon_path`, in device pixels), closed, in points.
+fn path_rings(path: &tiny_skia::Path, px_per_point: f64) -> Vec<Vec<Coord>> {
+    let at = |p: tiny_skia::Point| Coord::new(f64::from(p.x) / px_per_point, f64::from(p.y) / px_per_point);
+    let mut rings: Vec<Vec<Coord>> = Vec::new();
+    for segment in path.segments() {
+        match segment {
+            tiny_skia::PathSegment::MoveTo(p) => rings.push(vec![at(p)]),
+            // (A polygon's path holds straight segments only.)
+            tiny_skia::PathSegment::LineTo(p) => {
+                if let Some(ring) = rings.last_mut() {
+                    ring.push(at(p));
+                }
+            }
+            tiny_skia::PathSegment::Close => {
+                if let Some(ring) = rings.last_mut()
+                    && let Some(&first) = ring.first()
+                {
+                    ring.push(first);
+                }
+            }
+            _ => {}
+        }
+    }
+    rings
+}
+
+/// Calls `emit` with points along `parts` (lines in map coordinates, put on the screen by
+/// `screen`), `step` points apart, those within `rect` (left, top, right, bottom) only: a segment
+/// is cut to it first, so a line crossing the view from far off costs what shows. `emit` says
+/// whether to go on, and this answers whether it did to the end. A stopped frame (see `cancel`) stops it, checked every few thousand vertices:
+/// a line may have millions. (On a globe a part is bent into its arcs before this, whole and with
+/// no check, as the drawing bends it.)
+fn sample_line(
+    parts: &[Vec<Coord>],
+    screen: &impl Fn(Coord) -> Option<(f64, f64)>,
+    step: f64,
+    rect: [f64; 4],
+    emit: &mut impl FnMut(f32, f32) -> bool,
+) -> bool {
+    let mut walked = 0usize;
+    for part in parts {
+        // The last sample of this part: the next is taken half a step or more from it, so a line of
+        // many vertices costs by its length on the screen.
+        let mut last: Option<(f64, f64)> = None;
+        let mut before: Option<(f64, f64)> = None;
+        // Whether the segment before sampled its end, the vertex the next one starts at.
+        let mut sampled = false;
+        for &c in part {
+            walked += 1;
+            if walked.is_multiple_of(cancel::EVERY) && cancel::requested() {
+                return false;
+            }
+            let here = screen(c).filter(|(x, y)| x.is_finite() && y.is_finite());
+            if let (Some(a), Some(b)) = (before, here) {
+                // Liang-Barsky: the part of a to b inside `rect`, as fractions of it.
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let (mut t0, mut t1) = (0.0f64, 1.0f64);
+                // (Ends too far apart to measure between show no stretch.)
+                let clipped = (dx.is_finite() && dy.is_finite())
+                    && [(-dx, a.0 - rect[0]), (dx, rect[2] - a.0), (-dy, a.1 - rect[1]), (dy, rect[3] - a.1)].into_iter().all(|(p, q)| {
+                        if p == 0.0 {
+                            return q >= 0.0;
+                        }
+                        let t = q / p;
+                        if p < 0.0 {
+                            t0 = t0.max(t);
+                        } else {
+                            t1 = t1.min(t);
+                        }
+                        t0 <= t1
+                    });
+                if clipped {
+                    // What shows is no longer than the rectangle's diagonal, whatever the rounding of
+                    // where a segment with far ends was cut says.
+                    let longest = ((rect[2] - rect[0]).hypot(rect[3] - rect[1]) / step).ceil();
+                    let n = (dx.hypot(dy) * (t1 - t0) / step).ceil().min(longest).max(1.0);
+                    for i in u64::from(sampled && t0 == 0.0)..=(n as u64) {
+                        let t = t0 + (t1 - t0) * i as f64 / n;
+                        let at = (a.0 + dx * t, a.1 + dy * t);
+                        if last.is_some_and(|(x, y)| (at.0 - x).hypot(at.1 - y) < step / 2.0) {
+                            continue;
+                        }
+                        last = Some(at);
+                        if !emit(at.0 as f32, at.1 as f32) {
+                            return false;
+                        }
+                    }
+                }
+                sampled = clipped && t1 == 1.0;
+            } else {
+                sampled = false;
+            }
+            before = here;
+        }
+    }
+    true
+}
+
 /// What a frame's obstacles take, in bytes each, with the copies kept beside them (a checkpoint, a
 /// layer kept alone), the merge map, the placement's index and its grid: the list's 32 and about
 /// 220 more, measured at the worst case of one in every point of a frame (#3526).
 const OBSTACLE_BYTES: u64 = 256;
+
+/// The most samples a frame walks of its lines for obstacles: merged ones count too, so lines over
+/// one another can't make a frame walk without end. About four times what covers a large screen
+/// at a sample a point.
+const MAX_LINE_SAMPLES: usize = 8_000_000;
+
+/// [`MAX_LINE_SAMPLES`]. (A test sets its own.)
+fn max_line_samples() -> usize {
+    #[cfg(test)]
+    if let Some(n) = LINE_SAMPLES.with(std::cell::Cell::get) {
+        return n;
+    }
+    MAX_LINE_SAMPLES
+}
+
+/// The pixels of a mask read that cost the frame's walk as much as a sample.
+const MASK_PIXELS_A_SAMPLE: usize = 64;
+
+/// Whether `mask`, of a frame's device pixels, shows anything of an obstacle at (`x`, `y`) points
+/// reaching `r` (any pixel of the box round it, the reach at most [`MAX_OBSTACLE_REACH`]), and the
+/// pixels read to tell.
+fn mask_shows(mask: &tiny_skia::Mask, x: f32, y: f32, r: f32, px_per_point: f64) -> (bool, usize) {
+    let r = r.min(MAX_OBSTACLE_REACH);
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    // The pixels from `lo` to `hi` points, within the `n` there are; empty off the picture.
+    let span = |lo: f32, hi: f32, n: usize| {
+        let px = |v: f32| f64::from(v) * px_per_point;
+        (px(lo).floor().max(0.0) as usize).min(n)..(px(hi).floor() + 1.0).clamp(0.0, n as f64) as usize
+    };
+    let across = span(x - r, x + r, w);
+    let mut read = 0;
+    let shown = span(y - r, y + r, h).any(|row| {
+        read += across.len();
+        mask.data().get(row * w..(row + 1) * w).and_then(|line| line.get(across.clone())).is_some_and(|px| px.iter().any(|v| *v > 0))
+    });
+    (shown, read)
+}
 
 /// The fewest obstacles a frame may hold, whatever memory is free: about 60 MB, more than any view
 /// of a few thousand points makes.
@@ -9594,6 +10072,8 @@ fn obstacle_limit() -> usize {
 
 #[cfg(test)]
 thread_local! {
+    /// The samples a frame walks of its lines, set for a test.
+    static LINE_SAMPLES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// A limit set for a test, in place of the memory's.
     static OBSTACLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The rows of an obstacle layer that reached their projection, for a test.
@@ -9650,7 +10130,8 @@ impl ObstacleMerge {
     }
 }
 
-/// The points labels keep off ([`Obstacle`]), their boxes in a grid of their own.
+/// The points, and samples of lines, labels keep off ([`Obstacle`]), their boxes in a grid of
+/// their own.
 struct Obstacles {
     /// Made with the first point kept: a frame with none makes none.
     grid: Option<LabelGrid>,
@@ -9718,7 +10199,7 @@ pub struct ShadowsSaid {
     /// Why layers were drawn without them, each once, named by the layer ("Relief: its cast
     /// shadows aren't drawn: …"); then what else the frames drew otherwise than their layers
     /// ask, each once ("Roads: dashed lines are drawn solid …", see `approximations`).
-    pub notices: Vec<String>,
+    pub notices: Vec<rustgis_data::loss::Note>,
     /// What each of [`Self::notices`] is, in the same order, for whoever says them once each:
     /// a cast-shadow notice by its text, an approximation by its kind
     /// (`approximated\0{kind}`, as the map view keys them), whose text carries a count that
@@ -9742,8 +10223,8 @@ pub fn shadows_said<T>(f: impl FnOnce() -> T) -> (T, ShadowsSaid) {
 /// What frames drawn on this thread since the last call said of their cast shadows, and what
 /// else they approximated ([`approximations::take`]).
 fn take_said() -> ShadowsSaid {
-    let mut notices = take_shadow_notices();
-    let mut keys = notices.clone();
+    let mut keys = take_shadow_notices();
+    let mut notices: Vec<_> = keys.iter().map(rustgis_data::loss::Note::from).collect();
     for (kind, e) in approximations::take_keyed(&[]) {
         let key = notice_key(&kind);
         if !keys.contains(&key) {
@@ -9767,7 +10248,7 @@ pub fn notice_key(kind: &str) -> String {
 /// drawn on worker threads handed over to `relays` ([`ApproximationRelay::hand_over`]), each kind
 /// once, as (kind, notice): what the map view says after each frame it shows, each kind once a
 /// project (see `approximations`). Exports and pages read it through [`shadows_said`] instead.
-pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, String)> {
+pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, rustgis_data::loss::Note)> {
     approximations::take_keyed(relays)
 }
 
@@ -9938,26 +10419,39 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
 pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, String> {
     let revisions = archive_revisions([&*map]);
     let mut failed_source = None;
-    let result = render_drawing_inner(map, view, &mut failed_source);
-    revisions.finish(map, failed_source, result, "could not draw the map")
+    match render_drawing_inner(map, view, &mut failed_source) {
+        Ok(drawing) => revisions.finish(map, failed_source, Some(drawing), "could not draw the map"),
+        Err(why) => revisions.finish(map, failed_source, None, &why),
+    }
 }
 
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
-fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Option<vector::Drawing> {
-    let r = render_complete_recorded(map, view, failed_source)?;
+fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
+    let r = render_complete_recorded(map, view, failed_source).ok_or_else(|| "could not draw the map".to_string())?;
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    if cancel::requested() {
+        return Err(rustgis_data::DataError::Cancelled.to_string());
+    }
+    if let Some((_, why)) = r.partial.first() {
+        return Err(format!("{why}, so the drawing isn't written"));
+    }
+    if let Some(l) = r.pending_in_place.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
+        return Err(format!("{}: its tiles are still on their way: export again once the map has drawn it", l.name));
+    }
     let mut pm = match r.recorded {
         Some(c) => c,
         None => {
             // Not recorded: its pixels, placed on a recording.
-            let mut c = Canvas::recording(r.pixmap.width(), r.pixmap.height())?;
+            let mut c =
+                Canvas::recording(r.pixmap.width(), r.pixmap.height()).ok_or_else(|| "could not allocate the drawing".to_string())?;
             c.draw_pixmap(0, 0, r.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             c
         }
     };
-    draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), view.pixels_per_point as f32);
+    draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
-    draw_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32, (0.0, 0.0));
-    pm.into_drawing()
+    draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
 /// A map layer's name as a recording's layer is named (#1815): a layer with none is named after
@@ -9970,28 +10464,39 @@ fn layer_name(layer: &rustgis_map::Layer) -> String {
 /// as a layer of their own, "Labels: <layer>" (#1815): drawn in the placement's order, as the
 /// pixels draw them (labels can overlap: pinned ones, a class that shows all), each run of one
 /// layer's labels is marked as that layer, so one layer can be several runs.
-pub(crate) fn draw_labels(pm: &mut Canvas, (unplaced, labels, layers): (&[PlacedLabel], &[PlacedLabel], &[(u32, String)]), ppp: f32) {
-    for l in unplaced {
-        text::draw(pm, l, ppp);
-    }
-    // Recorded, there is a layer for each label (see `render_frame`); without, no layers.
-    if !pm.is_recording() || layers.len() != labels.len() {
-        for l in labels {
-            text::draw(pm, l, ppp);
-        }
-        return;
-    }
-    let mut shown = None;
-    for (l, (id, name)) in labels.iter().zip(layers) {
-        if shown != Some(*id) {
-            if *id == u32::MAX {
-                pm.layer(None);
-            } else {
-                pm.layer_with_id(&format!("Labels: {name}"), u64::from(*id));
+pub(crate) fn draw_labels(
+    pm: &mut Canvas,
+    (unplaced, labels, layers): (&[PlacedLabel], &[PlacedLabel], &LabelLayers),
+    map: &Map,
+    ppp: f32,
+) {
+    let names: std::collections::HashMap<_, _> = if layers.placed.is_empty() && layers.unplaced.is_empty() {
+        Default::default()
+    } else {
+        map.layers.iter().map(|layer| (layer.id, layer_name(layer))).collect()
+    };
+    for (labels, ids, record) in [(unplaced, &layers.unplaced, false), (labels, &layers.placed, pm.is_recording())] {
+        let mut layer = None;
+        let mut shown = None;
+        for (at, label) in labels.iter().enumerate() {
+            let id = ids.get(at).copied().filter(|id| *id != u32::MAX);
+            if shown != id {
+                // Flush the previous layer before entering this one. The label order is the
+                // placement's order, so a layer can occur in several separate runs.
+                drop(layer.take());
+                let name = id.and_then(|id| names.get(&id));
+                layer = name.map(|name| approximations::NamedLayer::new(name));
+                if record {
+                    if let (Some(id), Some(name)) = (id, name) {
+                        pm.layer_with_id(&format!("Labels: {name}"), u64::from(id));
+                    } else {
+                        pm.layer(None);
+                    }
+                }
+                shown = id;
             }
-            shown = Some(*id);
+            text::draw(pm, label, ppp);
         }
-        text::draw(pm, l, ppp);
     }
     pm.layer(None);
 }
@@ -10022,11 +10527,9 @@ pub fn render_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
 fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
     let r = render_exported(map, view)?;
     let mut pm = Canvas::from_pixmap(r.pixmap);
-    for l in r.unplaced.iter().chain(&r.labels) {
-        text::draw(&mut pm, l, view.pixels_per_point as f32);
-    }
+    draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
-    draw_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32, (0.0, 0.0));
+    draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
     Ok(pm.into_pixmap())
 }
 
@@ -10034,13 +10537,13 @@ fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
 pub struct Placed {
     /// The pixels, premultiplied as tiny-skia keeps them.
     pub pixmap: Pixmap,
-    /// The credits the map's tile layers ask for, for the file to keep.
+    /// The map's credits (its tile layers' and its other layers'), for the file to keep.
     pub credits: Vec<String>,
     /// Why parts of it may be empty: tiles or streamed data still on their way when the wait
     /// ran out, tile layers that couldn't be drawn. In a picture placed on the ground a gap looks
     /// like data, so an export says these. And what it drew otherwise than its layers ask (a
     /// dashed line drawn solid, see `approximations`), which it says too.
-    pub gaps: Vec<String>,
+    pub gaps: Vec<rustgis_data::loss::Note>,
 }
 
 /// A map drawn as data, for an image placed on the ground (a GeoTIFF of the view): its layers
@@ -10057,9 +10560,7 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     let r = render_exported(map, view).map(|mut r| {
         // Label drawing can report omissions too; keep them inside this export's notice scope.
         let mut pm = Canvas::from_pixmap(r.pixmap);
-        for l in r.unplaced.iter().chain(&r.labels) {
-            text::draw(&mut pm, l, view.pixels_per_point as f32);
-        }
+        draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
         r.pixmap = pm.into_pixmap();
         r
     });
@@ -10069,21 +10570,20 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     approximations::restore(approximated_before);
     let r = r?;
     // Tile layers that couldn't be drawn are among what it approximated (see `complete`).
-    let mut gaps = shadows;
+    let mut gaps: Vec<_> = shadows.into_iter().map(rustgis_data::loss::Note::from).collect();
     gaps.extend(approximated);
     if to_come {
         gaps.push(
             "made without the cast shadows or sky visibility still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-                .to_string(),
+                .into(),
         );
     }
     if r.tiles_pending {
-        gaps.push("some tiles were still on their way when the export stopped waiting, so parts of tile layers are empty: export again once the map has drawn them".to_string());
+        gaps.push("some tiles were still on their way when the export stopped waiting, so parts of tile layers are empty: export again once the map has drawn them".into());
     }
     if r.data_pending {
         gaps.push(
-            "streamed layers were still reading the view, so some features are missing: export again once the map has drawn them"
-                .to_string(),
+            "streamed layers were still reading the view, so some features are missing: export again once the map has drawn them".into(),
         );
     }
     revisions.finish(map, None, Some(Placed { pixmap: r.pixmap, credits: r.attribution, gaps }), "could not draw the map")
@@ -10109,20 +10609,51 @@ fn render_exported(map: &mut Map, view: &View) -> Result<Rendered, String> {
     Ok(r)
 }
 
-/// The size of the tile layers' credits, in points.
+/// The size of the map's credits, in points.
 pub(crate) const ATTRIBUTION_SIZE: f32 = 9.0;
 /// How far in from the right edge they end, in points.
 pub(crate) const ATTRIBUTION_MARGIN: f32 = 4.0;
 
-/// The tile layers' credits as [`draw_attribution`] writes them, and their whole width in points;
-/// none when there are none.
-pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32)> {
-    if attribution.is_empty() {
+/// The most characters a line of the credit line holds: what one line of text draws
+/// (`text::shape`).
+pub(crate) const ATTRIBUTION_CHARS: usize = 500;
+
+/// The map's credits as [`draw_attribution`] writes them, their width in points (that of the widest
+/// of their lines, as `text::draw` lays them out: a credit typed with line breaks is not one long
+/// run), and how many credits are left out: whole credits are kept, in order, while their line
+/// holds [`ATTRIBUTION_CHARS`], so none is cut partway. None when there are none; empty text when
+/// every one is left out.
+pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32, usize)> {
+    let mut text = String::new();
+    let mut left_out = 0;
+    for credit in attribution {
+        let joined = if text.is_empty() { credit.clone() } else { format!("{text} | {credit}") };
+        if text::lines(&joined).any(|line| line.chars().nth(ATTRIBUTION_CHARS).is_some()) {
+            left_out += 1;
+        } else {
+            text = joined;
+        }
+    }
+    if text.is_empty() && left_out == 0 {
         return None;
     }
-    let text = attribution.join(" | ");
-    let tw = text::measure(&text, ATTRIBUTION_SIZE, false);
-    Some((text, tw))
+    let tw = text::lines(&text).map(|line| text::measure(line, ATTRIBUTION_SIZE, false)).fold(0.0, f32::max);
+    Some((text, tw, left_out))
+}
+
+/// What a layout frame says of credits its credit line leaves out: without a count, as the frames
+/// of one export are said together and often leave out the same credits.
+pub(crate) fn credits_left_out_of_a_frame_notice() -> String {
+    format!(
+        "credits left out of a map frame's credit line, which holds {ATTRIBUTION_CHARS} characters; fewer credited layers, or shorter credits, would show them"
+    )
+}
+
+/// What an export says of `n` credits the credit line leaves out.
+pub(crate) fn credits_left_out_notice(n: usize) -> String {
+    format!(
+        "{n} of the map's credits left out of its credit line, which holds {ATTRIBUTION_CHARS} characters; fewer credited layers, or shorter credits, would show them"
+    )
 }
 
 /// Where [`draw_attribution`] centres a credit `tw` points wide across a canvas `w` points wide,
@@ -10134,11 +10665,47 @@ pub(crate) fn attribution_center(w: f32, tw: f32, right: f32) -> f32 {
     (w - right - half - ATTRIBUTION_MARGIN).max(half)
 }
 
-/// The tile layers' credits, small, in the bottom-right corner: `inset` points further in (up
+/// Whether a credit `tw` points wide runs past the edges of a canvas `w` points wide, so that its
+/// ends are cut off ([`attribution_center`] keeps one that fits inside).
+pub(crate) fn credit_cut_off(w: f32, tw: f32) -> bool {
+    tw > w
+}
+
+/// What an export says of a credit `over` points wider than the picture: by how many whole points
+/// (rounded up, so a small overrun never reads 0), and what would show it whole.
+pub(crate) fn credit_overrun_notice(over: f32) -> String {
+    let points = over.ceil().max(1.0) as u32;
+    let unit = if points == 1 { "point" } else { "points" };
+    format!(
+        "the map's credits are {points} {unit} wider than the picture, so their ends are cut off; fewer credited layers, or a wider picture, would show them whole"
+    )
+}
+
+/// [`draw_attribution`] on a map drawn for an export, which says when the credit is cut off, and by
+/// how many points it is wider than the picture (#3581). Said here, not in [`draw_attribution`],
+/// which a layout's frame draws with a notice of its own.
+fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
+    let w = pm.width() as f32 / ppp;
+    if let Some((_, tw, left_out)) = attribution_text(attribution) {
+        if credit_cut_off(w, tw) {
+            approximations::note("\0credits cut".to_string(), credit_overrun_notice(tw - w));
+        }
+        if left_out > 0 {
+            approximations::note_loss(
+                "\0credits left out".to_string(),
+                rustgis_data::loss::LossCode::DroppedCopyright,
+                credits_left_out_notice(left_out),
+            );
+        }
+    }
+    draw_attribution(pm, attribution, ppp, (0.0, 0.0));
+}
+
+/// The map's credits, small, in the bottom-right corner: `inset` points further in (up
 /// from the bottom, in from the right), to keep clear of what sits along those edges.
 pub(crate) fn draw_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32, (bottom, right): (f32, f32)) {
     let (w, h) = (pm.width() as f32 / ppp, pm.height() as f32 / ppp);
-    let Some((text, tw)) = attribution_text(attribution) else { return };
+    let Some((text, tw, _)) = attribution_text(attribution).filter(|(text, ..)| !text.is_empty()) else { return };
     let size = ATTRIBUTION_SIZE;
     let label = PlacedLabel {
         text,
@@ -10192,6 +10759,88 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_cancelled_vector_export_returns_no_drawing() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        struct AfterBand(AtomicU64);
+        impl rustgis_data::progress::Probe for AfterBand {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed) >= 128
+            }
+            fn begin(&self, _: u64) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+            fn advance(&self, n: u64) {
+                self.0.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let r = crate::testing::grid(rustgis_data::raster::Crs::WebMercator, (-150.0, 150.0), 10.0, (30, 30), |_, _| 50.0).unwrap();
+        let mut layer = rustgis_map::RasterLayer::from_path(r, "unused.tif");
+        layer.in_place = true;
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.add_raster("raster", layer);
+        let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1.0), sky: false };
+        // The same real vector-export entry point succeeds before cancellation is installed.
+        assert!(render_drawing(&mut map, &view).is_ok());
+        let probe = Arc::new(AfterBand(AtomicU64::new(0)));
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        assert!(render_drawing(&mut map, &view).is_err());
+        assert_eq!(probe.0.load(Ordering::Relaxed), 128);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_failed_raster_returns_no_vector_drawing() {
+        use rustgis_data::raster::cog::{self, Example};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        struct RemoveAfterBand {
+            path: std::path::PathBuf,
+            rows: AtomicU64,
+        }
+        impl rustgis_data::progress::Probe for RemoveAfterBand {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, n: u64) {
+                if self.rows.fetch_add(n, Ordering::Relaxed) == 0 {
+                    std::fs::remove_file(&self.path).unwrap();
+                    rustgis_tiles::cog::forget_local_file(self.path.to_str().unwrap());
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fails-after-band.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 4096, tile: 128, ..Example::default() })).unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(path.to_str().unwrap()).unwrap();
+        let mut layer = rustgis_map::RasterLayer::from_path(r, path.to_str().unwrap());
+        layer.in_place = true;
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.add_raster("raster", layer);
+        let view = View {
+            width: 317.0,
+            height: 389.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(10.47, 45.4)), 60.0),
+            sky: false,
+        };
+        assert!(render_drawing(&mut map, &view).is_ok());
+        let probe = Arc::new(RemoveAfterBand { path, rows: AtomicU64::new(0) });
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        let why = render_drawing(&mut map, &view).err().expect("an incomplete raster must fail the drawing");
+        assert!(why.starts_with("raster: "), "{why}");
+        assert_eq!(probe.rows.load(Ordering::Relaxed), 128);
+    }
+
     /// Labels of two map layers that overlap (a class that shows all, a pinned label) are
     /// recorded in the placement's order, as the pixels draw them, so the one on top stays on
     /// top: each run of one layer's labels is marked as that layer, and its runs are one PDF
@@ -10200,10 +10849,13 @@ mod tests {
     fn overlapping_labels_of_two_layers_keep_their_order() {
         use crate::vector::Item;
         let labels = [label("Aa", 10.0, None, 0.0), label("Bb", 12.0, None, 0.0), label("Cc", 14.0, None, 0.0)];
-        let layers = [(1, "Rios".to_string()), (2, "Cidades".to_string()), (1, "Rios".to_string())];
+        let mut map = Map::new("Map");
+        let rivers = map.add_dataset(Dataset::new("Rios", GeometryType::Polyline, Vec::new()));
+        let cities = map.add_dataset(Dataset::new("Cidades", GeometryType::Point, Vec::new()));
+        let layers = LabelLayers { placed: vec![rivers, cities, rivers], ..Default::default() };
         let record = || {
             let mut pm = Canvas::recording(120, 40).unwrap();
-            draw_labels(&mut pm, (&[], &labels, &layers), 1.0);
+            draw_labels(&mut pm, (&[], &labels, &layers), &map, 1.0);
             pm.into_drawing().unwrap()
         };
         let (_, _, items) = record().finish();
@@ -16511,6 +17163,34 @@ mod tests {
         let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("gpu scene") };
         let kinds = cmd_kinds(&scene);
         assert!(kinds.contains(&"image") && !kinds.contains(&"points"), "{kinds:?}");
+    }
+
+    /// Proportional Symbols size a point layer's stacked marks with each feature's value (#3400).
+    #[test]
+    fn proportional_symbols_draw_a_point_layers_marks_at_each_features_size() {
+        use rustgis_map::{LineMark, LineMarkers, Marker};
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("p", GeometryType::Point, vec![rustgis_data::Field::new("a", rustgis_data::FieldType::Double)]);
+        for (x, v) in [(-0.6, 0.0), (0.6, 100.0)] {
+            d.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![rustgis_data::Value::Float(v)]);
+        }
+        let id = m.add_dataset(d);
+        let base = Symbol { size: 10.0, ..Symbol::default_for(GeometryType::Point, 0) };
+        let circle = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 10.0, ..LineMarkers::default() };
+        if let Some(l) = m.layer_mut(id) {
+            l.renderer =
+                rustgis_map::Renderer::Proportional { field: "a".into(), base, min_size: 5.0, max_size: 40.0, min: 0.0, max: 100.0 };
+            l.line_strokes =
+                vec![LineStroke { color: Some(Rgba::rgb(255, 0, 0)), width: Some(0.0), markers: Some(circle), ..LineStroke::default() }];
+        }
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+        let r = render(&mut m, &view).unwrap();
+        // The red pixels across the row through the points, left of the centre and right of it.
+        let red = |x: u32| r.pixmap.pixel(x, 100).is_some_and(|p| p.red() > 200 && p.green() < 60 && p.alpha() > 200);
+        let (small, large) = ((0..100).filter(|&x| red(x)).count(), (100..200).filter(|&x| red(x)).count());
+        assert!((3..=8).contains(&small) && (34..=42).contains(&large), "small {small}, large {large} px across");
     }
 
     #[test]

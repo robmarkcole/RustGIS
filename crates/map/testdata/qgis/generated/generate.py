@@ -1524,6 +1524,203 @@ def layout_legends():
 
 
 attempt("layout legends", layout_legends)
+
+
+# A sheet with map grids (piece 12b): a measured grid in the map's own system, with ticks inside
+# and annotations inside the map (as RustGIS draws a grid), and a second grid on the same map,
+# which a RustGIS frame doesn't draw; and a graticule of crosses in degrees, minutes and seconds,
+# with a zebra frame and annotations outside, said as drawn differently.
+def layout_grids():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemMapGrid, QgsLayoutExporter, QgsTextFormat
+    from qgis.PyQt.QtGui import QFont
+    mm = Qgis.LayoutUnit.Millimeters
+    G = QgsLayoutItemMapGrid
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Grids")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Grids")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    fmt = QgsTextFormat()
+    fmt.setFont(QFont("DejaVu Sans"))
+    fmt.setSize(8)
+
+    def map_at(x, w):
+        m = QgsLayoutItemMap(lay)
+        lay.addLayoutItem(m)
+        m.attemptMove(QgsLayoutPoint(x, 20, mm))
+        m.attemptResize(QgsLayoutSize(w, 120, mm))
+        m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+        m.setFrameEnabled(True)
+        return m
+
+    m = map_at(10, 120)
+    g = G("Measured", m)
+    m.grids().addGrid(g)
+    g.setIntervalX(500)
+    g.setIntervalY(500)
+    g.setFrameStyle(G.FrameStyle.InteriorTicks)
+    g.setFrameWidth(2)
+    g.setAnnotationEnabled(True)
+    g.setAnnotationPrecision(0)
+    g.setAnnotationTextFormat(fmt)
+    for side in (G.BorderSide.Left, G.BorderSide.Right, G.BorderSide.Top, G.BorderSide.Bottom):
+        g.setAnnotationPosition(G.AnnotationPosition.InsideMapFrame, side)
+    second = G("Second", m)
+    m.grids().addGrid(second)
+    second.setIntervalX(100)
+    second.setIntervalY(100)
+    off = G("Off", m)
+    m.grids().addGrid(off)
+    off.setEnabled(False)
+    n = map_at(160, 105)
+    d = G("Degrees", n)
+    n.grids().addGrid(d)
+    d.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    d.setStyle(G.GridStyle.Cross)
+    d.setIntervalX(0.005)
+    d.setIntervalY(0.005)
+    d.setFrameStyle(G.FrameStyle.Zebra)
+    d.setAnnotationEnabled(True)
+    d.setAnnotationFormat(G.AnnotationFormat.DegreeMinuteSecond)
+    d.setAnnotationTextFormat(fmt)
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-grids")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Grids.png"), settings)
+
+
+attempt("layout grids", layout_grids)
+
+
+# Print layouts' attribute tables (piece 12c): a table of the points as QGIS makes one (every
+# field, the GeoPackage's fid among them); one of a heading of its own, an expression column, the
+# five largest values first and a second frame; and one on a page without a map.
+def layout_tables():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutExporter, QgsLayoutTableColumn, QgsLayoutMultiFrame
+    from qgis.PyQt.QtGui import QFont
+    from qgis.PyQt.QtCore import Qt
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Tables")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Tables")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    page = QgsLayoutItemPage(lay)
+    page.setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    lay.pageCollection().addPage(page)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 10, mm))
+    m.attemptResize(QgsLayoutSize(120, 90, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    fmt = QgsTextFormat()
+    fmt.setFont(QFont("DejaVu Sans"))
+    fmt.setSize(8)
+
+    def table(x, y, w, h, page=0):
+        t = QgsLayoutItemAttributeTable.create(lay)
+        t.setVectorLayer(pts)
+        t.setHeaderTextFormat(fmt)
+        t.setContentTextFormat(fmt)
+        lay.addMultiFrame(t)
+        f = QgsLayoutFrame(lay, t)
+        f.attemptMove(QgsLayoutPoint(x, y, mm), page=page)
+        f.attemptResize(QgsLayoutSize(w, h, mm))
+        t.addFrame(f)
+        return t
+
+    table(140, 10, 145, 90).refresh()
+    t = table(10, 110, 100, 30)
+    name = QgsLayoutTableColumn("Place")
+    name.setAttribute("name")
+    value = QgsLayoutTableColumn("value")
+    value.setAttribute("value")
+    twice = QgsLayoutTableColumn("Twice")
+    twice.setAttribute('"value" * 2')
+    t.setColumns([name, value, twice])
+    by = QgsLayoutTableColumn()
+    by.setAttribute("value")
+    by.setSortOrder(Qt.SortOrder.DescendingOrder)
+    t.setSortColumns([by])
+    t.setMaximumNumberOfFeatures(5)
+    f2 = QgsLayoutFrame(lay, t)
+    f2.attemptMove(QgsLayoutPoint(120, 110, mm))
+    f2.attemptResize(QgsLayoutSize(100, 30, mm))
+    t.addFrame(f2)
+    t.refresh()
+    table(10, 10, 145, 90, page=1).refresh()
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-tables")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Tables.png"), settings)
+
+
+attempt("layout tables", layout_tables)
+
+
+# A layout's atlas (piece 12c of #882, second part): the polygons as its coverage layer, its pages
+# named by their "name", a map following it at its margin and an overview map that doesn't, and a
+# label printing the page's name, its number and how many pages there are.
+def layout_atlas():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutExporter
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.setTitle("Atlas")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Atlas")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 20, mm))
+    m.attemptResize(QgsLayoutSize(180, 150, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    m.setAtlasDriven(True)
+    m.setAtlasMargin(0.25)
+    m.setAtlasScalingMode(QgsLayoutItemMap.AtlasScalingMode.Auto)
+    o = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(o)
+    o.attemptMove(QgsLayoutPoint(200, 20, mm))
+    o.attemptResize(QgsLayoutSize(87, 70, mm))
+    o.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    o.setFrameEnabled(True)
+    title = QgsLayoutItemLabel(lay)
+    lay.addLayoutItem(title)
+    title.setText("[% @atlas_pagename %], page [% @atlas_featurenumber %] of [% @atlas_totalfeatures %]")
+    title.attemptMove(QgsLayoutPoint(10, 5, mm))
+    title.attemptResize(QgsLayoutSize(180, 10, mm))
+    atlas = lay.atlas()
+    atlas.setCoverageLayer(polys)
+    atlas.setPageNameExpression('"name"')
+    atlas.setEnabled(True)
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-atlas")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    atlas.beginRender()
+    atlas.seekTo(0)
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Atlas.png"), settings)
+    atlas.endRender()
+
+
+attempt("layout atlas", layout_atlas)
 attempt("all styles project", all_styles)
 
 

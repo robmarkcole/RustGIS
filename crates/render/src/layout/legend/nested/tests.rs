@@ -39,6 +39,8 @@ fn options(sizes: LegendSizes) -> LegendOptions<'static> {
         text_size: rustgis_map::layout::LEGEND_TEXT_PT,
         sizes,
         patch: Default::default(),
+        face: Default::default(),
+        styles: Default::default(),
     }
 }
 
@@ -289,7 +291,14 @@ fn every_mark_stands_on_the_base_and_its_leader_meets_its_top() {
                 let mut pm = Pixmap::new(800, 800).unwrap();
                 pm.fill(tiny_skia::Color::WHITE);
                 crate::canvas::with_canvas(&mut pm, |c| {
-                    draw(c, (0.0, 0.0, 400.0), (l, &block), (opacity, 1e6), (1.0, 4.0), (500.0, none));
+                    draw(
+                        c,
+                        (0.0, 0.0, 400.0),
+                        (l, &block),
+                        (opacity, 1e6),
+                        (1.0, 4.0),
+                        (500.0, none, none, Default::default(), Default::default()),
+                    );
                 });
                 let rows: Vec<u32> = (0..800).filter(|&y| (0..800).any(|x| pm.pixel(x, y).unwrap().green() < 235)).collect();
                 let (top, bottom) = (rows[0] as f32, rows[rows.len() - 1] as f32 + 1.0);
@@ -383,4 +392,61 @@ fn a_mark_that_does_not_show_gets_no_edge() {
     assert_eq!(edged(&entry.symbol, &[], 1.0, INK).0, entry.symbol);
     let LegendRow::Sizes(_, plain) = block(l, vec![entry], 1e6) else { panic!() };
     assert_eq!(plain[0].1.height(), 0.0);
+}
+
+#[test]
+fn a_nested_blocks_labels_are_drawn_in_the_legends_face() {
+    if !crate::fonts::serif_available() {
+        return;
+    }
+    let map = circles(8.0, 40.0, 0.0);
+    let draw = |face: crate::text::Face| {
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+            let opts = LegendOptions { face, ..options(LegendSizes::Nested) };
+            legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, opts, INK, 1.0);
+        });
+        pm
+    };
+    let serif = draw(crate::text::Face { serif: true, ..Default::default() });
+    assert!(draw(Default::default()).data() != serif.data());
+}
+
+#[test]
+fn a_nested_blocks_labels_take_the_label_levels_weight_and_colour() {
+    use rustgis_map::layout::{LegendLevel, LegendStyles};
+    let map = circles(8.0, 40.0, 0.0);
+    let draw = |label: LegendLevel| {
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+            let opts = LegendOptions { styles: LegendStyles { label, ..Default::default() }, ..options(LegendSizes::Nested) };
+            legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, opts, INK, 1.0);
+        });
+        pm
+    };
+    let plain = draw(Default::default());
+    assert!(draw(LegendLevel { bold: Some(true), ..Default::default() }).data() != plain.data(), "bold");
+    let blue = draw(LegendLevel { color: Some(Rgba::rgb(0, 0, 220)), ..Default::default() });
+    let blues = |pm: &Pixmap| pm.pixels().iter().any(|p| p.blue() > 150 && p.red() < 90 && p.green() < 90);
+    assert!(blues(&blue) && !blues(&plain), "colour");
+}
+
+#[test]
+fn a_nested_blocks_larger_labels_take_taller_lines() {
+    use rustgis_map::layout::{LegendLevel, LegendStyles};
+    let map = circles(8.0, 40.0, 0.0);
+    let rows = legend_rows(&map, None, &options(LegendSizes::Nested));
+    let block = rows.iter().find_map(|row| if let LegendRow::Sizes(_, block) = row { Some(block) } else { None }).unwrap();
+    let sides = symbol_sides(&rows, 1e6);
+    for (size, line) in [(1.5, LINE * 1.5), (0.5, LINE)] {
+        let label = LegendLevel { size: Some(size), ..Default::default() };
+        let look = Look { styles: LegendStyles { label, ..Default::default() }, ..Look::default() };
+        let sizes = RowSizes::of(&rows, &sides, 1.0, look);
+        let m = Measured::new(&rows, &sides, &sizes);
+        assert!(m.heights.contains(&places(&heights(block), line).2), "{size}: {:?}", m.heights);
+    }
 }

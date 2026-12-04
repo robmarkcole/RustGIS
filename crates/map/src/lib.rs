@@ -324,6 +324,11 @@ pub struct Layer {
     /// after saving and reopening the project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anonymous: bool,
+    /// Who the data is from, for the map's credit line and a publication's sources: `None` takes
+    /// what the file says (a GeoTIFF's Copyright tag), `Some("")` shows none, and other text
+    /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
     /// Process-local identity, preserved by snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
@@ -460,6 +465,7 @@ impl Layer {
             synced: _,
             connection: _,
             anonymous: _,
+            credit: _,
             instance_id: _,
             replacement_rev: _,
             projected: _,
@@ -739,6 +745,7 @@ impl Layer {
             synced: None,
             connection: String::new(),
             anonymous: false,
+            credit: None,
             projected: Default::default(),
             projected_own: false,
             display: None,
@@ -770,6 +777,21 @@ impl Layer {
         l.labels.enabled = false;
         l.raster = Some(raster);
         l
+    }
+
+    /// The credit the map shows for this layer: its own (`credit`), or else [`Self::file_credit`];
+    /// `None` when there is none or it is set to show none.
+    pub fn credit_shown(&self) -> Option<&str> {
+        match &self.credit {
+            Some(c) => Some(c.trim()).filter(|c| !c.is_empty()),
+            None => self.file_credit(),
+        }
+    }
+
+    /// The credit the layer's file gives: a raster's Copyright tag.
+    pub fn file_credit(&self) -> Option<&str> {
+        let data = self.raster.as_ref().and_then(|r| r.data.as_ref())?;
+        data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
     }
 
     /// A graphics layer.
@@ -1414,6 +1436,22 @@ impl Layer {
         kind != GeometryType::None && (self.geometry_type() == kind || self.geometry_kinds.contains(&self.dataset.features, kind))
     }
 
+    /// Whether the layer is drawn as clusters or a heat map in place of its points: only a point
+    /// layer is, whatever else carries the setting.
+    pub fn bins_points(&self) -> bool {
+        self.aggregation.is_some() && self.geometry_type() == GeometryType::Point
+    }
+
+    /// Whether the layer's points, lines or polygon outlines can be obstacles for labels (#3526,
+    /// #3613, #3675): it has some and draws them (not a graphics layer, nor a point layer drawn as
+    /// clusters or a heat map, [`Self::bins_points`]), so an obstacle weight above 0 means something.
+    /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
+    pub fn takes_obstacle_weight(&self) -> bool {
+        !self.graphics
+            && !self.bins_points()
+            && [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon].into_iter().any(|k| self.has_geometry(k))
+    }
+
     /// Copies of every geometry in a map projection's coordinates (`key` names the projection),
     /// rebuilt lazily when the geometry or the projection changes. Points a projection can't show
     /// become NaN, which the renderer skips; features across a world projection's edge are cut
@@ -2024,7 +2062,8 @@ impl Layer {
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
-    /// its points are aggregated into bins, which are drawn instead of them.
+    /// its points are aggregated into bins, which are drawn instead of them. Proportional Symbols'
+    /// own rows carry the layer's marks at each size.
     pub fn with_size_legend(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
         // Not under a Size expression either: where it gives a value it wins, so the rows would
         // show sizes the map doesn't draw.
@@ -2038,6 +2077,17 @@ impl Layer {
             let like = entries.first().map_or_else(|| self.renderer.base_symbol(), |e| e.symbol);
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
+        }
+        // Proportional Symbols' rows draw the layer's marks at each size, as the map does.
+        if let Renderer::Proportional { base, .. } = &self.renderer
+            && !self.graphics
+            && !self.line_strokes.is_empty()
+            && base.size.is_finite()
+            && base.size > 0.0
+        {
+            for en in entries.iter_mut().filter(|e| e.sized && e.strokes.is_empty()) {
+                en.strokes = symbol_by::scaled_marks(&self.line_strokes, en.symbol.size / base.size);
+            }
         }
         entries
     }
@@ -2221,6 +2271,9 @@ pub struct ServiceChild {
     pub collection: String,
     pub source_url: String,
 }
+
+/// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
+pub const MAX_CREDIT: usize = 500;
 
 /// Most layer groups a map keeps (files are hostile).
 pub const MAX_GROUPS: usize = 2000;
@@ -2498,7 +2551,7 @@ impl Map {
     pub fn file_paths_mut(&mut self) -> Vec<(&mut String, bool)> {
         let mut paths = Vec::new();
         for tile in &mut self.tiles {
-            if tile.archive_file().is_some() {
+            if tile.local_file().is_some() {
                 paths.push((&mut tile.url, false));
             }
         }
@@ -3196,6 +3249,34 @@ impl Map {
         rest.extend(inner);
         rest.extend(tail);
         self.layers = rest;
+        self.settle_tiles();
+    }
+
+    /// Puts the layers `ids` back in this order, in the places they now take in the drawing
+    /// order, the other layers staying where they are (#3353). An id this map lacks is ignored, a
+    /// repeated one counts at its first place, and a layer not in `ids` is never moved.
+    pub fn restore_order(&mut self, ids: &[u32]) {
+        let mut rank: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            rank.entry(*id).or_insert(i);
+        }
+        let slots: Vec<usize> = self.layers.iter().enumerate().filter(|(_, l)| rank.contains_key(&l.id)).map(|(i, _)| i).collect();
+        let rank_at = |layers: &[Layer], i: usize| layers.get(i).and_then(|l| rank.get(&l.id)).copied().unwrap_or(usize::MAX);
+        if slots.windows(2).all(|w| match w {
+            [a, b] => rank_at(&self.layers, *a) <= rank_at(&self.layers, *b),
+            _ => true,
+        }) {
+            return;
+        }
+        // Moving: the tile layers drawn over them keep their place.
+        self.release_tiles(ids);
+        // `slots` are ascending indices of layers that exist: taken out from the highest down they
+        // are all in range, and put back from the lowest up each is at most the length so far.
+        let mut run: Vec<Layer> = slots.iter().rev().map(|i| self.layers.remove(*i)).collect();
+        run.sort_by_key(|l| rank.get(&l.id).copied().unwrap_or(usize::MAX));
+        for (slot, layer) in slots.into_iter().zip(run) {
+            self.layers.insert(slot, layer);
+        }
         self.settle_tiles();
     }
 
@@ -4190,6 +4271,7 @@ impl Layer {
             synced: _,
             connection: _,
             anonymous: _,
+            credit: _,
             instance_id: _,
             projected: _,
             projected_own: _,
@@ -4221,6 +4303,7 @@ impl Layer {
             fields: _,
             features: _,
             source: provenance,
+            dbf_encoding: _,
             crs: _,
             crs_incomplete: _,
             zm_dropped: _,
@@ -4386,6 +4469,44 @@ mod tests {
         let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("sites.fgb", None, handle));
         layer.dataset.fields = saved.iter().map(|name| Field::new(*name, FieldType::Integer)).collect();
         layer
+    }
+
+    #[test]
+    fn restore_order_reorders_only_the_listed_layers_in_their_places() {
+        let mut m = Map::new("m");
+        let ids: Vec<u32> =
+            ["a", "b", "c", "d", "e"].iter().map(|n| m.add_layer(Layer::new(0, Dataset::new(*n, GeometryType::Point, vec![])))).collect();
+        let names = |m: &Map| m.layers.iter().map(|l| l.name.as_str()).collect::<String>();
+        let at = |n: &str| m.layers.iter().find(|l| l.name == n).map(|l| l.id).unwrap_or(0);
+        assert_eq!(names(&m), "edcba", "added on top");
+        let (a, b, c, d, e) = (at("a"), at("b"), at("c"), at("d"), at("e"));
+        // The layers listed, in the places they take now (the first, third and last); d and b stay.
+        m.restore_order(&[a, c, e]);
+        assert_eq!(names(&m), "adcbe");
+        // Already in order, nothing listed, ids the map lacks, a repeated id: nothing breaks.
+        for list in [vec![a, c, e], vec![], vec![999, 1000], vec![c, c, 999]] {
+            m.restore_order(&list);
+            assert_eq!(names(&m), "adcbe", "{list:?}");
+        }
+        assert_eq!(m.layers.len(), ids.len());
+        // A tile layer drawn over a layer that stays keeps it; one over a layer that moves is
+        // handed to the next one down that stays (as `release_tiles` does), so none is lost.
+        let url = "https://a.tile.example.com/{z}/{x}/{y}.png";
+        let mut over_b = tiles::TileLayer::new("OverB", tiles::TileKind::Raster, url);
+        over_b.over = Some(b);
+        let mut over_a = tiles::TileLayer::new("OverA", tiles::TileKind::Raster, url);
+        over_a.over = Some(a);
+        m.tiles.extend([over_b, over_a]);
+        m.restore_order(&[e, c, a]);
+        assert_eq!(names(&m), "edcba");
+        let over = |m: &Map, n: &str| m.tiles.iter().find(|t| t.name == n).map(|t| t.over);
+        assert_eq!(
+            (over(&m, "OverB"), over(&m, "OverA")),
+            (Some(Some(b)), Some(Some(d))),
+            "{:?}",
+            m.tiles.iter().map(|t| (&t.name, t.over)).collect::<Vec<_>>()
+        );
+        assert_eq!(m.tiles.len(), 2);
     }
 
     #[test]

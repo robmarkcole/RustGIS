@@ -136,23 +136,26 @@ impl Placed {
     /// Says the names cut and the masks lost, after the notice of what was added (`what`: the
     /// command).
     pub(crate) fn say(&self, s: &mut Session, what: &str) {
+        use rustgis_data::loss::LossCode;
         let (map, names_cut) = (&self.map, self.names_cut);
         if names_cut > 0 {
-            s.notify(
-                format!("{what}: {names_cut} copied name(s) cut so \" copy\" and a number fit in {} characters", super::MAX_NAME),
-                false,
+            s.notify_loss(
+                LossCode::ChangedCut,
+                format!("{what}: {names_cut} copied name(s) cut so \" copy\" and a number fit in {} characters", super::MAX_NAME).into(),
             );
         }
         let (polygons, rasters) = self.unmasked.split_at(self.unmasked.len().saturating_sub(self.raster_unmasked));
-        match polygons {
-            [] => {}
-            [one] => s.notify(format!("{one} lost its mask: {map} has no polygon layer by that name"), false),
-            many => s.notify(format!("{} lost their masks: {map} has no polygon layers by those names", many.join(", ")), false),
-        }
-        match rasters {
-            [] => {}
-            [one] => s.notify(format!("{one} lost its mask: {map} has no raster layer by that name"), false),
-            many => s.notify(format!("{} lost their masks: {map} has no raster layers by those names", many.join(", ")), false),
+        // One notice for the kind, polygon and raster masks together.
+        let lost: Vec<String> = [("polygon", polygons), ("raster", rasters)]
+            .into_iter()
+            .filter_map(|(kind, layers)| match layers {
+                [] => None,
+                [one] => Some(format!("{one} lost its mask: {map} has no {kind} layer by that name")),
+                many => Some(format!("{} lost their masks: {map} has no {kind} layers by those names", many.join(", "))),
+            })
+            .collect();
+        if !lost.is_empty() {
+            s.notify_loss(LossCode::DroppedMask, lost.join("; ").into());
         }
     }
 }
@@ -261,6 +264,13 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
         let gid = m.add_group(g);
         new_groups.insert(old, gid);
         group_ids.push(gid);
+    }
+    // Adding a group gathers its layers before its subgroups exist, which can reorder them: the
+    // copied order is put back, then each group (outermost first) gathered again, as a clipboard or
+    // layer file that splits a group with another layer would leave it split. A no-op otherwise.
+    m.restore_order(&pasted);
+    for g in &group_ids {
+        m.gather_group(*g);
     }
     let map = m.name.clone();
     if mi == s.project.active_map

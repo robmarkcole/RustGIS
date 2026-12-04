@@ -60,6 +60,51 @@ impl<T: Copy + Default + PartialEq + Send + Sync + 'static> Dragged<T> {
     }
 }
 
+/// A box's width: `want`, or less where the row has less room, so it doesn't push past the pane.
+pub(crate) fn fit(ui: &Ui, want: f32) -> f32 {
+    ui.available_width().clamp(40.0, want)
+}
+
+/// Lays `add` out in a row that scrolls sideways where it is wider than the space: a toolbar of a
+/// fixed height, which can't wrap. Its scroll bar is a thin one under the row, not over the
+/// buttons, and a control reached with Tab is scrolled into view.
+pub(crate) fn scrolling_row<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    scrolling_row_inner(ui, id, false, add)
+}
+
+/// A row inside a fixed-height strip: its scroll bar floats over the bottom instead of taking
+/// height from its controls as it appears.
+pub(crate) fn floating_scrolling_row<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    scrolling_row_inner(ui, id, true, add)
+}
+
+fn scrolling_row_inner<R>(ui: &mut Ui, id: &str, floating_bar: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+            floating: floating_bar,
+            bar_width: 3.0,
+            bar_inner_margin: 1.0,
+            bar_outer_margin: 0.0,
+            ..egui::style::ScrollStyle::solid()
+        };
+        egui::ScrollArea::horizontal()
+            .id_salt(id)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                let out = ui.horizontal_centered(add).inner;
+                if let Some(focused) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
+                    && focused.gained_focus()
+                    && ui.max_rect().intersects(focused.rect)
+                {
+                    focused.scroll_to_me(None);
+                }
+                out
+            })
+            .inner
+    })
+    .inner
+}
+
 /// What a row that can be dragged to another place (`reorder`) senses (#2958): clicks, and drags
 /// unless a finger is on the screen. While a finger is down the list's drag-to-scroll must win a
 /// swipe, so the row senses clicks only and `reorder_drag` arms its drag by a long press. The
@@ -555,10 +600,7 @@ fn big_split_menu_with(
     if primary.clicked() {
         let _ = app.run_by_user(id, params);
     }
-    egui::Popup::menu(&arrow).close_behavior(close).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    show_menu(&arrow, close, |ui| menu(ui, app));
     (primary, arrow)
 }
 
@@ -630,20 +672,14 @@ fn small_button(
 /// A large button that opens a menu.
 pub fn big_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
-    egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    show_menu(&resp, egui::PopupCloseBehavior::CloseOnClick, |ui| menu(ui, app));
 }
 
 /// A large button that opens a menu with editable controls (text boxes, checkboxes, sliders).
 /// Clicks inside keep it open; action buttons close it themselves (`ui.close()`).
 pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    show_menu(&resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| menu(ui, app));
 }
 
 /// A small button that opens a menu.
@@ -688,10 +724,61 @@ fn small_menu_with(
     let on_list = crate::completion::pressed_over_menu(ui.ctx());
     let close =
         if on_list && close == egui::PopupCloseBehavior::CloseOnClickOutside { egui::PopupCloseBehavior::IgnoreClicks } else { close };
-    egui::Popup::menu(&resp).close_behavior(close).show(|ui| {
+    show_menu(&resp, close, |ui| menu(ui, app));
+}
+
+/// Shows the menu `opener` opens, closed as `close` says. Where the menu was taller than the
+/// window has room for under `opener`, its body scrolls, with a scroll bar beside its rows, so it
+/// opens there with its last rows in reach in a short window or a long language; a menu that fits
+/// is laid out as it always was.
+pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let ctx = opener.ctx.clone();
+    // Less the menu's frame, above and below, and a gap from the window's edge.
+    let room = (ctx.content_rect().bottom() - opener.rect.bottom() - 24.0).max(120.0);
+    // The menu's height last frame.
+    let tall = opener.id.with("menu_body_height");
+    let scrolls = ctx.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room);
+    // Whether the press under way began on the scroll bar: egui forgets where a press was by the
+    // time it reports the click.
+    let on_bar = opener.id.with("menu_press_on_bar");
+    let shown = egui::Popup::menu(opener).close_behavior(close).show(|ui| {
         ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
+        if scrolls {
+            // Beside the rows, not floating over them, so a press on it is told from one on a row.
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
+            ctx.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
+            // egui closes a menu on a click pressed while it was open, one on its scroll bar
+            // included; it reads that the press was so after drawing the menu. A press on the bar is
+            // forgotten as it is let go, so it only scrolls. Any other click closes the menu, and its
+            // submenus, as egui does. The press let go is settled before a new one this frame.
+            let (rows, menu) = (scroll.inner_rect, ui.min_rect());
+            let (pressed_at, released) = ui.input(|i| {
+                let pressed_at = i.events.iter().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                    _ => None,
+                });
+                (pressed_at, i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })))
+            });
+            if released && ctx.data(|d| d.get_temp::<bool>(on_bar)).unwrap_or(false) {
+                let pressed_while_open = egui::Popup::default_response_id(opener).with("press_started_while_open");
+                ctx.data_mut(|d| d.remove::<bool>(pressed_while_open));
+            }
+            if let Some(at) = pressed_at {
+                ctx.data_mut(|d| d.insert_temp(on_bar, menu.contains(at) && !rows.contains(at)));
+            }
+            return scroll.inner;
+        }
+        let top = ui.cursor().min.y;
+        let inner = add(ui);
+        let height = ui.min_rect().max.y - top;
+        ctx.data_mut(|d| d.insert_temp(tall, height));
+        inner
     });
+    if shown.is_none() {
+        ctx.data_mut(|d| d.remove::<bool>(on_bar));
+    }
+    shown.map(|r| r.inner)
 }
 
 /// A frameless button as a row of a menu or list. Such a button paints nothing behind its text,
@@ -885,7 +972,12 @@ pub fn ribbon_combo(ui: &mut Ui, id: &str, label: &str, current: &str, options: 
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool, min_size: egui::Vec2) -> Response {
     let t = Tokens::get(ui.ctx());
     let font = semibold(13.0);
-    let size = vec2(min_size.x.max(text_w(ui, label, font.clone()) + 28.0), min_size.y.max(28.0));
+    // A label wider than the room wraps, and the button grows taller, rather than wider than its pane.
+    let room = ui.available_width().max(min_size.x);
+    let wrapped = ui.painter().layout(label.to_string(), font.clone(), egui::Color32::WHITE, (room - 28.0).max(40.0));
+    let lines = wrapped.rows.len();
+    let tall = if lines > 1 { wrapped.size().y + 12.0 } else { 0.0 };
+    let size = vec2(min_size.x.max((wrapped.size().x + 28.0).min(room)), min_size.y.max(28.0).max(tall));
     let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     // Screen readers (and UI tests) find it by its label.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
@@ -899,7 +991,11 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool, min_size: egui::V
         t.green
     };
     ui.painter().rect_filled(r, CornerRadius::same(6), fill);
-    centred_label(ui, r, label, font, egui::Color32::WHITE);
+    if lines > 1 {
+        ui.painter().galley((r.center() - wrapped.size() / 2.0).round(), wrapped, egui::Color32::WHITE);
+    } else {
+        centred_label(ui, r, label, font, egui::Color32::WHITE);
+    }
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
@@ -1076,6 +1172,95 @@ pub fn picked_colour(hsva: egui::ecolor::Hsva, before: egui::ecolor::Hsva, old: 
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
+
+    /// A menu taller than the room under its button scrolls, with a scroll bar, and still closes as a
+    /// menu does: not as it scrolls or on its scroll bar, but on a click in a row that doesn't close
+    /// it itself, and on a click outside.
+    #[test]
+    fn a_menu_that_scrolls_closes_as_a_menu_does() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(300.0, 300.0)).build_ui(|ui| {
+            let opener = ui.button("Open");
+            super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                for i in 0..30 {
+                    let _ = ui.button(format!("Row {i}"));
+                }
+            });
+        });
+        let open = |h: &mut egui_kittest::Harness<'_>| {
+            h.get_by_label("Open").click();
+            // Laid out once to measure it, then scrolled.
+            h.run_steps(4);
+            assert!(h.query_by_label("Row 1").is_some(), "the menu opens");
+        };
+        open(&mut h);
+        let top = h.get_by_label("Row 1").rect().min.y;
+        h.hover_at(h.get_by_label("Row 1").rect().center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(3);
+        assert!(h.query_by_label("Row 1").is_some_and(|row| row.rect().min.y < top), "it scrolls and stays open");
+        // Its scroll bar, beside the rows: a click there keeps it open.
+        let row = h.get_by_label("Row 4").rect();
+        let bar = egui::pos2(row.max.x + 7.0, row.center().y);
+        h.event(egui::Event::PointerMoved(bar));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: bar,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Row 4").is_some(), "a click on its scroll bar keeps it open");
+        h.get_by_label("Row 3").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Row 3").is_none(), "a click in a row closes it");
+        open(&mut h);
+        let outside = egui::pos2(295.0, 295.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Row 1").is_none(), "a click outside closes it");
+    }
+
+    /// A toolbar control reached with Tab past the row's visible part is scrolled into view, so
+    /// Enter doesn't press a button out of sight.
+    #[test]
+    fn a_control_reached_with_tab_scrolls_into_view() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(200.0, 60.0)).build_ui(|ui| {
+            super::scrolling_row(ui, "test_row", |ui| {
+                for label in ["First button", "Second button", "Third button", "Last button"] {
+                    let _ = ui.button(label);
+                }
+            });
+        });
+        h.run();
+        for _ in 0..4 {
+            h.key_press(egui::Key::Tab);
+            h.run();
+        }
+        let last = h.get_by_label("Last button");
+        assert!(last.is_focused(), "Tab reached the last button");
+        let rect = last.rect();
+        assert!(rect.max.x <= 200.0 + 0.5 && rect.min.x >= -0.5, "{rect:?} is out of view");
+    }
 
     /// #2958: a long press whose row is gone when the finger lifts arms no later press, even when
     /// the row comes back under a finger already down.
