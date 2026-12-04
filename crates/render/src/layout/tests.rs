@@ -3,6 +3,7 @@ use super::*;
 mod colorbar_labels;
 mod legend_breaks;
 mod legend_font;
+mod legend_halo;
 mod legend_levels;
 mod legend_patch;
 mod legend_row;
@@ -765,6 +766,7 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     let grey = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)] };
     let bar = |ink| Bar {
@@ -884,6 +886,80 @@ fn one_tables_cut_is_its_own_of_the_pages() {
     }
 }
 
+/// A table of a layer read in place lists the rows its frame read, so it says so (#3449); a held
+/// layer's says nothing.
+#[test]
+fn a_table_of_a_layer_read_in_place_is_counted_as_partial() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let layer = |name: &str| {
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for n in 0..3 {
+            ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Int(n)]);
+        }
+        ds
+    };
+    let mut map = Map::new("m");
+    for name in ["Held", "Streamed", "Other"] {
+        map.add_dataset(layer(name));
+    }
+    for l in map.layers.iter_mut().filter(|l| l.name != "Held") {
+        l.source = Some(Default::default());
+    }
+    let mut layout = Layout::new("Page", 120.0, 90.0);
+    let frame = serde_json::json!({"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 2000000}});
+    let frame = layout.add("Frame", (0.0, 0.0, 50.0, 50.0), serde_json::from_value(frame).unwrap());
+    let table = |name: &str| serde_json::from_value(serde_json::json!({"Table": {"frame": frame, "layer": name, "rows": 3}})).unwrap();
+    let held = layout.add("Held table", (60.0, 0.0, 50.0, 30.0), table("Held"));
+    let one = layout.add("Streamed table", (60.0, 30.0, 50.0, 30.0), table("Streamed"));
+    let maps = [map];
+    let found = tables_cut(&layout, &maps, 96.0);
+    assert_eq!(found.iter().map(|t| t.id).collect::<Vec<_>>(), [one]);
+    assert_eq!(table_cut(&layout, held, &maps, 96.0), None);
+    assert_eq!(found.first().and_then(|t| t.in_place.as_deref()), Some("Streamed"));
+    assert_eq!(
+        table_notices(&found).collect::<Vec<_>>(),
+        [format!(
+            "Table \"Streamed table\" ({one}): its layer \"Streamed\" is read in place, so it lists only the rows its map frame has read for its view; use Load All Features (layer.loadAll) to list every row"
+        )]
+    );
+    let two = layout.add("Other table", (60.0, 60.0, 50.0, 30.0), table("Other"));
+    let found = tables_cut(&layout, &maps, 96.0);
+    let said = table_notices(&found).collect::<Vec<_>>();
+    assert_eq!(
+        said,
+        [format!(
+            "2 tables list only part of layers read in place, the rows their map frames have read for their views: \"Streamed table\" ({one}) of \"Streamed\"; \"Other table\" ({two}) of \"Other\"; use Load All Features (layer.loadAll) to list every row"
+        )]
+    );
+}
+
+/// A table counted again on a later page keeps the first page's cut and any page's layer read in
+/// place (#3449).
+#[test]
+fn a_table_counted_on_a_later_page_keeps_its_cut_and_its_layer_read_in_place() {
+    let page = |rows: (usize, usize), in_place: Option<&str>| TableCut {
+        id: 1,
+        name: "T".into(),
+        layout: None,
+        rows,
+        cols: (2, 2),
+        lost_sort: None,
+        in_place: in_place.map(str::to_string),
+    };
+    // Cut on the first page, in place on the second: both.
+    let mut t = page((8, 20), None);
+    t.merge(page((1, 1), Some("L")));
+    assert_eq!((t.rows, t.in_place.as_deref()), ((8, 20), Some("L")));
+    // In place on the first, cut on the second: both.
+    let mut t = page((1, 1), Some("L"));
+    t.merge(page((8, 20), None));
+    assert_eq!((t.rows, t.in_place.as_deref()), ((8, 20), Some("L")));
+    // Neither on the first, the second's box counts.
+    let mut t = page((20, 20), None);
+    t.merge(page((8, 20), None));
+    assert_eq!((t.rows, t.in_place), ((8, 20), None));
+}
+
 /// A table sorted, or of the selected features alone, draws those rows in that order, striped by
 /// their place in the table (#3409).
 #[test]
@@ -965,6 +1041,7 @@ fn layout_no_data_legend_follows_the_frame() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         legend_rows(map, drawn.as_deref(), &opts)
             .into_iter()
@@ -1042,6 +1119,7 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         },
     );
     assert_eq!(clipped_text(&l, &[Map::new("m")], 96.0, &info), vec![(legend, "Legend".into())]);
@@ -1105,6 +1183,7 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         },
     );
     let mut tile = rustgis_map::TileLayer::new("Walls", rustgis_map::TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
@@ -1226,6 +1305,7 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         },
     );
     // The thread-local budget and the shortened wait belong to this worker alone.
@@ -1294,6 +1374,7 @@ fn a_legend_says_from_the_lookup_that_draws_it_whether_a_picture_is_missing() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     let mut canvas = Canvas::new(200, 200).unwrap();
     let draw = |canvas: &mut Canvas| {
@@ -1615,6 +1696,7 @@ fn a_web_layers_legend_is_its_services_picture() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, width, 400.0).unwrap(), map, ("", 1), None, opts, 1.0));
         let hits: Vec<u32> = (0..pm.height())
@@ -1663,6 +1745,7 @@ fn a_web_layers_legend_is_its_services_picture() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 70.0, 200.0).unwrap(), &map, ("", 1), None, opts, 1.0));
     let red_rows =
@@ -2038,6 +2121,7 @@ fn a_legends_rows_go_into_columns() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     let rows = legend_rows(&map, None, &opts());
     assert_eq!(rows.len(), 32);
@@ -2149,6 +2233,7 @@ fn a_layers_name_stays_with_its_class_only_in_columns() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     let rows = legend_rows(&map, None, &opts());
     let (starts, _) = flow_at(&rows, 2, LEGEND_ROW, (1e6, 1.0));
@@ -2191,6 +2276,7 @@ fn a_legends_columns_hold_large_point_symbols() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     let rows = legend_rows(&map, None, &opts);
     let tall = rows[1].height(1e6, 1.0);
@@ -2276,6 +2362,7 @@ fn opts(names: bool) -> LegendOptions<'static> {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     }
 }
 
@@ -2570,6 +2657,7 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         },
     );
     let scale = frame_render_scale(&map, Coord::new(0.0, 0.0), 150_000_000.0);
@@ -3040,6 +3128,7 @@ fn a_legend_shows_a_layers_label() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         legend_rows(&map, None, &opts)
             .iter()
@@ -3084,6 +3173,7 @@ fn a_legend_shows_a_layers_label() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| {
             legend(c, Rect::from_xywh(0.0, 0.0, 400.0, 200.0).unwrap(), &map, ("", 1), None, opts, 1.0)
@@ -3146,6 +3236,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| {
             legend(c, Rect::from_xywh(0.0, 0.0, 300.0, 400.0).unwrap(), map, ("", 1), drawn, opts, 1.0)
@@ -3193,6 +3284,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
                     patch: Default::default(),
                     face: Default::default(),
                     styles: Default::default(),
+                    halo: Default::default(),
                 },
                 1.0,
             )
@@ -3764,6 +3856,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     let labels = |rows: &[LegendRow]| -> Vec<String> {
         rows.iter()
@@ -5547,6 +5640,7 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         };
         let id = l.add("Legend", (10.0, 10.0, w, h), kind);
         (l, id)
@@ -5618,6 +5712,7 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         };
         l.add("Legend", (0.0, 0.0, w, h), kind);
         text_losses(&l, &[Map::new("m")], 96.0, &info)
@@ -5688,6 +5783,7 @@ fn a_transparent_legends_title_is_not_lost_text() {
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
+            halo: Default::default(),
         };
         l.add("Legend", (0.0, 0.0, 100.0 / PT_PER_MM, 6.0), kind);
         text_losses(&l, &[Map::new("m")], 96.0, &info)
@@ -7131,7 +7227,7 @@ fn a_north_arrows_halo_is_drawn_round_its_n_and_under_the_arrow() {
     let draw = |on: bool, bearing: f64| {
         let mut pm = Pixmap::new(80, 120).unwrap();
         pm.fill(tiny_skia::Color::WHITE);
-        let halo = rustgis_map::layout::TextHalo { on, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0 };
+        let halo = rustgis_map::layout::TextHalo { on, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0, damaged: false };
         crate::canvas::with_canvas(&mut pm, |c| {
             north_arrow(
                 c,
@@ -8647,6 +8743,7 @@ fn point_legend(map: &Map) -> Pixmap {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(), map, ("", 1), None, opts, 1.0));
     pm
@@ -8674,6 +8771,7 @@ fn recorded_legend(map: &Map, side: u32) -> Pixmap {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     legend(&mut c, Rect::from_xywh(0.0, 0.0, side as f32, side as f32).unwrap(), map, ("", 1), None, opts, 1.0);
     let (_, _, items) = c.into_drawing().unwrap().finish();
@@ -8908,6 +9006,7 @@ fn a_legend_grows_to_hold_a_large_point() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 200.0, 47.0).unwrap(), &map, ("", 1), None, opts, 1.0));
     assert!(pm.data() == blank.data());
@@ -8961,6 +9060,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(), &map, ("", 1), None, opts, 1.0));
     assert!(same_corner(&pm, &drawn_point(&s(40.0), &[], (24.0, 24.0), 1.0), 48, 48), "the symbol as the map draws it");
@@ -9154,6 +9254,21 @@ fn a_plain_line_or_polygon_keeps_its_swatch() {
             }
         });
         assert!(same_corner(&point_legend(&map), &want, 16, 15), "{gt:?}");
+    }
+}
+
+/// A plain line's swatch is as wide as the map strokes the line (#3730): half a pixel at least,
+/// the map's hairline for a thin or 0-wide line, not a point; wider ones at their width.
+#[test]
+fn a_line_swatch_is_as_thin_as_the_map_draws_it() {
+    let cell = (0.0, 0.0, LEGEND_SWATCH, LEGEND_ROW);
+    let across = (LEGEND_SWATCH, LEGEND_PATCH_HEIGHT);
+    for (width, ppp, drawn) in [(0.0, 1.0, 0.5), (0.3, 1.0, 0.5), (0.75, 1.0, 0.75), (2.0, 1.0, 2.0), (0.3, 2.0, 0.6), (f32::NAN, 1.0, 0.5)]
+    {
+        let s = rustgis_map::Symbol { stroke_width: width, ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0) };
+        let (_, stroke) = flat_swatch_outline(cell, GeometryType::Polyline, &s, (across, ppp)).unwrap();
+        assert!((stroke.width - drawn).abs() < 1e-6, "{width} points at {ppp} pixels a point: {} pixels", stroke.width);
+        assert_eq!(stroke.width, (width * ppp).max(crate::MIN_STROKE_PX), "as the map's line() strokes it");
     }
 }
 
@@ -9390,6 +9505,7 @@ fn a_recorded_point_is_cut_at_its_box() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     legend(&mut c, Rect::from_xywh(0.5, 0.5, 2099.0, 2099.0).unwrap(), &map, ("", 1), None, opts, 1.0);
     let (_, _, items) = c.into_drawing().unwrap().finish();
@@ -9533,6 +9649,7 @@ fn an_oversized_point_stays_in_its_row() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| {
             legend(c, Rect::from_xywh(0.0, 0.0, 2100.0, 2100.0).unwrap(), &map, ("", 1), None, opts, 1.0)
@@ -9580,6 +9697,7 @@ fn a_see_through_point_larger_than_the_canvas_covers_it_from_off_its_edge() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| {
         legend(c, Rect::from_xywh(-50.0, -50.0, 2100.0, 2100.0).unwrap(), &map, ("", 1), None, opts, 1.0)
@@ -9980,6 +10098,7 @@ fn a_legend_labels_a_layers_classes_itself() {
         patch: Default::default(),
         face: Default::default(),
         styles: Default::default(),
+        halo: Default::default(),
     };
     assert_eq!(labels_of(&legend_rows(&map, None, &opts(&listed, false))), ["c0", "c1", "c99"]);
     assert_eq!(class_row_labels(&map.layers[0]), ["c0", "c1", "c99"]);
@@ -10089,6 +10208,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         legend_rows(map, None, &opts)
             .iter()
@@ -10171,6 +10291,7 @@ fn a_legend_counts_the_features_of_each_row() {
             patch: Default::default(),
             face: Default::default(),
             styles: Default::default(),
+            halo: Default::default(),
         };
         legend_rows(map, drawn.as_deref(), &opts)
             .iter()
@@ -10333,7 +10454,7 @@ fn a_scale_bars_halo_is_drawn_under_its_labels_and_bar() {
     let plain = BarOptions::default();
     let mut haloed = ElementKind::scale_bar(0);
     if let ElementKind::ScaleBar { halo, .. } = &mut haloed {
-        *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0 };
+        *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0, damaged: false };
     }
     let (a, b) = (draw_bar(&plain, 300), draw_bar(&BarOptions::of(&haloed).unwrap(), 300));
     let magenta = |p: &tiny_skia::PremultipliedColorU8| p.red() > 200 && p.green() < 60 && p.blue() > 200;
@@ -10355,7 +10476,7 @@ fn a_scale_bars_halo_reaches_its_width_in_points() {
     let leftmost = |width: f64| {
         let mut haloed = ElementKind::scale_bar(0);
         if let ElementKind::ScaleBar { halo, .. } = &mut haloed {
-            *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width };
+            *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width, damaged: false };
         }
         let mut pm = Pixmap::new(340, 60).unwrap();
         pm.fill(tiny_skia::Color::WHITE);
@@ -10390,4 +10511,240 @@ fn a_legends_title_wraps_in_its_own_font() {
     assert_eq!(lines.join(" "), title);
     // The default face is the sans a legend always drew in.
     assert_eq!(legend_title_lines(title, box_mm, 9.0), legend_title_lines_in(title, box_mm, 9.0, (bold(text::Face::default()), 1.0)));
+}
+
+/// A treemap (#2860) draws a box per bar, its area in proportion to its value, with a gap between
+/// boxes, each named inside in the ink that contrasts with it; a bar of zero or below has no box.
+#[test]
+fn a_treemap_draws_a_box_per_bar_in_proportion() {
+    use serde_json::json;
+    let c = chart_drawn(&[(6.0, "Alpha"), (2.0, "Beta"), (0.0, "Gamma")], json!({"label": "name", "title": "", "form": "treemap"}));
+    // On 200 × 120: Alpha takes the left three quarters, Beta the rest, a gap between them.
+    assert!(bar_blue(&c, 100, 100) && bar_blue(&c, 190, 100), "both boxes");
+    assert!(!bar_blue(&c, 150, 100), "the gap between them");
+    // Each name at its box's top left, in black on the light blue.
+    assert!(chart_inked(&c, 2..40, 2..14), "Alpha's name");
+    assert!(chart_inked(&c, 152..190, 2..14), "Beta's name");
+    // Bars and its order aside: the same values drawn as bars draw no box at the bottom right.
+    let bars = chart_drawn(&[(6.0, "Alpha"), (2.0, "Beta")], json!({"label": "name", "title": ""}));
+    assert!(!bar_blue(&bars, 190, 100));
+    // A dark box has its name in white.
+    let dark = Rgba::rgb(0x1F, 0x3A, 0x93);
+    let data =
+        rustgis_map::layout::ChartData { bars: vec![(1.0, "Dark".into())], labelled: true, colors: vec![Some(dark)], ..Default::default() };
+    let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &data, &look, INK, 1.0, false);
+    let white = (2..40)
+        .flat_map(|x| (2..14).map(move |y| (x, y)))
+        .any(|(x, y)| c.pixmap().pixel(x, y).is_some_and(|p| p.red() > 200 && p.green() > 200 && p.blue() > 200));
+    assert!(white, "white on the dark box");
+    assert!(c.pixmap().pixel(100, 100).is_some_and(|p| p.blue() > 120 && p.red() < 60), "the box in its own colour");
+}
+
+/// What a treemap's box is too small for (#2860): a box without room for its name is named in the
+/// key under the boxes (part 2), which loses nothing; a key line wider than the chart is cut and
+/// counted, and a key or title leaving the boxes no room draws the placeholder; one with no value
+/// above 0 has nothing to say of its box.
+#[test]
+fn a_treemaps_crowded_boxes_are_counted() {
+    let names = |n: usize| rustgis_map::layout::ChartData {
+        bars: (0..n).map(|i| (100.0 / (i + 1) as f64, format!("Class {i}"))).collect(),
+        labelled: true,
+        ..Default::default()
+    };
+    let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
+    // Roomy: every name fits.
+    assert_eq!(chart_crowded(&names(2), &look, 80.0, 60.0), None);
+    // Fifteen in a box with room for a key: the small ones are named in it, which loses nothing.
+    assert_eq!(chart_crowded(&names(15), &look, 60.0, 60.0), None);
+    // Fifteen in a tiny box: the key leaves the boxes no room, nor with values.
+    assert_eq!(chart_crowded(&names(15), &look, 20.0, 8.0), Some(Crowded::TreemapKey));
+    let valued = ChartLook { values: true, ..look };
+    assert_eq!(chart_crowded(&names(15), &valued, 20.0, 8.0), Some(Crowded::TreemapKey));
+    // A name with no spaces wider than its box goes to the key, cut there to the chart's width.
+    let long = rustgis_map::layout::ChartData { bars: vec![(1.0, "Supercalifragilistic".repeat(3))], labelled: true, ..Default::default() };
+    assert_eq!(chart_crowded(&long, &look, 20.0, 20.0), Some(Crowded::Boxes { cut: 1, thin: 0 }));
+    // A name past the characters a box writes goes to the key whole, however large the box.
+    let longest =
+        rustgis_map::layout::ChartData { bars: vec![(1.0, "a ".repeat(TREEMAP_NAME_CHARS))], labelled: true, ..Default::default() };
+    assert_eq!(chart_crowded(&longest, &look, 2000.0, 2000.0), None);
+    // One past the characters a key keeps is cut there, and counted, however large the box; its line
+    // breaks are spaces.
+    let huge =
+        rustgis_map::layout::ChartData { bars: vec![(1.0, "ab\ncd ".repeat(KEY_NAME_CHARS * 1000))], labelled: true, ..Default::default() };
+    assert_eq!(chart_crowded(&huge, &look, 2000.0, 2000.0), Some(Crowded::Boxes { cut: 1, thin: 0 }));
+    // So is one of no spaces at all.
+    let unbroken =
+        rustgis_map::layout::ChartData { bars: vec![(1.0, "x".repeat(KEY_NAME_CHARS * 10_000))], labelled: true, ..Default::default() };
+    assert_eq!(chart_crowded(&unbroken, &look, 2000.0, 2000.0), Some(Crowded::Boxes { cut: 1, thin: 0 }));
+    // A chart narrower than a swatch has no room for a key.
+    assert_eq!(chart_crowded(&long, &look, 0.5, 20.0), Some(Crowded::TreemapKey));
+    // Lower than a line of text, a treemap without title, names or values needs no key: it draws.
+    let bare = rustgis_map::layout::ChartData { bars: vec![(3.0, String::new()), (2.0, String::new())], ..Default::default() };
+    assert_eq!(chart_crowded(&bare, &look, 60.0, 3.0), None);
+    // Unlabelled and without values, a box has nothing to write.
+    let bare = rustgis_map::layout::ChartData { labelled: false, ..names(2) };
+    assert_eq!(chart_crowded(&bare, &look, 30.0, 30.0), None);
+    // A box under a point across is counted, labelled or not (#2860), as a bar under a point is.
+    let thin = rustgis_map::layout::ChartData { bars: vec![(1000.0, String::new()), (1.0, String::new())], ..Default::default() };
+    assert_eq!(chart_crowded(&thin, &look, 60.0, 40.0), Some(Crowded::Boxes { cut: 0, thin: 1 }));
+    // A title in a box too short for it and a line of boxes.
+    let titled = rustgis_map::layout::ChartData { title: "Area by class".into(), ..names(2) };
+    assert_eq!(chart_crowded(&titled, &look, 60.0, 3.0), Some(Crowded::TreemapHead));
+    let mut c = Canvas::new(200, 10).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 10.0).unwrap(), &titled, &look, INK, 1.0, false);
+    assert!(!bar_blue(&c, 100, 8), "a placeholder, no boxes");
+    // Nothing above 0: no box, nothing crowded.
+    let none = rustgis_map::layout::ChartData { bars: vec![(0.0, "a".into()), (-2.0, "b".into())], labelled: true, ..Default::default() };
+    assert_eq!(chart_crowded(&none, &look, 60.0, 40.0), None);
+    // One value: one box filling the chart under its title.
+    let one = rustgis_map::layout::ChartData { bars: vec![(5.0, "Only".into())], labelled: true, ..Default::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &one, &look, INK, 1.0, false);
+    assert!(bar_blue(&c, 1, 1) && bar_blue(&c, 198, 118), "the whole chart");
+}
+
+/// A treemap's text keeps clear of the bar outline drawn inside its box (#2860): it starts inside the
+/// band, not under it, and a box with room for its name only without the band gives it in the key.
+#[test]
+fn a_treemaps_text_keeps_clear_of_its_outline() {
+    let outline = |width: f64| rustgis_map::layout::ChartOutline { color: Rgba::rgb(0xD0, 0x10, 0x10), width };
+    let look = ChartLook { form: ChartForm::Treemap, bar_outline: Some(outline(5.0)), ..ChartLook::default() };
+    let one = rustgis_map::layout::ChartData { bars: vec![(5.0, "Alpha".into())], labelled: true, ..Default::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &one, &look, INK, 1.0, false);
+    assert!(!chart_inked(&c, 0..6, 0..30), "no ink on the band");
+    assert!(chart_inked(&c, 7..50, 7..20), "the name inside it");
+    // The narrowest box its name fits without an outline has no room for it inside a 5 pt one.
+    let bare = ChartLook { bar_outline: None, ..look };
+    let unfit = |look: &ChartLook, w: f64| super::chart::treemap_unfit(&one, look, w, 40.0);
+    let Some(w) = (1..400).map(|i| f64::from(i) * 0.25).find(|w| unfit(&bare, *w) == 0) else { panic!("the name fits somewhere") };
+    assert_eq!(unfit(&look, w), 1);
+    // An outline of no width leaves it room for its name.
+    assert_eq!(unfit(&ChartLook { bar_outline: Some(outline(0.0)), ..look }, w), 0);
+}
+
+/// A treemap's boxes too small for their text keep their colour, and its key under them gives each
+/// one's swatch in its colour and its name (#2860 part 2): the boxes leave the key its room, and
+/// a chart whose boxes all have room for their text has none.
+#[test]
+fn a_treemaps_key_names_the_boxes_too_small_for_their_text() {
+    let red = Rgba::rgb(0xD0, 0x10, 0x10);
+    let blue = Rgba::rgb(0x1F, 0x3A, 0x93);
+    let data = rustgis_map::layout::ChartData {
+        bars: vec![(1000.0, "Large".into()), (2.0, "Tiny one".into())],
+        labelled: true,
+        colors: vec![Some(blue), Some(red)],
+        ..Default::default()
+    };
+    let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &data, &look, INK, 1.0, false);
+    // The key's line at the bottom: the red swatch at its left and the paper beside its text.
+    let is = |x: u32, y: u32, f: &dyn Fn(tiny_skia::ColorU8) -> bool| c.pixmap().pixel(x, y).map(|p| p.demultiply()).is_some_and(f);
+    let red_swatch = (0..12).any(|x| (104..120).any(|y| is(x, y, &|p| p.alpha() > 200 && p.red() > 150 && p.green() < 60)));
+    assert!(red_swatch, "the tiny box's swatch in the key");
+    assert!(chart_inked(&c, 10..60, 104..120), "its name beside it");
+    assert!((60..200).any(|x| is(x, 118, &|p| p.alpha() == 0)), "paper beside the key's line");
+    // Over the key, the boxes fill their room: the large one at the top left.
+    assert!(is(100, 50, &|p| p.blue() > 120 && p.red() < 60), "the large box");
+    // A roomy chart whose boxes all have room has no key: its boxes reach the bottom.
+    let roomy = rustgis_map::layout::ChartData { bars: vec![(3.0, "A".into()), (2.0, "B".into())], labelled: true, ..Default::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &roomy, &look, INK, 1.0, false);
+    let bare = (0..200).filter(|x| c.pixmap().pixel(*x, 119).is_some_and(|p| p.alpha() == 0)).count();
+    assert!(bare <= 2, "boxes to the bottom, a gap between them: {bare}");
+}
+
+/// A treemap's key settles in a few layouts (#2860 part 2): over charts of 1 to 100 named bars of
+/// falling values, with and without values, in boxes from 20 to 200 mm, none takes [`KEY_PASSES`],
+/// past which every box with text is given in the key; a roomy chart is never a placeholder.
+#[test]
+fn a_treemaps_key_settles_in_a_few_passes() {
+    let mut most = 0;
+    for n in [1, 2, 5, 10, 15, 22, 40, 70, 100] {
+        let data = rustgis_map::layout::ChartData {
+            bars: (0..n).map(|i| (1000.0 / f64::from(i + 1).powf(1.3), format!("Class number {i}"))).collect(),
+            labelled: true,
+            ..Default::default()
+        };
+        for values in [false, true] {
+            let look = ChartLook { form: ChartForm::Treemap, values, percent: values, ..ChartLook::default() };
+            for (w, h) in [(20.0, 20.0), (40.0, 30.0), (60.0, 90.0), (75.0, 110.0), (120.0, 60.0), (200.0, 200.0)] {
+                // A chart this roomy always has room for its boxes and key.
+                let crowded = chart_crowded(&data, &look, w, h);
+                assert!(w < 200.0 || crowded.is_none(), "{n} bars, {w} × {h}: {crowded:?}");
+                most = most.max(super::chart::KEY_PASSES_TAKEN.get());
+            }
+        }
+    }
+    assert!(most < KEY_PASSES, "{most} passes");
+    // Past the passes it takes, every box with text is given in the key: the chart still draws, its
+    // key naming them all, nothing cut.
+    let data = rustgis_map::layout::ChartData {
+        bars: (0..22).map(|i| (1000.0 / f64::from(i + 1).powf(1.3), format!("Class number {i}"))).collect(),
+        labelled: true,
+        ..Default::default()
+    };
+    let look = ChartLook { form: ChartForm::Treemap, values: true, ..ChartLook::default() };
+    super::chart::KEY_PASSES_HELD.set(Some(1));
+    let held = chart_crowded(&data, &look, 120.0, 200.0);
+    super::chart::KEY_PASSES_HELD.set(None);
+    assert_eq!((held, super::chart::KEY_PASSES_TAKEN.get()), (None, 1));
+    let mut c = Canvas::new(454, 756).unwrap();
+    super::chart::KEY_PASSES_HELD.set(Some(1));
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 454.0, 756.0).unwrap(), &data, &look, INK, 1.0, false);
+    super::chart::KEY_PASSES_HELD.set(None);
+    // The largest box, at the top left, has no text of its own: its name is in the key.
+    assert!(!chart_inked(&c, 2..80, 2..14), "no text in the largest box");
+}
+
+/// A treemap's box too thin for its gaps stays inside the chart and keeps its colour; its ink is
+/// chosen over what the page shows under the chart (#2860).
+#[test]
+fn a_treemaps_thin_box_stays_inside_and_its_ink_reads_over_the_paper() {
+    let red = Rgba::rgb(0xD0, 0x10, 0x10);
+    let data = rustgis_map::layout::ChartData {
+        bars: vec![(1000.0, String::new()), (1.0, String::new())],
+        colors: vec![None, Some(red)],
+        ..Default::default()
+    };
+    let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
+    // The chart in the middle of a wider canvas: nothing is painted past its right edge.
+    let mut c = Canvas::new(240, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(20.0, 0.0, 200.0, 120.0).unwrap(), &data, &look, INK, 1.0, false);
+    let painted = |x: u32| (0..120).any(|y| c.pixmap().pixel(x, y).is_some_and(|p| p.alpha() > 0));
+    assert!(!painted(221) && !painted(19), "nothing outside the chart");
+    let reddish = (200..221).any(|x| {
+        (0..120).any(|y| c.pixmap().pixel(x, y).map(|p| p.demultiply()).is_some_and(|p| p.alpha() > 0 && p.red() > 150 && p.green() < 60))
+    });
+    assert!(reddish, "the thin box keeps its colour inside the chart");
+    // A faint black box on black paper has its name in white.
+    let faint = rustgis_map::layout::ChartData {
+        bars: vec![(1.0, "Faint".into())],
+        labelled: true,
+        colors: vec![Some(Rgba([0, 0, 0, 64]))],
+        ..Default::default()
+    };
+    let on_black = ChartLook { paper: Rgba::rgb(0, 0, 0), ..look };
+    let mut c = Canvas::new(200, 120).unwrap();
+    c.fill(tiny_skia::Color::BLACK);
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &faint, &on_black, INK, 1.0, false);
+    let white = (2..40).flat_map(|x| (2..14).map(move |y| (x, y))).any(|(x, y)| c.pixmap().pixel(x, y).is_some_and(|p| p.red() > 200));
+    assert!(white, "white on the faint black box over black paper");
+}
+
+/// A value so small beside the largest that the first row takes all the room gets a box of no
+/// width (#2860): drawn a pixel across inside the chart and counted among the thin boxes, so the
+/// chart says it isn't drawn to its share.
+#[test]
+fn a_treemaps_box_rounded_to_nothing_is_counted_as_thin() {
+    let data = rustgis_map::layout::ChartData { bars: vec![(1e308, String::new()), (1e-200, String::new())], ..Default::default() };
+    let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
+    assert_eq!(chart_crowded(&data, &look, 60.0, 40.0), Some(Crowded::Boxes { cut: 0, thin: 1 }));
+    let mut c = Canvas::new(240, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(20.0, 0.0, 200.0, 120.0).unwrap(), &data, &look, INK, 1.0, false);
+    let painted = |x: u32| (0..120).any(|y| c.pixmap().pixel(x, y).is_some_and(|p| p.alpha() > 0));
+    assert!(!painted(221) && !painted(19), "nothing outside the chart");
 }

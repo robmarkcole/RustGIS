@@ -18,7 +18,13 @@ Each step it takes shows in the conversation (click one to see its parameters an
 It can run several commands in one step, which one Ctrl+Z takes back together. Project edits use
 the usual undo history, so Ctrl+Z takes them back; undo does not remove exported files or reverse
 actions outside the project. Check the tool results and map rather than relying only on the
-model's reply. At the default [**Ask** access level](#access), choose **Allow** or **Decline**
+model's reply. The Undo arrow below a reply takes back its project edits together. Hover over it
+to see what changed, or tap the arrow on a phone to open the details and confirm. Undo any later
+changes first. If Undo History no longer reaches the whole reply, the details explain why the
+action is unavailable. Once the whole reply is undone, the Redo arrow restores its edits.
+The details for a reply that uses files say “Any files this reply touched stay where they are.”
+
+At the default [**Ask** access level](#access), choose **Allow** or **Decline**
 when a command would read or write files, connect to an address on the internet, run a plugin,
 script, task or model, or replace the project. SQL queries also ask because SQL can access files
 and the network. **Don't ask again for exactly this action** remembers the exact command and all
@@ -43,6 +49,12 @@ Enter sends, Shift+Enter starts a new line, and Up and Down recall earlier messa
 message box is empty or showing a recalled message. Drag the grip above it to resize it.
 **Stop** ends the current assistant run; background local-agent threads have their own Stop
 controls.
+
+Type `@` in the message box and pick a layer by name. For example, `@Countries` refers to
+Countries and `@"Major Roads"` refers to Major Roads. The mention stays in your message as text.
+When you send it, the Assistant gives the provider the named layer's type, feature count, fields
+and extent where available. You can type the same syntax with `rustgis-cli ask`. An unknown layer
+name stays in the message as typed.
 
 From the command line, `rustgis-cli ask` sends one request (see
 [Command Line](../cli.md#asking-the-ai-assistant)).
@@ -121,10 +133,11 @@ In the [touch interface](field-work.md#the-touch-interface) nothing of the assis
 a provider is set up: **Set Up the Assistant**, in the More sheet, chooses the provider, its model
 and its key. Then the bar has an **Assistant** button, which opens the conversation in a sheet.
 Tap the message box to type in the phone's own text field (with its paste, suggestions and
-dictation), then **Send**. The sheet stands half up, to see the map with the conversation, or full
-for reading and typing: the arrow beside its **×** switches, and a swipe up or down on its heading
-moves it a step. Lowered while the assistant works, a strip over the bar says what it is doing and
-has **Stop**; tap its words to raise the sheet again. Approvals are a card with **Allow** and
+dictation). Tap **Done** to pick a layer if the draft ends in an `@` mention, then tap **Send**.
+The sheet stands half up, to see the map with the conversation, or full for reading and typing.
+The arrow beside its **×** switches, and a swipe up or down on its heading moves it a step.
+Lowered while the assistant works, a strip over the bar says what it is doing and has **Stop**.
+Tap its words to raise the sheet again. Approvals are a card with **Allow** and
 **Decline**. The [Access](#access) buttons are above the message box. With Full access, the
 sheet shows a warning and **Back to Ask**. The gear in the heading opens settings. Set up ChatGPT
 sign-in in the desktop interface.

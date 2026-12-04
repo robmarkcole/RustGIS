@@ -269,9 +269,21 @@ mod layout_north_halo;
 #[path = "tests/layout_text_halo.rs"]
 mod layout_text_halo;
 
+/// A legend's halo (#3722).
+#[path = "tests/layout_legend_halo.rs"]
+mod layout_legend_halo;
+
+/// A halo a file gives that can't be read (#3722).
+#[path = "tests/layout_halo_damage.rs"]
+mod layout_halo_damage;
+
 /// A mosaic publication sheet (#3513).
 #[path = "tests/layout_mosaic.rs"]
 mod layout_mosaic;
+
+/// Layout elements past the page's edge (#3389).
+#[path = "tests/layout_off_page.rs"]
+mod layout_off_page;
 
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;
@@ -3610,11 +3622,105 @@ fn sizing_by_a_field_with_one_value_asks_for_bounds() {
     assert!(err.contains("max (5) must be above min (5)"), "{err}");
 }
 
+/// Proportional Symbols take their marker sizes and the values they stand for from
+/// `layer.symbology`, keep the sizes when applied again on the same field, and `layer.sizeBy`
+/// changes them; what doesn't fit is refused without an undo step (#3387).
+#[test]
+fn proportional_symbols_take_the_sizes_they_are_given() {
+    let mut s = world();
+    let set = |s: &Session| match &s.map().layer_by_name("Cities").unwrap().renderer {
+        rustgis_map::Renderer::Proportional { min, max, min_size, max_size, .. } => (*min, *max, *min_size, *max_size),
+        r => panic!("not Proportional Symbols: {r:?}"),
+    };
+    let (lo, hi) = {
+        let l = s.map().layer_by_name("Cities").unwrap();
+        l.dataset.numeric_range(l.dataset.field_index("pop_max").unwrap(), &[]).unwrap()
+    };
+    let mark = s.notice_mark();
+    let p = json!({"layer": "Cities", "type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40});
+    s.run("layer.symbology", &p).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("ignores")), "{:?}", s.notices_since(mark));
+    assert_eq!(set(&s), (lo, hi, 2.0, 40.0));
+    let legend = s.map().layer_by_name("Cities").unwrap().renderer.legend();
+    let sizes: Vec<f32> = legend.iter().map(|e| e.symbol.size).collect();
+    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.707, 40.0]);
+    // Applied again on the same field, the sizes stay; values given are taken.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "min": 0, "max": 2e7})).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
+    // So do the values.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
+    // layer.sizeBy changes them, with or without the layer's own field, and keeps the rest.
+    let r = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 30})).unwrap();
+    assert_eq!(r, json!({"field": "pop_max", "min": 0.0, "max": 2e7, "minSize": 2.0, "maxSize": 30.0, "scaling": "area"}));
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max", "min": 1000})).unwrap();
+    assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
+    let depth = s.undo_depth();
+    for (command, bad, says) in [
+        ("layer.symbology", json!({"type": "proportional", "minSize": 10, "maxSize": 10}), "maxSize (10) must be above minSize (10)"),
+        ("layer.symbology", json!({"type": "proportional", "min": 5, "max": 1}), "max (1) must be above min (5)"),
+        ("layer.symbology", json!({"type": "proportional", "maxSize": 1e4}), "maxSize is from 0"),
+        ("layer.sizeBy", json!({"maxSize": 1}), "maxSize (1) must be above minSize (2)"),
+        ("layer.sizeBy", json!({"min": 3e7}), "must be above min"),
+        ("layer.sizeBy", json!({"field": null}), "always sized by their field"),
+        ("layer.sizeBy", json!({"field": "name"}), "sized by 'pop_max'"),
+        ("layer.sizeBy", json!({"scaling": "radius"}), "\"area\""),
+    ] {
+        let mut bad = bad;
+        bad["layer"] = json!("Cities");
+        let err = s.run(command, &bad).unwrap_err();
+        assert!(err.contains(says), "{command} {bad}: {err}");
+    }
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 30.0));
+    // Sizes out of order, as a GeoLibre style file can give them, don't stop an edit of the values;
+    // a size given is still compared with the other.
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    if let Some(rustgis_map::Renderer::Proportional { min_size, max_size, .. }) = s.map_mut().layer_mut(id).map(|l| &mut l.renderer) {
+        (*min_size, *max_size) = (20.0, 10.0);
+    }
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "min": 500})).unwrap();
+    assert_eq!(set(&s), (500.0, 2e7, 20.0, 10.0));
+    let err = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 15})).unwrap_err();
+    assert!(err.contains("maxSize (15) must be above minSize (20)"), "{err}");
+    // Another symbology says it doesn't read them, once applied; a failed one says nothing of them.
+    let mark = s.notice_mark();
+    let p = json!({"layer": "Cities", "type": "graduated", "field": "name", "maxSize": 30});
+    assert!(s.run("layer.symbology", &p).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("ignores")), "{:?}", s.notices_since(mark));
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "graduated", "field": "pop_max", "maxSize": 30})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("layer.symbology ignores 'maxSize'")), "{:?}", s.notices_since(mark));
+}
+
+/// Proportional Symbols on a layer read in place whose view holds no values yet take the values
+/// given, rather than refusing for want of a range (#3387).
+#[test]
+fn proportional_symbols_on_a_layer_read_in_place_take_the_values_given() {
+    let path = grid_fgb("proportional-unread", 4);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let id = s.map().layers[0].id;
+    let err = s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x"})).unwrap_err();
+    assert!(err.contains("has no numeric values"), "{err}");
+    s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x", "min": -180, "max": 180})).unwrap();
+    let rustgis_map::Renderer::Proportional { min, max, .. } = &s.map().layers[0].renderer else { panic!("not Proportional Symbols") };
+    assert_eq!((*min, *max), (-180.0, 180.0));
+    // Applied again, it keeps them.
+    s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x", "maxSize": 30})).unwrap();
+    let rustgis_map::Renderer::Proportional { min, max, max_size, .. } = &s.map().layers[0].renderer else {
+        panic!("not Proportional Symbols")
+    };
+    assert_eq!((*min, *max, *max_size), (-180.0, 180.0, 30.0));
+}
+
 /// `layer.sizeBy` sizes a classified point layer by a field, keeping what it isn't given, refusing
 /// what doesn't fit (without an undo step), and is undone and removed like any style.
 #[test]
 fn a_classified_point_layer_is_sized_by_a_field() {
     let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
     let err = s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap_err();
     assert!(err.contains("Unique Values or Graduated Colors"), "{err}");
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
@@ -3648,7 +3754,7 @@ fn a_classified_point_layer_is_sized_by_a_field() {
         (json!({"layer": "Cities", "field": "pop_max", "min": 5, "max": 5}), "must be above min"),
         (json!({"layer": "Cities", "field": "pop_max", "maxSize": 1e4}), "maxSize is from 0"),
         (json!({"layer": "Cities", "field": "pop_max", "scaling": "cube"}), "scaling is"),
-        (json!({"layer": "Rivers", "field": "pop_max"}), "point layers"),
+        (json!({"layer": "Countries", "field": "pop_max"}), "line and point layers"),
     ] {
         let err = s.run("layer.sizeBy", &bad).unwrap_err();
         assert!(err.contains(says), "{bad}: {err}");
@@ -3687,6 +3793,227 @@ fn a_classified_point_layer_is_sized_by_a_field() {
     assert_eq!((by.field.as_str(), by.min, by.max, by.max_size), ("mag", 2.5, 7.5, 36.0));
     let invalid = include_str!("../../../schema/fixtures/size_by.rgis").replace("\"radius\"", "\"unknown-scaling\"");
     assert!(Project::from_json(&invalid).is_err(), "unreadable mapping must not be silently discarded");
+}
+
+/// A web style draws a plain line as wide as the map draws it (#3730): a thin or 0-wide line as
+/// the map's half-pixel hairline, not a point wide; wider ones at their width.
+#[test]
+fn a_web_style_draws_thin_lines_as_the_map_does() {
+    let s = world();
+    let mut l = s.map().layer_by_name("Rivers").unwrap().clone();
+    let width_in_style = |l: &rustgis_map::Layer| {
+        let style = crate::cmd::sharing::web_style(l);
+        style["layers"].as_array().unwrap().iter().find(|x| x["type"] == "line").unwrap()["paint"]["line-width"].clone()
+    };
+    for (width, drawn) in [(0.0, 0.5), (0.3, 0.5), (0.5, 0.5), (0.75, 0.75), (2.5, 2.5), (f32::NAN, 0.5)] {
+        let sym = rustgis_map::Symbol { stroke_width: width, ..l.renderer.base_symbol() };
+        l.renderer = rustgis_map::Renderer::Single(sym);
+        assert_eq!(width_in_style(&l), json!(drawn), "a line {width} points wide");
+    }
+    // Classes keep their own widths, each floored as the map draws it, not the first one's for all.
+    let mut s = s;
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "unique", "field": "name"})).unwrap();
+    let mut l = s.map().layer_by_name("Rivers").unwrap().clone();
+    let rustgis_map::Renderer::Unique { classes, other, .. } = &mut l.renderer else { panic!("unique") };
+    assert!(classes.len() > 1, "rivers of several names");
+    classes[0].1.stroke_width = 1.0;
+    classes[1].1.stroke_width = 0.2;
+    other.stroke_width = 0.3;
+    let w = width_in_style(&l);
+    assert_eq!(w[0], json!("match"), "{w}");
+    assert_eq!((w[3].clone(), w[5].clone(), w.as_array().unwrap().last().cloned()), (json!(1.0), json!(0.5), Some(json!(0.5))), "{w}");
+}
+
+/// `layer.sizeBy` widens a line layer's lines by a field (#3684), as a stream network by its
+/// order: under a single symbol too, 0.5 to 6 points in a straight line by default, at most 400
+/// wide as a marker's size and as the reader takes them; its legend rows show the widths; a web style draws them; and a saved project requires a
+/// reader that keeps them.
+#[test]
+fn a_line_layer_is_widened_by_a_field() {
+    use rustgis_data::Value as V;
+    let mut s = world();
+    s.run("edit.addField", &json!({"layer": "Rivers", "name": "order", "type": "integer"})).unwrap();
+    let id = s.map().layer_by_name("Rivers").unwrap().id;
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let fi = l.dataset.field_index("order").unwrap();
+        assert!(l.dataset.features.len() > 5, "rivers enough for five orders");
+        for (i, f) in l.dataset.features.iter_mut().enumerate() {
+            // The first without an order, which keeps the symbol's width.
+            f.attrs[fi] = if i == 0 { V::Null } else { V::Int(((i - 1) % 5 + 1) as i64) };
+        }
+    }
+    let r = s.run("layer.sizeBy", &json!({"layer": "Rivers", "field": "order"})).unwrap();
+    assert_eq!(r, json!({"field": "order", "min": 1.0, "max": 5.0, "minSize": 0.5, "maxSize": 6.0, "scaling": "radius"}));
+    let width_of = |s: &Session, order: i64| {
+        let l = s.map().layer(id).unwrap();
+        let fi = l.dataset.field_index("order").unwrap();
+        let row = l.dataset.features.iter().position(|f| f.attrs[fi] == V::Int(order)).unwrap();
+        l.styler(None).symbol(row).stroke_width
+    };
+    assert_eq!((width_of(&s, 1), width_of(&s, 3), width_of(&s, 5)), (0.5, 3.25, 6.0));
+    // Only points are binned: lines kept under an aggregation setting (a point layer's source
+    // replaced by lines) draw their widths, and nothing says they're hidden.
+    s.map_mut().layer_mut(id).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 24.0 });
+    let mark = s.notice_mark();
+    s.run("layer.sizeBy", &json!({"layer": "Rivers", "field": "order"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("aggregated")), "no bins to hide the widths");
+    assert_eq!(width_of(&s, 5), 6.0);
+    s.map_mut().layer_mut(id).unwrap().aggregation = None;
+    let l = s.map().layer(id).unwrap();
+    assert_eq!(l.styler(None).symbol(0).stroke_width, l.renderer.base_symbol().stroke_width, "no order: the symbol's width");
+    // The legend shows the widths in place of the single symbol's row, in its colour.
+    let rows = l.with_size_legend(l.renderer.legend());
+    let shown: Vec<_> = rows.iter().map(|e| (e.label.as_str(), e.symbol.stroke_width)).collect();
+    assert_eq!(shown, [("order 1", 0.5), ("order 3", 3.25), ("order 5", 6.0)]);
+    assert!(rows.iter().all(|e| e.sized && e.symbol.stroke == l.renderer.base_symbol().stroke));
+    // Coloured by the same field, each line keeps its class's colour at its width, and the
+    // width rows follow the classes in grey.
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "graduated", "field": "order", "classes": 3})).unwrap();
+    assert_eq!(width_of(&s, 5), 6.0);
+    let l = s.map().layer(id).unwrap();
+    let classes = l.renderer.legend().len();
+    let rows = l.with_size_legend(l.renderer.legend());
+    assert_eq!(rows.len(), classes + 3);
+    assert!(rows.iter().skip(classes).all(|e| e.sized && e.symbol.stroke == rustgis_map::symbology::OTHER_FILL));
+    // A Width expression wins, and the legend shows no widths the map doesn't draw.
+    s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": "2"})).unwrap();
+    assert_eq!(width_of(&s, 5), 2.0);
+    let l = s.map().layer(id).unwrap();
+    assert_eq!(l.with_size_legend(l.renderer.legend()).len(), classes);
+    s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": null})).unwrap();
+    let depth = s.undo_depth();
+    for (bad, says) in [
+        (json!({"layer": "Rivers", "field": "order", "maxSize": 500}), "maxSize is from 0 to 400"),
+        (json!({"layer": "Rivers", "field": "nowhere"}), "no field named"),
+        (json!({"layer": "Countries", "field": "pop_est"}), "line and point layers"),
+    ] {
+        let err = s.run("layer.sizeBy", &bad).unwrap_err();
+        assert!(err.contains(says), "{bad}: {err}");
+    }
+    assert_eq!(s.undo_depth(), depth);
+    // Wider than a Width expression's 100 points, as wide as asked: a saved file's widths draw as saved.
+    s.run("layer.sizeBy", &json!({"layer": "Rivers", "maxSize": 150})).unwrap();
+    assert_eq!(width_of(&s, 5), 150.0);
+    s.run("layer.sizeBy", &json!({"layer": "Rivers", "maxSize": 6})).unwrap();
+    // A web style draws the widths between the two values; the classes of distinct widths.
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        if let rustgis_map::Renderer::Graduated { symbols, .. } = &mut l.renderer {
+            for (i, sym) in symbols.iter_mut().enumerate() {
+                sym.stroke_width = 2.0 + i as f32 * 3.0;
+            }
+        }
+    }
+    // Removed however the test ends, and its own each run (the process id alone can repeat).
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-line-width-style-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("rivers.json").display().to_string();
+    let mark = s.notice_mark();
+    s.run("share.webStyle", &json!({"layer": "Rivers", "path": path})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("widths by order")), "drawn as on the map: nothing to say");
+    let style: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let line = style["layers"].as_array().unwrap().iter().find(|l| l["type"] == "line").unwrap();
+    let none = f64::MIN;
+    let n = json!([
+        "case",
+        [
+            "all",
+            ["in", ["typeof", ["get", "order"]], ["literal", ["number", "boolean", "string"]]],
+            ["!=", ["get", "order"], ""],
+            ["<", ["abs", ["to-number", ["get", "order"], none]], f64::MAX]
+        ],
+        ["to-number", ["get", "order"], none],
+        none
+    ]);
+    // Without a number, a line keeps its class's width: the classes' widths by the same steps,
+    // over the value as a number, or below every step (the first class's, as on the map) where it
+    // has none, so text such as "unknown" stops no expression.
+    let own = {
+        let l = s.map().layer(id).unwrap();
+        let rustgis_map::Renderer::Graduated { breaks, symbols, .. } = &l.renderer else { panic!("graduated") };
+        let mut e = vec![json!("step"), n.clone(), json!(f64::from(symbols[0].stroke_width))];
+        for (b, sym) in breaks.iter().zip(symbols.iter().skip(1)) {
+            e.push(json!(b));
+            e.push(json!(f64::from(sym.stroke_width)));
+        }
+        Value::Array(e)
+    };
+    assert_eq!(
+        line["paint"]["line-width"],
+        json!([
+            "let",
+            "n",
+            n,
+            [
+                "case",
+                ["==", ["var", "n"], none],
+                own,
+                [
+                    "let",
+                    "w",
+                    ["interpolate", ["linear"], ["var", "n"], 1.0, 0.5, 5.0, 6.0],
+                    ["case", ["<=", ["var", "w"], 0.0], 0.0, ["max", 0.5, ["var", "w"]]]
+                ]
+            ]
+        ]),
+        "the widths between the values (booleans and numeric text read as the map reads them), as on the map; \
+         without a number, its class's width as on the map"
+    );
+    // Grown by area on the map, the style's straight line is said.
+    s.run("layer.sizeBy", &json!({"layer": "Rivers", "scaling": "area"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("share.webStyle", &json!({"layer": "Rivers", "path": path})).unwrap();
+    assert!(
+        s.notices_since(mark)
+            .iter()
+            .any(|n| n.text.contains("widths by order grow by area") && n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedStyle)),
+        "an approximation, with its loss code"
+    );
+    // A Width expression sets the widths on the map: the style leaves the mapping out and says so.
+    s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": "2"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("share.webStyle", &json!({"layer": "Rivers", "path": path})).unwrap();
+    assert!(
+        s.notices_since(mark)
+            .iter()
+            .any(|n| n.text.contains("Width expression") && n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedStyle)),
+        "the expression's widths aren't in the style, with its loss code"
+    );
+    let style: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let line = style["layers"].as_array().unwrap().iter().find(|l| l["type"] == "line").unwrap();
+    assert_eq!(line["paint"]["line-width"], own, "no widths the map overrides: each class's, as without a mapping");
+    s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": null})).unwrap();
+    // A saved project requires a reader that keeps line widths, besides sizes.
+    let (text, _) = s.project.saved_text(None).unwrap();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    let requires = saved["requires"].as_array().unwrap();
+    assert!(requires.contains(&json!(crate::project::LINE_WIDTH_BY_CAPABILITY)), "{requires:?}");
+    assert!(requires.contains(&json!(crate::project::SIZE_BY_CAPABILITY)), "{requires:?}");
+    let back = Project::from_json(&text).unwrap();
+    let kept = back.maps.iter().flat_map(|m| &m.layers).find(|l| l.name == "Rivers").and_then(|l| l.size_by.clone());
+    assert_eq!(kept, s.map().layer(id).unwrap().size_by);
+    // Removed, the requirement goes; undone like any style.
+    s.run("layer.sizeBy", &json!({"layer": "Rivers", "field": null})).unwrap();
+    assert!(s.map().layer(id).unwrap().size_by.is_none());
+    let (text, _) = s.project.saved_text(None).unwrap();
+    assert!(!text.contains(crate::project::LINE_WIDTH_BY_CAPABILITY));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layer(id).unwrap().size_by.is_some());
+    // The schema fixture reads back and saves with its requirement.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/line_width_by.rgis")).unwrap();
+    let by = fixture.maps[0].layers[0].size_by.clone().unwrap();
+    assert_eq!((by.field.as_str(), by.min_size, by.max_size), ("strahler", 0.5, 5.0));
+    let (text, _) = Session::new(fixture).project.saved_text(None).unwrap();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["requires"], json!([crate::project::SIZE_BY_CAPABILITY, crate::project::LINE_WIDTH_BY_CAPABILITY]));
 }
 
 /// Desktop range detection lands a worker result without scanning on the window thread, and
@@ -15156,12 +15483,15 @@ fn legend_notices_and_publications_are_as_before() {
     .into_iter()
     .enumerate()
     {
+        // The legend's fit, word for word: not that its box runs past the page's edge (#3389),
+        // which came after.
+        let fit = |n: &&crate::Notice| !n.text.contains("mm past the page's");
         let mark = s.notice_mark();
         let id = s.run("layout.addElement", &p).unwrap()["element"].clone();
-        let added: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        let added: Vec<_> = s.notices_since(mark).iter().filter(fit).map(|n| n.text.clone()).collect();
         let mark = s.notice_mark();
         s.run("layout.update", &json!({"element": id, "h": 12})).unwrap();
-        let updated: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        let updated: Vec<_> = s.notices_since(mark).iter().filter(fit).map(|n| n.text.clone()).collect();
         if i == 5 {
             assert!(added.len() == 1 && added.iter().all(|n| n.contains("close up")), "{added:?}");
         }
@@ -22410,6 +22740,23 @@ fn a_layouts_page_takes_a_colour() {
     assert_eq!(paper(&s), None);
     let saved = serde_json::to_value(&s.project).unwrap();
     assert!(saved["layouts"].as_array().unwrap().last().unwrap().get("paper").is_none());
+}
+
+#[test]
+fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
+    let mut s = Session::new(Project::default());
+    s.run("map.basemap", &json!({"name": "blank", "color": "#F1EADF"})).unwrap();
+    let before = serde_json::to_value(&s.project).unwrap();
+    let depth = s.undo_depth();
+    for name in ["nope", "none"] {
+        let error = s.run("map.basemap", &json!({"name": name})).unwrap_err();
+        assert!(error.contains(&format!("unknown basemap '{name}'")), "{error}");
+        for code in ["paper", "midnight", "ocean", "atlas", "blank"] {
+            assert!(error.contains(code), "{error} should name {code}");
+        }
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+        assert_eq!(s.undo_depth(), depth);
+    }
 }
 
 /// A blank basemap's paper colour (#2532): kept until null or another basemap, opaque #RRGGBB only,
@@ -35169,6 +35516,24 @@ fn serve_gated(
     serve_with(body, ranges, gate, 0, 0)
 }
 
+/// Reads a whole request head (up to the blank line) into `buf` and returns its length. One
+/// `read` can return only the first TCP segment, with the `Range` header still on its way, which
+/// answered a ranged request with the whole file. `after_read` is told how many bytes each `read`
+/// took, so a test can tell when a fragment has been consumed.
+fn read_request_head(s: &mut impl std::io::Read, buf: &mut [u8], mut after_read: impl FnMut(usize)) -> usize {
+    let mut read = 0;
+    while read < buf.len() && !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+        match s.read(&mut buf[read..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                read += n;
+                after_read(read);
+            }
+        }
+    }
+    read
+}
+
 /// [`serve_gated`], refusing the first `refuse` requests (see [`serve_refusing_first`]), and every
 /// request from the `refuse_from`th on (see [`serve_refusing_from`]; 0 for none).
 fn serve_with(
@@ -35178,7 +35543,7 @@ fn serve_with(
     refuse: usize,
     refuse_from: usize,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let refusals = std::sync::Arc::new(std::sync::Mutex::new(refuse));
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -35194,8 +35559,8 @@ fn serve_with(
             let Ok(mut s) = stream else { continue };
             let (body, count, gate, refusals, seen) = (body.clone(), count.clone(), gate.clone(), refusals.clone(), seen.clone());
             std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                let read = s.read(&mut buf).unwrap_or(0);
+                let mut buf = [0u8; 8192];
+                let read = read_request_head(&mut s, &mut buf, |_| {});
                 // Refused from the `refuse_from`th request on: a file whose tiles can't be read.
                 let nth = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if refuse_from > 0 && nth >= refuse_from {
@@ -35247,6 +35612,39 @@ fn serve_with(
         }
     });
     (format!("http://{addr}"), sent)
+}
+
+/// The fixture server reads a request head that arrives in pieces to its end, so a ranged request
+/// is not answered with the whole file because the `Range` header was still on its way.
+#[test]
+fn fixture_server_reads_a_request_head_that_arrives_in_pieces() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (consumed_tx, consumed_rx) = std::sync::mpsc::channel::<usize>();
+    let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let read = read_request_head(&mut s, &mut buf, |n| {
+            let _ = consumed_tx.send(n);
+        });
+        let _ = head_tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+    });
+    let first = b"GET /f HTTP/1.1\r\nHost: x\r\n";
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    c.write_all(first).unwrap();
+    c.flush().unwrap();
+    // The second fragment goes out only once the server has consumed the whole first one, so the
+    // head cannot arrive in a single read.
+    let deadline = std::time::Duration::from_secs(10);
+    let mut consumed = 0;
+    while consumed < first.len() {
+        consumed = consumed_rx.recv_timeout(deadline).expect("the server read the first fragment");
+    }
+    c.write_all(b"Range: bytes=10-19\r\n\r\n").unwrap();
+    let head = head_rx.recv_timeout(deadline).expect("the server read the whole request head");
+    assert!(head.ends_with("Range: bytes=10-19\r\n\r\n"), "{head}");
 }
 
 /// A static collection laid out by date (JAXA Earth's) as a data cube: no search, the period's
@@ -36602,6 +37000,52 @@ fn flat_ground_detail_read_in_place_has_no_step_at_the_views_edges() {
         let differ =
             (0..3 * 64 * 64).filter(|i| at(i / 4096, i % 64, i / 64 % 64, &small) != at(i / 4096, i % 64 + 32, i / 64 % 64 + 32, &large));
         assert_eq!(differ.count(), 0, "{flats}: pixels of the small view drawn otherwise");
+    }
+    let _ = std::fs::remove_file(&tif);
+}
+
+/// A whole-turn GeoTIFF stored from 0 to 360°, read in place and seen across its seam zoomed in
+/// past its overview (#3345), is drawn as the same places stored from −180°, whose middle the view
+/// is: the strip each side of the seam sees the other, so its light, bilinear sampling, flat
+/// ground's detail and generalisation draw no line along it, and the generalised relief isn't flat.
+#[test]
+fn a_whole_turn_read_in_place_draws_no_line_along_its_seam() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let tif = std::env::temp_dir().join(format!("rustgis-seam-in-place-{}.tif", std::process::id()));
+    let drawn = |west: f64, size: u32, relief: &Value| {
+        let (base, _) = serve_ranges(example_with(&Example { size, tile: 256, global: Some(west), ..Example::default() }));
+        let mut s = Session::new(Project::default());
+        s.run("layer.addUrl", &json!({"url": format!("{base}/world.tif")})).unwrap();
+        let mut p = json!({"type": "shadedRelief"});
+        p.as_object_mut().unwrap().extend(relief.as_object().unwrap().clone());
+        s.run("raster.symbology", &p).unwrap();
+        // About 9° across 0° longitude, at 8 km a pixel: finer than the file's cells (0.18°, about
+        // 20 km, at 2048 columns; 10 km at 4096).
+        s.map_mut().camera.center = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(0.0, 10.0));
+        s.map_mut().camera.res = 8000.0;
+        s.view_size = (128.0, 128.0);
+        s.run("share.exportMap", &json!({"path": tif.to_string_lossy(), "width": 128, "height": 128})).unwrap();
+        rustgis_data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&tif).unwrap()), "view").unwrap()
+    };
+    // The light alone, flat ground's detail (#3143), and a generalisation of about a cell (#3145),
+    // whose blocks are then single cells, laid out alike in both windows.
+    for (size, relief) in [(2048, json!({})), (2048, json!({"flats": {"amount": 1, "size": 6}})), (4096, json!({"generalize": 10000}))] {
+        let flats = &relief;
+        let (across, whole) = (drawn(0.0, size, &relief), drawn(-180.0, size, &relief));
+        assert_eq!((across.width, across.height), (whole.width, whole.height));
+        let n = (across.width * across.height) as usize;
+        // Drawn otherwise, by column.
+        let mut columns = std::collections::BTreeSet::new();
+        for b in 0..3 {
+            for i in 0..n {
+                if across.bands[b].data[i] != whole.bands[b].data[i] {
+                    columns.insert(i % across.width as usize);
+                }
+            }
+        }
+        assert!(columns.is_empty(), "{flats}: columns drawn otherwise across the seam: {columns:?}");
+        // A relief was drawn: not one colour.
+        assert!(whole.bands[0].data.iter().any(|v| *v != whole.bands[0].data[0]), "{flats}: a flat picture");
     }
     let _ = std::fs::remove_file(&tif);
 }
@@ -68560,6 +69004,59 @@ fn dbf_encoding_rejects_values_of_the_wrong_type() {
         let error = s.run("layer.addDataBytes", &json!({"fileName": "places.dbf", "data": "", "encoding": encoding})).unwrap_err();
         assert!(error.contains("\"encoding\" must be a string or number"), "{encoding}: {error}");
     }
+}
+
+/// A QGIS style given as text with a file's contents (`"qgisStyleText"`, as the browser gives a
+/// `.qml` picked together with its file, #882 piece 15) is applied to the layers that file adds,
+/// as a style beside a file is: notes naming the layer, a notice, one Undo for both. A picture it
+/// names by its file isn't read (Add Data from contents reads no files): noted. A style that
+/// doesn't read is said, and the layer is added as it is.
+#[test]
+fn a_qgis_style_given_with_a_files_contents_is_applied_to_its_layers() {
+    use base64::Engine;
+    let points = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[8.5,47.4]}}]}"#;
+    let qml = r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="/etc/hostname" type="QString"/></Option></layer></symbol></symbols></renderer-v2></qgis>"#;
+    let transparency = |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).map(|l| l.transparency);
+
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    let r = s
+        .run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": qml, "qgisStyleFile": "sites.qml"}))
+        .unwrap();
+    assert_eq!(transparency(&s, &r), Some(60.0));
+    assert_eq!(r["qgisStyle"]["file"], "sites.qml", "{r}");
+    let notes = serde_json::to_string(&r["qgisStyle"]["notes"]).unwrap();
+    assert!(notes.contains("reads only images embedded in it"), "{notes}");
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("Applied the QGIS style beside the file (sites.qml) to sites")), "{said:?}");
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layers.iter().all(|l| l.name != "sites"), "one Undo removes the layer and its style");
+
+    // From bytes, the file name giving the style's when it has none.
+    let mut s = Session::new(crate::Project::default());
+    let data = base64::engine::general_purpose::STANDARD.encode(points);
+    let r = s.run("layer.addDataBytes", &json!({"fileName": "sites.geojson", "data": data, "qgisStyleText": qml})).unwrap();
+    assert_eq!(transparency(&s, &r), Some(60.0));
+    assert_eq!(r["qgisStyle"]["file"], "sites.qml", "{r}");
+
+    // One that doesn't read: the layer as it is, and that said.
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": "<not-qgis/>"})).unwrap();
+    assert_eq!(transparency(&s, &r), Some(0.0));
+    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("<qgis>")), "{r}");
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("wasn't applied")));
+
+    // A file that adds no layer (a table) has nothing to style: said.
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addDataText", &json!({"fileName": "table.csv", "text": "a,b\n1,2\n", "qgisStyleText": qml})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("the file added no layer")), "{:?}", s.notices_since(mark));
+
+    // Without one, nothing is said or answered about a style.
+    let mut s = Session::new(crate::Project::default());
+    let r = s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": points})).unwrap();
+    assert!(r.get("qgisStyle").is_none(), "{r}");
 }
 
 /// A QGIS style (`.qml`) of a file's base name beside it is applied when the file is added, as

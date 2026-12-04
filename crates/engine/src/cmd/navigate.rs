@@ -1315,7 +1315,10 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
 
 fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     let n = s_name(p)?;
-    let basemap = Basemap::from_code(n).ok_or_else(|| format!("unknown basemap '{n}'"))?;
+    let basemap = Basemap::from_code(n).ok_or_else(|| {
+        let names: Vec<&str> = Basemap::ALL.iter().map(|b| b.code()).collect();
+        format!("unknown basemap '{n}': choose one of {}", names.join(", "))
+    })?;
     // Omit paper colour to keep it. Null restores the theme's canvas on screen and white in exports.
     let paper = super::opaque_color(p, "color")?;
     s.basemap_choices = s.basemap_choices.wrapping_add(1);

@@ -128,12 +128,17 @@ pub(super) fn layout_page(
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&layout, &clipped) {
         s.warn(note);
     }
+    let mut off = rustgis_render::layout::elements_off_page(&layout);
+    if let Some(r) = region {
+        off.retain(|o| layout.element(o.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+    }
+    say_off_page_elements(s, &off);
     say_unfitted_legends(s, &unfitted);
     for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(note);
     }
     for note in chart_notice_lines(&layout, &charts) {
-        s.warn(note);
+        say_chart_note(s, note);
     }
     if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
@@ -154,7 +159,7 @@ pub(super) fn layout_page(
 
 /// [`chart_notices`] of the charts of `layout` a drawing of it drew, as [`chart_notice_lines_in`]
 /// words them.
-fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnChart]) -> Vec<String> {
+fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnChart]) -> Vec<ChartNote> {
     chart_notice_lines_in(drawn.iter().map(|chart| (None, layout, chart)))
 }
 
@@ -162,10 +167,12 @@ fn chart_notice_lines(layout: &Layout, drawn: &[rustgis_render::layout::DrawnCha
 /// order first met, naming the charts it is true of by name and id, each once whatever the pages:
 /// the first ten, and how many more. A chart given its layout's index, as a report's pages give
 /// it, is named with that layout, and is another chart than one of the same id in another layout.
+/// Each keeps the code of the loss it says ([`ChartNote`]); those of one code are joined in one,
+/// each chart named with its own counts, so an export says each kind of loss once.
 pub(in crate::cmd) fn chart_notice_lines_in<'a>(
     drawn: impl IntoIterator<Item = (Option<usize>, &'a Layout, &'a rustgis_render::layout::DrawnChart)>,
-) -> Vec<String> {
-    let mut said: Vec<(String, Vec<((Option<usize>, u32), String)>)> = Vec::new();
+) -> Vec<ChartNote> {
+    let mut said: Vec<(ChartNote, Vec<((Option<usize>, u32), String)>)> = Vec::new();
     for (li, layout, (id, data)) in drawn {
         let Some(e) = layout.element(*id) else { continue };
         let mut named = format!("\"{}\" ({id})", crate::project::short_name(&e.name));
@@ -181,16 +188,19 @@ pub(in crate::cmd) fn chart_notice_lines_in<'a>(
             }
         }
     }
-    said.into_iter()
-        .map(|(note, charts)| {
-            let n = charts.len();
-            let mut names = charts.into_iter().take(10).map(|(_, named)| named).collect::<Vec<_>>().join(", ");
-            if n > 10 {
-                names.push_str(&format!(" and {} more", n - 10));
-            }
-            if n == 1 { format!("Chart {names}: {note}") } else { format!("{n} charts ({names}): {note}") }
-        })
-        .collect()
+    one_per_code(
+        said.into_iter()
+            .map(|(note, charts)| {
+                let n = charts.len();
+                let mut names = charts.into_iter().take(10).map(|(_, named)| named).collect::<Vec<_>>().join(", ");
+                if n > 10 {
+                    names.push_str(&format!(" and {} more", n - 10));
+                }
+                let (note, code) = note;
+                (if n == 1 { format!("Chart {names}: {note}") } else { format!("{n} charts ({names}): {note}") }, code)
+            })
+            .collect(),
+    )
 }
 
 /// The section lines an export doesn't draw, each with the pages it is missing from.
@@ -330,10 +340,11 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
             // Counted once the page is drawn: a layer read in place holds that page's rows.
             if let Some(layout) = s.project.layouts.get(li) {
                 for table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
-                    // As the first page that cuts it counts it; a lost sort field is every page's.
-                    match cut.get(&table.id) {
-                        Some(kept) if kept.is_cut() => {}
-                        _ => {
+                    // As the first page that cuts it counts it; a lost sort field is every page's, and
+                    // a layer read in place on any page is said.
+                    match cut.get_mut(&table.id) {
+                        Some(kept) => kept.merge(table),
+                        None => {
                             cut.insert(table.id, table);
                         }
                     }
@@ -365,6 +376,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     if let Some(note) = rustgis_render::layout::clipped_text_notice(&saved, &clipped.into_iter().collect::<Vec<_>>()) {
         s.warn(note);
     }
+    // A series' pages move its frame only: its elements' boxes are the same on every page.
+    say_off_page_elements(s, &rustgis_render::layout::elements_off_page(&saved));
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, pages.len()) {
         s.warn(note);
     }
@@ -378,7 +391,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         s.warn(note);
     }
     for note in chart_notice_lines(&saved, &charts) {
-        s.warn(note);
+        say_chart_note(s, note);
     }
     if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
@@ -393,6 +406,14 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         crate::cmd::exports::held_to(download, |limit| rustgis_render::pdf::write_with_within(&pages, &saved.name, options, limit))?;
     outlined_notice(s, &outlined);
     Ok(bytes)
+}
+
+/// Says the elements an export cuts at the page's edge or leaves out (#3389), in one counted
+/// notice with `dropped.off-page`.
+fn say_off_page_elements(s: &mut Session, off: &[rustgis_render::layout::OffPage]) {
+    if let Some(note) = rustgis_render::layout::elements_off_page_notice(off) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedOffPage, note.into());
+    }
 }
 
 /// Says that a page past the renderer's budget is drawn at a lower dpi than asked (#3463), as the
@@ -622,6 +643,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     let layout = s.project.layouts.get(li).ok_or("no layout")?;
     let clipped = rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info);
     let note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
+    let off = rustgis_render::layout::elements_off_page(layout);
     let scale = rustgis_render::layout::page_scale_notice(layout, dpi, "SVG");
     let gaps = rustgis_render::layout::sections_not_drawn(layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
     let grey = rustgis_render::layout::pictures_not_drawn(layout);
@@ -647,6 +669,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     for note in [note, rustgis_render::layout::sections_notice(&gaps, 1)].into_iter().flatten() {
         s.warn(note);
     }
+    say_off_page_elements(s, &off);
     say_pictures_not_drawn(s, &grey, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
         s.warn(note);
@@ -656,7 +679,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
         s.warn(note);
     }
     for note in chart_notes {
-        s.warn(note);
+        say_chart_note(s, note);
     }
     if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);

@@ -83,7 +83,8 @@ same files. New and changed code follows these rules; not every existing reader 
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
   name, added to `CAPABILITIES` where it is read.
   Independent sizes on classified point layers use `classified-point-size`; only documents
-  containing a `size_by` mapping list that requirement.
+  containing a `size_by` mapping list that requirement, and those where it widens a line layer's
+  lines also `line-width-by-field`.
 - `schema/project.schema.json` is the JSON Schema of the project file, generated from the types
   it is saved from by `cargo xtask schema`. A pull request that changes what a project saves
   regenerates it and commits it in the same pull request; CI's `cargo xtask schema --check` fails
@@ -307,6 +308,23 @@ object without a width or with one above 0 require it too (only a chart takes th
 a width of 0 need nothing. A saved `layout.import` whose `text` has such a chart requires it as
 well.
 
+Projects with a layout chart drawn as a treemap (`"form": "treemap"` on a chart element)
+require `layout-chart-treemap`, so an older reader refuses them instead of drawing its bars and
+saving the chart again without (#2860). It is required whenever the form is stored, even where
+the chart draws bars (grouped and taking a mean, minimum or maximum, which commands refuse or
+turn back to bars). Saved `layout.addElement` commands for a chart and `layout.update` commands
+that set `"form": "treemap"` require it too (only a chart takes the key); `"bars"` and `null` need
+nothing. A saved `layout.import` whose `text` has such a chart requires it as well. Each further
+form takes a capability of its own (`ChartForm::capability`).
+
+Projects with a layout chart that writes its values as shares of the whole (`"percent": true` on a
+chart element) require `layout-chart-percent`, so an older reader refuses them instead of writing
+the values themselves and saving the chart again without (#2860 part 2). It is required whenever
+it is stored, even on a chart that doesn't read it (bars, or values off). Saved
+`layout.addElement` commands for a chart and `layout.update` commands that set `"percent": true`
+require it too (only a chart takes the key); `false` and `null` need nothing. A saved
+`layout.import` whose `text` has such a chart requires it as well.
+
 Projects saved with a layout open (`open_layout`) require `project-open-layout`, so an older
 reader refuses them instead of saving them again without it (#3446). A project saved on the map
 view has no such key and requires nothing for it.
@@ -363,6 +381,11 @@ Projects with a layout text whose halo is on (`halo.on` on a text) require `layo
 an older reader refuses them instead of drawing the text bare and saving it again without
 (#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
 for the reason given for a north arrow's font.
+
+Projects with a layout legend whose halo is on (`halo.on` on a legend) require
+`layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
+saving it again without (#3722). Saved commands require it as for a scale bar's halo, and a saved
+`layout.update` doesn't, for the reason given for a north arrow's font.
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the

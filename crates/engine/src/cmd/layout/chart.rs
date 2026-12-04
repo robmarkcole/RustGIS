@@ -4,14 +4,16 @@ use super::*;
 
 /// What a chart's options given for another element are told.
 pub(in crate::cmd::layout) const ONLY_CHART_OPTIONS: &str = "only charts take a label, group, statistic, order, bars, other, stack, values, decimals, barColor, \
-     classes, labelAlign, mirror, max, hideLabels or barOutline";
+     classes, labelAlign, mirror, max, hideLabels, barOutline, form or percent";
 
 /// The keys only a chart takes: what it draws, then how it draws it.
 pub(in crate::cmd::layout) const CHART_DATA_KEYS: [&str; 7] = ["label", "group", "statistic", "order", "bars", "other", "stack"];
 /// What a chart is given that changes the room its title and key leave its bars, beside its size.
-pub(in crate::cmd::layout) const CHART_ROOM_KEYS: [&str; 4] = ["orientation", "title", "values", "hideLabels"];
-pub(in crate::cmd::layout) const CHART_LOOK_KEYS: [&str; 9] =
-    ["values", "decimals", "barColor", "classes", "labelAlign", "mirror", "max", "hideLabels", "barOutline"];
+pub(in crate::cmd::layout) const CHART_ROOM_KEYS: [&str; 6] = ["orientation", "title", "values", "decimals", "hideLabels", "percent"];
+pub(in crate::cmd::layout) const CHART_LOOK_KEYS: [&str; 11] =
+    ["values", "decimals", "barColor", "classes", "labelAlign", "mirror", "max", "hideLabels", "barOutline", "form", "percent"];
+/// The keys a chart drawn in another form than bars doesn't read (#2860): kept for its bars.
+pub(in crate::cmd::layout) const BARS_ONLY_KEYS: [&str; 7] = ["order", "orientation", "labelAlign", "mirror", "max", "hideLabels", "stack"];
 
 pub(in crate::cmd::layout) fn gives_chart_options(p: &Value) -> bool {
     gives_chart_data(p) || CHART_LOOK_KEYS.iter().any(|k| gives(p, k))
@@ -125,6 +127,8 @@ pub(in crate::cmd::layout) struct ChartOptions {
     pub(in crate::cmd::layout) max: Option<f64>,
     pub(in crate::cmd::layout) hide_labels: bool,
     pub(in crate::cmd::layout) bar_outline: Option<ChartOutline>,
+    pub(in crate::cmd::layout) form: ChartForm,
+    pub(in crate::cmd::layout) percent: bool,
 }
 
 impl Default for ChartOptions {
@@ -148,6 +152,8 @@ impl Default for ChartOptions {
             max: None,
             hide_labels: false,
             bar_outline: None,
+            form: ChartForm::Bars,
+            percent: false,
         }
     }
 }
@@ -273,6 +279,14 @@ pub(in crate::cmd::layout) fn chart_look_options(p: &Value, base: ChartOptions) 
         }
         Some(_) => return Err("barOutline is an object of color and width (points, 0 for none), or null for none".into()),
     };
+    // The shape it draws its bars' values as (#2860); whether it can take it is [`form_or_refuse`]'s.
+    let form = given_choice(p, "form", ChartForm::from_code, "\"bars\" or \"treemap\"")?.unwrap_or(base.form);
+    // Its values written as shares of the whole (#2860 part 2); which forms read it is
+    // [`unread_by_form`]'s to say.
+    let percent = match p.get("percent").filter(|v| !v.is_null()) {
+        None => base.percent,
+        Some(v) => crate::cmd::bool_value(v).ok_or("percent must be true or false")?,
+    };
     Ok(ChartOptions {
         orientation,
         values,
@@ -285,6 +299,8 @@ pub(in crate::cmd::layout) fn chart_look_options(p: &Value, base: ChartOptions) 
         max,
         hide_labels,
         bar_outline,
+        form,
+        percent,
         ..base
     })
 }
@@ -301,6 +317,58 @@ pub(in crate::cmd::layout) fn stack_or_refuse(p: &Value, o: &mut ChartOptions) -
     let said = format!("the chart no longer stacks by '{st}': {why}");
     o.stack = None;
     Ok(Some(said))
+}
+
+/// A form a chart of `o` can't be drawn in ([`rustgis_map::layout::chart_form_refusal`], #2860):
+/// refused when `p` gives it, drawn as bars again when it is kept from before and `p` changes what
+/// it needs (a mean, least or greatest of grouped bars), which is returned to be said. One kept
+/// from before that it already couldn't take (`drawn`: false, from a hand-edited file) is left as
+/// stored, drawn as bars as before: its chart's notices say so.
+pub(in crate::cmd::layout) fn form_or_refuse(p: &Value, o: &mut ChartOptions, drawn: bool) -> Result<Option<String>, String> {
+    let Some(why) = rustgis_map::layout::chart_form_refusal(o.form, o.group.as_deref(), o.statistic) else { return Ok(None) };
+    let form = o.form.code();
+    if !gives(p, "form") && !drawn {
+        return Ok(None);
+    }
+    if gives(p, "form") {
+        return Err(format!(
+            "the chart can't be drawn as a {form}: {why} (it takes a bar per feature, or grouped bars summing or counting)"
+        ));
+    }
+    o.form = ChartForm::Bars;
+    Ok(Some(format!("the chart is drawn as bars again, no longer as a {form}: {why}")))
+}
+
+/// What a chart of `o` says of the keys `p` gives that its form doesn't read: a treemap has no
+/// order but the largest first, no orientation, mirror, maximum or stack, and its names are in its
+/// boxes (#2860). They are kept, for its bars; none for bars, nor for a stored form it can't take,
+/// which is drawn as bars and reads them.
+pub(in crate::cmd::layout) fn unread_by_form(p: &Value, o: &ChartOptions) -> Option<String> {
+    let drawn =
+        if rustgis_map::layout::chart_form_refusal(o.form, o.group.as_deref(), o.statistic).is_some() { ChartForm::Bars } else { o.form };
+    // Shares of the whole are written only on parts of a whole, and only with values on (#2860 part 2).
+    let percent = o.percent && gives(p, "percent");
+    if drawn == ChartForm::Bars {
+        return percent
+            .then(|| "bars don't write their values as shares: percent is kept for when the chart is drawn as a treemap".to_string());
+    }
+    let unread: Vec<&str> = BARS_ONLY_KEYS.iter().copied().filter(|k| gives(p, k)).collect();
+    let mut said = Vec::new();
+    if !unread.is_empty() {
+        said.push(format!("a {} doesn't read {}: kept for when the chart is drawn as bars", drawn.code(), unread.join(", ")));
+    }
+    if percent && !o.values {
+        said.push("percent writes the values as shares only with values on: kept for when it has them".to_string());
+    }
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// What a chart drawn in `form` draws a bar's value as, in its notices.
+fn form_shape(form: ChartForm) -> &'static str {
+    match form {
+        ChartForm::Bars => "bar",
+        ChartForm::Treemap => "box",
+    }
 }
 
 /// Whether a chart of these options charts `field`: a number, or any field when it groups and
@@ -373,6 +441,8 @@ pub(in crate::cmd::layout) fn chart_update(
         max,
         hide_labels,
         bar_outline,
+        form,
+        percent,
         ..
     } = &e.kind
     else {
@@ -401,10 +471,16 @@ pub(in crate::cmd::layout) fn chart_update(
         max: *max,
         hide_labels: *hide_labels,
         bar_outline: *bar_outline,
+        form: *form,
+        percent: *percent,
     };
+    // Whether its stored form is drawn now: one that isn't (a hand-edited file) is left as it is.
+    let drawn = rustgis_map::layout::chart_form_refusal(*form, group.as_deref(), *statistic).is_none();
     // Told only how to draw, it reads nothing of its layer, which may be gone.
     if checked.is_none() && !gives_chart_data(p) {
-        return Ok(Some((chart_look_options(p, look)?, None, Vec::new())));
+        let mut o = chart_look_options(p, look)?;
+        let said = form_or_refuse(p, &mut o, drawn)?.into_iter().collect();
+        return Ok(Some((o, None, said)));
     }
     let stored = field.as_str();
     let (layer, field) = match checked {
@@ -431,6 +507,7 @@ pub(in crate::cmd::layout) fn chart_update(
     };
     let mut o = chart_options(p, base, ds)?;
     said.extend(stack_or_refuse(p, &mut o)?);
+    said.extend(form_or_refuse(p, &mut o, drawn)?);
     let f = ds.field_index(field).and_then(|i| ds.fields.get(i)).ok_or_else(|| format!("no field '{field}' in {layer}"))?;
     if gives(p, "field") || chart_takes(f, &o) {
         chart_measures(f, &o)?;
@@ -482,8 +559,19 @@ fn say_chart(s: &mut Session, li: usize, id: u32, crowded_only: bool) {
         let Some(data) = m.layer_by_name(layer).and_then(|fl| e.kind.chart_data_of(fl, &env)) else { return };
         chart_notices(e, &data, crowded_only)
     };
-    for w in said {
-        s.warn(w);
+    for note in said {
+        say_chart_note(s, note);
+    }
+}
+
+/// A chart's notice, and the code of the loss it says, if it says one (#2860).
+pub(in crate::cmd) type ChartNote = (String, Option<rustgis_data::loss::LossCode>);
+
+/// Says a chart's notice: a loss with its code, so `--strict`, Python and MCP see it, else a warning.
+pub(in crate::cmd) fn say_chart_note(s: &mut Session, (text, code): ChartNote) {
+    match code {
+        Some(code) => s.notify_loss(code, text.into()),
+        None => s.warn(text),
     }
 }
 
@@ -493,23 +581,98 @@ pub(in crate::cmd::layout) fn chart_notices(
     e: &rustgis_map::layout::Element,
     data: &rustgis_map::layout::ChartData,
     crowded_only: bool,
-) -> Vec<String> {
+) -> Vec<ChartNote> {
+    use rustgis_data::loss::LossCode;
     use rustgis_render::layout::Crowded;
     let ElementKind::Chart { layer, field, .. } = &e.kind else { return Vec::new() };
-    let mut said = if crowded_only { Vec::new() } else { chart_losses(&e.kind, data, layer, field) };
-    if let Some(why) = rustgis_render::layout::chart_crowded(data, &e.kind.chart_look().unwrap_or_default(), e.w, e.h) {
-        said.push(
-            match why {
-                Crowded::Head => "the chart's title and key leave its bars no room: it draws as a placeholder until its box is taller",
-                Crowded::Columns => {
-                    "the chart's labels and values leave its columns no height: it draws as a placeholder until its box is taller"
-                }
-                Crowded::Thin => "the chart is too small for its bars: some draw under 1 pt until its box is larger",
-            }
-            .to_string(),
+    let mut said: Vec<ChartNote> =
+        if crowded_only { Vec::new() } else { chart_losses(&e.kind, data, layer, field).into_iter().map(|t| (t, None)).collect() };
+    let kind = &e.kind;
+    // Drawn as parts of a whole (#2860), a bar of zero or below has no shape.
+    let form = kind.chart_form().unwrap_or_default();
+    let no_area = if form.is_whole() { data.without_area() } else { 0 };
+    if no_area > 0 && !crowded_only {
+        let (plural, its, gets, is) = if no_area == 1 { ("", "its", "gets", "is") } else { ("s", "their", "get", "are") };
+        let mut text = format!(
+            "{no_area} bar{plural} of the chart {gets} no {}: {its} value{plural} {is} zero or below, with no area",
+            form_shape(form)
         );
+        // Gathered in Other, they leave their values below zero out of its figure (#2860 part 2).
+        let below = data.gathered_below_zero;
+        if below < 0.0 && data.gathered_negative > 0 {
+            let n = data.gathered_negative;
+            // Written as a value is, or with an exponent when that would round it to 0.
+            let amount = rustgis_map::layout::chart_value_text(below, None);
+            let amount = if amount.bytes().any(|b| (b'1'..=b'9').contains(&b)) { amount } else { format!("{below:.3e}") };
+            text.push_str(&format!(
+                "; {n} of them, gathered in its Other {} below zero, leave{} {amount} out of it, which adds only the values above zero",
+                form_shape(form),
+                if n == 1 { "s" } else { "" },
+            ));
+        }
+        said.push((text, Some(LossCode::DroppedChartShape)));
     }
-    said
+    if let Some(why) = rustgis_render::layout::chart_crowded(data, &e.kind.chart_look().unwrap_or_default(), e.w, e.h) {
+        let text = match why {
+            Crowded::Head => {
+                "the chart's title and key leave its bars no room: it draws as a placeholder until its box is taller".to_string()
+            }
+            Crowded::Columns => {
+                "the chart's labels and values leave its columns no height: it draws as a placeholder until its box is taller".to_string()
+            }
+            Crowded::Thin => "the chart is too small for its bars: some draw under 1 pt until its box is larger".to_string(),
+            Crowded::TreemapHead => {
+                "the chart's title leaves its boxes no room: it draws as a placeholder until its box is taller".to_string()
+            }
+            Crowded::TreemapKey => "the chart's key, which names its boxes too small for their text, leaves its boxes no room: \
+                 it draws as a placeholder until its box is larger"
+                .to_string(),
+            // A treemap's key lines cut short, and its boxes under a point across, are losses; a box
+            // too small for its text is named in the key, which loses nothing.
+            Crowded::Boxes { cut, thin } => {
+                let code = Some(LossCode::DroppedChartShape);
+                if cut > 0 {
+                    let (lines, are) = if cut == 1 { ("1 line".to_string(), "is") } else { (format!("{cut} lines"), "are") };
+                    said.push((
+                        format!("{lines} of the chart's key {are} cut short with \"…\" to its width, until the chart is wider or the names shorter"),
+                        code,
+                    ));
+                }
+                if thin > 0 {
+                    let (boxes, are) = if thin == 1 { ("1 box".to_string(), "is") } else { (format!("{thin} boxes"), "are") };
+                    said.push((
+                        format!(
+                            "{boxes} of the chart {are} drawn under 1 pt across, not to {} share, until the chart is larger",
+                            if thin == 1 { "its" } else { "their" }
+                        ),
+                        code,
+                    ));
+                }
+                return one_per_code(said);
+            }
+        };
+        // A treemap drawn as its placeholder draws none of its values: a loss; bars' placeholders
+        // keep their plain warning, as before.
+        let code = matches!(why, Crowded::TreemapHead | Crowded::TreemapKey).then_some(LossCode::DroppedChartShape);
+        said.push((text, code));
+    }
+    one_per_code(said)
+}
+
+/// A chart's notes with those of each loss code joined in one, where the first of them was, so a
+/// chart says each kind of loss once, with each of its counts (#2860).
+pub(in crate::cmd::layout) fn one_per_code(said: Vec<ChartNote>) -> Vec<ChartNote> {
+    let mut out: Vec<ChartNote> = Vec::with_capacity(said.len());
+    for (text, code) in said {
+        match out.iter_mut().find(|(_, c)| code.is_some() && *c == code) {
+            Some((joined, _)) => {
+                joined.push_str("; ");
+                joined.push_str(&text);
+            }
+            None => out.push((text, code)),
+        }
+    }
+    out
 }
 
 /// What [`say_chart_losses`] says of the chart `kind` of `layer` and `field`, drawing `data`.
@@ -567,7 +730,14 @@ pub(in crate::cmd::layout) fn chart_losses(
             "{n} value{plural} of the chart's key {keep} {its} palette colour: {its} features have several colours on the map, or show none"
         ));
     }
-    if let Some(max) = kind.chart_look().and_then(|l| l.max) {
+    // A form stored that it can't take (from a file: commands refuse it or turn it back) is drawn
+    // as bars, and said (#2860).
+    if let ElementKind::Chart { form: stored, group, statistic, .. } = kind
+        && let Some(why) = rustgis_map::layout::chart_form_refusal(*stored, group.as_deref(), *statistic)
+    {
+        said.push(format!("the chart is drawn as bars, not as a {}: {why}", stored.code()));
+    }
+    if let Some(max) = kind.chart_look().filter(|l| l.form == ChartForm::Bars).and_then(|l| l.max) {
         // How far each bar reaches above zero, its stretches above it added up when stacked.
         let reach = |i: usize, v: f64| data.stretches.get(i).filter(|s| !s.is_empty()).map_or(v, |s| s.iter().filter(|v| **v > 0.0).sum());
         let n = data.bars.iter().enumerate().filter(|(i, (v, _))| reach(*i, *v) > max).count();

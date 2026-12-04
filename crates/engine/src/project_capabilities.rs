@@ -462,6 +462,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-stack", command_uses_chart_stack),
     ("layout-chart-facing", command_uses_chart_facing),
     ("layout-chart-outline", command_uses_chart_outline),
+    ("layout-chart-treemap", command_uses_chart_treemap),
+    ("layout-chart-percent", command_uses_chart_percent),
     ("layout-table-look", command_uses_table_look),
     ("layout-table-rows", command_uses_table_rows),
     ("layout-colorbar-labels", command_uses_colorbar_labels),
@@ -470,6 +472,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-scale-bar-halo", command_uses_scale_bar_halo),
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
+    ("layout-legend-halo", command_uses_legend_halo),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -1484,6 +1487,57 @@ fn command_uses_chart_outline(id: &str, params: &Value) -> bool {
     }
 }
 
+fn charts_treemap(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.chart_uses_form(rustgis_map::layout::ChartForm::Treemap)
+}
+
+/// A layout command that draws a chart as a treemap (#2860): an older reader ignores the key and
+/// draws its bars. `"bars"` keeps a chart as an older reader draws it.
+fn command_uses_chart_treemap(id: &str, params: &Value) -> bool {
+    command_uses_chart_form(rustgis_map::layout::ChartForm::Treemap, charts_treemap, command_uses_chart_treemap, id, params)
+}
+
+/// A layout command that draws a chart in `form` (#2860), as the commands read `"form"`; `charts`
+/// says an element of an imported layout is a chart in that form, and `itself` reads a script's
+/// commands. Only a chart takes the key, so a `layout.update` is read by it alone.
+fn command_uses_chart_form(
+    form: rustgis_map::layout::ChartForm,
+    charts: fn(&rustgis_map::layout::Element) -> bool,
+    itself: CommandCheck,
+    id: &str,
+    params: &Value,
+) -> bool {
+    let given = || params.get("form").and_then(Value::as_str).and_then(rustgis_map::layout::ChartForm::from_code) == Some(form);
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("chart")) && given()
+        }
+        "layout.update" => given(),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"form\""], charts),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, itself)),
+        _ => false,
+    }
+}
+
+fn charts_percent(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.chart_uses_percent()
+}
+
+/// A layout command that writes a chart's values as shares of the whole (#2860 part 2): an older
+/// reader ignores the key, writes the values themselves and saves the chart again without it.
+/// `false` keeps a chart as an older reader draws it; only a chart takes the key, so a
+/// `layout.update` is read by it alone.
+fn command_uses_chart_percent(id: &str, params: &Value) -> bool {
+    let on = || params.get("percent").and_then(crate::cmd::bool_value) == Some(true);
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("chart")) && on(),
+        "layout.update" => on(),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"percent\""], charts_percent),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_chart_percent)),
+        _ => false,
+    }
+}
+
 fn tables_with_a_look(e: &rustgis_map::layout::Element) -> bool {
     e.kind.table_uses_look()
 }
@@ -1680,6 +1734,21 @@ fn command_uses_text_halo(id: &str, params: &Value) -> bool {
         "layout.addElement" => adds_with_halo(params, "text") || adds_with_halo(params, "dynamicText"),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], texts_with_halo),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_halo)),
+        _ => false,
+    }
+}
+
+fn legends_with_halo(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_uses_halo()
+}
+
+/// A layout command that turns a legend's halo on (#3722), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_legend_halo(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_halo(params, "legend"),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], legends_with_halo),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_halo)),
         _ => false,
     }
 }
@@ -2027,6 +2096,12 @@ fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
 }
 
+/// Whether a line layer's widths come from a field (#3684), which an older reader would keep
+/// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
+fn sizes_lines(layer: &Layer) -> bool {
+    layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer) && rustgis_map::symbol_by::SizeBy::sets_widths(layer)
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -2038,6 +2113,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
+        (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
@@ -2085,6 +2161,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
+    let mut widths = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
@@ -2130,6 +2207,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
+        widths |= map.layers.iter().any(sizes_lines);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
@@ -2161,6 +2239,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (generalize, "shaded-relief-generalize"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
+        (widths, super::LINE_WIDTH_BY_CAPABILITY),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
@@ -2201,6 +2280,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         first_layer: _,
         read_notices: _,
         styles_unread: _,
+        halos_unread: _,
         format: _,
         name: _,
         origin_id: _,
@@ -2318,6 +2398,8 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_stack), "layout-chart-stack"),
         (elements().any(charts_facing), "layout-chart-facing"),
         (elements().any(charts_outlined), "layout-chart-outline"),
+        (elements().any(charts_treemap), "layout-chart-treemap"),
+        (elements().any(charts_percent), "layout-chart-percent"),
         (elements().any(tables_with_a_look), "layout-table-look"),
         (elements().any(tables_with_rows), "layout-table-rows"),
         (elements().any(colorbars_with_labels), "layout-colorbar-labels"),
@@ -2326,6 +2408,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(scale_bars_with_halo), "layout-scale-bar-halo"),
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(texts_with_halo), "layout-text-halo"),
+        (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2838,6 +2921,9 @@ mod tests {
             "layout-text-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "text", "halo": true})).unwrap();
             }
+            "layout-legend-halo" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -2865,6 +2951,7 @@ mod tests {
             "layout-scale-bar-halo",
             "layout-north-arrow-halo",
             "layout-text-halo",
+            "layout-legend-halo",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3315,6 +3402,8 @@ mod tests {
             (&["layout-chart-stack"], "layout.update", json!({"element": 1, "stack": "Kind"})),
             (&["layout-chart-facing"], "layout.update", json!({"element": 1, "mirror": true})),
             (&["layout-chart-outline"], "layout.update", json!({"element": 1, "barOutline": {"width": 1}})),
+            (&["layout-chart-treemap"], "layout.update", json!({"element": 1, "form": "treemap"})),
+            (&["layout-chart-percent"], "layout.update", json!({"element": 1, "percent": true})),
             (&["layout-table-look"], "layout.update", json!({"element": 1, "header": false})),
             (&["layout-table-rows"], "layout.update", json!({"element": 1, "selectedOnly": true})),
             (&["layout-scale-bar-details"], "layout.update", json!({"element": 1, "subdivisions": 2})),
@@ -3421,6 +3510,7 @@ mod tests {
             (&["layout-scale-bar-halo"], "layout.addElement", json!({"kind": "scaleBar", "halo": true})),
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
+            (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -3711,6 +3801,8 @@ mod tests {
             "layout-chart-stack",
             "layout-chart-facing",
             "layout-chart-outline",
+            "layout-chart-treemap",
+            "layout-chart-percent",
             "layout-table-look",
             "layout-table-rows",
             "layout-colorbar-labels",
@@ -3722,6 +3814,7 @@ mod tests {
             "layout-legend-level-size",
             "layout-north-arrow-halo",
             "layout-text-halo",
+            "layout-legend-halo",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -4808,6 +4901,130 @@ mod tests {
         }
     }
 
+    /// Each chart form's own capability ([`rustgis_map::layout::ChartForm::capability`], #2860) is one
+    /// this RustGIS reads, required by a saved layout with a chart of that form and by a saved
+    /// command that draws one: a form added with a capability these lists miss fails here, rather
+    /// than being saved without it for an older reader to draw as bars.
+    #[test]
+    fn each_chart_form_requires_its_own_capability() {
+        use rustgis_map::layout::{ChartForm, Element, ElementKind, Layout};
+        for form in ChartForm::ALL {
+            let Some(capability) = form.capability() else { continue };
+            assert!(crate::project::CAPABILITIES.contains(&capability), "{capability} is read");
+            assert!(COMMAND_CAPABILITIES.iter().any(|(c, _)| *c == capability), "{capability} for commands");
+            let params = json!({"kind": "chart", "form": form.code()});
+            assert!(COMMAND_CAPABILITIES.iter().any(|(c, uses)| *c == capability && uses("layout.addElement", &params)));
+            let chart = json!({"id": 2, "name": "Chart", "x": 0, "y": 0, "w": 50, "h": 50,
+                               "kind": {"Chart": {"frame": 1, "layer": "t", "field": "n", "form": form.code()}}});
+            let mut layout = Layout::new("L", 100.0, 100.0);
+            layout.elements.push(serde_json::from_value::<Element>(chart).unwrap());
+            assert!(matches!(layout.elements[0].kind, ElementKind::Chart { .. }));
+            assert_eq!(layout_capabilities(&[layout]), [capability], "{capability} for saved layouts");
+        }
+    }
+
+    /// A chart drawn as a treemap (#2860) requires `layout-chart-treemap`, in a saved layout and in
+    /// the commands that draw one; bars, the default, need nothing. A treemap it can't draw (grouped,
+    /// taking a mean) is drawn as bars but keeps its form, so it still requires it.
+    #[test]
+    fn chart_treemap_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ChartForm, ElementKind};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_treemap.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-chart-treemap"]));
+        assert!(matches!(&fixture.layouts[0].elements[1].kind, ElementKind::Chart { form: ChartForm::Treemap, .. }));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Chart { form, .. } = &mut e.kind {
+                *form = ChartForm::Bars;
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a chart drawn as bars needs nothing");
+        assert!(!base["layouts"].to_string().contains("\"form\""), "nor writes its form");
+        // Kept though drawn as bars: an older reader would save it again without.
+        let mut mean = saved.clone();
+        let chart = &mut mean["layouts"][0]["elements"][1]["kind"]["Chart"];
+        (chart["group"], chart["statistic"]) = (json!("region"), json!("mean"));
+        let saved_mean = serde_json::to_value(Project::from_json(&mean.to_string()).unwrap()).unwrap();
+        assert_eq!(saved_mean["requires"], json!(["layout-chart-data", "layout-chart-treemap"]));
+        let mut document = base.clone();
+        document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Chart", "command": "layout.import", "params": {"text": saved["layouts"][0].to_string()}}]}]);
+        let imported = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+        assert_eq!(imported["requires"], json!(["layout-chart-treemap"]));
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "chart", "form": "treemap"}), true),
+            ("layout.addElement", json!({"kind": "chart", "form": "Treemap"}), true),
+            ("layout.addElement", json!({"kind": "chart", "form": "bars"}), false),
+            ("layout.addElement", json!({"kind": "chart", "form": null}), false),
+            ("layout.addElement", json!({"kind": "legend", "form": "treemap"}), false),
+            ("layout.update", json!({"element": 2, "form": "treemap"}), true),
+            ("layout.update", json!({"element": 2, "form": "bars"}), false),
+            ("layout.update", json!({"element": 2, "form": "pie"}), false),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Chart", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Chart", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let expected = if required { json!(["layout-chart-treemap"]) } else { Value::Null };
+                assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A chart writing its values as shares (#2860 part 2) requires `layout-chart-percent`, in a
+    /// saved layout and in each command that sets it, also where it isn't read (bars); `false` and
+    /// `null` need nothing.
+    #[test]
+    fn chart_percent_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_percent.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-chart-look", "layout-chart-treemap", "layout-chart-percent"]));
+        // Off, it needs nothing and isn't written; kept on bars, it is still required.
+        let mut clean = fixture.clone();
+        let mut bars = fixture;
+        for (project, on) in [(&mut clean, false), (&mut bars, true)] {
+            for e in &mut project.layouts[0].elements {
+                if let ElementKind::Chart { percent, form, .. } = &mut e.kind {
+                    (*percent, *form) = (on, rustgis_map::layout::ChartForm::Bars);
+                }
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert_eq!(base["requires"], json!(["layout-chart-look"]));
+        assert!(!base["layouts"].to_string().contains("\"percent\""), "nor writes it");
+        assert_eq!(serde_json::to_value(&bars).unwrap()["requires"], json!(["layout-chart-look", "layout-chart-percent"]));
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "chart", "percent": true}), true),
+            ("layout.addElement", json!({"kind": "chart", "percent": false}), false),
+            ("layout.addElement", json!({"kind": "chart", "percent": null}), false),
+            ("layout.addElement", json!({"kind": "legend", "percent": true}), false),
+            ("layout.update", json!({"element": 2, "percent": true}), true),
+            ("layout.update", json!({"element": 2, "percent": false}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("report.existingTemplate", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Chart", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Chart", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-chart-percent")), required, "{id} {params}: {requires:?}");
+            }
+        }
+    }
+
     /// A table's fields, text size and header (#3409) require `layout-table-look`, in a saved
     /// layout and in a saved command.
     #[test]
@@ -5045,6 +5262,35 @@ mod tests {
             document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Arrow", "command": id, "params": params}]}]);
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-north-arrow-halo")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// A legend's halo (#3722) requires `layout-legend-halo` only while it is on.
+    #[test]
+    fn legend_halo_capability_follows_saved_layouts() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_legend_halo.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-legend-halo"]));
+        let mut off = fixture;
+        for e in &mut off.layouts[0].elements {
+            if let ElementKind::Legend { halo, .. } = &mut e.kind {
+                halo.on = false;
+            }
+        }
+        assert!(serde_json::to_value(&off).unwrap().get("requires").is_none());
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&off).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+        ] {
+            let mut document = serde_json::to_value(&off).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Legend", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-legend-halo")));
             assert_eq!(has, required, "{id} {params}");
         }
     }

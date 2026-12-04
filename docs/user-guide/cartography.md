@@ -65,7 +65,13 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   first. Closing the pane or selecting another layer drops the retry.
 - **Proportional Symbols**: point size grows with a numeric field, chosen as for Graduated Colors.
   On a point layer with **Marks**, each feature's marks scale with its size, as under a **Size**
-  expression, and the legend's size rows draw them at each size.
+  expression, and the legend's size rows draw them at each size. **Values** sets the values drawn
+  smallest and largest (at first the field's range; give two maps the same ones to share a scale),
+  and **Sizes** the marker sizes they take, in points (at first 4 to 28). A marker's area grows
+  with its value, and values past either end take that end's size. Applying Proportional Symbols
+  again on the same field keeps the values and sizes. By command:
+  `layer.symbology {"type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40}`, or
+  later `layer.sizeBy {"maxSize": 30}`, which also takes `min` and `max`.
 
 A point layer of Unique Values or Graduated Colors can also be sized by a number field, its classes
 keeping their colours: **Size by**, under **Rotation**, picks the field. Choose **Use field range**
@@ -90,6 +96,36 @@ layer.sizeBy={"layer":"Earthquakes","field":null}
 A project, map or layer file containing this setting declares format 2 and the
 `classified-point-size` capability. Readers that cannot keep it refuse the file. Files without
 the setting don't list it; removing the last mapping removes the requirement.
+
+### Line width by a field
+
+A line layer's widths can grow with a number field, as a stream network is drawn wider with its
+Strahler order or a road layer with its traffic: **Width by**, in the Symbology pane under a
+**Single Symbol**, **Unique Values** or **Graduated Colors** line layer, picks the field. As for
+**Size by**, **Use field range** takes the field's smallest and largest values, or type the
+**Values** drawn narrowest and widest and click **Apply**; then set the **Widths** they take
+(points, 0.5 to 6 by default, at most 400). **Scaling** is **In a straight line** by default (a
+value halfway along the range draws a line halfway between the two widths) or **By area**. Values
+past either end take that end's width; a line whose value is empty or not a number keeps its
+symbol's width, and a width of 0 draws nothing. Each line keeps its colour: the single symbol's,
+or its class's, so **Graduated Colors** on the same field gives both colour and width. Stacked
+**Strokes** whose width is **From symbol** follow it; a stroke with a width of its own keeps it,
+unless the line is drawn 0 wide by its field, when none of its strokes draw.
+
+The legend shows the smallest, middle and largest value at their widths: in place of a single
+symbol's row, in its colour, or after the classes, in grey. A **Width** by expression, if set,
+wins over it. A layer's MapLibre style (a web layer's, or one exported alone) draws the widths in a
+straight line between the two values, and says so when the map grows them by area. By command:
+
+```text
+layer.sizeBy={"layer":"Drainage","field":"strahler"}
+layer.sizeBy={"layer":"Drainage","field":"strahler","min":1,"max":7,"minSize":0.5,"maxSize":5}
+layer.sizeBy={"layer":"Drainage","field":null}
+```
+
+A project, map or layer file with line widths by a field also lists the `line-width-by-field`
+capability, so a RustGIS from before it refuses the file instead of drawing every line at one
+width.
 
 A point's **Shape** is a circle, square, triangle, diamond or star, or a **Character**: any
 character of an installed font, picked under **Font**, as map signs often are (a symbol font's
@@ -205,8 +241,9 @@ draws; a large file read in place is not read at all outside them); points can b
 triangles, diamonds or stars. **Data › Definition Query** (the Query tab of the
 [Layer Properties pane](#layer-properties)) draws only the features matching a SQL
 clause; Unique Values, Graduated Colors and Proportional Symbols take their values, classes and
-sizes from those features when you apply them (apply the symbology again after changing the query),
-and **Full Extent** zooms to them. A layer with [subtypes](editing.md#data-design) can be symbolized
+sizes from those features when you apply them (apply the symbology again after changing the query;
+Proportional Symbols applied again on the same field keep their **Values**, so set those to the new
+range), and **Full Extent** zooms to them. A layer with [subtypes](editing.md#data-design) can be symbolized
 by them. **Style › Styles** saves symbology as styles to reuse on other layers and in other
 projects.
 
@@ -698,36 +735,41 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   on top (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
   past 0 or 10 brought to it, with a notice; `null` is 5).
 - **Obstacle weight** (Labeling pane › Position, under Weight, for a layer with points, lines or
-  polygons): how much labels keep off a layer's points, lines and polygon outlines (0 to 10, 0 to
-  start with: no obstacle). A label whose class's **Weight** isn't above it isn't placed over one
-  of them: it tries its other places where its class has them or its callout, else it is left out
-  and shows in View Unplaced. A heavier label goes over them. A line counts as wide as its stroke,
+  polygons): how much labels keep off a layer's points, lines and polygons (0 to 10, 0 to start
+  with: no obstacle). A label whose class's **Weight** isn't above it isn't placed over one of
+  them: it tries its other places where its class has them or its callout, else it is left out and
+  shows in View Unplaced. A heavier label goes over them. A line counts as wide as its stroke,
   along its drawn length and as far as 512 points from the view; a line with no visible stroke is
   none. A stroke shifted sideways counts where it is drawn, on its side of the line, a dashed one
-  across its gaps, and a stroke of marks only where each mark is drawn. A polygon counts by its
-  outline, every ring of it, as wide as the outline is drawn: one with a clear outline or none of
-  any width is no obstacle (a wireframe view outlines them all). Labels still go inside a polygon,
-  filled or not, unless it is under 8 points across: off the globe, and where no layer mask or
-  swipe applies to its layer, that one counts as one obstacle over all of it. An extruded polygon
-  counts by its roof's edge only while the roof isn't raised further than that edge reaches (no
-  height, or a scale at which it hardly shows): raised past it, it is no obstacle. The globe, and a
-  tilted view while it moves, draw polygons flat. A label never keeps off its own feature's point,
-  line or outline (a border it shares with a neighbour is the neighbour's too, so it keeps off
-  that), nor, for a point's label, a point in the same place on the screen in any layer (an
-  annotation goes over the point it came from); it keeps off the other features, of its layer too.
-  Only the features drawn count (a clustered or heat map layer draws none), whether or not their
-  layer's labels are on; vector tile labels keep off them too. Features that show nothing (a wholly
-  transparent layer, symbol or stroke) are none. Obstacles in one point of the screen count as one,
-  so a dense layer takes room as the view does, not as its rows do, and a marker or a stroke counts
-  as no more than 32 points from its centre. A frame holds only as many obstacles as memory allows
-  (never fewer than 250,000), and walks no more than 8 million samples of its lines and outlines:
-  past either, the layer's remaining features aren't kept off, and a notice says how many. Points a
-  layer mask hides still count; the stretches of a line or outline a mask or the swipe divider
-  hides don't. The elements of a graphics layer are no obstacle. A label moved by hand, one with
-  Show all labels and locked labels are drawn where they go, over them or not. The row is the same
-  for every class of the layer, and a command sets it too (`labels.placement={"layer": "Hospitals",
-  "obstacleWeight": 5}`; a fraction is rounded and a number past 0 or 10 brought to it, with a
-  notice; `0` or `null` turns it off).
+  across its gaps, and a stroke of marks only where each mark is drawn. A polygon counts by what is
+  drawn of it: its outline, every ring, as wide as it is drawn, and its inside where it is filled
+  (a fill colour that isn't clear, or a stacked fill that draws, a hatch or dots over the whole
+  area), its holes left open. Labels still go inside a polygon that isn't filled, and one with
+  neither a fill nor an outline is no obstacle (a wireframe view outlines them all and fills none).
+  The inside is measured on a grid of 8 points, so a label may be kept up to that far from a fill's
+  edge, and a part of a fill narrower than that, without an outline, may not be found. A polygon
+  under 8 points across (on the globe, as drawn) is one obstacle over all of it: if filled, while
+  any of its fill shows, even where a layer mask or swipe hides the rest; if only outlined,
+  off the globe and where no layer mask or swipe applies to its layer. An extruded polygon counts
+  by its roof only while the roof isn't raised further than its edge reaches (no height, or a scale
+  at which it hardly shows): raised past it, it is no obstacle. The globe, and a tilted view while
+  it moves, draw polygons flat. A label never keeps off its own feature's point, line, outline or
+  fill (a border it shares with a neighbour is the neighbour's too, so it keeps off that), nor, for
+  a point's label, a point in the same place on the screen in any layer (an annotation goes over
+  the point it came from); it keeps off the other features, of its layer too. Only the features
+  drawn count (a clustered or heat map layer draws none), whether or not their layer's labels are
+  on; vector tile labels keep off them too. Features that show nothing (a wholly transparent layer,
+  symbol or stroke) are none. Obstacles in one point of the screen count as one, so a dense layer
+  takes room as the view does, not as its rows do, and a marker or a stroke counts as no more than
+  32 points from its centre. A frame holds only as many obstacles as memory allows (never fewer
+  than 250,000), and walks no more than 8 million samples of its lines and outlines and cells of
+  its fills: past either, the layer's remaining features aren't kept off, and a notice says how
+  many. Points a layer mask hides still count; the stretches of a line or outline, and the parts of
+  a fill, a mask or the swipe divider hides don't. The elements of a graphics layer are no
+  obstacle. A label moved by hand, one with Show all labels and locked labels are drawn where they
+  go, over them or not. The row is the same for every class of the layer, and a command sets it too
+  (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is rounded and a
+  number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
@@ -987,8 +1029,9 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
 - **Query**, for a feature layer: its definition query, the SQL clause the features must match to
   draw (the grammar is in [Expressions](expressions.md)). Buttons add a field or an operator, and
   the **Functions** and **Variables** menus add a function (left open for its arguments, with what
-  it gives on hover) or a variable such as `$area`; a red
-  line says what is wrong with a clause as you type it, **Apply** (or Ctrl+Enter) sets it and
+  it gives on hover) or a variable such as `$area`. As you type, the pane shows how many features
+  match the clause or says why the expression is invalid. For a layer read in place, use **Load All
+  Features** to see a count for the whole layer. **Apply** (or Ctrl+Enter) sets the query and
   **Clear** draws every feature again. A clause being typed is kept while you look at another tab;
   choosing another layer or Escape in the box drops it.
 - **Time**, for a feature layer: **Bound to the time slider**, and the **Date field** it is bound
@@ -1014,7 +1057,10 @@ range); **Aggregation** draws points as hexagon or square bins coloured by count
 **Extrusion** raises polygons by a constant height or numeric field (in metres), multiplied by
 **Factor**, with **Face Culling**, **Lighting** and **Cast Shadow** controls. It draws in an
 oblique view on an untilted flat map and in perspective on a tilted map; the globe draws the
-polygons flat. See [Rotating and tilting the map](maps.md#navigating).
+polygons flat. See [Rotating and tilting the map](maps.md#navigating). On a tilted map, a masked or
+swiped layer's extrusions stand up only where its ground shows them, each by the ground at its
+footprint's middle: a building across the mask's edge or the swipe divider stands up whole or not
+at all.
 
 An extrusion can stand on a **base**: its walls rise from the base to the base plus the height,
 so a balcony or a bridge floats above the ground. The base is a numeric field's value (such as the

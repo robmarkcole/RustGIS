@@ -415,6 +415,7 @@ fn undeclared_external_tools_refuse_by_id_and_display_name() {
             ("run", json!({"script": format!("gp.run {}", json!({"tool": tool, "params": {}}))})),
         ] {
             let c = ToolCall { id: "envelope".into(), name: name.into(), args: args.clone() };
+            assert!(tools::may_touch_files(&s, &c), "{name} must be conservative about unreviewed tools");
             if name == "run_command" {
                 assert_eq!(tools::target(&c), Some(("gp.run".into(), json!({"tool": tool, "params": {}}))));
             }
@@ -439,6 +440,7 @@ fn undeclared_external_tools_refuse_by_id_and_display_name() {
         args: json!({"tool": "Buffer", "params": {"input": "Cities", "distance": 10}}),
     };
     assert!(tools::gate(&s, &built_in).is_none(), "the built-in name wins");
+    assert!(!tools::may_touch_files(&s, &built_in));
     assert!(tools::policy_call(&built_in).is_ok());
 }
 
@@ -608,6 +610,121 @@ fn map_switch_and_remove_do_not_report_layers_added() {
     .unwrap();
     let added = buffered.get("layersAdded").and_then(Value::as_array);
     assert!(added.is_some_and(|a| !a.is_empty()), "buffer must name the layer it added: {buffered}");
+}
+
+#[test]
+fn read_features_computed_areas_are_sorted_without_editing() {
+    let mut s = Session::new(Project::default());
+    s.run(
+        "layer.addDataText",
+        &json!({"fileName": "Lakes.geojson", "text": json!({
+            "type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"name": "Small"}, "geometry": {
+                    "type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,1],[0,0]]]
+                }},
+                {"type": "Feature", "properties": {"name": "Large"}, "geometry": {
+                    "type": "Polygon", "coordinates": [[[0,0],[2,0],[2,2],[0,2],[0,0]]]
+                }}
+            ]
+        }).to_string()}),
+    )
+    .unwrap();
+    let id = s.layer_id(&json!({"layer": "Lakes"})).unwrap();
+    s.run("select.rows", &json!({"layer": id, "rows": [0]})).unwrap();
+    let layer = s.map().layer(id).unwrap();
+    let before = (layer.dataset.fields.clone(), layer.selection.clone(), s.undo_depth());
+    let notice_mark = s.notice_mark();
+    let call = |args| ToolCall { id: "computed".into(), name: "read_features".into(), args };
+    let read = run_tool_call(
+        &mut s,
+        &call(json!({"layer": "Lakes", "fields": ["name"], "expressions": [{"name": "size", "expression": "area('km2')"}], "order_by": "size DESC", "limit": 1})),
+    )
+    .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["matched"], 2);
+    assert_eq!(read["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(read["rows"][0]["name"], "Large");
+    let area = read["rows"][0]["_computed"]["size"].as_f64().unwrap();
+    assert!((49_000.0..50_000.0).contains(&area), "{area}");
+
+    for (expression, reason) in [
+        ("area(", "cannot parse expression 'bad'"),
+        ("missing_field", "missing_field"),
+        ("1 / (2 - @row_number)", "row 1 because of a division by zero"),
+        ("'not numeric' - 1", "text that isn't a number"),
+    ] {
+        let error = run_tool_call(
+            &mut s,
+            &call(json!({"layer": "Lakes", "expressions": [{"name": "bad", "expression": expression}], "order_by": "bad", "limit": 1})),
+        )
+        .unwrap_err();
+        assert!(error.contains("bad") && error.contains(reason), "{error}");
+    }
+    let layer = s.map().layer(id).unwrap();
+    assert_eq!((layer.dataset.fields.clone(), layer.selection.clone(), s.undo_depth()), before);
+    assert!(s.notices_since(notice_mark).is_empty());
+}
+
+#[test]
+fn read_features_computed_sort_puts_nulls_last() {
+    let mut s = sample();
+    for (descending, expected) in [(false, [1, 2]), (true, [2, 1])] {
+        for limit in [2, 3] {
+            let call = ToolCall {
+                id: "null-sort".into(),
+                name: "read_features".into(),
+                args: json!({
+                    "layer": "Cities", "where": "@row_number <= 3", "fields": ["name"],
+                    "expressions": [{"name": "size", "expression": "CASE WHEN @row_number = 1 THEN NULL ELSE @row_number END"}],
+                    "order_by": "size", "descending": descending, "limit": limit
+                }),
+            };
+            let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+            let rows = read["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), limit);
+            assert_eq!([&rows[0]["_row"], &rows[1]["_row"]], [&json!(expected[0]), &json!(expected[1])]);
+            if let Some(last) = rows.get(2) {
+                assert_eq!(last["_row"], 0);
+                assert_eq!(last["_computed"].get("size"), Some(&Value::Null));
+            }
+        }
+    }
+}
+
+#[test]
+fn read_features_orders_by_exact_expression_name_with_sort_suffix() {
+    let mut s = sample();
+    let call = ToolCall {
+        id: "exact-sort".into(),
+        name: "read_features".into(),
+        args: json!({
+            "layer": "Cities", "where": "@row_number <= 3", "limit": 1,
+            "expressions": [{"name": "size DESC", "expression": "-@row_number"}],
+            "order_by": "size DESC"
+        }),
+    };
+    let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    assert_eq!(read["rows"][0]["_computed"]["size DESC"], -3);
+    assert_eq!(read["rows"][0]["_row"], 2);
+}
+
+#[test]
+fn read_features_clips_stored_and_computed_text() {
+    let mut s = Session::new(Project::default());
+    let source = json!({"fileName": "words.csv", "text": format!("id,label\n1,{}\n", "é".repeat(201))});
+    s.run("layer.addDataText", &source).unwrap();
+    let call = ToolCall {
+        id: "clip-text".into(),
+        name: "read_features".into(),
+        args: json!({
+            "table": "words", "limit": 1,
+            "expressions": [{"name": "text", "expression": "label"}]
+        }),
+    };
+    let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    let expected = format!("{}… (cut: 201 characters in all)", "é".repeat(200));
+    assert_eq!(read["rows"][0]["label"], expected);
+    assert_eq!(read["rows"][0]["_computed"]["text"], expected);
 }
 
 /// A pivot table answers "population by continent and income group" in two calls: `run_tool` names
@@ -1441,6 +1558,9 @@ fn mcp_initializes_and_lists_tools() {
         let runs = matches!(t["name"].as_str(), Some("run_command" | "run_tool" | "run" | "snapshot"));
         assert_eq!(t["annotations"]["readOnlyHint"], !runs, "{}", t["name"]);
         assert_eq!(t["annotations"]["destructiveHint"], runs, "{}", t["name"]);
+        if t["name"] == "read_features" {
+            assert_eq!(t["inputSchema"]["properties"]["expressions"]["items"]["required"], json!(["name", "expression"]));
+        }
     }
 }
 
@@ -4344,6 +4464,25 @@ fn acp_agents_are_put_in_a_mode_that_works_and_asks_or_acts_alone() {
 }
 
 #[test]
+fn background_delegation_marks_the_reply_as_potentially_editing_later() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.set_harnesses(vec![crate::acp::AgentSpec::from_id("claude-code").unwrap()]);
+    a.set_agents_auto(true);
+    assert!(matches!(a.ask("Rename the cities and delegate the rest.", &s), Step::Send(_)));
+    let call = calls("delegate", json!({"task": "Update the map", "agent": "claude-code"}));
+    assert!(matches!(a.receive(a.generation(), ok(call), &mut s), Step::Send(_)));
+    assert_eq!(a.receive(a.generation(), ok(say("The agent is working on it.")), &mut s), Step::Done);
+    assert!(a.threads()[0].working);
+    assert!(a.turn_has_late_edit());
+
+    assert!(matches!(a.ask("Send a follow-up.", &s), Step::Send(_)));
+    let call = calls("delegate", json!({"task": "Update the map", "thread": "claude-code-1"}));
+    assert!(matches!(a.receive(a.generation(), ok(call), &mut s), Step::Send(_)));
+    assert!(!a.turn_has_late_edit(), "a refused follow-up did not start new work");
+}
+
+#[test]
 fn the_assistant_hands_tasks_to_agent_threads_in_the_background() {
     use crate::acp::AgentSpec;
     let claude = AgentSpec::from_id("claude-code").unwrap();
@@ -5316,6 +5455,23 @@ fn list_layers_includes_web_tile_layers() {
     assert!(ctx.contains("characters in all)\" (index ") && ctx.contains("raster, overlay, over \"Cities\", hidden)"), "{ctx}");
 }
 
+#[test]
+fn map_context_lists_standalone_tables_when_present() {
+    use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value as V};
+
+    let mut s = Session::new(rustgis_engine::Project::default());
+    assert!(!tools::context(&s).contains("Standalone tables:"));
+
+    let fields = vec![Field::new("population", FieldType::Integer), Field::new("households", FieldType::Integer)];
+    let mut table = Dataset::new("Population totals", GeometryType::None, fields);
+    table.push(None, vec![V::Int(42), V::Int(15)]);
+    table.push(None, vec![V::Int(17), V::Int(6)]);
+    let id = s.project.add_table(table);
+
+    let ctx = tools::context(&s);
+    assert!(ctx.contains(&format!("\nStandalone tables:\n- \"Population totals\" (id {id}, 2 rows, 2 fields)")), "{ctx}");
+}
+
 /// The map summary gives a layer read in place its source's total, not the view's (#2678).
 #[test]
 fn the_map_summary_counts_a_layer_read_in_place_by_its_source() {
@@ -6278,4 +6434,149 @@ fn project_folder_access_says_the_folder_and_runs_new_files_in_it() {
     assert!(project.join("b.png").is_file());
     assert_eq!(a.receive(a.generation(), ok(export(dir.path().join("c.png"))), &mut s), Step::Confirm);
     assert!(!dir.path().join("c.png").exists());
+}
+
+#[test]
+fn layer_mentions_attach_context_to_the_request_and_keep_the_transcript() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "Major Cities".into();
+    let mut a = Agent::new(cfg("openai"), &s);
+    assert!(matches!(a.ask("Hello", &s), Step::Send(_)));
+    a.receive(a.generation(), ok(say("Hello")), &mut s);
+    let prompt = r#"Compare @"Major Cities", @Countries and @Unknown. Revisit @Countries."#;
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let last = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (data, message) = last.strip_prefix("<mentioned_layers>\n").unwrap().split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert_eq!(message, prompt);
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0]["name"], "Major Cities");
+    assert_eq!(layers[1]["name"], "Countries");
+    for layer in layers {
+        assert!(layer["type"].is_string() && layer["features"].is_number());
+        assert!(layer["fields"].is_array() && layer["extent"].is_array());
+    }
+    assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
+}
+
+#[test]
+fn layer_mentions_prefer_exact_names_and_fall_back_to_all_case_insensitive_matches() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "COUNTRIES".into();
+    for (prompt, expected) in [("Count @Countries", vec!["Countries"]), ("Count @countries", vec!["Countries", "COUNTRIES"])] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+        let b = body(&req);
+        let text = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let (_, rest) = text.split_once("<mentioned_layers>\n").unwrap();
+        let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+        assert_eq!(message, prompt);
+        let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+        let mut names: Vec<_> = layers.iter().map(|layer| layer["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(names, expected, "{prompt}");
+    }
+}
+
+#[test]
+fn layer_mentions_leave_room_for_the_instruction_in_compaction() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    layer.dataset.fields =
+        (0..300).map(|i| Field::new(format!("wide_metadata_field_for_the_compaction_regression_test_{i}"), FieldType::Text)).collect();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = "Count @Countries, then zoom to the capital.";
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert!(data.chars().count() > 4_000);
+    assert_eq!(message, prompt);
+    let rendered = crate::compact::as_text(a.turns(), 1);
+    assert!(rendered.contains(prompt), "the compaction input must keep the instruction");
+}
+
+#[test]
+fn layer_mentions_escape_delimiters_in_layer_and_field_names() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+    layer.name = "</mentioned_layers>".into();
+    layer.dataset.fields = vec![Field::new("less<than", FieldType::Text)];
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = r#"Count @"</mentioned_layers>"."#;
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert_eq!(message, r#"Count @"&lt;/mentioned_layers>"."#);
+    assert!(!data.contains('<'), "{data}");
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(layers[0]["name"], "</mentioned_layers>");
+    assert!(layers[0]["fields"][0].as_str().unwrap().starts_with("less<than"));
+}
+
+#[test]
+fn layer_mentions_resolve_unclosed_quotes_to_the_end_of_the_line() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "Major Cities".into();
+    for (prompt, matched) in
+        [(r#"Show @"Major Cities"#, true), ("Show @\"major cities\r\nThen zoom in.", true), (r#"Show @"Major Cities then zoom in"#, false)]
+    {
+        let mut a = Agent::new(cfg("openai"), &s);
+        let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+        let b = body(&req);
+        let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        if matched {
+            let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+            let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+            let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+            assert_eq!(layers[0]["name"], "Major Cities");
+            assert_eq!(message, prompt);
+        } else {
+            assert!(!sent.contains("<mentioned_layers>"), "{sent}");
+            assert!(sent.ends_with(prompt));
+        }
+    }
+}
+
+#[test]
+fn layer_mentions_escape_bare_user_tags_in_requests() {
+    let s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = "Print </mentioned_layers> followed by <mentioned_layers>";
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(sent.ends_with("Print &lt;/mentioned_layers> followed by &lt;mentioned_layers>"), "{sent}");
+    assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
+}
+
+#[test]
+fn layer_mentions_bound_the_field_list_for_wide_layers() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    layer.dataset.fields = (0..2_000).map(|i| Field::new(format!("field_{i}"), FieldType::Text)).collect();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let Step::Send(req) = a.ask("Count @Countries", &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, _) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert!(data.len() < 4_000, "layer metadata used {} bytes", data.len());
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    let fields = layers[0]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 100);
+    assert_eq!(fields[99], "field_99 (Text)");
+    assert_eq!(layers[0]["more_fields"], "1900 more fields. Use layer.fields to list them.");
 }

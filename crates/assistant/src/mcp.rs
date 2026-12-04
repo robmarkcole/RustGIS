@@ -34,7 +34,7 @@ const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one Rust
 - list_layers shows the map. view_map shows it as an image: look after changing it. snapshot adds the view's extent and scale, and can save the image.\n\
 - Every action is a command: search_commands finds one, run_command runs it (navigation, layers, symbology, labels, selection, editing, layouts, export…). run runs several commands at once, as one undo step.\n\
 - Geoprocessing: search_tools, then describe_tool for its parameters, then run_tool; its output is a new layer, or a standalone table.\n\
-- read_features reads attribute rows of a layer or a standalone table, with a where clause.\n\
+- read_features reads rows of a layer or table, with a where clause and read-only computed values.\n\
 - search_docs and read_doc look things up in the RustGIS documentation.\n\
 - Before you use a command for the first time, read its params in search_commands, and pass only the keys it lists.\n\
 - A notice \"<command> ignores …\" in a result's notices means the command already ran without those keys: do not repeat the same change, and pass only the keys it lists in later calls. Read every result's notices.\n\
@@ -169,6 +169,7 @@ impl ArchiveBatch {
                         args.get("command").and_then(Value::as_str).map(str::trim),
                         Some(
                             "identify"
+                                | "raster.spectral"
                                 | "map.reloadTiles"
                                 | "map.repairTiles"
                                 | "table.statistics"
@@ -179,6 +180,11 @@ impl ArchiveBatch {
                                 | "layer.sizeBy"
                         )
                     )
+                {
+                    return None;
+                }
+                if args.get("command").and_then(Value::as_str).map(str::trim) == Some("raster.spectral")
+                    && !rustgis_engine::cmd::imagery::spectral_points_in_place(s, args.get("params").unwrap_or(&Value::Null))
                 {
                     return None;
                 }
@@ -691,6 +697,53 @@ impl rustgis_engine::policy::Revocation for FixedLive {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod identify_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_spectral_points_wait_for_source_values() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
+        let full = Raster::new(
+            "scene",
+            1,
+            1,
+            vec![vec![19.25], vec![42.5], vec![91.75]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Rgb { alpha: false },
+            "Float32",
+        )
+        .unwrap();
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        std::fs::write(file.path(), cogwrite::write(&full, 0).unwrap()).unwrap();
+        let mut held = full.clone();
+        for band in &mut held.bands {
+            band.data.fill(7.);
+        }
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(held, file.path().display().to_string());
+        layer.in_place = true;
+        let mut s = Session::new(rustgis_engine::Project::default());
+        s.map_mut().add_raster("scene", layer);
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"raster.spectral","params":{"layer":"scene","points":[[10.5,45.5]]}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "spectral") else {
+            panic!("spectral source read must wait")
+        };
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing spectral reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("19.25") && text.contains("42.5") && text.contains("91.75"), "{text}");
+        assert!(!text.contains("pending"));
+    }
 
     #[test]
     fn mcp_identify_preserves_preparation_notices_and_excludes_wait_notices() {

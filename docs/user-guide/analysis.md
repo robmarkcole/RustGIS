@@ -1834,14 +1834,15 @@ too, so a file that opened earlier in the session can be refused later.
 | `densityCells`: cells of a Kernel Density raster | 16 million | 16 bytes a cell | 512 million |
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
-| `undoBytes`: estimated feature rows, attributes and geometry kept only in Undo and Redo | 256 MiB | the bytes themselves | 4 GiB |
+| `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
-Undo history keeps up to 40 steps. When the estimated memory for saved copies of features
-exceeds `undoBytes`, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
-It keeps the newest Undo step even if that step alone exceeds the limit. The first time this
-happens in a project, a message says so. Edits can still create a temporary full copy of a layer.
+RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
+To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
+It keeps the newest Undo step even if that step alone exceeds the memory budget. A message appears the first
+time each limit causes steps to be dropped in a project. Edits can still create a
+temporary full copy of a layer.
 
 Before an edit of a layer's or table's features or fields, RustGIS checks that this copy fits
 beside what it already holds: the open layers, tables and rasters, what only Undo and Redo keep,
@@ -2154,6 +2155,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   (on the desktop, a script's zone is worked out in the background with the script, up to the
   first line that stops it, as said under **Script**; one after it holds the window);
   every answer has the band names and, when the file gives any, `"wavelengths"` in nanometres.
+  On a raster read in place, point profiles read every band at full resolution from the source.
+  The pane shows **Reading full-resolution spectral point…** and **Cancel** until the answer
+  arrives; a failed read adds no sample. Up to six point reads wait in pick order. A source
+  change discards an outstanding answer. Spectral zones still read the held overview and say so.
+  Synchronous browser scripts, and desktop script lines beyond the prepared prefix, cannot await
+  source pixels: their point reads use the held overview
+  and report `approximated.overview` (so strict mode refuses the loss). Run the command directly
+  in the app, or through the Assistant or MCP, for an asynchronous full-resolution answer.
   After GeoLibre's spectral profile.
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI) and the **Pixel Editor** (set the pixels inside a polygon).

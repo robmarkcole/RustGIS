@@ -171,6 +171,37 @@ pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, 
     }
 }
 
+/// Says that the element `id` of the layout `li` runs past the page's edge, or lies wholly off
+/// it (#3389), by its drawn box ([`rustgis_render::layout::element_off_page`]). A plain notice:
+/// nothing is lost until the layout is exported, which says it with `dropped.off-page`
+/// ([`super::export::say_off_page_elements`]). Texts and scale bars are said by [`say_text_fit`],
+/// from their ink.
+pub(in crate::cmd::layout) fn say_off_page(s: &mut Session, li: usize, id: u32) {
+    if let Some(off) = off_page(s, li, id) {
+        s.warn(rustgis_render::layout::element_off_page_notice(&off));
+    }
+}
+
+/// How the element `id` of the layout `li` runs off the page (#3389), as
+/// [`rustgis_render::layout::element_off_page`] finds it: `None` when it doesn't, or isn't there.
+pub(in crate::cmd::layout) fn off_page(s: &Session, li: usize, id: u32) -> Option<rustgis_render::layout::OffPage> {
+    let l = s.project.layouts.get(li)?;
+    l.element(id).and_then(|e| rustgis_render::layout::element_off_page(l, e))
+}
+
+/// [`say_off_page`] when the way the element `id` runs off the page differs from `before`, as a
+/// change found it before it changed anything: a colour picked step by step, or a rename, says
+/// nothing again of an element that stays where it was (its name aside).
+pub(in crate::cmd::layout) fn say_off_page_changed(s: &mut Session, li: usize, id: u32, before: Option<&rustgis_render::layout::OffPage>) {
+    let same =
+        |o: &rustgis_render::layout::OffPage, b: &rustgis_render::layout::OffPage| (o.past, o.whole, o.frame) == (b.past, b.whole, b.frame);
+    if let Some(off) = off_page(s, li, id)
+        && !before.is_some_and(|b| same(&off, b))
+    {
+        s.warn(rustgis_render::layout::element_off_page_notice(&off));
+    }
+}
+
 /// Whether two maps of a first frame are the same map, as the project names maps (case aside); two
 /// frames with none are.
 pub(in crate::cmd::layout) fn same_map(a: Option<&str>, b: Option<&str>) -> bool {
@@ -350,11 +381,12 @@ pub(crate) fn text_block_settings(p: &Value, current: (TextVAlign, f64, TextCase
     Ok((valign, spacing, case))
 }
 
-/// The keys a text's (#3690), scale bar's (#3633) or north arrow's (#3645) halo is given by.
+/// The keys a text's (#3690), scale bar's (#3633), north arrow's (#3645) or legend's (#3722) halo
+/// is given by.
 pub(in crate::cmd::layout) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
 
 /// What halo keys given for an element that takes none are told.
-pub(in crate::cmd::layout) const ONLY_HALO: &str = "only texts, scale bars and north arrows take a halo";
+pub(in crate::cmd::layout) const ONLY_HALO: &str = "only texts, scale bars, north arrows and legends take a halo";
 
 /// An element's halo from [`HALO_KEYS`] in `p` over `current`, its colour and width read as
 /// `labels.style` reads a label's: ""/null the automatic colour, a width held to its range and
@@ -377,7 +409,7 @@ pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<
         Some(Value::Null) => TEXT_HALO_PT,
         Some(_) => f(p, "haloWidth").ok_or("haloWidth must be a number of points, or null")?.clamp(*range.start(), *range.end()),
     };
-    Ok(TextHalo { on, color, width })
+    Ok(TextHalo { on, color, width, damaged: false })
 }
 
 /// What a `font` given for an element that draws no text of a chosen family is told.
