@@ -547,7 +547,8 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
     let name = if id == "layer.addDataBytes" { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
     let Some(name) = name else { return false };
     if id == "layer.addUrl" { crate::cmd::layer::url_may_be_ascii(name) } else { rustgis_data::raster::is_ascii_name(name) }
-  
+}
+
 /// A saved `raster.reliefPreset` or `raster.saveReliefPreset` step (#3150), whatever it names: an
 /// older reader has no such command, so the step would fail where it runs.
 fn command_uses_relief_preset(id: &str, params: &Value) -> bool {
