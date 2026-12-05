@@ -447,6 +447,7 @@ fn merge_opened(required: &mut Vec<&'static str>, opened: RefCell<Vec<&'static s
 
 type CommandCheck = fn(&str, &Value) -> bool;
 const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
+    ("ascii-grid-crs", command_uses_ascii_crs),
     ("slope-percent", command_uses_percent_slope),
     ("layer-credit", command_sets_layer_credit),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -522,6 +523,25 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
+
+/// An older reader ignores an ASCII import's explicit system. An extensionless/unknown URL can
+/// serve an ASCII grid, so a saved URL import with a CRS needs support unless its format is known.
+fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
+    if id == "script.run" {
+        return params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_ascii_crs));
+    }
+    if !params.get("crs").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty()) {
+        return false;
+    }
+    let key = match id {
+        "layer.addData" => "path",
+        "layer.addDataBytes" => "fileName",
+        "layer.addUrl" => "url",
+        _ => return false,
+    };
+    let Some(name) = params.get(key).and_then(Value::as_str) else { return false };
+    if id == "layer.addUrl" { crate::cmd::layer::url_may_be_ascii(name) } else { rustgis_data::raster::is_ascii_name(name) }
+}
 
 /// A saved `raster.symbology` that sets a Shaded Relief's detail on flat ground (#3143): an older
 /// reader runs it without the key, saying nothing, so flat ground would be drawn even. Read as the
@@ -2175,6 +2195,13 @@ fn sizes_lines(layer: &Layer) -> bool {
     layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer) && rustgis_map::symbol_by::SizeBy::sets_widths(layer)
 }
 
+fn ascii_grid_crs(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| {
+        r.crs.as_deref().is_some_and(|c| !c.trim().is_empty())
+            && r.file_name.as_deref().or(r.path.as_deref()).is_some_and(rustgis_data::raster::is_ascii_name)
+    })
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -2205,6 +2232,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (stacks_labels(layer), "label-stack"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
+        (ascii_grid_crs(layer), "ascii-grid-crs"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -2238,6 +2266,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
+    let mut ascii_crs = false;
     let mut widths = false;
     let mut texture = false;
     for map in maps {
@@ -2254,6 +2283,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
+        ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
@@ -2345,6 +2375,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
         (shared, "raster-shared-files"),
+        (ascii_crs, "ascii-grid-crs"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -2611,6 +2642,30 @@ mod tests {
     /// Whether a saved step `id` with `params` requires `capability`, as a saved model's step does.
     fn requires(capability: &str, id: &str, params: Value) -> bool {
         model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&capability)
+    }
+
+    #[test]
+    fn ascii_grid_commands_guard_the_explicit_system_when_replayed() {
+        for (id, params) in [
+            ("layer.addData", json!({"path": "grid.ASC", "crs": "EPSG:32630"})),
+            ("layer.addDataBytes", json!({"fileName": "grid.asc", "crs": "EPSG:32630"})),
+            ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "crs": "EPSG:2180"})),
+            ("layer.addUrl", json!({"url": "https://example.org/grid.asc?token=example", "crs": "EPSG:2180"})),
+            ("layer.addUrl", json!({"url": "https://example.org/data.json", "crs": "EPSG:2180"})),
+            ("script.run", json!({"script": "layer.addData {\"path\":\"grid.asc\",\"crs\":\"EPSG:32630\"}"})),
+        ] {
+            assert!(requires("ascii-grid-crs", id, params), "{id}");
+        }
+        for (id, params) in [
+            ("layer.addData", json!({"path": "grid.asc"})),
+            ("layer.addData", json!({"path": "grid.asc", "crs": "  "})),
+            ("layer.addDataBytes", json!({"fileName": "grid.asc", "crs": null})),
+            ("layer.addUrl", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:2180"})),
+            ("layer.addUrl", json!({"url": "https://example.org/data.pmtiles", "crs": "EPSG:2180"})),
+            ("layer.addData", json!({"path": "grid.tif", "crs": "EPSG:32630"})),
+        ] {
+            assert!(!requires("ascii-grid-crs", id, params), "{id}");
+        }
     }
 
     /// The same text opened by several steps at one depth is read once, however many steps open it:
@@ -3479,6 +3534,7 @@ mod tests {
         };
         let chart = json!({"kind": "chart"});
         let samples: Vec<(&[&str], &str, Value)> = vec![
+            (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),

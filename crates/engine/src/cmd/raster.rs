@@ -598,21 +598,28 @@ pub(crate) fn loss_lines(losses: Vec<(String, rustgis_data::loss::Note)>) -> Vec
 
 /// Opens a raster file by path; `ignored` is said with what reading it lost (options given that
 /// don't apply to it).
-pub fn add_path(s: &mut Session, path: &str, name: Option<&str>, page: Option<&str>, scan: bool, ignored: Option<String>) -> CmdResult {
-    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan)) {
-        Some(r) => r,
-        None => read_raster_as(path, page, scan),
-    };
-    add_path_read(s, path, name, page, scan, ignored, read)
-}
-
-/// [`add_path`], with the file read.
-fn add_path_read(
+pub fn add_path(
     s: &mut Session,
     path: &str,
     name: Option<&str>,
     page: Option<&str>,
     scan: bool,
+    ignored: Option<String>,
+    crs: Option<&str>,
+) -> CmdResult {
+    let read = match super::reads::take::<RasterRead>(s, &read_key(path, page, scan, crs)) {
+        Some(r) => r,
+        None => read_raster_as(path, page, scan, crs),
+    };
+    add_path_read(s, path, name, (page, scan, crs), ignored, read)
+}
+
+/// Adds the prepared pixels with the same page, scan and CRS choices they were read with.
+fn add_path_read(
+    s: &mut Session,
+    path: &str,
+    name: Option<&str>,
+    (page, scan, crs): (Option<&str>, bool, Option<&str>),
     ignored: Option<String>,
     read: RasterRead,
 ) -> CmdResult {
@@ -629,7 +636,20 @@ fn add_path_read(
     let mut rl = if tiled { RasterLayer::tiled_file(r, full) } else { RasterLayer::from_path(r, full) };
     // A PDF's page, kept so the project opens the same page again.
     rl.subdataset = page.map(str::to_string);
+    rl.crs = crs.map(str::to_string);
     add_raster(s, &name, rl)
+}
+
+/// The explicit CRS of an ASCII import. Other formats retain their existing option handling.
+pub(crate) fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    if !raster::is_ascii_name(name) {
+        return Ok(None);
+    }
+    match p.get("crs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim()).filter(|c| !c.is_empty())),
+        Some(_) => Err("crs must be coordinate-system text (such as EPSG:32630) or null".into()),
+    }
 }
 
 /// Whether `layer.addData` opens the PDF at `path` as its PDF layers (#3442): a page placed by its
@@ -658,13 +678,13 @@ pub(crate) fn read_pdf(path: &str, page: Option<&str>) -> PdfRead {
     // A page without layers comes as one picture from the same read of the file.
     let picture = layers.as_mut().ok().and_then(|l| l.picture.take()).map(|r| Ok((r, false)));
     let drawn = cancelled || layers.as_ref().is_ok_and(|l| !l.layers.is_empty());
-    let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false)));
+    let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false, None)));
     (layers, picture)
 }
 
 /// The key [`read_pdf`]'s read ahead is kept by.
 pub(crate) fn pdf_key(path: &str, page: Option<&str>) -> String {
-    format!("pdf-layers:{}", read_key(path, page, false))
+    format!("pdf-layers:{}", read_key(path, page, false, None))
 }
 
 /// Opens the PDF at `path` (its `page`) as a group of its PDF layers, or as one picture when it
@@ -680,7 +700,7 @@ pub(crate) fn add_pdf(s: &mut Session, path: &str, name: Option<&str>, page: Opt
         r.lost.extend(lost);
         (r, tiled)
     });
-    add_path_read(s, path, name, page, false, ignored, picture)
+    add_path_read(s, path, name, (page, false, None), ignored, picture)
 }
 
 /// Where a PDF's layers are read again from: its file, or its contents (an upload or a download)
@@ -778,7 +798,7 @@ pub(crate) fn pdf_page(path: &str, p: &Value) -> Result<Option<String>, String> 
 }
 
 /// Whether a whole file downloaded from `url` is read off the frame before it is added
-/// (`layer.addDownload` with `p`): a PDF's page to draw, or a GRIB file (whose fields can be
+/// (`layer.addDownload` with `p`): a PDF's page to draw, an ASCII grid, or a GRIB file (whose fields can be
 /// many). Its file name, page, whether it is placed by its coordinates (not `"as": "scan"`), and
 /// whether a PDF's page is read as its PDF layers (#3442).
 /// `None` for anything else, or a page that can't be read here, which `layer.addDownload` reads
@@ -791,9 +811,12 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     if !plain {
         return None;
     }
-    let name = super::layer::url_file_name(url, bytes)
-        .ok()
-        .filter(|n| (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n) || super::layer::is_parquet_name(n))?;
+    let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
+        (raster::PDF_PAGES && raster::is_pdf_name(n))
+            || raster::grib::is_grib_name(n)
+            || raster::is_ascii_name(n)
+            || super::layer::is_parquet_name(n)
+    })?;
     let page = pdf_page(&name, p).ok()?;
     let scan = wants_scan(p, &name).ok()?;
     let layers = wants_pdf_layers(&name, p, page.as_deref(), scan).ok()?;
@@ -826,7 +849,7 @@ pub fn read_download_rows(name: &str, bytes: std::sync::Arc<Vec<u8>>, p: &Value)
 }
 
 /// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
-/// file, off the frame ([`download_page`]), for [`crate::Session::download_landed_page`]: from
+/// file or ASCII grid, off the frame ([`download_page`]), for [`crate::Session::download_landed_page`]: from
 /// bytes its retry or landing state already shares, without copying a PDF.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_download_shared_page(
@@ -835,11 +858,12 @@ pub fn read_download_shared_page(
     page: Option<&str>,
     place: bool,
     layers: bool,
+    crs: Option<&str>,
 ) -> Result<DownloadRead, String> {
     if layers {
         return read_shared_pdf(name, bytes, page);
     }
-    raster::read_shared_page(name, bytes, page, place).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
+    raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
 }
 
 /// A PDF's contents named `name` read as [`read_pdf`] reads its file: its page's PDF layers, or
@@ -867,7 +891,7 @@ pub(crate) fn read_shared_pdf(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: 
 /// The raster at `path` (a PDF's `page`), read whole, or for a large tiled GeoTIFF on this
 /// computer its overview, read in place ([`tiled_in_place`]); for a `scan`, as the file holds it,
 /// without the world file beside it (#2075).
-pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool) -> RasterRead {
+pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool, crs: Option<&str>) -> RasterRead {
     // A large tiled GeoTIFF: its overview, the part in view read as the map draws. Read whole
     // as before when its overview can't be read after all.
     #[cfg(not(target_arch = "wasm32"))]
@@ -881,7 +905,7 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool) -> Rast
         }
     }
     let p = Path::new(path);
-    let read = if scan { raster::read_path_unplaced(p, page, None) } else { raster::read_path_with(p, page, None) };
+    let read = if scan { raster::read_path_unplaced(p, page, crs) } else { raster::read_path_with(p, page, crs) };
     read.map(|r| (r, false)).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -946,7 +970,10 @@ pub(crate) fn tiled_in_place(path: &str) -> bool {
 
 /// The key [`add_path`]'s read of `path` (a PDF's `page`) is taken by (see [`super::reads`]): a
 /// scan's read, without the world file, isn't another's, nor is another page's.
-pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool) -> String {
+pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, crs: Option<&str>) -> String {
+    if let Some(crs) = crs {
+        return format!("raster-crs:{}", json!([path, page, scan, crs]));
+    }
     let path = match page {
         Some(page) => format!("{path}#page={page}"),
         None => path.to_string(),
@@ -1035,10 +1062,25 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = ps(p, "fileName").ok_or("fileName is required")?;
     let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
+    ascii_crs(p, &name)?;
     let data = ps(p, "data").ok_or("data is required")?;
     // Base64 is 4 characters per 3 bytes; refuse files past the upload limit before decoding.
     if decoded_len(data) > LIMIT {
         return Err(rustgis_data::io::file_size_error(&name, LIMIT as u64));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if raster::is_ascii_name(&name)
+        && let Some(read) = super::reads::take::<AsciiBytes>(s, &ascii_bytes_key(&name, ps(p, "crs")))
+    {
+        let (bytes, raster) = read?;
+        return add_named_bytes_read(
+            s,
+            p,
+            name,
+            bytes,
+            b(p, "zoom"),
+            ByteRead { drawn: Some(DownloadRead::Page(raster)), encoding: encoding.as_deref(), ..Default::default() },
+        );
     }
     // A Parquet file the desktop app read ahead (#3539): its bytes, its opening and its rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1064,13 +1106,21 @@ fn decoded_len(data: &str) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 type ParquetBytes = Result<(Arc<Vec<u8>>, Result<super::layer::OpenedRead, String>), String>;
 
+#[cfg(not(target_arch = "wasm32"))]
+type AsciiBytes = Result<(Vec<u8>, Raster), String>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ascii_bytes_key(name: &str, crs: Option<&str>) -> String {
+    format!("ascii-bytes:{}", json!([name, crs.map(str::trim).filter(|c| !c.is_empty())]))
+}
+
 /// The key of `layer.addDataBytes`'s read of `name` made ahead (see [`super::reads`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn bytes_key(name: &str) -> String {
     format!("bytes:{name}")
 }
 
-/// `layer.addDataBytes`'s read of a Parquet file, made ahead on a thread of its own in the desktop
+/// `layer.addDataBytes`'s read of an ASCII grid or Parquet file, made ahead on a thread of its own in the desktop
 /// app (#3539): its contents decoded and opened, and read whole when they are a standalone table
 /// or a GeoParquet the command loads rather than reads in place. Other files, files past the
 /// upload limit and a "fields" that isn't a list are left to the command, which reads or refuses
@@ -1079,6 +1129,21 @@ fn bytes_key(name: &str) -> String {
 pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
     let data = ps(p, "data")?;
+    if raster::is_ascii_name(&name)
+        && decoded_len(data) <= MAX_UPLOAD_BYTES
+        && wants_scan(p, &name).is_ok()
+        && super::layer::fields_given(p).is_none()
+    {
+        let (data, crs) = (data.to_string(), ascii_crs(p, &name).ok()?.map(str::to_string));
+        let key = ascii_bytes_key(&name, crs.as_deref());
+        return Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
+            drop(data);
+            let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+            Ok((bytes, raster))
+        }));
+    }
     // A scan asked of a Parquet file is refused by the command at once, with nothing read.
     if !super::layer::is_parquet_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES || wants_scan(p, &name).is_err() {
         return None;
@@ -1095,11 +1160,13 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
 }
 
 /// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet
-/// file's contents, unless the command refuses them at once (a scan). The queue reads them ahead
+/// or ASCII file's contents, unless the command refuses them at once (a scan). The queue reads them ahead
 /// ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't a list, which the
 /// command then refuses as it runs.
 pub fn reads_bytes_ahead(p: &Value) -> bool {
-    ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| super::layer::is_parquet_name(name) && wants_scan(p, name).is_ok())
+    ps(p, "fileName")
+        .and_then(bytes_file_name)
+        .is_some_and(|name| (super::layer::is_parquet_name(name) || raster::is_ascii_name(name)) && wants_scan(p, name).is_ok())
 }
 
 /// Without threads, `layer.addDataBytes` reads where it runs.
@@ -1210,6 +1277,7 @@ pub(crate) fn add_named_bytes_read(
         return Err(JPEG2000_WEB_LIMITATION.into());
     }
     if raster::is_raster_name(&name) {
+        let crs = ascii_crs(p, &name)?;
         let bytes = std::sync::Arc::new(bytes);
         // A PDF's page, kept so the project reads the same page from its copy again.
         let page = pdf_page(&name, p)?;
@@ -1237,7 +1305,8 @@ pub(crate) fn add_named_bytes_read(
                     rustgis_data::raster::geotiff::read_asked_in(std::io::Cursor::new(bytes.as_slice()), stem, asked)
                         .map_err(|e| format!("{name}: {e}"))?
                 }
-                None => raster::read_shared_page(&name, bytes.clone(), page.as_deref(), !scan).map_err(|e| format!("{name}: {e}"))?,
+                None => raster::read_shared_page_with_crs(&name, bytes.clone(), page.as_deref(), !scan, crs)
+                    .map_err(|e| format!("{name}: {e}"))?,
             },
         };
         r.lost.extend(ignored);
@@ -1247,6 +1316,7 @@ pub(crate) fn add_named_bytes_read(
         let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
         let mut rl = RasterLayer::from_shared(r, name, bytes);
         rl.subdataset = page;
+        rl.crs = crs.map(str::to_string);
         return add_raster_after(s, &title, rl, zoom);
     }
     // An MBTiles archive: held in memory and drawn as a tile layer.

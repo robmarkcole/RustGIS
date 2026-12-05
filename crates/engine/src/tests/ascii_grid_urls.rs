@@ -1,0 +1,171 @@
+//! Bare ASCII grids use the caller's CRS on disk, in uploads and at extensionless URLs (#2285).
+use super::*;
+use rustgis_data::raster::Crs;
+
+const GRID: &str = "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 4500000\ncellsize 10\nNODATA_value -9999\n1 2\n3 -9999\n";
+
+fn check(s: &Session) {
+    let r = s.map().layers.last().unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!((r.width, r.height, r.crs), (2, 2, Crs::parse("EPSG:32630").unwrap()));
+    assert_eq!(
+        (r.transform.origin_x, r.transform.origin_y, r.transform.pixel_width, r.transform.pixel_height),
+        (500000.0, 4500020.0, 10.0, -10.0)
+    );
+    assert_eq!(r.bands[0].data, [1.0, 2.0, 3.0, -9999.0]);
+    assert_eq!(r.nodata, Some(-9999.0));
+    assert!(!r.crs_assumed);
+}
+
+fn reopen(s: &Session) {
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert!(saved["requires"].as_array().unwrap().contains(&json!("ascii-grid-crs")));
+    let mut restored: Project = serde_json::from_value(saved).unwrap();
+    restored.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap().reload().unwrap();
+    check(&Session::new(restored));
+}
+
+#[test]
+fn ascii_grid_local_file_uses_supplied_crs_and_reopens() {
+    let path = std::env::temp_dir().join(format!("rustgis-2285-{}.asc", std::process::id()));
+    std::fs::write(&path, GRID).unwrap();
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addData", &json!({"path": path, "crs": "EPSG:32630"}));
+    assert!(result.is_ok(), "{result:?}");
+    check(&s);
+    reopen(&s);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ascii_grid_local_file_is_read_ahead_in_the_supplied_crs() {
+    let path = std::env::temp_dir().join(format!("rustgis-2285-ahead-{}.asc", std::process::id()));
+    std::fs::write(&path, GRID).unwrap();
+    let mut s = Session::new(Project::default());
+    let p = json!({"path": path, "crs": "EPSG:32630"});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+    assert!(ahead.reads());
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    check(&s);
+}
+
+#[test]
+fn ascii_grid_uploaded_bytes_use_supplied_crs_and_reopen() {
+    use base64::Engine;
+    let mut s = Session::new(Project::default());
+    let result = s.run(
+        "layer.addDataBytes",
+        &json!({"fileName": "grid.asc", "data": base64::engine::general_purpose::STANDARD.encode(GRID), "crs": "EPSG:32630"}),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    check(&s);
+    assert_eq!(s.undo_depth(), 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.map().layers.is_empty());
+    s.run("edit.redo", &json!({})).unwrap();
+    check(&s);
+    reopen(&s);
+}
+
+#[test]
+fn ascii_grid_explicit_wkt_reports_datum_loss_but_clean_wkt_does_not() {
+    use base64::Engine;
+    let grid = GRID.replace("500000", "0").replace("4500000", "0");
+    for (wkt, count) in [
+        (
+            r#"GEOGCS["GCS_Local",DATUM["D_Local_Survey",SPHEROID["Clarke_1866",6378206.4,294.9786982]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#,
+            1,
+        ),
+        (
+            r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#,
+            0,
+        ),
+    ] {
+        let mut s = Session::new(Project::default());
+        s.run(
+            "layer.addDataBytes",
+            &json!({"fileName":"grid.asc", "data":base64::engine::general_purpose::STANDARD.encode(&grid), "crs":wkt}),
+        )
+        .unwrap();
+        let losses = s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedDatum)).collect::<Vec<_>>();
+        assert_eq!(losses.len(), count, "{:?}", s.notices);
+        assert!(losses.iter().all(|n| n.text.contains("has no conversion to WGS 84")));
+        assert!(!s.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().crs_assumed);
+    }
+}
+
+#[test]
+fn ascii_grid_uploaded_bytes_are_read_ahead_with_their_crs() {
+    use base64::Engine;
+    let mut s = Session::new(Project::default());
+    let p = json!({"fileName": "grid.asc", "data": base64::engine::general_purpose::STANDARD.encode(GRID), "crs": "EPSG:32630"});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+    assert!(ahead.reads(), "ASCII uploads must decode off the desktop frame");
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    check(&s);
+}
+
+#[test]
+fn ascii_grid_download_is_prepared_off_the_desktop_frame() {
+    let p = json!({"crs": "EPSG:32630"});
+    let (name, page, place, layers) = crate::cmd::raster::download_page("https://example.org/grid", &p, GRID.as_bytes()).unwrap();
+    assert_eq!(name, "grid.asc");
+    let read = crate::cmd::raster::read_download_shared_page(
+        &name,
+        std::sync::Arc::new(GRID.as_bytes().to_vec()),
+        page.as_deref(),
+        place,
+        layers,
+        Some("EPSG:32630"),
+    )
+    .unwrap();
+    let crate::cmd::raster::DownloadRead::Page(r) = read else { panic!("not a raster") };
+    assert_eq!(r.crs, Crs::parse("EPSG:32630").unwrap());
+}
+
+#[test]
+fn ascii_grid_rejects_nontext_crs_even_when_the_coordinates_fit_degrees() {
+    use base64::Engine;
+    let grid = GRID.replace("500000", "0").replace("4500000", "0");
+    for crs in [json!(123), json!(false), json!({})] {
+        let mut s = Session::new(Project::default());
+        let p = json!({"fileName": "grid.asc", "data": base64::engine::general_purpose::STANDARD.encode(&grid), "crs": crs});
+        assert!(s.run("layer.addDataBytes", &p).unwrap_err().contains("crs must be"));
+        assert!(s.map().layers.is_empty());
+        assert_eq!(s.undo_depth(), 0);
+    }
+}
+
+#[test]
+fn ascii_grid_rejects_bad_crs_or_missing_projected_crs_without_an_edit() {
+    use base64::Engine;
+    // These coordinates fit degrees: an invalid explicit CRS must not silently become WGS 84.
+    let geographic = GRID.replace("500000", "0").replace("4500000", "0");
+    for (grid, crs) in [(GRID, None), (geographic.as_str(), Some("not-a-coordinate-system"))] {
+        let mut s = Session::new(Project::default());
+        let before = serde_json::to_value(&s.project).unwrap();
+        let depth = s.undo_depth();
+        let mut p = json!({"fileName": "grid.asc", "data": base64::engine::general_purpose::STANDARD.encode(grid)});
+        if let Some(crs) = crs {
+            p["crs"] = json!(crs);
+        }
+        let result = s.run("layer.addDataBytes", &p);
+        assert!(result.is_err(), "{crs:?}: {result:?}");
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+        assert_eq!(s.undo_depth(), depth);
+    }
+}
+
+#[test]
+fn ascii_grid_url_with_or_without_extension_uses_supplied_crs_and_reopens() {
+    let base = serve_routes(vec![("/grid", GRID.into())], 8);
+    for suffix in ["grid", "grid.asc"] {
+        let mut s = Session::new(Project::default());
+        let result = s.run("layer.addUrl", &json!({"url": format!("{base}/{suffix}"), "crs": "EPSG:32630"}));
+        assert!(result.is_ok(), "{suffix}: {result:?}");
+        check(&s);
+        reopen(&s);
+    }
+}

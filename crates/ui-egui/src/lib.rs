@@ -534,7 +534,7 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
     }
 }
 
-/// Reads a downloaded PDF's page or GRIB file ([`read_download_shared_page`]), or a Parquet file's
+/// Reads a downloaded PDF's page, ASCII grid or GRIB file ([`read_download_shared_page`]), or a Parquet file's
 /// rows as `layer.addDownload` with `p` reads them ([`read_download_rows`]), on the calling thread, with
 /// `left` as its Cancel: the reader's progress checks look at it there, between messages and
 /// before each band is laid out, so a GRIB file's read stops once the message or band under way
@@ -558,7 +558,7 @@ fn read_download(
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }
-        raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, p.get("crs").and_then(Value::as_str))
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
@@ -7060,7 +7060,7 @@ impl RustGisApp {
             match r {
                 Ok(bytes) => {
                     let landed = serviceui::Landed { id, url, params: p, origin };
-                    // A PDF's page is drawn, and a GRIB file read, on a thread first, so a large one
+                    // A PDF's page is drawn, and a GRIB or ASCII file read, on a thread first, so a large one
                     // doesn't hold the window.
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(page) = rustgis_engine::cmd::raster::download_page(&landed.url, &landed.params, &bytes) {
@@ -7072,7 +7072,7 @@ impl RustGisApp {
                 Err(e) => self.landed_failed(id, &url, &p, e),
             }
         }
-        // PDF pages drawn (and GRIB files read) on threads, added with their downloads' bytes.
+        // PDF pages drawn (and GRIB/ASCII files read) on threads, added with their downloads' bytes.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut drawn = Vec::new();
