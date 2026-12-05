@@ -69,6 +69,15 @@ fn ascii_grid_uploaded_bytes_use_supplied_crs_and_reopen() {
 }
 
 #[test]
+fn ascii_grid_text_uses_supplied_crs_and_reopens() {
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addDataText", &json!({"fileName": "grid.asc", "text": GRID, "crs": "EPSG:32630"}));
+    assert!(result.is_ok(), "{result:?}");
+    check(&s);
+    reopen(&s);
+}
+
+#[test]
 fn ascii_grid_explicit_wkt_reports_datum_loss_but_clean_wkt_does_not() {
     use base64::Engine;
     let grid = GRID.replace("500000", "0").replace("4500000", "0");

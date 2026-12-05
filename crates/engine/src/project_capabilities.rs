@@ -538,15 +538,19 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
     }
     let key = match id {
         "layer.addData" => "path",
-        "layer.addDataBytes" => "fileName",
-        "layer.addUrl" => "url",
+        "layer.addDataBytes" | "layer.addDataText" => "fileName",
+        "layer.addUrl" | "layer.addDownload" => "url",
         _ => return false,
     };
     let Some(raw) = params.get(key).and_then(Value::as_str) else { return false };
     // Uploaded names are trimmed to their leaf by the importer; replay must use the same name.
-    let name = if id == "layer.addDataBytes" { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
+    let name = if matches!(id, "layer.addDataBytes" | "layer.addDataText") { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
     let Some(name) = name else { return false };
-    if id == "layer.addUrl" { crate::cmd::layer::url_may_be_ascii(name) } else { rustgis_data::raster::is_ascii_name(name) }
+    if matches!(id, "layer.addUrl" | "layer.addDownload") {
+        crate::cmd::layer::url_may_be_ascii(name)
+    } else {
+        rustgis_data::raster::is_ascii_name(name)
+    }
 }
 
 /// A saved `raster.reliefPreset` or `raster.saveReliefPreset` step (#3150), whatever it names: an
@@ -2712,6 +2716,10 @@ mod tests {
             ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "crs": "EPSG:2180"})),
             ("layer.addUrl", json!({"url": "https://example.org/grid.asc?token=example", "crs": "EPSG:2180"})),
             ("layer.addUrl", json!({"url": "https://example.org/data.json", "crs": "EPSG:2180"})),
+            ("layer.addDataText", json!({"fileName": "grid.asc", "text": "", "crs": "EPSG:32630"})),
+            ("layer.addDataText", json!({"fileName": " C:\\uploads\\ grid.ASC ", "text": "", "crs": "EPSG:32630"})),
+            ("layer.addDownload", json!({"url": "https://example.org/grid.asc", "crs": "EPSG:32630"})),
+            ("layer.addDownload", json!({"url": "https://example.org/coverage?id=1", "crs": "EPSG:2180"})),
             ("script.run", json!({"script": "layer.addData {\"path\":\"grid.asc\",\"crs\":\"EPSG:32630\"}"})),
         ] {
             assert!(requires("ascii-grid-crs", id, params), "{id}");
@@ -2723,6 +2731,8 @@ mod tests {
             ("layer.addUrl", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:2180"})),
             ("layer.addUrl", json!({"url": "https://example.org/data.pmtiles", "crs": "EPSG:2180"})),
             ("layer.addData", json!({"path": "grid.tif", "crs": "EPSG:32630"})),
+            ("layer.addDataText", json!({"fileName": "sites.csv", "text": "", "crs": "EPSG:2180"})),
+            ("layer.addDownload", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:2180"})),
         ] {
             assert!(!requires("ascii-grid-crs", id, params), "{id}");
         }

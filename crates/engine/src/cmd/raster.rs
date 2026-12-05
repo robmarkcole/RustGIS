@@ -641,7 +641,7 @@ fn add_path_read(
 }
 
 /// The explicit CRS of an ASCII import. Other formats retain their existing option handling.
-pub(crate) fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
     if !raster::is_ascii_name(name) {
         return Ok(None);
     }

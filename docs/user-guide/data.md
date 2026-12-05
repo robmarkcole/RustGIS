@@ -1684,7 +1684,7 @@ A TIFF or PNG without coordinates opens as a scan to place with **Georeference**
 file next to it (as a Shapefile does), or from the `crs` parameter of `layer.addData`,
 `layer.addDataBytes` or `layer.addUrl`. An explicit `crs` takes precedence over a `.prj` and is
 kept when the project reopens. Without either, coordinates must fit longitude/latitude degrees
-and are read as WGS 84 with a notice; projected coordinates are refused. ASCII-grid URLs can
+and are read as WGS 84 with a notice; coordinates outside those degrees are refused. ASCII-grid URLs can
 omit a file extension: the header identifies the format. For example:
 
 ```bash

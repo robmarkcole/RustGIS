@@ -7976,6 +7976,10 @@ pub(crate) fn add_data_text_after(s: &mut Session, p: &Value, zoom: Option<bool>
     {
         return add_layers(s, p, name, text.as_bytes(), zoom, false, None);
     }
+    // An ASCII grid's text takes its CRS like an upload's bytes do: checked, and kept for replay.
+    if rustgis_data::raster::is_ascii_name(name) {
+        return super::raster::add_named_bytes_read(s, p, name.to_string(), text.as_bytes().to_vec(), zoom, Default::default());
+    }
     if let Some(read) = read_delimited(p, name, || Ok(text.as_bytes().to_vec()))? {
         return add_read(s, p, read, zoom);
     }

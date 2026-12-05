@@ -557,11 +557,13 @@ fn read_download(
 ) -> Result<rustgis_engine::cmd::raster::DownloadRead, String> {
     use rustgis_engine::cmd::raster;
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
+    // An ASCII grid's CRS must be text, as an import's is: a number or an object is refused, not read as none.
+    let crs = raster::ascii_crs(p, name)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }
-        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, p.get("crs").and_then(Value::as_str))
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, crs)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
