@@ -6808,7 +6808,7 @@ impl RustGisApp {
             };
             // The request receipt is correlation only; its admitted claim stays outside JSON.
             let mut q = json!({"url": url});
-            for k in ["name", "layer", "crs", "connection", "from"] {
+            for k in ["name", "layer", "connection", "from"] {
                 if let Some(v) = p.get(k).filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
                     q[k] = v.clone();
                 }
@@ -6821,7 +6821,7 @@ impl RustGisApp {
             // How the bytes are read, as `layer.addData` takes it (a command asking by
             // address, such as a plugin's: the dialog gives none of these).
             // "fields": a Parquet table's columns read (#3539).
-            for k in ["x", "y", "wkt", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields"] {
+            for k in ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields"] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
@@ -9828,6 +9828,21 @@ mod record_tests {
         }
         let kept: Vec<_> = app.ui.downloads.iter().map(|d| d.params["encoding"].clone()).collect();
         assert_eq!(kept, encodings);
+    }
+
+    /// Invalid explicit overrides must reach the format reader, which refuses them instead of
+    /// silently assuming degrees for an ASCII grid whose coordinates fit longitude/latitude.
+    #[test]
+    fn ascii_grid_ui_download_preserves_crs_overrides_for_validation() {
+        let _turn = crate::fetching::turn();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher(|_, _| {});
+        let mut app = RustGisApp::with_sample();
+        let overrides = [json!(32630), json!(false), json!({}), json!([]), json!("EPSG:32630"), json!("not-a-crs")];
+        for crs in &overrides {
+            app.run("ui.addUrl", json!({"url": "https://crs.invalid/grid.asc", "crs": crs})).unwrap();
+        }
+        let kept: Vec<_> = app.ui.downloads.iter().map(|d| d.params["crs"].clone()).collect();
+        assert_eq!(kept, overrides);
     }
 
     /// A window read off the frame is a step all the same: the command that reads it, with its box,

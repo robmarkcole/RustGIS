@@ -539,7 +539,10 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
         "layer.addUrl" => "url",
         _ => return false,
     };
-    let Some(name) = params.get(key).and_then(Value::as_str) else { return false };
+    let Some(raw) = params.get(key).and_then(Value::as_str) else { return false };
+    // Uploaded names are trimmed to their leaf by the importer; replay must use the same name.
+    let name = if id == "layer.addDataBytes" { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
+    let Some(name) = name else { return false };
     if id == "layer.addUrl" { crate::cmd::layer::url_may_be_ascii(name) } else { rustgis_data::raster::is_ascii_name(name) }
 }
 
@@ -2649,6 +2652,8 @@ mod tests {
         for (id, params) in [
             ("layer.addData", json!({"path": "grid.ASC", "crs": "EPSG:32630"})),
             ("layer.addDataBytes", json!({"fileName": "grid.asc", "crs": "EPSG:32630"})),
+            ("layer.addDataBytes", json!({"fileName": " grid.asc ", "crs": "EPSG:32630"})),
+            ("layer.addDataBytes", json!({"fileName": " C:\\uploads\\ grid.ASC ", "crs": "EPSG:32630"})),
             ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "crs": "EPSG:2180"})),
             ("layer.addUrl", json!({"url": "https://example.org/grid.asc?token=example", "crs": "EPSG:2180"})),
             ("layer.addUrl", json!({"url": "https://example.org/data.json", "crs": "EPSG:2180"})),
