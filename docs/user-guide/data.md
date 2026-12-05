@@ -1053,6 +1053,14 @@ keys from a profile or the environment are used only with AWS or the profile's o
 `endpoint_url`. In the web app, the bucket's CORS rules must allow the page's origin (and, for a
 private bucket, the `Authorization` and `x-amz-*` headers). The [AI Assistant](assistant.md) asks
 before it connects or lists; plugins can't connect, and need the network permission to list.
+A read the Assistant, an agent, a plugin or an imported item starts is never signed with your
+connections that serve a bucket or an endpoint by themselves (the ones with no saved login), unless
+that command was approved for connections and accounts: it goes out without your connection's
+signature, as a read of a public bucket does. A bare `s3://` address is then read from AWS, even for
+a bucket you connected at another endpoint (a MinIO bucket): use the endpoint's web address to read
+that one. This stops S3 signing only: a service sign-in (Earthdata Login, Copernicus Data Space or
+ArcGIS) still sends its token to its own hosts, and an address bound to a saved connection is still
+read through that connection.
 
 ## Data Sources
 
@@ -1741,6 +1749,22 @@ so reading it takes as long as decoding the whole file once. A cloud-optimised G
 web address is read in place instead, a tile at a time (see [Files on the
 web](data-formats.md#files-on-the-web)).
 
+For a remote GeoTIFF read in place (HTTP or S3), RustGIS keeps the strong ETag from the GET
+response that reads the TIFF header, or Last-Modified when there is no strong ETag, and compares
+it with later range responses.
+If that validator changes or disappears, the read fails. Add the raster's web address again
+with **Add Data**, then run the query again. If it was added through a saved S3 connection,
+browse that same connection and add the object again. Cached headers share one revalidation at
+most every five seconds, so repeated draws do not each make a request. Ordinary network failures
+during a probe leave the cached snapshot available; a refused login does not. Data ranges still
+check their own responses.
+Decoded tiles belong to the header that read them, so a new header cannot reuse an old version's
+tiles. Last-Modified can detect changes only at the server's timestamp resolution.
+When neither validator is supplied, reading continues without a version consistency check.
+In the browser, ETag is visible only if the server exposes it with
+`Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
+immutable object address when the server cannot expose a validator.
+
 On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
 place too: the map draws the part in view at the level it needs. Commands that make a raster from
 it read the file again as they run. **Clip** by an extent reads only the part under the extent,
@@ -1934,6 +1958,66 @@ view needs (a fine DEM at a large size), the view's edges are smoothed from fewe
 said, and an export refuses it: a smaller size or view draws it whole. A value outside 0 to 10 000
 in a file written by hand is set to the nearest and said as it opens. In a script,
 `"generalize": 90` sets it, and `null` or 0 removes it.
+
+**Relief presets**, at the top of a Shaded Relief layer's settings in the Symbology pane, light it
+in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
+and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
+terrain type, flat-area detail, generalisation, texture shading and rock. A setting a preset
+leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
+resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
+A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
+RGB image, a colour table) or a qualitative one (Unique Values), and takes the stretch a new Shaded
+Relief has (a stretch of none on more than bytes becomes the default one). **Apply…** offers the built-in presets and those you saved:
+
+| Preset | For |
+| --- | --- |
+| Classic (`classic`) | Today's defaults: sun 315° / 45°, Z factor 1 |
+| Alpine (`alpine`) | High ranges: a low sun, strong cast shadows, sky visibility, rock on steep slopes |
+| Plain (`plain`) | Flat ground: Z factor 4, balanced light, terrain type 0.5, flat-area detail |
+| Soft for print (`softPrint`) | Light, soft shadows and a high ambient |
+| Rolling hills (humid tropics) (`rollingHills`) | Seas of convex hills between narrow valleys, as in south-eastern Brazil: a low sun (309° / 22°) with balanced light, Z factor 2, generalised over 60 m, sky, aerial perspective, flat-area detail |
+| Coastal plain and escarpment (`coastalEscarpment`) | A flat coastal plain under a steep range, as the Serra do Mar: the same low sun, Z factor 1.3, a strong flat-area detail for the plain, fill light for the faces turned to the sea, rock on the walls |
+
+The Rolling hills and Coastal plain and escarpment values come from tests on 30 m terrain models
+of south-eastern Brazil, discussed on the proposal (#3150); the others are first choices, not yet
+tuned on real DEMs. Your own may suit your DEMs better. Type a name and click **Save Preset** to keep the layer's light under it
+(`raster.saveReliefPreset` `{"save": "My relief"}`); **Remove Preset** removes one (`{"remove": …}`).
+Saved presets are kept with the app's preferences, not the project, so they serve every map; a
+project keeps only the values applied, and a recorded task step keeps the preset's settings and
+the layer's name, so it replays the same on another computer. A preset saved by a newer RustGIS,
+with a setting this one doesn't know (nested in `flats` or `rock` too), is applied without it and
+that is said; the preset keeps it. Its name is kept too: saving another under it is refused, and so
+is a save past the 50 kept with those this version passes over, so none is lost. In a script,
+`raster.reliefPreset` `{"preset": "alpine"}` applies one.
+
+**Texture**, on a Shaded Relief layer (`raster.symbology` `"texture"`, 0 to 1), lights the relief
+with its texture as one more light: the drainage network and the ridges between the valleys, at
+every scale at once and with no light direction, as [Texture Shading](analysis.md#texture-shading) draws
+them. The layer's texture is the tool's with its defaults (an exponent of 0.5, stretched between
+the 0.5 and 99.5 percentiles of its cells). Its value `t` at each cell is 0 in the deepest valleys
+and 1 on the highest ridges, and the sun's direct light is multiplied by `1 − texture × (1 − t)`, as it is by the light
+its cast shadows leave: the ridges keep the sun, the valleys lose up to the strength of it, and the
+ambient light is left as it is. It is of the cells' own heights, so the mask, the Z factor and
+Generalise don't change it, and neither does the sun: moving the sun or changing the strength draws
+at once. It is worked out once for the layer's band, off the map's frame on the desktop, and the
+map and the Layout view draw without it for the moment that takes; an export waits for it, as for
+cast shadows. While it is worked out it holds two working grids of 16 bytes for each cell of the
+model and its margins (64 cells mirrored out on each side), then 9 bytes a cell; a model that
+doesn't fit in the memory this computer can spare is drawn without it, and the map says so: clip
+it to a smaller area first. It is drawn without it, said, in the browser for a raster of more than
+500,000 cells, and for a cloud-optimised GeoTIFF read in place, whose overview alone is held.
+
+A cell with no value has no texture of its own: the texture around it takes it at the model's mean
+height, as level ground, so the texture beside a hole is that of level ground, and the hole gets
+none. When the texture is turned on, moved to another band, or opened with a project, an imported
+map, a layer file or an offline area's map, a notice says how many cells of the band have no value,
+naming the layer (one notice for several layers, with the first five and their counts); a model
+downloaded whole after it opens, from an S3 or login-protected address, says it as its cells
+arrive. A
+value outside 0 to 1 is refused; in a file written by hand it is set to the nearest (past 1, 1;
+below 0 or not a number, none) and said as it opens. In a script, `"texture": 0.6` sets it, and
+`null` or 0 removes it; a saved step that sets it needs a RustGIS that draws it
+(`shaded-relief-texture`). It is saved with the project only when set.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

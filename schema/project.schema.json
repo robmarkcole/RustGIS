@@ -1301,6 +1301,7 @@
           "layout-text-halo",
           "layout-legend-halo",
           "layout-element-rotation",
+          "layout-grid-halo",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1320,6 +1321,7 @@
           "layout-legend-counts",
           "layout-legend-subtitle",
           "layout-legend-patch-size",
+          "layout-legend-patch-shape",
           "layout-legend-font",
           "layout-legend-level-style",
           "layout-legend-level-size",
@@ -1357,7 +1359,8 @@
           "shaded-relief-texture",
           "project-open-layout",
           "label-obstacles",
-          "line-width-by-field"
+          "line-width-by-field",
+          "raster-relief-preset"
         ],
         "type": "string"
       },
@@ -1470,6 +1473,7 @@
     "layout-text-halo",
     "layout-legend-halo",
     "layout-element-rotation",
+    "layout-grid-halo",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1489,6 +1493,7 @@
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
+    "layout-legend-patch-shape",
     "layout-legend-font",
     "layout-legend-level-style",
     "layout-legend-level-size",
@@ -1526,7 +1531,8 @@
     "shaded-relief-texture",
     "project-open-layout",
     "label-obstacles",
-    "line-width-by-field"
+    "line-width-by-field",
+    "raster-relief-preset"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

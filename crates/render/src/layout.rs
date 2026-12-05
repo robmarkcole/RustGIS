@@ -8,8 +8,8 @@ use rustgis_data::GeometryType;
 use rustgis_data::query::{Env, SeriesPage};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
-    ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK,
-    LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
+    ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_INK, GRID_LABEL_PT, Grid, GridKind,
+    INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
     ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign,
     TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
@@ -992,6 +992,7 @@ fn draw_page(
                 sizes,
                 patch_width,
                 patch_height,
+                patch_shape,
                 font,
                 font_name,
                 styles,
@@ -1038,7 +1039,7 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
-                        patch: Patch::new(*patch_width, *patch_height),
+                        patch: Patch { shape: patch_shape.kept(), ..Patch::new(*patch_width, *patch_height) },
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
                         halo: *halo,
@@ -1536,6 +1537,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
             font: Default::default(),
             font_name: None,
             styles: Default::default(),

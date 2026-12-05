@@ -798,7 +798,9 @@ async fn fetch_reached(
                 }
                 // Share native GET routing: explicit service logins outrank implicit S3 endpoint signing.
                 let bound = url;
-                let prepared = cache::prepare_get(url)?;
+                // The request context isn't held across the awaits, so preparation re-enters it: a
+                // scope without reserved authority signs with no implicit S3 connection.
+                let prepared = cache::with_optional_still(still.clone(), || cache::prepare_get(url))?;
                 let url = prepared.url.as_str();
                 let destination = check_destination(url, ceiling)?;
                 // A connection's own ArcGIS token (already in the login's address) outranks the portal
@@ -980,7 +982,11 @@ async fn fetch_reached(
             if whole_tail.is_some_and(|n| bytes.len() as u64 > n) {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
-            Ok(cache::Fetched { bytes, origin: address::Origin::named(&url).retain_binding(&bound)? })
+            let validators = cache::Validators::from_headers(
+                resp.headers().get("etag").ok().flatten().as_deref(),
+                resp.headers().get("last-modified").ok().flatten().as_deref(),
+            );
+            Ok(cache::Fetched { validators, bytes, origin: address::Origin::named(&url).retain_binding(&bound)? })
         }
         .await;
         cache::check_still(&still)?;
@@ -1010,7 +1016,9 @@ async fn post_json(
                 let window = web_sys::window().ok_or("no window")?;
                 logins::check(url).map_err(str::to_string)?;
                 // Preparation supplies the reached URL, never GET signing headers for a POST.
-                let prepared = s3::prepare(logins::inner(url))?;
+                // The request context isn't held across the awaits, so preparation re-enters it
+                // (a scope without reserved authority signs with no implicit S3 connection).
+                let prepared = cache::with_optional_still(still.clone(), || s3::prepare(logins::inner(url)))?;
                 if prepared.signed {
                     return Err("S3 signed JSON POST requests are not supported.".into());
                 }
@@ -1069,6 +1077,7 @@ async fn post_json(
             }
             let destination = check_destination(&resp.url(), ceiling)?;
             let origin = cache::Fetched {
+                validators: Default::default(),
                 bytes: bytes.to_vec(),
                 origin: rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::address::Origin::named(&destination)
                     .retain_binding(url)?
@@ -1104,7 +1113,9 @@ async fn head(
                 let window = web_sys::window().ok_or("no window")?;
                 logins::check(url).map_err(str::to_string)?;
                 let bound = url;
-                let prepared = s3::prepare(logins::inner(url))?;
+                // The request context isn't held across the awaits, so preparation re-enters it
+                // (a scope without reserved authority signs with no implicit S3 connection).
+                let prepared = cache::with_optional_still(still.clone(), || s3::prepare(logins::inner(url)))?;
                 // A request signed for S3 is signed for a GET.
                 if prepared.signed {
                     return Ok(None);

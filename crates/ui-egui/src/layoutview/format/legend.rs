@@ -8,7 +8,7 @@ use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::layout::{
     Element, ElementKind, INK, LEGEND_LEVEL_SIZE, LEGEND_PATCH_HEIGHT_RANGE, LEGEND_PATCH_WIDTH_RANGE, Layout, LegendFit, LegendLevel,
-    LegendSizes, MAX_LEGEND_COLUMNS,
+    LegendPatchShape, LegendSizes, MAX_LEGEND_COLUMNS,
 };
 use rustgis_engine::map::{Drawn, Rgba};
 use rustgis_engine::render::layout::{class_row_labels, legend_lists, legend_place};
@@ -35,6 +35,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         sizes,
         patch_width,
         patch_height,
+        patch_shape,
         font,
         font_name,
         color,
@@ -116,6 +117,9 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let current = fit.kept();
     egui::ComboBox::from_id_salt(("legend_fit", id))
         .selected_text(tl!(current.label()))
+        // Cut short at the pane's edge: the value chosen can be longer than the column (#3757).
+        .width(crate::widgets::fit(ui, ui.spacing().combo_width))
+        .truncate()
         .show_ui(ui, |ui| {
             for v in LegendFit::ALL {
                 let adds = matches!(v, LegendFit::AdjustColumns | LegendFit::AdjustColumnsAndSize);
@@ -157,6 +161,8 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let current = sizes.kept();
     egui::ComboBox::from_id_salt(("legend_sizes", id))
         .selected_text(tl!(current.label()))
+        .width(crate::widgets::fit(ui, ui.spacing().combo_width))
+        .truncate()
         .show_ui(ui, |ui| {
             for v in LegendSizes::ALL {
                 if ui.selectable_label(current == v, tl!(v.label())).clicked() && current != v {
@@ -190,6 +196,23 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
             update(app, json!({field: pt}));
         }
     }
+    let input_label = ui.label(tl!("Area patch"));
+    let current = patch_shape.kept();
+    egui::ComboBox::from_id_salt(("legend_patch_shape", id))
+        .selected_text(tl!(current.label()))
+        .width(crate::widgets::fit(ui, ui.spacing().combo_width))
+        .truncate()
+        .show_ui(ui, |ui| {
+            for v in LegendPatchShape::ALL {
+                if ui.selectable_label(current == v, tl!(v.label())).clicked() && current != v {
+                    update(app, json!({"patchShape": v.code()}));
+                }
+            }
+        })
+        .response
+        .labelled_by(input_label.id)
+        .on_hover_text(tl!("The shape of the patches of polygons, raster classes and layers without geometry"));
+    ui.end_row();
     // Its names' and labels' points; the title, rows and swatches follow (#2581).
     if let Some(pt) = text_size_row(ui, tl!("Text size"), drag_key("textSize"), *text_size) {
         update(app, json!({"textSize": pt}));
@@ -261,10 +284,11 @@ fn level_row(
     let LevelRow { level, caption, keys: [size_key, bold_key, color_key], names: [size_name, bold_name, ink_name, color_name], usual } =
         row;
     ui.label(caption);
-    // A line each for the size and weight, the check and the colour button: more beside each other
-    // don't fit the pane's width, and a wrapped row inside the grid is drawn over the next.
+    // The size and weight, then a line each for the check and the colour button: all beside each
+    // other don't fit the pane's width. The weight goes under the size where those two don't either
+    // (#3757); the block around the wrapped row gives its grid row the height of both lines.
     ui.vertical(|ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let current = level.size.unwrap_or(1.0) * 100.0;
             let mut percent = current;
             let drag = Dragged::lend(ui, drag_key, &mut percent);
@@ -282,6 +306,8 @@ fn level_row(
             let r = egui::ComboBox::from_id_salt(("legend_weight", id, bold_key))
                 .selected_text(shown)
                 .width(64.0)
+                // Whole on the line it lands on, not broken inside the box.
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .show_ui(ui, |ui| {
                     for (bold, name) in weights {
                         if ui.selectable_label(level.bold == bold, name).clicked() && level.bold != bold {

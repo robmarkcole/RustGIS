@@ -479,6 +479,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-text-halo", command_uses_text_halo),
     ("layout-legend-halo", command_uses_legend_halo),
     ("layout-element-rotation", command_uses_element_rotation),
+    ("layout-grid-halo", command_uses_grid_halo),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -490,6 +491,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
+    ("layout-legend-patch-shape", command_uses_legend_patch_shape),
     ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-level-style", command_uses_legend_level_style),
     ("layout-legend-level-size", command_uses_legend_level_size),
@@ -520,6 +522,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-terrain-type", command_sets_terrain_type),
     ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
+    ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
@@ -544,6 +547,15 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
     let name = if id == "layer.addDataBytes" { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
     let Some(name) = name else { return false };
     if id == "layer.addUrl" { crate::cmd::layer::url_may_be_ascii(name) } else { rustgis_data::raster::is_ascii_name(name) }
+  
+/// A saved `raster.reliefPreset` or `raster.saveReliefPreset` step (#3150), whatever it names: an
+/// older reader has no such command, so the step would fail where it runs.
+fn command_uses_relief_preset(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.reliefPreset" | "raster.saveReliefPreset" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_relief_preset)),
+        _ => false,
+    }
 }
 
 /// A saved `raster.symbology` that sets a Shaded Relief's detail on flat ground (#3143): an older
@@ -1076,6 +1088,25 @@ fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
         _ => false,
     }
+}
+
+/// A layout command that gives a legend area patches of another shape than a rectangle (#3835): an
+/// older reader ignores `patchShape` and saves the legend again without it, drawing rectangles. A
+/// rectangle and `null` ask for what it draws.
+fn command_uses_legend_patch_shape(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            crate::cmd::layout::legend_patch_shape_param(params).is_ok_and(|s| s.is_some_and(|s| !s.is_rectangle()))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"patch_shape\""], legend_patch_shape_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_shape)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend whose area patches aren't rectangles.
+fn legend_patch_shape_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_patch_shape_features()
 }
 
 /// Whether a layout element is a legend whose patches aren't at the default size.
@@ -1831,6 +1862,27 @@ fn command_uses_element_rotation(id: &str, params: &Value) -> bool {
     }
 }
 
+fn grids_with_halo(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.grid_uses_halo()
+}
+
+/// A layout command that gives a grid's halo (`halo`, `haloColor` or `haloWidth`, in a grid's own
+/// keys or a `"grid"` object): an older reader refuses or ignores them and draws the usual white
+/// border. Any value but `null` counts, the usual one too, which an older reader doesn't read
+/// either.
+fn command_uses_grid_halo(id: &str, params: &Value) -> bool {
+    let gives = |p: &Value| crate::cmd::layout::HALO_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && gives(params)
+        }
+        "layout.update" | "layout.publication" => params.get("grid").is_some_and(gives),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], grids_with_halo),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_grid_halo)),
+        _ => false,
+    }
+}
+
 /// Whether a `layout.addElement` of a `kind` element turns its halo on.
 fn adds_with_halo(params: &Value, kind: &str) -> bool {
     params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case(kind))
@@ -2529,6 +2581,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(turned_elements), "layout-element-rotation"),
+        (elements().any(grids_with_halo), "layout-grid-halo"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2538,6 +2591,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
+        (elements().any(legend_patch_shape_features), "layout-legend-patch-shape"),
         (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legends_with_styles), "layout-legend-level-style"),
         (elements().any(legends_with_sized_levels), "layout-legend-level-size"),
@@ -3047,6 +3101,9 @@ mod tests {
                 let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
                 s.run("layout.update", &json!({"element": legend, "patchWidth": 20})).unwrap();
             }
+            "layout-legend-patch-shape" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "patchShape": "circle"})).unwrap();
+            }
             "layout-legend-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "font": "serif"})).unwrap();
             }
@@ -3077,6 +3134,9 @@ mod tests {
             "layout-element-rotation" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "rectangle", "rotation": 30})).unwrap();
             }
+            "layout-grid-halo" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "grid", "halo": false})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -3096,6 +3156,7 @@ mod tests {
             "shaded-relief-generalize",
             "shaded-relief-texture",
             "layout-legend-patch-size",
+            "layout-legend-patch-shape",
             "layout-legend-font",
             "layout-legend-level-style",
             "layout-legend-level-size",
@@ -3107,6 +3168,7 @@ mod tests {
             "layout-text-halo",
             "layout-legend-halo",
             "layout-element-rotation",
+            "layout-grid-halo",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3579,6 +3641,7 @@ mod tests {
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
+            (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
             (&["layout-legend-level-style", "layout-legend-level-size"], "layout.update", json!({"element": 1, "labelSizeFactor": 2})),
@@ -3623,6 +3686,9 @@ mod tests {
             // the default's; false, null and an amount of 0 are the none an older reader draws, and
             // a refused one is never saved.
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0.5, "size": 4}})),
+            // Commands an older reader doesn't have, whatever they are given.
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
+            (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),
@@ -3676,6 +3742,7 @@ mod tests {
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
+            (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -3981,6 +4048,7 @@ mod tests {
             "layout-text-halo",
             "layout-element-rotation",
             "layout-legend-halo",
+            "layout-grid-halo",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",

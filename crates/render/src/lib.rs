@@ -2275,6 +2275,10 @@ fn lonlat_box(flat: &rustgis_map::projection::Flat, e: &Extent) -> Option<Extent
     (!out.is_empty()).then_some(out)
 }
 
+/// Why an output is refused when a tile archive it draws from was reloaded while it was drawn:
+/// it can be drawn again once the reload is over.
+pub const ARCHIVE_CHANGED: &str = "a tile archive changed during rendering; export again after the reload finishes";
+
 /// A source-specific render revision, independent of ordinary tile arrivals.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArchiveRevision(u64);
@@ -2300,7 +2304,7 @@ impl ArchiveRevision {
     /// Checks a composed output against a newly captured revision of the same source set.
     pub fn finish_revision<T>(self, current: Self, result: Option<T>, failure: &str) -> Result<T, String> {
         if self.0 != current.0 {
-            return Err("a tile archive changed during rendering; export again after the reload finishes".to_string());
+            return Err(ARCHIVE_CHANGED.to_string());
         }
         // A frame cut short by Cancel (see `drape_terrain`) says it was cancelled.
         result.ok_or_else(|| rustgis_data::progress::check().err().map_or_else(|| failure.to_string(), |e| e.to_string()))
@@ -6034,7 +6038,8 @@ fn render_frame(
                 let held = (crs != rustgis_data::raster::Crs::LonLat).then(|| flat.held(crs).ok()).flatten();
                 visit_complete(source.as_ref(), &mut |features| {
                     for feature in features {
-                        if let Some(g) = feature.geometry {
+                        let (_, geometry, _) = feature.into_parts();
+                        if let Some(g) = geometry {
                             let tolerance = rustgis_map::lod::tolerance(level);
                             let (counted, thinned) = if crs != rustgis_data::raster::Crs::LonLat {
                                 let Some(held) = &held else { continue };
@@ -7813,7 +7818,9 @@ fn render_frame(
                             }
                             // A point's label may go round it when its own place is taken (#1011);
                             // locked, it goes where it went then, and nowhere else.
-                            let stacks = may_stack && !squared && glyphs.is_empty() && curves.is_none();
+                            // (Along its guide or square to a line, a point's label has `squared`;
+                            // nothing else gives a point characters one by one or curves.)
+                            let stacks = may_stack && !squared;
                             let others = || {
                                 if is_point {
                                     class
@@ -8644,7 +8651,8 @@ fn layer_masks(
                         });
                         let result = visit_within(source.as_ref(), whole.as_ref(), &mut |features| {
                             for feature in features {
-                                if let Some(g) = feature.geometry {
+                                let (_, geometry, _) = feature.into_parts();
+                                if let Some(g) = geometry {
                                     let g = match (ctx.globe.is_some(), crs == rustgis_data::raster::Crs::LonLat) {
                                         (true, true) => g,
                                         (true, false) => match &to_lonlat {

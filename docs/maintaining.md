@@ -137,6 +137,9 @@ saved step, where `false`, `null` and an amount of 0 are none),
 over `generalize` metres, left out at 0, or set by a saved step's `"generalize"` on a Shaded
 Relief, where 0 and `null` are none, or held by a style, layer, map or project a saved step gives
 inline),
+`raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
+older reader doesn't have; presets themselves are preferences, and a project holds only the values
+applied),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
@@ -412,6 +415,12 @@ Projects with a layout element other than a text turned (`rotation` on the eleme
 saving it again without. Saved commands require it as for a scale bar's halo, and a saved
 `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a map frame whose grid's halo isn't the usual one (`halo` on a grid, written only
+then) require `layout-grid-halo`, so an older reader refuses them instead of drawing the usual
+white border and saving the grid again without. A saved `layout.addElement` for a grid, and a
+saved `layout.update` or `layout.publication` with a `"grid"` object, require it when they give
+`halo`, `haloColor` or `haloWidth`.
+
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
 sans-serif and saving the bar again without (#3468). Saved `layout.addElement` commands for a scale
@@ -481,6 +490,13 @@ default and saving the legend again without the size (#3559). Saved `layout.addE
 require it too; `null` and the defaults need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose area patches aren't rectangles (`patch_shape` on a legend element)
+require `layout-legend-patch-shape`, so an older reader refuses them instead of drawing rectangles
+and saving the legend again without the shape (#3835). Saved `layout.addElement` and
+`layout.update` commands whose `patchShape` is `rounded` or `circle` require it too; `rectangle`
+and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
+legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose title, layer names or class labels have a weight or a colour of their
 own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses

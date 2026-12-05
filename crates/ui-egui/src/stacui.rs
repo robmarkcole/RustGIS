@@ -471,6 +471,8 @@ struct AssetRow {
 fn asset_rows(doc: &serde_json::Value, source: Option<(&str, Reach)>, item: &Item) -> Vec<AssetRow> {
     let Some(assets) = doc.get("assets").and_then(|a| a.as_object()) else { return Vec::new() };
     let base = source.map(|(b, _)| b);
+    // Signed for the Planetary Computer's documents: the one the rows were read from, else the item's.
+    let signs = base.map_or_else(|| item.signs_with_planetary_computer(), stac::is_planetary_computer);
     assets
         .iter()
         .take(FORMATTED_ROWS)
@@ -490,7 +492,7 @@ fn asset_rows(doc: &serde_json::Value, source: Option<(&str, Reach)>, item: &Ite
                 // Judged, and linked, by the address itself: a login binding wraps it.
                 .map(rustgis_engine::data::login_address::inner)
                 .filter(|h| address::is_https(h) || h.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")))
-                .filter(|h| !stac::needs_signing(h))
+                .filter(|h| !stac::needs_signing(h, signs))
                 .map(str::to_string);
             // Shown cut: laying out an address as long as the read cap each frame would cost more
             // than the row is worth.
@@ -575,7 +577,7 @@ fn want_thumbs(app: &mut RustGisApp) {
         if !allowed {
             refused += 1;
         }
-        let ok = !stac::needs_signing(&a.href) && allowed;
+        let ok = !stac::needs_signing(&a.href, item.signs_with_planetary_computer()) && allowed;
         let address = if ok {
             use rustgis_engine::render::rustgis_tiles::logins;
             if logins::origin(&base).is_some_and(|origin| logins::origin(&a.href).as_deref() == Some(origin.as_str())) {
@@ -908,7 +910,7 @@ fn add_signed(app: &mut RustGisApp, href: &str, name: &str, from: &str, public: 
         app.ui.stac.error = Some(e);
         return;
     }
-    if !stac::needs_signing(href) {
+    if !stac::needs_signing(href, stac::is_planetary_computer(from)) {
         return add_url(app, href, name, from, public);
     }
     match stac::sas_token_url(href) {
@@ -2998,8 +3000,11 @@ mod tests {
             public: false,
         };
         let slot = Slot::default();
-        *slot.lock().unwrap() =
-            Some(Ok(cache::Fetched { bytes: br#"{"token":"sig=snapshot"}"#.to_vec(), origin: Origin::named("http://127.0.0.1:9/token") }));
+        *slot.lock().unwrap() = Some(Ok(cache::Fetched {
+            validators: Default::default(),
+            bytes: br#"{"token":"sig=snapshot"}"#.to_vec(),
+            origin: Origin::named("http://127.0.0.1:9/token"),
+        }));
         app.ui.stac.waiting = Some((asked, slot));
         app.ui.stac.connection = two["id"].as_str().map(str::to_string);
         poll(&mut app, &egui::Context::default());
@@ -3050,7 +3055,8 @@ mod tests {
             let origin = Origin::connected(&from, "10.0.0.5".parse().unwrap()).unwrap();
             let answer: Answer = Slot::default();
             if ready {
-                *answer.lock().unwrap() = Some(Ok(cache::Fetched { bytes: bytes.clone(), origin: origin.clone() }));
+                *answer.lock().unwrap() =
+                    Some(Ok(cache::Fetched { validators: Default::default(), bytes: bytes.clone(), origin: origin.clone() }));
             }
             app.ui.stac.waiting = Some((asked, answer.clone()));
             app.session.run("project.new", &json!({})).unwrap();
@@ -3060,7 +3066,7 @@ mod tests {
             poll(&mut app, &ctx);
             assert!(app.ui.stac.waiting.is_none());
             if !ready {
-                *answer.lock().unwrap() = Some(Ok(cache::Fetched { bytes, origin }));
+                *answer.lock().unwrap() = Some(Ok(cache::Fetched { validators: Default::default(), bytes, origin }));
             }
             poll(&mut app, &ctx);
             assert!(seen.lock().unwrap().is_empty());
@@ -3351,6 +3357,7 @@ mod tests {
         switch_api(&mut app.ui.stac, "https://two.example/stac");
         assert!(app.ui.stac.waiting.is_none());
         *late.lock().unwrap() = Some(Ok(cache::Fetched {
+            validators: Default::default(),
             bytes: br#"{"collections":[{"id":"old","title":"Old"}]}"#.to_vec(),
             origin: Origin::named("https://one.example/stac"),
         }));
@@ -3616,6 +3623,7 @@ mod tests {
         let ctx = egui::Context::default();
         let answer = |body: &str| -> Answer {
             Slot::new(std::sync::Mutex::new(Some(Ok(cache::Fetched {
+                validators: Default::default(),
                 bytes: body.as_bytes().to_vec(),
                 origin: Origin::named("http://127.0.0.1/search"),
             }))))
@@ -3642,6 +3650,7 @@ mod tests {
         // so, and does not ask the user to narrow a search whose next page it won't load.
         let page = r#"{"type":"FeatureCollection","features":[],"links":[{"rel":"next","href":"http://127.0.0.1/search?page=2"}]}"#;
         let answer: Answer = Slot::new(std::sync::Mutex::new(Some(Ok(cache::Fetched {
+            validators: Default::default(),
             bytes: page.as_bytes().to_vec(),
             origin: Origin::named("https://example.com/search"),
         }))));
@@ -3791,7 +3800,11 @@ mod tests {
             let clean = cache::split_download_limit(&url).0.split("#rustgis-range=").next().unwrap_or(&url).to_string();
             log.lock().unwrap().push((clean.clone(), ceiling));
             let origin = rustgis_engine::render::rustgis_tiles::address::Origin::named(&clean);
-            done(Ok(cache::Fetched { bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(), origin }));
+            done(Ok(cache::Fetched {
+                validators: Default::default(),
+                bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(),
+                origin,
+            }));
         });
 
         let mut app = RustGisApp::with_sample();
@@ -3811,7 +3824,11 @@ mod tests {
                 "assets": {"data": {"href": bad, "type": "application/geo+json", "roles": ["data"]}}
             });
             app.ui.stac.error = None;
-            landed_link(&mut app, doc, Ok(cache::Fetched { bytes: raw.to_string().into_bytes(), origin: Origin::named(doc) }));
+            landed_link(
+                &mut app,
+                doc,
+                Ok(cache::Fetched { validators: Default::default(), bytes: raw.to_string().into_bytes(), origin: Origin::named(doc) }),
+            );
             let err = app.ui.stac.error.as_deref().unwrap_or("");
             assert!(
                 err.contains("local network") || err.contains("never fetched"),
@@ -3829,7 +3846,11 @@ mod tests {
             "assets": {"data": {"href": "https://example.com/data/places.geojson", "type": "application/geo+json", "roles": ["data"]}}
         });
         app.ui.stac.error = None;
-        landed_link(&mut app, doc, Ok(cache::Fetched { bytes: public_item.to_string().into_bytes(), origin: Origin::named(doc) }));
+        landed_link(
+            &mut app,
+            doc,
+            Ok(cache::Fetched { validators: Default::default(), bytes: public_item.to_string().into_bytes(), origin: Origin::named(doc) }),
+        );
         assert_eq!(app.ui.stac.error, None);
         assert_eq!(app.ui.downloads.last().map(|d| d.params["from"].as_str()), Some(Some(doc)));
         assert_eq!(app.ui.downloads.last().and_then(|d| d.params["fromDocument"].as_bool()), Some(true));
@@ -3847,7 +3868,7 @@ mod tests {
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let clean = cache::split_download_limit(&url).0.to_string();
             log.lock().unwrap().push((clean.clone(), ceiling));
-            done(Ok(cache::Fetched { bytes: vec![0x89, b'P', b'N', b'G'], origin: Origin::named(&clean) }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: vec![0x89, b'P', b'N', b'G'], origin: Origin::named(&clean) }));
         });
 
         let mut app = RustGisApp::with_sample();
@@ -3890,7 +3911,11 @@ mod tests {
                     "thumbnail": {"href": "http://127.0.0.1:8080/preview.png", "type": "image/png", "roles": ["thumbnail"]}
                 }
             });
-            done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin: Origin::named(redirected_doc) }));
+            done(Ok(cache::Fetched {
+                validators: Default::default(),
+                bytes: body.to_string().into_bytes(),
+                origin: Origin::named(redirected_doc),
+            }));
         });
 
         let mut app = RustGisApp::with_sample();
@@ -3939,7 +3964,7 @@ mod tests {
                     })
                 };
                 let origin = Origin::connected(&clean, "10.0.0.5".parse().unwrap()).unwrap().narrow_reach(ceiling);
-                done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
             });
 
             let mut app = RustGisApp::with_sample();
@@ -3988,7 +4013,7 @@ mod tests {
                     })
                 };
                 let origin = Origin::connected(&clean, "93.184.216.34".parse().unwrap()).unwrap().narrow_reach(ceiling);
-                done(Ok(cache::Fetched { bytes: body.to_string().into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.to_string().into_bytes(), origin }));
             });
 
             let mut app = RustGisApp::with_sample();
@@ -4018,6 +4043,7 @@ mod tests {
         let body =
             br#"{"type":"FeatureCollection","features":[],"numberMatched":100,"links":[{"rel":"next","href":"http://127.0.0.1/private"}]}"#;
         let answer = Slot::new(std::sync::Mutex::new(Some(Ok(cache::Fetched {
+            validators: Default::default(),
             bytes: body.to_vec(),
             origin: Origin::named("https://public.example/search"),
         }))));
@@ -4083,6 +4109,7 @@ mod tests {
         for (href, refused) in [("http://10.0.0.5/catalog.json", true), ("https://public.example/child.json", false)] {
             let body = json!({"type":"Catalog","id":"test","links":[{"rel":"child","href":href}]});
             let answer = Slot::new(std::sync::Mutex::new(Some(Ok(cache::Fetched {
+                validators: Default::default(),
                 bytes: body.to_string().into_bytes(),
                 origin: Origin::named("https://public.example/catalog.json"),
             }))));
@@ -4127,7 +4154,11 @@ mod tests {
         links.push(json!({"rel":"child","href":"ftp://files.example/catalog.json"}));
         let text = json!({"type":"Catalog","id":"test","links":links}).to_string();
         let from = "https://public.example/catalog.json";
-        let answer = Slot::new(std::sync::Mutex::new(Some(Ok(cache::Fetched { bytes: text.into_bytes(), origin: Origin::named(from) }))));
+        let answer = Slot::new(std::sync::Mutex::new(Some(Ok(cache::Fetched {
+            validators: Default::default(),
+            bytes: text.into_bytes(),
+            origin: Origin::named(from),
+        }))));
         app.ui.stac.waiting = Some((Asked::Children(from.into()), answer));
         let mark = app.session.notice_mark();
         poll(&mut app, &egui::Context::default());
@@ -4314,7 +4345,7 @@ mod tests {
     }
 
     /// The asset rows are made once as the document lands: a relative address resolved against
-    /// where it was read, and one that needs signing offered to the map but not as a download.
+    /// where it was read, and the Planetary Computer's Azure file, which needs signing, offered to the map but not as a download.
     #[test]
     fn a_landed_documents_asset_rows_are_resolved_once() {
         let item = json_test_item(true);
@@ -4336,7 +4367,12 @@ mod tests {
         assert_eq!(relative.cut, relative.href);
         let signed = &rows[1];
         assert_eq!(signed.href.as_deref(), Some("https://acct.blob.core.windows.net/c/a.tif"));
-        assert_eq!(signed.web, None, "it needs signing first");
+        assert_eq!(signed.web, signed.href, "another API's Azure file reads as it is: a download link");
+        // The Planetary Computer's own needs signing first (#3752).
+        let pc = format!("{}/collections/c/items/scene-1", stac::PLANETARY_COMPUTER);
+        let rows = asset_rows(&doc, Some((&pc, Reach::Public)), &item);
+        assert_eq!(rows[1].href.as_deref(), Some("https://acct.blob.core.windows.net/c/a.tif"));
+        assert_eq!(rows[1].web, None, "it needs signing first");
         // A document with no assets has no rows.
         assert!(asset_rows(&json!({"type": "Feature"}), None, &item).is_empty());
     }

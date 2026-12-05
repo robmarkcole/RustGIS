@@ -218,6 +218,10 @@ pub enum ElementKind {
         patch_width: f64,
         #[serde(default = "legend_patch_height", skip_serializing_if = "is_legend_patch_height")]
         patch_height: f64,
+        /// The shape of its area patches (#3835); left out as a rectangle, so layouts saved before
+        /// keep their bytes.
+        #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
+        patch_shape: LegendPatchShape,
         /// The family of all its texts (#3639), as a text's `font`; left out when sans, so layouts
         /// saved before keep their bytes.
         #[serde(default, skip_serializing_if = "is_sans")]
@@ -799,6 +803,12 @@ impl ElementKind {
             if !is_legend_patch_width(patch_width) || !is_legend_patch_height(patch_height))
     }
 
+    /// Whether this is a legend whose area patches aren't rectangles: what a layout file needs a
+    /// newer reader for (#3835).
+    pub fn legend_patch_shape_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { patch_shape, .. } if !patch_shape.is_rectangle())
+    }
+
     /// Whether this is a legend with a subtitle: what a layout file needs a newer reader for.
     pub fn legend_subtitle_features(&self) -> bool {
         matches!(self, ElementKind::Legend { subtitle, .. } if !subtitle.is_empty())
@@ -1052,8 +1062,15 @@ impl ElementKind {
             | ElementKind::ScaleBar { halo, .. }
             | ElementKind::NorthArrow { halo, .. }
             | ElementKind::Legend { halo, .. } => Some(halo),
+            ElementKind::MapFrame { grid: Some(g), .. } => Some(&mut g.halo),
             _ => None,
         }
+    }
+
+    /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
+    /// draw its usual white border and save it again without.
+    pub fn grid_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it
