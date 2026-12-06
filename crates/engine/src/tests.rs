@@ -59405,9 +59405,9 @@ fn a_grib_files_byte_range_is_added_as_the_file() {
     let (whole, _) = serve_file(file.clone(), false);
     let e = s.run("layer.addUrl", &json!({"url": format!("{whole}/PREC.grb"), "bytes": [88, 175]})).unwrap_err();
     assert!(e.contains(crate::render::rustgis_tiles::cache::NO_RANGES), "{e}");
-    // From octet 0, refused once its answer is longer than the range, and said so.
+    // From octet 0, the transport refuses an oversized answer before the GRIB reader's length check.
     let e = s.run("layer.addUrl", &json!({"url": format!("{whole}/PREC.grb"), "bytes": [0, 87]})).unwrap_err();
-    assert!(e.contains("more than the range asked for") && e.contains(crate::render::rustgis_tiles::cache::NO_RANGES), "{e}");
+    assert!(e.contains(crate::render::rustgis_tiles::cache::NO_RANGES), "{e}");
     // A server answering other octets of the same length (the first record, `Content-Range:
     // bytes 0-87/176`) for the second record asked for: refused, never read as it.
     let first = file[..88].to_vec();

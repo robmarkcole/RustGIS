@@ -4171,10 +4171,12 @@ mod native {
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()).into());
             }
-            // The last bytes asked for and the whole file answered: fine when it is no longer.
-            if let Some(n) = tail.filter(|_| resp.status().as_u16() != 206) {
+            // A prefix or suffix range answered whole: accept only a file that fits the range.
+            let whole_len =
+                range.filter(|_| whole).and_then(|(a, b)| super::range_len(a, b)).or(tail.filter(|_| resp.status().as_u16() != 206));
+            if let Some(n) = whole_len {
                 // Read one byte past `n` (no more, and no error at the limit): a longer file is
-                // reported as a server without ranges, so the file is downloaded whole instead.
+                // reported as a server without ranges, leaving any whole-file fallback to the caller.
                 let limit = n.min(max as u64).saturating_add(1);
                 Wanted::part(resp.body_mut().with_config().limit(limit.saturating_add(1)).reader())
                     .take(limit)
@@ -4196,13 +4198,6 @@ mod native {
                 .map_err(cut)?;
             if buf.len() > max {
                 return Err(format!("larger than {max} bytes").into());
-            }
-            if let Some((a, b)) = range.filter(|_| whole) {
-                let len = super::range_len(a, b).ok_or("byte range is inverted or its length overflows")?;
-                if buf.len() as u64 > len {
-                    return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
-                }
-                buf.truncate(usize::try_from(len).unwrap_or(usize::MAX));
             }
             Ok(Fetched { validators, bytes: buf, origin })
         };
@@ -6740,6 +6735,94 @@ Connection: close
         assert!(matches!(crate::sprite::load(&resolved.sprites, false), crate::sprite::Load::Failed));
         assert!(crate::pmtiles::info(&url).is_err());
         assert!(crate::cog::info(&url).is_err());
+    }
+
+    /// A server ignoring a short header range must be disconnected before its large answer
+    /// is sent whole. Count bytes accepted by the socket, allowing transport read-ahead rather
+    /// than asserting an OS-specific socket buffer size. The server retains only one block.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ignored_prefix_range_stream(chunked: bool) {
+        use std::io::Write;
+        let _turn = turn();
+        const LENGTH: usize = 64 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let request = read_request(&mut stream);
+            let length = if chunked { "Transfer-Encoding: chunked".into() } else { format!("Content-Length: {LENGTH}") };
+            write!(stream, "HTTP/1.1 200 OK\r\n{length}\r\nConnection: close\r\n\r\n").unwrap();
+            let block = [b'x'; 8192];
+            let mut sent = 0;
+            while sent < LENGTH {
+                if chunked && write!(stream, "{:x}\r\n", block.len()).is_err() {
+                    break;
+                }
+                let mut remaining = block.as_slice();
+                while !remaining.is_empty() {
+                    match stream.write(remaining) {
+                        Ok(0) | Err(_) => return (sent, request),
+                        Ok(n) => {
+                            sent += n;
+                            remaining = &remaining[n..];
+                        }
+                    }
+                }
+                if chunked && stream.write_all(b"\r\n").is_err() {
+                    break;
+                }
+            }
+            if chunked {
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+            (sent, request)
+        });
+        let url = format!("{LIMITED_DOWNLOAD}{LENGTH}:http://{address}/large.tif{RANGE}0-65535");
+        let progress = Arc::new(Progress::default());
+        let answer = with_progress(Some(progress.clone()), || native::get_detailed(&native::agent(), &url));
+        let (sent, request) = server.join().unwrap();
+        assert!(answer.unwrap_err().message.contains(NO_RANGES));
+        assert!(request.to_ascii_lowercase().contains("range: bytes=0-65535\r\n"));
+        assert!(progress.received() <= 65537, "read {} bytes for a 64 KiB prefix", progress.received());
+        assert!(sent < LENGTH, "downloaded the entire {sent}-byte body before refusing its ignored range");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ignored_prefix_range_stops_a_sized_body_early() {
+        ignored_prefix_range_stream(false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ignored_prefix_range_stops_a_chunked_body_early() {
+        ignored_prefix_range_stream(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ignored_prefix_range_keeps_small_files_partial_responses_and_download_budgets() {
+        let _turn = turn();
+        let agent = native::agent();
+        for body in ["", "abc", "abcd"] {
+            let base = serve(vec![format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())]);
+            assert_eq!(native::get_detailed(&agent, &format!("{base}/small.zip{RANGE}0-3")).unwrap(), body.as_bytes());
+        }
+        for (start, end) in [(0, 3), (10, 13)] {
+            let base = serve(vec![format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/100\r\nContent-Length: 4\r\nConnection: close\r\n\r\npart"
+            )]);
+            assert_eq!(native::get_detailed(&agent, &format!("{base}/file.tif{RANGE}{start}-{end}")).unwrap(), b"part");
+        }
+        let base = serve(vec!["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nfits\r\n0\r\n\r\n".into()]);
+        assert_eq!(native::get_detailed(&agent, &format!("{base}/small.zip{RANGE}0-3")).unwrap(), b"fits");
+        let base = serve(vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nextra".into()]);
+        let failure = native::get_detailed(&agent, &format!("{base}/file.tif{RANGE}0-3")).unwrap_err();
+        assert!(failure.message.contains(NO_RANGES), "{failure:?}");
+        let base = serve(vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlarge".into()]);
+        let failure = native::get_detailed(&agent, &format!("{LIMITED_DOWNLOAD}4:{base}/file.tif{RANGE}0-1023")).unwrap_err();
+        assert!(failure.message.contains("larger than 4 bytes"), "{failure:?}");
     }
 
     /// The last bytes from a store that serves ranges but answers `bytes=-n` with 501 (GitHub's

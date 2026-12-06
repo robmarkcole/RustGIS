@@ -920,23 +920,27 @@ async fn fetch_reached(
             }
             // The last bytes asked for and the whole file answered: fine when it is no longer.
             let whole_tail = tail.filter(|_| resp.status() != 206);
-            let max = match whole_tail {
-                Some(n) => n.saturating_add(1).min(max),
-                None => max,
-            };
-            // A range asked for and the whole file answered (200): fine for a range from the start that
-            // holds the whole file (a small archive), checked once it's read; else no ranges.
+            // A range answered whole (200): accept only a prefix range that holds the whole file
+            // (a small archive), checking its length from the header or as its chunks arrive.
             let whole = range.is_some() && resp.status() != 206;
             if range.is_some_and(|(a, _)| whole && a > 0) {
+                if let Some(body) = resp.body() {
+                    let _ = wasm_bindgen_futures::JsFuture::from(body.cancel()).await;
+                }
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
+            let whole_len = range.filter(|_| whole).and_then(|(a, b)| cache::range_len(a, b)).or(whole_tail);
+            let max = whole_len.map_or(max, |n| n.saturating_add(1).min(max));
             // Fonts are at most about 10 MB and plugins 64 MB; refuse anything larger than allowed, by
             // header when there is one and by the downloaded size otherwise.
             if let Ok(Some(len)) = resp.headers().get("content-length").map(|v| v.and_then(|s| s.parse::<u64>().ok()))
-                && len > max
+                && (len > max || whole_len.is_some_and(|n| len > n))
             {
-                // The last bytes asked for and a longer file answered: no ranges, so it is downloaded whole.
-                if whole_tail.is_some() {
+                // Reject an ignored range from its length when known, cancelling the unread body.
+                if whole_tail.is_some() || whole_len.is_some_and(|n| len > n) {
+                    if let Some(body) = resp.body() {
+                        let _ = wasm_bindgen_futures::JsFuture::from(body.cancel()).await;
+                    }
                     return Err(message_with_address(&url, cache::NO_RANGES));
                 }
                 return Err(format!("{len} bytes is too large"));
@@ -962,9 +966,11 @@ async fn fetch_reached(
                     }
                     let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(err)?);
                     let n = value.length() as usize;
-                    if (bytes.len() + n) as u64 > max {
-                        let _ = reader.cancel();
-                        if whole_tail.is_some() {
+                    let read = (bytes.len() as u64).saturating_add(n as u64);
+                    let past_range = whole_len.is_some_and(|n| read > n);
+                    if read > max || past_range {
+                        let _ = wasm_bindgen_futures::JsFuture::from(reader.cancel()).await;
+                        if whole_tail.is_some() || past_range {
                             return Err(message_with_address(&url, cache::NO_RANGES));
                         }
                         return Err(format!("{LARGER_THAN} {max} bytes"));
@@ -973,14 +979,6 @@ async fn fetch_reached(
                     bytes.resize(at + n, 0);
                     value.copy_to(bytes.get_mut(at..).unwrap_or_default());
                 }
-            }
-            if let Some((a, b)) = range.filter(|_| whole)
-                && bytes.len() as u64 > b - a + 1
-            {
-                return Err(message_with_address(&url, cache::NO_RANGES));
-            }
-            if whole_tail.is_some_and(|n| bytes.len() as u64 > n) {
-                return Err(message_with_address(&url, cache::NO_RANGES));
             }
             let validators = cache::Validators::from_headers(
                 resp.headers().get("etag").ok().flatten().as_deref(),
