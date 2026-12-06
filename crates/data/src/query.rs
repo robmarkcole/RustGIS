@@ -662,6 +662,21 @@ pub fn reads_series_page(text: &str) -> bool {
         })
 }
 
+/// Whether the text reads a value only drawing gives (`@map_scale`/`$scale`, `@row_number`, the
+/// series page's), outside quotes: worked out with no map, it gives null where a drawing gives a
+/// value.
+pub fn reads_drawing_context(text: &str) -> bool {
+    lex(text).is_ok_and(|tokens| {
+        tokens.iter().any(|t| {
+            let Tok::Var(name) = t else { return false };
+            VARS.iter().any(|s| {
+                matches!(s.var, Var::MapScale | Var::RowNumber | Var::PageFeatureId | Var::PageName | Var::PageNumber)
+                    && s.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            })
+        })
+    })
+}
+
 /// Whether the text refers to a row number outside quotes.
 pub fn reads_row_number(text: &str) -> bool {
     text.contains('@')
@@ -1406,7 +1421,7 @@ impl Parser<'_> {
         if self.validate_areas
             && m == Measure::Area
             && let Some(message) =
-                self.area_check.get_or_init(|| self.ds.ambiguous_area_message(self.ds.features.iter().filter_map(|f| f.geometry.as_ref())))
+                self.area_check.get_or_init(|| self.ds.ambiguous_area_message(self.ds.features.rows().filter_map(|f| f.geometry())))
         {
             return Err(format!("{}: {message}", self.ds.name));
         }
@@ -2235,8 +2250,8 @@ impl<'a> Eval<'a> {
                     .and_then(|r| r.checked_add(1))
                     .map(Value::Int)
                     .unwrap_or(Value::Null),
-                Var::Id => self.ds.features.get(self.row).and_then(|f| i64::try_from(f.id).ok()).map(Value::Int).unwrap_or(Value::Null),
-                Var::Measure(m, size) => match self.ds.features.get(self.row).and_then(|f| f.geometry.as_ref()) {
+                Var::Id => self.ds.features.row(self.row).and_then(|f| i64::try_from(f.id()).ok()).map(Value::Int).unwrap_or(Value::Null),
+                Var::Measure(m, size) => match self.ds.features.row(self.row).and_then(|f| f.geometry()) {
                     None => Value::Null,
                     // Measured in longitude/latitude: a place that can't be converted is an error.
                     Some(g) => match self.ds.wgs84_measure(g, *m) {

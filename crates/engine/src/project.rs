@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rustgis_data::loss::LossCode;
-use rustgis_data::{Dataset, Feature, Field, GeometryType};
+use rustgis_data::{Dataset, Features, Field, GeometryType};
 use rustgis_map::Map;
 use serde::{Deserialize, Serialize};
 
@@ -54,13 +54,16 @@ pub fn opens_as_project(name: &str) -> bool {
 }
 
 /// The command that opens a file given by its path, as the desktop app's command line and a file
-/// dropped on its window do: native projects replace it, GeoLibre projects import a map, and
-/// other files are added as data.
+/// dropped on its window do: native projects replace it, GeoLibre projects import a map, a
+/// Photoshop curves file (`.acv`, any case) is the selected raster's tone curve, as Tone Curve's
+/// Open… and the browser's item list read it, and other files are added as data.
 pub fn open_command(path: &str) -> &'static str {
     if rustgis_map::geolibre::is_project_file(path) {
         "project.importGeolibre"
     } else if opens_as_project(path) {
         "project.open"
+    } else if path.trim().to_ascii_lowercase().ends_with(".acv") {
+        "raster.curve"
     } else {
         "layer.addData"
     }
@@ -125,6 +128,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-north-arrow-halo",
     "layout-text-halo",
     "layout-legend-halo",
+    "layout-scale-bar-division-value",
     "layout-element-rotation",
     "layout-grid-halo",
     "field-generation",
@@ -147,6 +151,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-patch-shape",
+    "layout-legend-wrap",
     "layout-legend-font",
     "layout-legend-level-style",
     "layout-legend-level-size",
@@ -172,6 +177,10 @@ pub const CAPABILITIES: &[&str] = &[
     "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
+    "layout-day-first-date",
+    "layout-publication-language",
+    "layout-publication-scale",
+    "layout-publication-locator-map",
     "layout-text-statistics",
     "layout-publication-parts",
     "layout-publication-legend",
@@ -185,6 +194,10 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    "shaded-relief-light-color",
+    "raster-tone-curve",
+    "shaded-relief-adapt",
+    HEAT_MAP,
     "raster-relief-preset",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
@@ -200,6 +213,9 @@ pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
 pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
+/// A point layer drawn as a heat map (`Aggregation::heat`, #882 piece 8b): an older reader would
+/// draw it as bins and save it so.
+pub(crate) const HEAT_MAP: &str = "heat-map";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
@@ -665,7 +681,8 @@ struct TableFile {
     name: String,
     geometry_type: GeometryType,
     fields: Vec<Field>,
-    features: Vec<Feature>,
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<rustgis_data::Feature>"))]
+    features: Features,
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
@@ -692,7 +709,7 @@ impl From<TableFile> for Table {
                 name,
                 geometry_type,
                 fields,
-                features: features.into(),
+                features,
                 source,
                 dbf_encoding,
                 crs,
@@ -1925,7 +1942,9 @@ impl Project {
                 }
                 l.normalize_selection();
                 let fields = l.dataset.fields.len();
-                let extra = l.dataset.features.rows().filter(|f| f.values().len() > fields).count();
+                // Rows are kept a value per column, the shorter padded with Null: a row loses what
+                // it holds past the fields, not the padding.
+                let extra = l.dataset.features.rows().filter(|f| f.values().skip(fields).any(|v| !v.is_null())).count();
                 done.values_cut.add(extra, &l.name);
                 l.dataset.features.fit_values(fields);
                 l.touch_geometry();
@@ -2343,7 +2362,9 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
     }
-    let too_large = || format!("{} is too large (maximum {} MiB)", path.display(), max >> 20);
+    // In MiB, or KiB under one MiB (a small cap would read "0 MiB").
+    let cap = if max >= 1 << 20 { format!("{} MiB", max >> 20) } else { format!("{} KiB", max >> 10) };
+    let too_large = || format!("{} is too large (maximum {cap})", path.display());
     if meta.len() > max {
         return Err(too_large());
     }
@@ -3667,4 +3688,22 @@ mod login_binding_tests {
         project.map_mut().tiles[0].time_urls.clear();
         assert_eq!(project.saved_text(None).unwrap().1.layer_addresses(), 0, "a clean tile loses no login");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn opening_a_ragged_table_bounds_dense_padding() {
+    let fixture = include_str!("../../../schema/fixtures/ragged_table.rgis");
+    let clean = Project::from_json(fixture).unwrap();
+    let read = &clean.tables[0].dataset.features;
+    assert_eq!(read.value(0, 0), &rustgis_data::Value::Null);
+    assert_eq!(read.value(1, 0), &rustgis_data::Value::Text("Second".into()));
+
+    // A small file with one wide row would otherwise allocate over 512 MiB of padding.
+    let mut expanded: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let mut rows = vec![expanded["tables"][0]["features"][0].clone(); 6_000];
+    rows.push(serde_json::json!({"id": 6001, "geometry": null, "attrs": vec!["Null"; 5000]}));
+    expanded["tables"][0]["features"] = serde_json::Value::Array(rows);
+    let error = Project::from_json(&expanded.to_string()).unwrap_err();
+    assert!(error.contains("too much attribute padding"), "{error}");
 }

@@ -327,7 +327,7 @@ pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32)
     // Nothing is drawn here, so a layer read in place counts the rows it holds now.
     let cut = rustgis_render::layout::table_cut(l, id, &s.project.maps, 300.0);
     for note in rustgis_render::layout::table_notices(cut.as_slice()) {
-        s.warn(note);
+        s.say_warning(note);
     }
 }
 
@@ -365,6 +365,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let mut chart_said: Vec<String> = Vec::new();
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if kind == "profile" {
+        // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
+        if p.get("divisionValue").is_some() {
+            return Err(ONLY_SCALE_BAR_DETAILS.into());
+        }
         return add_profile(s, p);
     }
     if !matches!(kind, "legend" | "scaleBar" | "table" | "colorbar") && p.get("textSize").is_some_and(|v| !v.is_null()) {
@@ -409,6 +413,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     if kind != "legend" && gives(p, "patchHeight") {
         return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
+    }
+    if kind != "legend" && gives(p, "wrapWidth") {
+        return Err(ONLY_LEGEND_WRAP_WIDTH.into());
     }
     if kind != "legend" && gives(p, "patchShape") {
         return Err(ONLY_LEGEND_PATCH_SHAPE.into());
@@ -463,7 +470,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         return Err(ONLY_SECTION.into());
     }
     // "unitLabel": null too, as layout.update refuses it, since it means something on a scale bar.
-    if kind != "scaleBar" && (gives_scale_bar_details(p) || p.get("unitLabel").is_some()) {
+    if kind != "scaleBar" && (gives_scale_bar_details(p) || p.get("unitLabel").is_some() || p.get("divisionValue").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
     }
     if kind == "northArrow" && gives(p, "color") {
@@ -560,6 +567,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let patch_width = legend_patch_width_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_WIDTH_PT);
             let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let patch_shape = legend_patch_shape_param(p)?.unwrap_or_default();
+            let wrap_width = legend_wrap_width_param(p)?.flatten();
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
             let (font, font_name) = text_font(p, (rustgis_map::layout::FontFamily::Sans, None))?;
@@ -591,6 +599,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     patch_width,
                     patch_height,
                     patch_shape,
+                    wrap_width,
                     font,
                     font_name,
                     styles,
@@ -921,6 +930,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     {
         say_text_fit(s, i, id, true);
     }
+    say_fit_unread(s, i, id, p);
     // An element placed past the page's edge, which an export cuts (#3389).
     say_off_page(s, i, id);
     say_text_statistics(s, i, id);
@@ -1290,6 +1300,7 @@ const ADD_SCALE_BAR_KEYS: &[&str] = &[
     "unitLabel",
     "unitLabelPosition",
     "fit",
+    "divisionValue",
     "decimals",
     "textSize",
     "color",
@@ -1332,6 +1343,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "patchWidth",
     "patchHeight",
     "patchShape",
+    "wrapWidth",
     "titleBold",
     "titleColor",
     "titleSizeFactor",
@@ -1879,7 +1891,7 @@ mod tests {
         let calls = [
             json!({"kind": "northArrow", "layout": 0, "frame": frame, "x": 10, "y": 10, "w": 15, "h": 20, "style": "compass", "fill": "#112233", "outline": "#445566", "font": "sans", "fallback": null, "background": {"fill": "#FFFFFF"}}),
             json!({"kind": "scaleBar", "frame": frame, "x": 10, "y": 10, "w": 60, "h": 12, "style": "stepped", "units": "miles", "divisions": 3, "subdivisions": 2, "divisionsBeforeZero": 1, "labelPosition": "below", "unitLabel": "mi", "unitLabelPosition": "afterBar", "fit": "adjustWidth", "decimals": 1, "textSize": 9, "color": "#112233", "fill": "#FFFFFF", "font": "sans", "fallback": null}),
-            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
+            json!({"kind": "legend", "frame": frame, "title": "T", "allClasses": true, "hideOther": true, "showNoData": true, "exclude": [], "layerOrder": [], "columns": 2, "labels": {}, "textSize": 8, "fit": "adjustSize", "showLayerNames": false, "showCounts": true, "sizes": "nested", "patchWidth": 20, "patchHeight": 12, "patchShape": "circle", "wrapWidth": 30, "titleBold": false, "titleColor": "#112233", "layerNameBold": true, "layerNameColor": "#112233", "labelBold": true, "labelColor": "#112233", "titleSizeFactor": 2, "layerNameSizeFactor": 1.5, "labelSizeFactor": 0.5, "color": "#112233"}),
             json!({"kind": "colorbar", "frame": frame, "title": "T", "orientation": "vertical", "ticks": 3, "tickSide": "left", "reverse": true, "color": "#112233"}),
             json!({"kind": "text", "text": "A", "size": 14, "color": "#112233", "bold": true, "italic": true, "align": "center", "letterSpacing": 1, "font": "Some Family", "fallback": "serif", "rotation": 90, "wrap": true, "valign": "middle", "lineSpacing": 1.5, "case": "upper", "name": "ignored"}),
             json!({"kind": "dynamicText", "text": "{map}", "size": 10}),

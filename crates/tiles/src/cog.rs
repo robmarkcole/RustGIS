@@ -270,6 +270,19 @@ fn next_header() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A lightweight read version: retirement is shared with every header of that version.
+#[derive(Clone)]
+pub struct Version(Arc<OnceLock<String>>);
+impl Version {
+    /// Checks retirement without I/O, including after a pixel read has completed.
+    pub fn check(&self) -> Result<(), String> {
+        match self.0.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+}
+
 /// What a COG holds, ready to draw from.
 pub struct Info {
     id: u64,
@@ -303,9 +316,17 @@ pub struct Info {
     /// read with it is checked against it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) revision: OnceLock<rustgis_data::raster::FileRevision>,
+    /// An in-place layer refers to this local header by path, even when no draw holds its Arc.
+    #[cfg(not(target_arch = "wasm32"))]
+    kept_for_local_layer: std::sync::atomic::AtomicBool,
 }
 
 impl Info {
+    /// Retains only the retirement token, without retaining the header's tile tables.
+    pub fn version(&self) -> Version {
+        Version(self.remote.version().clone())
+    }
+
     /// The bands a look colours the map with (0-based): three as red, green and blue, or one,
     /// grey. Its own: an RGB image's colour bands, or a grey image's three bands (most remote
     /// sensing images are grey, whatever their bands: three are taken as red, green and blue);
@@ -471,12 +492,47 @@ pub(crate) fn forget_files(urls: &std::collections::HashSet<String>) {
     forget_files_in(&mut tiles().lock().unwrap_or_else(|e| e.into_inner()), |u| urls.contains(u));
 }
 
-/// Forgets what was read of a GeoTIFF on this computer ([`is_local_file`]), so its header and
-/// tiles are read again from the file as it is now: it is added or reloaded after it may have
-/// been written again. Nothing for a web address, whose reads follow the tile cache's.
+/// Forgets the cached header and tiles of a local GeoTIFF explicitly being reloaded.
 pub fn forget_local_file(url: &str) {
     if is_local_file(url) {
         forget_file(url);
+    }
+}
+
+/// Probes a local GeoTIFF, including strip layouts, with the usual shared header and file
+/// revision checks. Only the header this probe actually saw may be discarded. A successful
+/// decision retains it for layers that address it by path, even once the caller drops its Arc.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn probe_local_open<E>(path: &str, decide: impl FnOnce(&Info) -> Result<(), E>) -> Result<Result<Arc<Info>, E>, String> {
+    local_read_allowed(path, crate::cache::ceiling_for(path))?;
+    let info = info_until_then(path, &std::sync::atomic::AtomicBool::new(false), true).inspect_err(|_| {
+        // A file can be repaired or replaced before the next Add Data. Keep no failed
+        // local probe on cooldown, and leave a ready or loading replacement alone.
+        let mut headers = infos().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(headers.get(path), Some(State::Failed(..))) {
+            headers.remove(path);
+        }
+    })?;
+    let decision = decide(&info);
+    let mut headers = infos().lock().unwrap_or_else(|e| e.into_inner());
+    match decision {
+        Ok(()) => {
+            info.kept_for_local_layer.store(true, Ordering::Relaxed);
+            Ok(Ok(info))
+        }
+        Err(reason) => {
+            if matches!(headers.get(path), Some(State::Ready(kept, _)) if Arc::ptr_eq(kept, &info))
+                && !info.kept_for_local_layer.load(Ordering::Relaxed)
+                && Arc::strong_count(&info) == 2
+            {
+                // The only references are this probe and the cache. Another reader may
+                // still admit the file when it holds its own reference.
+                headers.remove(path);
+            }
+            // Let a concurrent probe see that this reader has given up its reference.
+            drop(info);
+            Ok(Err(reason))
+        }
     }
 }
 
@@ -584,14 +640,24 @@ fn forget_if_rewritten(url: &str) {
     if !is_local_file(url) {
         return;
     }
-    let kept = match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-        Some(State::Ready(info, _)) => info.revision.get().cloned(),
+    let (id, kept) = match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
+        Some(State::Ready(info, _)) => (info.id, info.revision.get().cloned()),
         _ => return,
     };
     if let Some(kept) = kept
         && Some(kept) != rustgis_data::raster::FileRevision::of(std::path::Path::new(url))
     {
-        forget_file(url);
+        crate::cache::retire_cog(url, || {
+            let mut all = infos().lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(all.get(url), Some(State::Ready(info, _)) if info.id == id) {
+                // Raw tiles and their failures are keyed by header ID and bounded by
+                // their own caches. A late rewrite check never clears the replacement.
+                all.remove(url);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -757,8 +823,14 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
             {
                 crate::cache::notify_at(Instant::now() + crate::cache::retry_wait(error, RETRY));
             }
-            for w in waiting {
-                w(r.clone());
+            let mut waiting = waiting.into_iter();
+            if let Some(last) = waiting.next_back() {
+                for w in waiting {
+                    w(r.clone());
+                }
+                // A local admission probe may discard an unused header. Transfer the
+                // final reference instead of holding one across the last callback.
+                last(r);
             }
             crate::cache::notify();
         }),
@@ -1158,6 +1230,8 @@ fn stats(
         alpha,
         #[cfg(not(target_arch = "wasm32"))]
         revision: OnceLock::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        kept_for_local_layer: Default::default(),
     };
     // 8-bit colour images are shown as they are; others between the coarsest overview's
     // percentiles (a palette image's own look needs none: its table colours its values, see
@@ -1359,7 +1433,7 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
     );
 }
 
-/// A level-zero pixel, all bands in file order. Missing samples are `None`; precision lost
+/// A level-zero pixel, requested bands in request order. Missing samples are `None`; precision lost
 /// converting a stored sample to f32 is marked on that band. Unrepresentable samples are errors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Point {
@@ -1386,14 +1460,46 @@ pub fn point_from_file(file: String, lonlat: Coord, then: Box<dyn FnOnce(Result<
 /// chunk once, including files whose band planes are stored separately. The callback receives
 /// `None` only outside the full-resolution grid; an in-grid no-data pixel still has a Point.
 pub fn read_point(info: Arc<Info>, file: String, lonlat: Coord, then: Box<dyn FnOnce(Result<Option<Point>, String>) + Send>) {
-    let Some(level) = info.layout.levels.first() else {
-        then(Err("no full-resolution grid".into()));
-        return;
-    };
     let Some(world) = info.transformer.from_lonlat(lonlat) else {
         then(Err("the point cannot be transformed to the image coordinate system".into()));
         return;
     };
+    let bands = (0..info.layout.bands.max(1)).collect();
+    read_world_bands(info, file, world, bands, then);
+}
+
+/// Reads a single band at coordinates already in the file's CRS. Callers use a direct
+/// operation from their layer's CRS rather than introducing a longitude/latitude round trip.
+/// Only the requested band decides whether precision loss makes the sample unusable.
+pub fn read_band_world(
+    info: Arc<Info>,
+    file: String,
+    world: Coord,
+    band: usize,
+    then: Box<dyn FnOnce(Result<Option<Point>, String>) + Send>,
+) {
+    if band >= info.layout.bands.max(1) {
+        then(Err("no such image band".into()));
+        return;
+    }
+    read_world_bands(info, file, world, vec![band], then);
+}
+
+fn read_world_bands(
+    info: Arc<Info>,
+    file: String,
+    world: Coord,
+    bands: Vec<usize>,
+    then: Box<dyn FnOnce(Result<Option<Point>, String>) + Send>,
+) {
+    let Some(level) = info.layout.levels.first() else {
+        then(Err("no full-resolution grid".into()));
+        return;
+    };
+    if !world.x.is_finite() || !world.y.is_finite() {
+        then(Err("the image coordinates must be finite".into()));
+        return;
+    }
     let (mut col, row) = info.layout.transform.to_pixel(world);
     if info.transformer.is_geographic() && !(0.0..f64::from(level.width)).contains(&col) {
         let turn = 360.0 / info.layout.transform.pixel_width.abs();
@@ -1409,7 +1515,8 @@ pub fn read_point(info: Arc<Info>, file: String, lonlat: Coord, then: Box<dyn Fn
     }
     let (col, row) = (col as u32, row as u32);
     let (tw, th) = (level.tile_width.max(1), level.tile_height.max(1));
-    let samples = u64::from(tw).saturating_mul(u64::from(th)).saturating_mul(info.layout.bands.max(1) as u64);
+    let decoded_bands = if info.layout.planar { bands.len() } else { info.layout.chunk_bands() };
+    let samples = u64::from(tw).saturating_mul(u64::from(th)).saturating_mul(decoded_bands as u64);
     let limit = rustgis_data::memory::planned(4 << 20, 64 << 20, 8) as u64;
     if samples > limit {
         then(Err(format!(
@@ -1422,7 +1529,6 @@ pub fn read_point(info: Arc<Info>, file: String, lonlat: Coord, then: Box<dyn Fn
         return;
     };
     let index = (row % th) as usize * tw as usize + (col % tw) as usize;
-    let bands = (0..info.layout.bands.max(1)).collect();
     let nodata = info.layout.nodata.map(|v| v as f32);
     #[cfg(not(target_arch = "wasm32"))]
     let revision = is_local_file(split(&file).0).then(|| (split(&file).0.to_string(), info.revision.get().cloned()));
@@ -1477,6 +1583,12 @@ pub fn point_from_file_blocking(file: String, lonlat: Coord) -> Result<Option<Po
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_point_blocking(info: Arc<Info>, file: String, lonlat: Coord) -> Result<Option<Point>, String> {
     wait_for_point(|done| read_point(info, file, lonlat, done))
+}
+
+/// Waits for a selected-band source-coordinate read on a worker, checking Cancel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_band_world_blocking(info: Arc<Info>, file: String, world: Coord, band: usize) -> Result<Option<Point>, String> {
+    wait_for_point(|done| read_band_world(info, file, world, band, done))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3124,6 +3236,43 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn selected_source_world_band_ignores_another_bands_precision_collision() {
+        let _turn = crate::cache::turn();
+        for planar in [false, true] {
+            let mut bytes = cog::example_with(&cog::Example {
+                size: 32,
+                tile: 16,
+                bands: 3,
+                wide: true,
+                int8: true,
+                planar,
+                ..cog::Example::default()
+            });
+            let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let n = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+            let tag =
+                (0..n).map(|i| ifd + 2 + i * 12).find(|i| u16::from_le_bytes(bytes[*i..*i + 2].try_into().unwrap()) == 42113).unwrap();
+            let marker = b"16777432\0";
+            let at = bytes.len() as u32;
+            bytes[tag + 4..tag + 8].copy_from_slice(&(marker.len() as u32).to_le_bytes());
+            bytes[tag + 8..tag + 12].copy_from_slice(&at.to_le_bytes());
+            bytes.extend_from_slice(marker);
+            serve_strips(Arc::new(bytes), Arc::new(AtomicU64::new(u64::MAX)), 0);
+            let url = format!("https://point-reader.example/selected-{planar}.tif");
+            let info = info_blocking(&url).unwrap();
+            let world = info.layout.transform.to_world(1.5, 0.5);
+            let at = info.transformer.to_lonlat(world).unwrap();
+            assert!(read_point_blocking(info.clone(), url.clone(), at).unwrap_err().contains("f32"));
+            let height = read_band_world_blocking(info, url.clone(), world, 0).unwrap().unwrap();
+            assert_eq!(height.values, vec![Some(16_777_424.)]);
+            assert_eq!(height.rounded, vec![true]);
+            forget_file(&url);
+        }
+        crate::cache::clear_fetcher();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn full_resolution_points_distinguish_no_data_from_values_lost_in_f32() {
         let _turn = crate::cache::turn();
         let mut file = cog::example_with(&cog::Example { size: 32, tile: 16, wide: true, int8: true, ..cog::Example::default() });
@@ -3755,6 +3904,8 @@ mod tests {
             alpha: None,
             #[cfg(not(target_arch = "wasm32"))]
             revision: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            kept_for_local_layer: Default::default(),
         });
         let own = super::Look::default();
         assert_eq!(info.palette(&own).map(<[[u8; 4]]>::len), Some(256));
@@ -3851,6 +4002,8 @@ mod tests {
             alpha: None,
             #[cfg(not(target_arch = "wasm32"))]
             revision: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            kept_for_local_layer: Default::default(),
         });
         let asked = Arc::new(AtomicUsize::new(0));
         let a = asked.clone();
@@ -4433,6 +4586,8 @@ mod tests {
                 alpha: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 revision: OnceLock::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                kept_for_local_layer: Default::default(),
             });
             let url = format!("https://sparse-pending.example/{reader:?}.tif");
             let key = (url.clone(), 0, 0);
@@ -4628,7 +4783,7 @@ mod tests {
         assert_eq!(old_rx.recv().unwrap().unwrap().bands[0][0], 999.0);
         let fresh = new_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(fresh.bands[0][1], 1.0, "pixel (1, 0) of the file, not the stale tile");
-        forget_local_file(&url);
+        forget_file(&url);
     }
 
     #[test]

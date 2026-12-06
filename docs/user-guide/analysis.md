@@ -67,8 +67,9 @@ per table until another project is opened, and are not saved in the project.
 
 **Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
 column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
-rename. Only the name shown changes (the field's alias): expressions, symbology, labels and exported files still use the field's own name, which
-the header's tooltip gives. Clear the name and press Enter to show the field's name again. A
+rename. The new name is the field's alias, which appears in table headers and layout tables.
+Expressions, symbology, labels and data exports use the field's own name, which the header's
+tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
@@ -2008,6 +2009,12 @@ search comes up in the main window, which comes forward; the editor waits while 
 so. The system is asked to draw attention to that window too, which is all it can do on Wayland,
 where a window can't raise itself. In the system window there is no room beside it, so the help of
 a command's parameters shows by the cursor, short, with **More**. The window isn't remembered the
+next time the app starts.
+
+**Collapse long lines**, beside Detach, shows each script line that doesn't fit one row, such as one
+with pasted GeoJSON, as its beginning and `…`. The line with the cursor or the selection shows whole
+while the box or its find bar has the focus, and so does the find bar's current match. Only the view
+changes: the script runs and saves as written. It is off until checked, and isn't remembered the
 next time the app starts.
 
 Ctrl+F (⌘+F on macOS) in the Script box opens a find bar over the box's top right, as a code editor

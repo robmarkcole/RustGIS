@@ -124,7 +124,12 @@ fn parsed(p: &Value, previous_frame: Option<&Frame>) -> Result<CircleSpec, Strin
 fn row(p: &Value) -> Result<usize, String> {
     p.get("row").and_then(Value::as_u64).and_then(|r| usize::try_from(r).ok()).ok_or_else(|| "row is required".into())
 }
-/// Synchronous: a single feature, with sampling capped at 2048 edges.
+pub(crate) fn prospective(s: &Session, p: &Value) -> Result<Geometry, String> {
+    let id = s.layer_id(p)?;
+    check_layer(s, id)?;
+    parsed(p, None)?.built()?.stored(s, id)
+}
+/// Geometry construction is capped at 2048 edges; in-place elevation uses the read queue.
 pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     reject_table(p)?;
     let id = s.layer_id(p)?;
@@ -411,7 +416,7 @@ mod tests {
         let b = spec();
         assert!(s.run("edit.addCircle", &json!({"circle":b,"attributes":{"missing":"lost"}})).is_err());
         assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
-        s.map_mut().layer_mut(id).unwrap().dataset.features.push(rustgis_data::Feature {
+        s.map_mut().layer_mut(id).unwrap().dataset.features.push_row(rustgis_data::Feature {
             id: u64::MAX,
             geometry: Some(b.geometry().unwrap()),
             attrs: vec![],

@@ -48,6 +48,8 @@ pub(crate) fn shares(rl: &RasterLayer, mask: &ValueMask, view: &View, place: Pla
             rotation: rl.style.rotation,
             // Values its own style hides are no data, as the map draws them.
             mask: rl.style.mask.clone(),
+            // A mask by value, not by the colours drawn: no tone curve.
+            curve: Default::default(),
         };
         let mut pm = Pixmap::new(w, h)?;
         raster::draw(&mut pm, data, &style, None, view, 1.0, full_res, place, Lights::default());
@@ -151,7 +153,7 @@ mod tests {
             bursts: Default::default(),
         };
         let (flat, scale) = (map.flat(), map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M);
-        crate::layer_masks(map, &ctx, w, 4, &flat, "test", scale, false, &mut None, None)
+        crate::layer_masks(map, &ctx, w, 4, &flat, "test", scale, 0.0, false, &mut None, None)
     }
 
     /// A mask that can't be allocated fails the frame rather than drawing its layer whole.

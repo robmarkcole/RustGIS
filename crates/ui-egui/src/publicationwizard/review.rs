@@ -64,9 +64,10 @@ fn picked_rows(ui: &mut egui::Ui, s: &Session, d: &Draft) {
         figures_row(&mut row, d);
         let sources = lines(&d.sources).collect::<Vec<_>>().join("\n");
         row(tl!("Sources"), or_none(&sources));
-        heading_row(&mut row, d, 0, tl!("Sources heading"), PUBLICATION_HEADINGS[0]);
+        let headings = sheet_language().headings;
+        heading_row(&mut row, d, 0, tl!("Sources heading"), headings[0]);
         row(tl!("Reference"), reference_value(d));
-        heading_row(&mut row, d, 1, tl!("Reference heading"), PUBLICATION_HEADINGS[1]);
+        heading_row(&mut row, d, 1, tl!("Reference heading"), headings[1]);
         heading_row(&mut row, d, 2, tl!("Column heading"), none);
         row(tl!("Credit line"), credit_value(d));
         let accent = d.accent.map(hex).unwrap_or_else(|| tl!("The style's own").to_string());
@@ -312,7 +313,7 @@ fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) 
             ui.add(egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).wrap());
         }
         Ok(shown) => {
-            let size = shown.texture.size_vec2();
+            let size = shown.texture.resolution_vec2();
             let size = size * (ui.available_width() / size.x);
             let picture = egui::Image::new((shown.texture.id(), size)).alt_text(tl!("Preview of the sheet"));
             ui.add(picture);

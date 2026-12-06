@@ -189,7 +189,7 @@ fn complete_chunks_accumulate_point_bins_across_boundaries() {
     let mut m = Map::new("test");
     m.add_dataset(ds);
     m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
-    m.layers[0].aggregation = Some(rustgis_map::effects::Aggregation { size: 18.0, hexagons: false });
+    m.layers[0].aggregation = Some(rustgis_map::effects::Aggregation::bins(false, 18.0));
     m.layers[0].selection = vec![0];
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
     let expected = render(&mut m.clone(), &view).unwrap();
@@ -201,6 +201,38 @@ fn complete_chunks_accumulate_point_bins_across_boundaries() {
         assert!(
             got.pixmap.data() == expected.pixmap.data(),
             "aggregation changed across chunks: {:?}",
+            got.pixmap.data().iter().zip(expected.pixmap.data()).position(|(a, b)| a != b)
+        );
+    }
+}
+
+/// A heat map read in place sums every batch's points before it is coloured (#882 piece 8b):
+/// the picture is the one the whole layer gives, however the source cuts its chunks.
+#[test]
+fn complete_chunks_accumulate_a_heat_map_across_boundaries() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+    for i in 0..211 {
+        ds.push(Some(Geometry::Point(Coord::new((i % 13) as f64 * 0.002, (i % 7) as f64 * 0.002))), vec![]);
+    }
+    let mut m = Map::new("test");
+    m.add_dataset(ds);
+    m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
+    // Weighed by `@row_number`, which keeps its place in the layer in every chunk.
+    let heat = rustgis_map::effects::HeatMap { radius: 12.0, weight: Some("@row_number".into()), ..Default::default() };
+    m.layers[0].aggregation =
+        Some(rustgis_map::effects::Aggregation { heat: Some(heat), ..rustgis_map::effects::Aggregation::bins(true, 24.0) });
+    let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
+    let expected = render(&mut m.clone(), &view).unwrap();
+    let mut hidden = m.clone();
+    hidden.layers[0].visible = false;
+    assert!(render(&mut hidden, &view).unwrap().pixmap.data() != expected.pixmap.data(), "the heat map draws");
+    for size in [1, 17, 300] {
+        let mut actual = m.clone();
+        actual.layers[0] = streamed(&m.layers[0], size);
+        let got = render(&mut actual, &view).unwrap();
+        assert!(
+            got.pixmap.data() == expected.pixmap.data(),
+            "the heat map changed across chunks of {size}: {:?}",
             got.pixmap.data().iter().zip(expected.pixmap.data()).position(|(a, b)| a != b)
         );
     }
@@ -598,6 +630,7 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            wrap_width: None,
             font: Default::default(),
             font_name: None,
             styles: Default::default(),
@@ -1130,13 +1163,13 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
     };
     let flat = base.flat();
     let scale = base.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, false, &mut None, None).unwrap();
+    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     let info = streamed(base.layer(mask).unwrap(), 1).source.unwrap().info().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut actual = base.clone();
     actual.layer_mut(mask).unwrap().source =
         Some(SourceLayer::from_path("mask.shp", None, Box::new(Counted { chunks: Chunks { info, ds, size: 1 }, calls: calls.clone() })));
-    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, false, &mut None, None).unwrap();
+    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(got.len(), 2);
     for ((id, got), (expected_id, expected)) in got.iter().zip(&expected) {
@@ -1165,7 +1198,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
                 _ => {}
             }
         }
-        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, false, &mut None, None);
+        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, 0.0, false, &mut None, None);
         if mode == 4 {
             assert!(got.is_none(), "a failed required mask must still fail the frame");
         } else {

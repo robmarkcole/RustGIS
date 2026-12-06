@@ -4882,7 +4882,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                                     // As wide as the pop-up, up to half again its own size, and no taller
                                     // than a thumbnail shown that way; one from the web leaves room for
                                     // a few rows under it.
-                                    let size = tex.size_vec2();
+                                    let size = tex.resolution_vec2();
                                     // Within the limit too, past the header and the rows' minimum.
                                     let room = (limit.y - header.response.rect.height() - 40.0).max(40.0);
                                     let base: f32 = if picture_is_data { 240.0 } else { 180.0 };
@@ -6102,7 +6102,7 @@ mod tests {
             let id = app.map.texture.as_ref().unwrap().id();
             let pixels = output.textures_delta.set.get(&id).map(|deltas| {
                 let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
-                (image[(0, 0)], image[(image.size[0] / 2, image.size[1] / 2)])
+                (image[(0, 0)], image[(image.resolution()[0] / 2, image.resolution()[1] / 2)])
             });
             output.textures_delta.clear();
             pixels
@@ -6487,6 +6487,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         let set = |map: &mut Map, shadow: f64, visible: bool| {
             let l = map.layer_mut(id).unwrap();

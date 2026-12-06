@@ -1,11 +1,13 @@
 //! L2: the map model — layers with symbology and labels, the camera, colour ramps and basemaps.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod adapt;
 pub mod antimeridian;
 pub mod arcgis_style;
 pub mod camera;
 pub mod color;
 pub mod content;
+pub mod curve;
 pub mod design;
 pub mod diagram;
 pub mod effects;
@@ -1001,7 +1003,7 @@ impl Layer {
         let fields = self.dataset.fields.len();
         self.clear_cache();
         self.dataset.features = features.into();
-        let padded = self.dataset.features.fit_values(fields) > 0;
+        self.dataset.features.fit_values(fields);
         self.dataset.windowed = true;
         // Held as the source gives them, in its own system.
         if let Some(src) = &self.source {
@@ -1025,8 +1027,8 @@ impl Layer {
             // Projected from the system the source gives its window in.
             self.projected_crs = Some(cache.crs);
             self.projected_rev = self.geometry_rev;
-            let feature_bytes =
-                if padded { rustgis_data::source::memory::features_bytes(&self.dataset.features) } else { cache.feature_bytes };
+            // Measured as held: the columns the rows became, not the rows the source gave.
+            let feature_bytes = self.dataset.features.held_bytes();
             self.view_memory.seed(&self.dataset.features, &self.projected, feature_bytes, cache.projected_bytes);
         }
         if let Some(source) = &mut self.source {
@@ -2064,7 +2066,7 @@ impl Layer {
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
-    /// its points are aggregated into bins, which are drawn instead of them. Proportional Symbols'
+    /// its points are aggregated (bins or a heat map), drawn instead of them. Proportional Symbols'
     /// own rows carry the layer's marks at each size. A line layer's rows show its widths (none
     /// under a Width expression): after its classes, or in place of its single symbol's row.
     pub fn with_size_legend(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
@@ -4374,7 +4376,7 @@ struct ExtentKept {
     /// The rows it was worked out from, without keeping them: a change through a copy, or in
     /// place (which moves the rows out from under a weak reference), makes them other rows, and
     /// an allocation freed and reused is never taken for them.
-    rows: std::sync::Weak<Vec<rustgis_data::Feature>>,
+    rows: std::sync::Weak<rustgis_data::Table>,
     len: usize,
     crs: Crs,
     extent: Extent,
@@ -5243,7 +5245,7 @@ mod tests {
         let Geometry::Line(parts) = &thinned else { panic!("a line") };
         assert_eq!((parts[0][0], *parts[0].last().unwrap()), (run[0], *run.last().unwrap()));
         // An edit: the cache is made again, still its rows.
-        l.dataset.features[0].geometry = Some(Geometry::Line(vec![run[..2].to_vec()]));
+        l.dataset.features.set_geometry(0, Some(Geometry::Line(vec![run[..2].to_vec()])));
         l.touch_geometry();
         assert!(!l.is_cached("utm"));
         assert!(l.projected_cache().is_empty(), "the rows aren't paired with extents made before the edit");
@@ -5306,7 +5308,7 @@ mod tests {
         let expected_extent = flat.project(original[0].geometry.as_ref().unwrap()).extent();
         assert_eq!(extents, &[expected_extent]);
         let before = l.view_cache_bytes();
-        assert!(before > rustgis_data::source::memory::features_bytes(&original));
+        assert!(before > original.held_bytes());
         let mut copy = l.clone();
         assert!(copy.prepare_display(&flat, 12_000.0, false));
         assert_eq!(copy.display_cache().unwrap().0.as_ptr(), l.display_cache().unwrap().0.as_ptr());
@@ -5324,7 +5326,7 @@ mod tests {
         assert!(l.prepare_display(&flat, 24_000.0, false));
         l.clear_cache();
         assert!(l.display_cache().is_none());
-        assert_eq!(l.view_cache_bytes(), rustgis_data::source::memory::features_bytes(&original));
+        assert_eq!(l.view_cache_bytes(), original.held_bytes());
         assert!(lod::display(&original, lod::Rows::LonLat, 0, 12, 1, false).is_err());
         assert!(!long_line(100).prepare_display(&flat, 12_000.0, false));
         assert_eq!(l.dataset.features, original);
@@ -6284,7 +6286,7 @@ mod tests {
         assert_eq!(l.renderer.legend().len(), 4);
         // An empty layer, with no query or filter to evaluate, draws nothing either.
         l.min_scale = None;
-        l.dataset.features.clear();
+        l.dataset.features.truncate_rows(0);
         assert_eq!(labels(l, 1e6), None);
     }
 

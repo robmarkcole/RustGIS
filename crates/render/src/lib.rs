@@ -988,6 +988,45 @@ pub(crate) fn dash_steps(d: &rustgis_map::symbology::Dash, ppp: f32, path: &tiny
     Some(steps)
 }
 
+/// Adds a layer's points to a heat map's grid, each by its `weight` (a numeric field or an
+/// expression, compiled against `ds`; none: 1 each). A weight that doesn't read against the
+/// layer's fields adds nothing: the layer then draws no heat, as `layer.aggregation` refuses it.
+fn add_heat(
+    grid: &mut effects::HeatGrid,
+    ctx: &Ctx,
+    ds: &rustgis_data::Dataset,
+    geoms: &[Option<&Geometry>],
+    rows: &[bool],
+    weight: Option<&str>,
+    env: &Env,
+) {
+    match weight.map(|text| rustgis_data::query::parse_fields(text, ds)) {
+        None => grid.add(ctx, geoms, rows, |_| Some(1.0)),
+        Some(Ok(e)) => {
+            // The chunk's own environment: `@row_number` counts from the layer's first row however
+            // it is read, and `@map_scale` is the drawing's.
+            grid.add(ctx, geoms, rows, |row| rustgis_data::query::value(&e, ds, row, env).as_f64().map(|v| v.min(f32::MAX as f64) as f32));
+        }
+        Some(Err(_)) => {}
+    }
+}
+
+/// Draws a point layer's aggregation once all its points are in: its heat map, else its bins.
+fn draw_aggregate(
+    pm: &mut Canvas,
+    ctx: &Ctx,
+    a: &rustgis_map::effects::Aggregation,
+    base: &Symbol,
+    bins: &effects::AggregationBins,
+    heat: Option<&effects::HeatGrid>,
+) {
+    match (&a.heat, heat) {
+        (Some(h), Some(grid)) => grid.draw(pm, h),
+        (Some(_), None) => {}
+        (None, _) => bins.draw(pm, ctx, a, base),
+    }
+}
+
 struct Ctx<'a> {
     view: &'a View,
     ppp: f32,
@@ -2801,11 +2840,16 @@ struct Candidate {
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
     alternatives: Vec<LabelPlace>,
-    /// A point's label that may go on two lines where no place on one fits (#3779): which way its
-    /// own place lies from the point. Its places on two lines are made when it is placed.
+    /// A point's or a polygon's label that may go on two lines where no place on one fits (#3779,
+    /// #3849): which way its own place lies from its feature, none where that one can't (another
+    /// of its [`alternatives`](Candidate::alternatives) may). Its places on two lines are made when
+    /// it is placed.
     stack: Option<LabelPlacement>,
     /// Replaying a lock that took a place on two lines: its own place is that one.
     lock_stacked: bool,
+    /// Its own place is one only two lines fit, as a tilted view leaves a label with no place for
+    /// one in sight: tried on two, with the others.
+    two_only: bool,
     curves: Option<label_places::Curves>,
     line: Option<LinePlaces>,
     /// Offered row hint (a streamed chunk's row), verified against the feature id before use;
@@ -2891,6 +2935,17 @@ struct LinePlaces {
     fallbacks: Vec<Candidate>,
 }
 
+/// The places round a polygon a label may try (#3484): those [`LabelPlacement::alternatives`]
+/// gives from the centre.
+const ROUND_PLACES: usize = 8;
+/// The places further inside it (#3500): those ways a text box away, then two.
+const INSIDE_PLACES: usize = 2 * ROUND_PLACES;
+/// The places on one line of a polygon's label that may stack and tries others: its first, its
+/// label point and those. A lock numbers each on two lines from here.
+const STACKING_PLACES: u8 = (2 + INSIDE_PLACES + ROUND_PLACES) as u8;
+/// (A lock's number, a `u8`, counts them on one line and again on two.)
+const _: () = assert!(2 * (2 + INSIDE_PLACES + ROUND_PLACES) <= u8::MAX as usize);
+
 /// Geometry of a possible text placement; style and the stationary icon belong to the candidate.
 #[derive(Clone, Debug, PartialEq)]
 struct LabelPlace {
@@ -2901,24 +2956,27 @@ struct LabelPlace {
     /// Which way a point's place lies from it, for a label that may stack there
     /// ([`Candidate::stack`]).
     way: Option<LabelPlacement>,
+    /// A place further inside a polygon that two lines fit and one doesn't: tried on two only. Its
+    /// `x` and `y` are still those on one line, which `way` moves.
+    two_only: bool,
 }
 
 /// Point places only: these labels stay upright and never carry an angle or curved glyphs.
 impl From<(f32, f32)> for LabelPlace {
     fn from((x, y): (f32, f32)) -> Self {
-        Self { x, y, angle: None, glyphs: Vec::new(), way: None }
+        Self { x, y, angle: None, glyphs: Vec::new(), way: None, two_only: false }
     }
 }
 
 impl LabelPlace {
     #[cfg(test)]
     fn of(l: &PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None, two_only: false }
     }
 
     /// Move glyph ownership out; the label has no glyphs until a place is swapped back in.
     fn take(l: &mut PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None, two_only: false }
     }
 
     fn swap(&mut self, l: &mut PlacedLabel) {
@@ -2965,6 +3023,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             alternatives: Vec::new(),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: usize::MAX,
@@ -3771,7 +3830,7 @@ fn gpu_turned(
     // budget takes, and the view is drawn on the CPU.
     // A masked layer's mask that can't be read sends the frame to the CPU, whose frame reports it
     // (`extrusions_tilted`), rather than its features dropping out unsaid.
-    let standing = standing(map, view, 0.0, None, full_res_rasters, failed_source)?;
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, true, full_res_rasters, failed_source)?;
     for cmd in extrusion_cmds(&extruded_shapes_with(map, view, &standing, env), origin)? {
         cmds.push(cmd);
         clips.push(CmdClip::ALL);
@@ -3815,6 +3874,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
     let near = |c: &Candidate| ((c.label.x / 4.0).round() as i64, (c.label.y / 4.0).round() as i64);
+    // The labels some band has a place for on one line.
+    let on_one_line: std::collections::HashSet<_> = candidates.iter().filter(|c| c.line.is_none() && !c.two_only).map(|c| c.key).collect();
     candidates.retain(|c| match c.key {
         (u32::MAX, ..) => seen_tile.insert((c.label.text.clone(), near(c))),
         // A line's repeats: each band numbers those on its own stretch, so they are told apart by
@@ -3822,6 +3883,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         (l, r, k, i) if i > 0 => seen_repeat.insert((l, r, k, near(c))),
         // Non-repeated line alternatives claim the key only once a band is placed.
         _ if c.line.is_some() => true,
+        // A band with a place for one line stands for the label over a nearer one with none.
+        key if c.two_only && on_one_line.contains(&key) => false,
         key => seen.insert(key),
     });
     raise_labels(map, view, &mut candidates);
@@ -4012,7 +4075,7 @@ pub struct ExtrudedShape {
 /// or read, or the frame was stopped (see `cancel`): no shapes rather than the rest without that
 /// layer's.
 pub fn extruded_shapes(map: &mut Map, view: &View) -> Option<Vec<ExtrudedShape>> {
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, false, &mut None)?;
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, false, false, &mut None)?;
     Some(extruded_shapes_with(map, view, &standing, &Env::default()))
 }
 
@@ -4024,7 +4087,7 @@ pub fn extruded_shapes(map: &mut Map, view: &View) -> Option<Vec<ExtrudedShape>>
 /// couldn't be allocated or read, or the drape was stopped (see `cancel`): a drape without those
 /// features isn't to be shown, the view's own frame drawing them and saying why.
 pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, margin: f64, max_side: u32) -> Option<Vec<ExtrudedShape>> {
-    let standing = standing(map, view, margin, Some(max_side), false, &mut None)?;
+    let standing = standing(map, view, margin, Some(max_side), false, false, &mut None)?;
     Some(extruded_shapes_with(map, view, &standing, &Env::default()))
 }
 
@@ -4566,7 +4629,8 @@ fn markers_tilted(map: &Map, markers: &[UprightMarker], view: &View, pm: &mut Ca
 }
 
 /// How far the moving view's drape grows each band of a tilted view ([`render_tilt_drape`]), as a
-/// fraction of its size on every side: what [`extruded_shapes`] stands up past the view's edge.
+/// fraction of its size on every side: what [`extruded_shapes`] stands up past the view's edge,
+/// and the frames read a masked layer's ground to ([`standing`]).
 pub const TILT_DRAPE_MARGIN: f64 = 0.3;
 
 /// Which rows of each masked or swiped extruded layer stand up in a tilted view, by layer id
@@ -4637,11 +4701,12 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 /// and stands up, as every feature did before its ground was read, rather than reading a
 /// picture's edge. A feature across the mask's edge thus stands up whole or not at all.
 ///
-/// Each band is grown by `margin` (a fraction of its size on every side). A frame reads with
-/// none, so the swipe divider falls where its bands draw it; a moving view's drape with its own,
-/// as it draws its grown bands ([`render_tilt_drape`]), so a feature it shows past the view's edge
-/// reads its own ground. With `drape` (its `max_side`), each band is read with the camera that
-/// drape draws it with ([`drape_band`]), coarser past the size limit, so a layer drawn only at
+/// Each band is grown by `margin` (a fraction of its size on every side), so a middle just past
+/// the view's edge reads its own ground. A frame (`on_frame`) takes a middle in the view from the
+/// band's own, ungrown picture (the warp's ground is there), as it keeps the swipe divider where
+/// its bands draw it, on that picture; a moving view's drape doesn't, as it draws the
+/// divider on its grown bands ([`render_tilt_drape`]). With `drape` (its `max_side`), each band is
+/// read with the camera that drape draws it with ([`drape_band`]), coarser past the size limit, so a layer drawn only at
 /// some scales is judged at the scale its ground is drawn. Either way the masks are read at most
 /// [`STANDING_MASK_PX`] a side, which may be coarser than the band's picture (a drape's can be up
 /// to 8192 px): a middle within a few of the picture's pixels of the mask's edge may be read on
@@ -4662,6 +4727,7 @@ fn standing(
     view: &View,
     margin: f64,
     drape: Option<u32>,
+    on_frame: bool,
     full_res: bool,
     failed_source: &mut Option<u64>,
 ) -> Option<Standing> {
@@ -4749,7 +4815,8 @@ fn standing(
             sprites: Default::default(),
             bursts: Default::default(),
         };
-        let masks = layer_masks(map, &ctx, w, h, &flat, &key, band_scale, full_res, failed_source, Some(&ids))?;
+        let grown = if on_frame { margin } else { 0.0 };
+        let masks = layer_masks(map, &ctx, w, h, &flat, &key, band_scale, grown, full_res, failed_source, Some(&ids))?;
         for (id, mask) in &masks {
             let (Some(l), Some((_, at, shown))) = (map.layer(*id), reads.iter_mut().find(|(m, ..)| m == id)) else { continue };
             let data = mask.data();
@@ -4766,16 +4833,28 @@ fn standing(
                 if !(px.is_finite() && py.is_finite()) {
                     continue;
                 }
-                if !(0.0..f64::from(w)).contains(&px) || !(0.0..f64::from(h)).contains(&py) {
+                let (col, row) = view.camera.to_screen(p, view.width, view.height);
+                // A frame's ground is the band's own picture, inside the view: a middle there past
+                // the picture but in its grown part isn't on this band's ground, and one past the
+                // view reads the grown picture.
+                let held = on_frame && (0.0..view.width).contains(&col) && (0.0..view.height).contains(&row);
+                let edge = if held { margin / (1.0 + 2.0 * margin) } else { 0.0 };
+                let inside = |at: f64, n: u32| (f64::from(n) * edge..f64::from(n) * (1.0 - edge)).contains(&at);
+                if !inside(px, w) || !inside(py, h) {
                     // The warp's slack gives a middle on the far edge's row to the nearer band, whose
                     // picture may stop short of it: the next band, whose rows hold it, reads it.
-                    let (_, row) = view.camera.to_screen(p, view.width, view.height);
                     let next = usize::from(bi) + 1;
                     match u8::try_from(next) {
                         Ok(n) if rows.get(next).is_some_and(|(top, bottom)| row >= *top && row < *bottom) => *a = n,
-                        _ => *s = true,
+                        _ if held && (0.0..f64::from(w)).contains(&px) && (0.0..f64::from(h)).contains(&py) => {}
+                        _ => {
+                            *s = true;
+                            continue;
+                        }
                     }
-                    continue;
+                    if *a != bi {
+                        continue;
+                    }
                 }
                 let (x, y) = (px.floor() as usize, py.floor() as usize);
                 *s = data.get(y * w as usize + x).is_some_and(|a| *a >= 128);
@@ -4801,9 +4880,9 @@ fn extrusions_tilted(
     env: &Env,
     failed_source: &mut Option<u64>,
 ) -> Option<()> {
-    // Read on the frame's own bands, as the GPU frame's are, so the swipe divider falls where they
-    // draw it; a middle past them stands up.
-    let standing = standing(map, view, 0.0, None, full_res, failed_source)?;
+    // Read on the frame's own bands, as the GPU frame's are, grown past the view as the drape's are,
+    // with the swipe divider where the frame draws it; a middle past those stands up.
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, true, full_res, failed_source)?;
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
     let held = map.held_by_group(scale);
@@ -5740,7 +5819,7 @@ fn render_frame(
     let n_layers = map.layers.len();
     // Masks: layers shown only inside another layer's polygons or where a raster's values say,
     // or left of the swipe divider.
-    let masks = layer_masks(map, &ctx, w, h, &flat, &key, scale, full_res_rasters, failed_source, None)?;
+    let masks = layer_masks(map, &ctx, w, h, &flat, &key, scale, 0.0, full_res_rasters, failed_source, None)?;
     // The lines point labels are turned square to (#2263), on the screen.
     // Of those held in another system, the ids, noted read once a label is squared to them.
     let mut square_held = std::collections::HashMap::new();
@@ -5942,11 +6021,20 @@ fn render_frame(
                 };
                 let (shadow, sky) = (lit(rl.cast_shadows(false, owner, shadows_landed)), lit(rl.sky_view(false, owner, shadows_landed)));
                 let texture = lit(rl.texture_light(false, owner, shadows_landed));
+                // The light's turns still to come are said as such, not as shadows (#3149).
+                let turns = match rl.light_turns(false, owner, shadows_landed) {
+                    rustgis_map::raster::CastShadows::Pending if full_res_rasters => {
+                        TURNS_TO_COME.with(|c| c.set(true));
+                        None
+                    }
+                    got => lit(got),
+                };
                 let light = raster::Lights {
                     shadow: shadow.as_deref().map(Vec::as_slice),
                     sky: sky.as_deref().map(Vec::as_slice),
                     texture: texture.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
+                    turns: turns.as_deref().map(Vec::as_slice),
                 };
                 // Read in place: the part in view, at the level the view needs.
                 let address = rl.path.as_deref().filter(|_| rl.reads_in_place()).map(|a| {
@@ -6084,6 +6172,8 @@ fn render_frame(
         };
         let direct = !offscreen;
         let mut bins = effects::AggregationBins::default();
+        // A heat map's densities, made at the first batch that has points to add.
+        let mut heat_grid: Option<effects::HeatGrid> = None;
         let mut aggregate_symbol = None;
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
@@ -6198,6 +6288,8 @@ fn render_frame(
             // Everything below only reads the layer: borrow rather than copy its data each frame.
             let layer: &rustgis_map::Layer = layer;
             // Its symbol by expression, compiled once for the drawing (none: the layer's own).
+            // A heat map's weight reads the chunk's environment too (`@row_number`, `@map_scale`).
+            let heat_env = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).map(|_| chunk_style_env.clone());
             let styler = layer.styler_with(chunk_style_env);
             // A label is named by its feature's id, not its row: a lock holds through edits that
             // move rows (#1046).
@@ -6401,21 +6493,38 @@ fn render_frame(
                 }
             };
             // False for a layer drawn elsewhere: nothing goes into the picture for it.
+            let upright_layer = upright.contains(&lid);
             let mut drawn_here = true;
             if !gpu_done {
                 let dest = if direct { &mut pm } else { &mut target };
-                let aggregate = layer.aggregation.filter(|_| layer.bins_points());
+                let aggregate = layer.aggregation.as_ref().filter(|_| layer.bins_points());
                 let extrude = layer.extrusion.as_ref().filter(|_| layer.geometry_type() == GeometryType::Polygon && globe.is_none());
                 if let Some(a) = aggregate {
-                    bins.add((w, h), ctx, &geoms, &rows, a);
+                    if let Some(heat) = &a.heat {
+                        let radius_px = if heat.metres {
+                            heat.drawn_radius() * view.pixels_per_point / (map_ground_res(view, &flat) * body)
+                        } else {
+                            heat.drawn_radius() * ctx.ppp as f64
+                        };
+                        if heat_grid.is_none() {
+                            heat_grid = effects::HeatGrid::new((w, h), radius_px as f32);
+                        }
+                        // (`heat_env` is there whenever the layer has a heat map.)
+                        if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
+                            add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
+                        }
+                    } else {
+                        bins.add((w, h), ctx, &geoms, &rows, a);
+                    }
                     aggregate_symbol.get_or_insert_with(|| layer.symbol(0));
                 } else if extrude.is_some() && matches!(labels_to, Labels::Tilted(..)) {
                     // Stood up in perspective over the tilted view (`render_tilted`); its labels still
                     // come from here.
                     drawn_here = false;
-                } else if upright.contains(&layer.id) {
+                } else if upright_layer && drawn.iter().all(|g| matches!(g, None | Some(Geometry::Point(_) | Geometry::MultiPoint(_)))) {
                     // Stood up facing the viewer over the tilted view (`upright_markers`); its labels
-                    // still come from here.
+                    // still come from here. Non-point features in a mixed Point layer fall through so
+                    // they still draw on the ground.
                     drawn_here = false;
                 } else if let Some(x) = extrude.filter(|_| !matches!(labels_to, Labels::Shared)) {
                     let px_per_m = view.pixels_per_point / (map_ground_res(view, &flat) * body);
@@ -6442,6 +6551,7 @@ fn render_frame(
                 } else {
                     // Drawn in bands on several threads on a large frame (#1067), from here to the
                     // layer's diagrams.
+                    let mut drew_any = false;
                     dest.begin_bands();
                     let mut stroke_paths = stroke_paths::Paths::default();
                     // Symbol levels: lines with stacked strokes wait, and go down a level at a time
@@ -6464,6 +6574,9 @@ fn render_frame(
                         #[cfg(test)]
                         cancel::DRAWN.set(cancel::DRAWN.get() + 1);
                         let Some(g) = g else { continue };
+                        if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                            continue;
+                        }
                         since_look += rustgis_map::lod::vertices(g);
                         let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
                         // A point's marks, shifted from it, or a tall image may show while the point is
@@ -6496,6 +6609,7 @@ fn render_frame(
                         if rows.get(row) != Some(&true) || !(visible(&e) || marked_in()) {
                             continue;
                         }
+                        drew_any = true;
                         // A picture draws in its row's turn, so graphics keep their order. (On the globe
                         // the geometry and `px` are both longitude/latitude, so the corners land right.)
                         if layer.graphics && rustgis_map::graphics::kind(ds_ptr, row) == "picture" {
@@ -6574,13 +6688,16 @@ fn render_frame(
                         draw_diagrams(dest);
                     }
                     dest.end_bands();
+                    if upright_layer && !drew_any {
+                        drawn_here = false;
+                    }
                 }
                 cpu_dirty |= drawn_here;
                 layer_drew |= drawn_here;
             }
             if !complete_source {
-                if let (Some(a), Some(base)) = (layer.aggregation, aggregate_symbol) {
-                    bins.draw(if direct { &mut pm } else { &mut target }, ctx, a, &base);
+                if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
+                    draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
                 }
                 // The water layer's shore band, over its fill and with its opacity, mask and blend.
                 if let Some((water, darkness)) = &shore {
@@ -6618,11 +6735,15 @@ fn render_frame(
                     }
                 }
             }
-            // An upright marker shows its own selection.
-            for row in selection.iter().filter(|_| !upright.contains(&layer.id)) {
+            // An upright marker shows its own selection; non-point features in a mixed Point layer
+            // still show their ground selection highlight.
+            for row in selection.iter() {
                 if let Some(Some(g)) = geoms.get(*row)
                     && rows.get(*row) == Some(&true)
                 {
+                    if upright.contains(&layer.id) && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        continue;
+                    }
                     // A text graphic's point is invisible: its label carries the frame (`framed`),
                     // drawn with the text wherever that lands (turned, tilted or on the globe).
                     if layer.graphics && rustgis_map::graphics::label(ds_ptr, *row).is_some() {
@@ -6701,15 +6822,9 @@ fn render_frame(
             // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
             // not gathered, nor kept, so that a kept frame gathers them when it shows again.
             let unseen = opacity <= 0.0;
-            // (A layer standing up over a tilted view has its points from the markers drawn there, and
-            // draws no lines in it, so none of those is an obstacle.)
-            if labels.obstacle_weight > 0
-                && !unseen
-                && !display.paused
-                && !layer.bins_points()
-                && !layer.graphics
-                && !upright.contains(&lid)
-            {
+            // (A layer standing up over a tilted view has its points from the markers drawn there;
+            // any lines or polygons it has still draw on the ground, so those remain obstacles.)
+            if labels.obstacle_weight > 0 && !unseen && !display.paused && !layer.bins_points() && !layer.graphics {
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
@@ -6747,6 +6862,9 @@ fn render_frame(
                         break;
                     }
                     let Some(g) = g else { continue };
+                    if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        continue;
+                    }
                     let (points, outlined) = match g {
                         Geometry::Point(c) => (std::slice::from_ref(c), false),
                         Geometry::MultiPoint(v) => (v.as_slice(), false),
@@ -7280,8 +7398,10 @@ fn render_frame(
                             None => nudged(at, p),
                         };
                         let place = |p: LabelPlacement| place_at((x as f32, y as f32), p);
-                        // A point's label may go on two lines where it fits nowhere on one (#3779).
-                        let may_stack = class.stack && is_point && moved.is_none() && !class.show_all;
+                        // A point's or a polygon's label may go on two lines where it fits nowhere on one
+                        // (#3779, #3849).
+                        let may_stack =
+                            class.stack && (is_point || matches!(g, Geometry::Polygon(_))) && moved.is_none() && !class.show_all;
                         // Where it goes, each with its repeat's index: by its feature (0), or along
                         // a line at its middle and, repeated, every so far either side.
                         let mut places: Vec<(usize, f32, f32, Option<f32>, Vec<LabelGlyph>)> = Vec::new();
@@ -7531,7 +7651,14 @@ fn render_frame(
                                         line_labels::parallel_off(p, if try_others { line_labels::side_off(off, i) } else { off })
                                     }) {
                                         if try_others && i > 0 {
-                                            line_alternatives.push(LabelPlace { x, y, angle: Some(angle), glyphs: Vec::new(), way: None });
+                                            line_alternatives.push(LabelPlace {
+                                                x,
+                                                y,
+                                                angle: Some(angle),
+                                                glyphs: Vec::new(),
+                                                way: None,
+                                                two_only: false,
+                                            });
                                         } else {
                                             places.push((i, x, y, Some(angle), Vec::new()));
                                         }
@@ -7543,6 +7670,7 @@ fn render_frame(
                                             angle: None,
                                             glyphs: Vec::new(),
                                             way: None,
+                                            two_only: false,
                                         });
                                     }
                                 }
@@ -7642,7 +7770,18 @@ fn render_frame(
                             // or guided one has its own course, which this is only what's left of.
                             let tries = moved.is_none() && goes_inside(class, g);
                             let key = (lid, label_id(row), ci, 0);
-                            let locked_at = lock.as_ref().and_then(|k| k.get(&key)).map(|won| won.place);
+                            // A polygon's label that may stack and tries other places keeps a slot for
+                            // each it may try, so a lock's number on two lines names the same one at
+                            // any view: its first place, its label point, those further inside, then
+                            // those round its box.
+                            let fixed_places = may_stack && tries;
+                            // With its places kept (`fixed_places`), a lock's number on two lines maps
+                            // back to that place on one; otherwise the number is used as it is here.
+                            let locked_at =
+                                lock.as_ref().and_then(|k| k.get(&key)).map(|won| match won.place.checked_sub(STACKING_PLACES) {
+                                    Some(on_two) if fixed_places => on_two,
+                                    _ => won.place,
+                                });
                             // Whether a place in the frame's points is in the view shown.
                             let on_shown = |(x, y): (f64, f64)| (0.0..=shown_w).contains(&x) && (0.0..=shown_h).contains(&y);
                             let in_view = |at: (f32, f32)| to_shown(at).is_some_and(|(x, y)| on_shown((f64::from(x), f64::from(y))));
@@ -7705,7 +7844,7 @@ fn render_frame(
                                 Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
                                 None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
                             };
-                            // After the first two places, those a point's label tries, in that order.
+                            // After the first two places, the others it tries, in the order round a point.
                             // A name wider or taller than the box of its part goes round that box
                             // (#3484), each as far off the box's side or corner. One that fits stays
                             // on its own polygon, off whose box it would read as another's: it goes
@@ -7724,8 +7863,12 @@ fn render_frame(
                                 });
                                 let Some((x, y)) = target else { continue };
                                 // The slots before it (the label point's is the first), then its own.
-                                later.resize(usize::from(place) - 2, LabelPlace::from((f32::NAN, f32::NAN)));
-                                later.push(LabelPlace::from((x as f32, y as f32)));
+                                let slot = usize::from(place) - 2;
+                                later.resize(slot, LabelPlace::from((f32::NAN, f32::NAN)));
+                                // (Which way its place lies, for it to stack: round the box, that side's.)
+                                let round = slot.checked_sub(INSIDE_PLACES).filter(|_| fixed_places);
+                                let way = round.and_then(|i| LabelPlacement::Center.alternatives().nth(i)).unwrap_or(class.placement);
+                                later.push(LabelPlace { way: Some(way), ..LabelPlace::from((x as f32, y as f32)) });
                             } else if tries
                                 && turned.is_none()
                                 && locked_at.is_none()
@@ -7754,11 +7897,32 @@ fn render_frame(
                                     })
                                     .collect();
                                 let (w, h) = (bw * label_factor, bh * label_factor);
+                                // Its text's box on two lines, where it may stack and breaks, and how
+                                // far the centre of a label set `p` moves for it.
+                                let broken = may_stack
+                                    .then(|| rustgis_map::symbology::stacked(&text))
+                                    .flatten()
+                                    .map(|t| (text::spaced_block_width(&t, csize, face, class.spacing), text::block_height(&t, csize)));
+                                let on_two_lines = |p: LabelPlacement| {
+                                    broken.map(|(tw, th)| {
+                                        let at = |w, h| p.offset(w, h, marker, is_point);
+                                        let ((x2, y2), (x1, y1)) = (at(tw, th), at(bw, bh));
+                                        ((tw * label_factor, th * label_factor), ((x2 - x1) * label_factor, (y2 - y1) * label_factor))
+                                    })
+                                };
                                 if w > right - left || h > bottom - top {
                                     let along = |way: f32, lo: f32, hi: f32| (lo + hi) / 2.0 + way * (hi - lo) / 2.0;
+                                    if fixed_places {
+                                        later.resize(INSIDE_PLACES, LabelPlace::from((f32::NAN, f32::NAN)));
+                                    }
                                     later.extend(ways.iter().map(|&(p, x, y)| {
                                         let there = nudged((along(x, left, right), along(y, top, bottom)), p);
-                                        slot(Some(there).filter(|&(x, y)| on_shown((f64::from(x), f64::from(y)))))
+                                        // On one line and on two, each where its centre is in view.
+                                        let seen = |(x, y): (f32, f32)| on_shown((f64::from(x), f64::from(y)));
+                                        let on_one = seen(there);
+                                        let on_two = on_two_lines(p).is_some_and(|(_, (dx, dy))| seen((there.0 + dx, there.1 + dy)));
+                                        let place = slot((on_one || on_two).then_some(there));
+                                        LabelPlace { way: on_two.then_some(p), two_only: on_two && !on_one, ..place }
                                     }));
                                 } else if let Some(((x0, y0), clip)) = search_origin
                                     && let Some(rings) = ringed(clip)
@@ -7767,18 +7931,34 @@ fn render_frame(
                                     // Clear of a label of its size at the place before.
                                     let (across, down) = (w + 2.0 * class.clearance, h + 2.0 * class.clearance);
                                     // (Two opposite corners stand for the box: the view is a rectangle.)
-                                    let seen = |(x, y): (f32, f32)| {
+                                    let seen = |(x, y): (f32, f32), (w, h): (f32, f32)| {
                                         [(x - w / 2.0, y - h / 2.0), (x + w / 2.0, y + h / 2.0)]
                                             .into_iter()
                                             .all(|(x, y)| on_shown((f64::from(x), f64::from(y))))
                                     };
+                                    // The box its text takes on two lines and how far its centre moves
+                                    // for it there. Each place is asked of both, as two lines may fit
+                                    // where one doesn't; whether two are inside only of a place in
+                                    // view on two (the test copies the rings).
+                                    let two = on_two_lines(class.placement);
+                                    let holds_two = std::cell::OnceCell::new();
                                     for boxes in [1.0, 2.0] {
                                         later.extend(ways.iter().map(|&(_, x, y)| {
                                             let there = nudged((x0 + x * boxes * across, y0 + y * boxes * down), class.placement);
-                                            slot(Some(there).filter(|&at| seen(at) && holds(at)))
+                                            let on_one = seen(there, (w, h)) && holds(there);
+                                            let on_two = two.is_some_and(|(size, (dx, dy))| {
+                                                let there = (there.0 + dx, there.1 + dy);
+                                                seen(there, size)
+                                                    && holds_two.get_or_init(|| area_labels::holds(rings.clone(), size))(there)
+                                            });
+                                            let place = slot((on_one || on_two).then_some(there));
+                                            LabelPlace { way: on_two.then_some(class.placement), two_only: on_two && !on_one, ..place }
                                         }));
                                     }
                                 }
+                            }
+                            if fixed_places {
+                                later.resize(INSIDE_PLACES + ROUND_PLACES, LabelPlace::from((f32::NAN, f32::NAN)));
                             }
                             // Each place on the map, while the lock is taken (never from a tilted
                             // view): it keeps the one it took.
@@ -7789,14 +7969,30 @@ fn render_frame(
                                     anchors.push(own.then(|| on_map(label_point)).flatten());
                                 }
                                 anchors.extend(later.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
+                                // On two lines, each is locked by its place on one: with every slot
+                                // kept, there are `STACKING_PLACES` of them, and a lock's number
+                                // `STACKING_PLACES + i` on two lines reads anchor `i` again.
+                                if fixed_places {
+                                    debug_assert_eq!(anchors.len(), usize::from(STACKING_PLACES));
+                                    anchors.extend_from_within(..);
+                                }
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
                             }
                             // The label point is the place after the first, so a lock that took it
                             // there finds it; without it, its slot stays before the later ones.
                             if tries && (own || !later.is_empty()) {
                                 let (x, y) = if own { (lx, ly) } else { (f32::NAN, f32::NAN) };
-                                line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new(), way: None });
+                                line_alternatives.push(LabelPlace {
+                                    x,
+                                    y,
+                                    angle: turned,
+                                    glyphs: Vec::new(),
+                                    way: Some(class.placement),
+                                    two_only: false,
+                                });
                                 line_alternatives.append(&mut later);
+                                // Its first place and these: what a lock's two-line numbers count from.
+                                debug_assert!(!fixed_places || line_alternatives.len() + 1 == usize::from(STACKING_PLACES));
                             }
                             let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
                             places.push((0, px, py, turned, Vec::new()));
@@ -7818,9 +8014,10 @@ fn render_frame(
                             }
                             // A point's label may go round it when its own place is taken (#1011);
                             // locked, it goes where it went then, and nowhere else.
-                            // (Along its guide or square to a line, a point's label has `squared`;
-                            // nothing else gives a point characters one by one or curves.)
-                            let stacks = may_stack && !squared;
+                            // (Along its guide or square to a line, a label has `squared`; curved along
+                            // a polygon's centre line, characters one by one. A polygon's turned by
+                            // its expression doesn't stack.)
+                            let stacks = may_stack && !squared && (is_point || (angle.is_none() && glyphs.is_empty()));
                             let others = || {
                                 if is_point {
                                     class
@@ -7830,7 +8027,11 @@ fn render_frame(
                                         .map(|p| LabelPlace { way: stacks.then_some(p), ..LabelPlace::from(place(p)) })
                                         .collect::<Vec<_>>()
                                 } else {
-                                    line_alternatives.clone()
+                                    let mut places = line_alternatives.clone();
+                                    if !stacks {
+                                        places.iter_mut().for_each(|p| p.way = None);
+                                    }
+                                    places
                                 }
                             };
                             let mut stack = stacks.then_some(class.placement);
@@ -7840,10 +8041,12 @@ fn render_frame(
                                     let mut slots = others();
                                     let mut won_place = usize::from(won.place);
                                     // A place past those on one line is one of them again, in the
-                                    // same order, on two.
-                                    if stacks && won_place > slots.len() {
+                                    // same order, on two. A polygon's that no longer stacks (turned
+                                    // by an expression, or on a course, since) keeps that place, on
+                                    // one line.
+                                    if (stacks || (may_stack && !is_point)) && won_place > slots.len() {
                                         won_place -= slots.len() + 1;
-                                        lock_stacked = true;
+                                        lock_stacked = stacks;
                                     }
                                     if let Some(i) = won_place.checked_sub(1) {
                                         if i < slots.len() {
@@ -7922,6 +8125,7 @@ fn render_frame(
                                 alternatives,
                                 stack,
                                 lock_stacked,
+                                two_only: false,
                                 curves: curves.take(),
                                 line: line_places.take(),
                                 row,
@@ -8248,8 +8452,8 @@ fn render_frame(
             dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
         }
         if complete_source {
-            if let (Some(a), Some(base)) = (layer.aggregation, aggregate_symbol) {
-                bins.draw(if direct { &mut pm } else { &mut target }, ctx, a, &base);
+            if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
+                draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
             }
             // The water layer's shore band, over its fill and with its opacity, mask and blend.
             if let Some((water, darkness)) = &shore {
@@ -8586,8 +8790,11 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
 
 /// The mask of every masked or swiped layer (of those `only` names, when given): inside its mask
 /// layer's polygons, where its mask raster's values show it (#3147, `full_res` as rasters are
-/// drawn) and left of the swipe divider. `None` when a mask can't be allocated or its read failed;
-/// a failed read returns its source layer's identity through `failed_source`.
+/// drawn) and left of the swipe divider. `grown` is how far the picture reaches past the one the
+/// divider's fraction is of (a band's, grown on every side by that fraction of its size; 0 for the
+/// picture itself), so the divider keeps its place on the ground. `None` when a mask can't be
+/// allocated or its read failed; a failed read returns its source layer's identity through
+/// `failed_source`.
 fn layer_masks(
     map: &mut Map,
     ctx: &Ctx,
@@ -8596,6 +8803,7 @@ fn layer_masks(
     flat: &rustgis_map::projection::Flat,
     key: &str,
     scale: f64,
+    grown: f64,
     full_res: bool,
     failed_source: &mut Option<u64>,
     only: Option<&[u32]>,
@@ -8706,7 +8914,7 @@ fn layer_masks(
             }
         }
         if let Some(x) = swipe
-            && let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, (w as f64 * x) as f32, h as f32)
+            && let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, (w as f64 * (grown + x) / (1.0 + 2.0 * grown)) as f32, h as f32)
         {
             m.intersect_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
         }
@@ -9489,8 +9697,9 @@ fn line_near_anchor(ctx: &Ctx<'_>, parts: &[Vec<Coord>], anchor: (f32, f32), ove
 }
 
 /// A label in a tilted view, at its place there (`at`: a place's in the view, if in sight). Its
-/// own place, or else the first of its alternatives in sight, is where it goes; the rest in sight
-/// are left to try. Left out with none in sight, or its icon out of sight.
+/// own place, or else the first of its alternatives in sight, is where it goes (when only places
+/// for two lines are, it tries those, on two); the rest in sight are left to try. Left out with none in sight, or its
+/// icon out of sight.
 fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)> + Clone + Send + Sync + 'static)) -> Option<Candidate> {
     let feature = c.label.collide.callout_anchor.and_then(|[ax, ay]| at(c.label.x + ax, c.label.y + ay));
     if let Some(curves) = &mut c.curves {
@@ -9503,14 +9712,23 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
         let own = LabelPlace { way: c.stack, ..LabelPlace::take(&mut c.label) };
         for mut p in std::iter::once(own).chain(std::mem::take(&mut c.alternatives)) {
             if p.transform(&mut c.label, at) {
-                if first.is_none() {
+                // (Its own place is tried on one line, so not one only two fit.)
+                if first.is_none() && !p.two_only {
                     first = Some(p);
                 } else {
                     alternatives.push(p);
                 }
             }
         }
-        let mut first: LabelPlace = first?;
+        // With none in sight for one line, the first only two lines fit.
+        let mut first: LabelPlace = match first {
+            Some(first) => first,
+            None => {
+                let i = alternatives.iter().position(|p| p.two_only)?;
+                c.two_only = true;
+                alternatives.remove(i)
+            }
+        };
         c.stack = first.way;
         first.swap(&mut c.label);
         c.alternatives = alternatives;
@@ -9754,7 +9972,8 @@ fn callout_spot(
     None
 }
 
-/// A point label's text on two lines (#3779) and the boxes it takes on one and on two.
+/// A point's or a polygon's label text on two lines (#3779, #3849) and the boxes it takes on one
+/// and on two.
 struct Stacked {
     text: String,
     one: (f32, f32),
@@ -9777,8 +9996,8 @@ impl Stacked {
 
     /// How far the centre of a label at the place `way` moves for the box it takes on two lines:
     /// the marker's gap and the class's offset, in both, cancel.
-    fn moved(&self, way: LabelPlacement) -> (f32, f32) {
-        let at = |(w, h): (f32, f32)| way.offset(w, h, 0.0, true);
+    fn moved(&self, way: LabelPlacement, is_point: bool) -> (f32, f32) {
+        let at = |(w, h): (f32, f32)| way.offset(w, h, 0.0, is_point);
         let (two, one) = (at(self.two), at(self.one));
         (two.0 - one.0, two.1 - one.1)
     }
@@ -9839,7 +10058,18 @@ fn place_labels_with_previews(
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
         for Candidate {
-            label: mut l, key, weight, alternatives, stack, lock_stacked, curves, line, remove_duplicates, marks_point, ..
+            label: mut l,
+            key,
+            weight,
+            alternatives,
+            stack,
+            lock_stacked,
+            two_only,
+            curves,
+            line,
+            remove_duplicates,
+            marks_point,
+            ..
         } in std::iter::once(head).chain(fallbacks)
         {
             let c = l.collide;
@@ -9864,17 +10094,19 @@ fn place_labels_with_previews(
                 && let Some(way) = stack
                 && let Some(two) = Stacked::of(&mut l)
             {
-                let (dx, dy) = two.moved(way);
+                let (dx, dy) = two.moved(way, marks_point);
                 (l.x, l.y) = (l.x + dx, l.y + dy);
                 one_line = Some(std::mem::replace(&mut l.text, two.text));
             }
-            // A label that may stack tries each of its places again on two lines after them all on
-            // one: where each of those is, and which way it lies.
-            let bases: Option<Vec<_>> = stack.filter(|_| !lock_stacked).map(|way| {
-                std::iter::once((l.x, l.y, l.angle, Some(way))).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
+            // A label that may stack tries its places again on two lines after them all on one: where
+            // each of those is, and which way it lies (none: not that one). Any place may, whether
+            // or not its own does.
+            let may_stack = !lock_stacked && (stack.is_some() || alternatives.iter().any(|p| p.way.is_some()));
+            let bases: Option<Vec<_>> = may_stack.then(|| {
+                std::iter::once((l.x, l.y, l.angle, stack)).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
             });
             let mut stacked = None;
-            let original = LabelPlace::take(&mut l);
+            let original = LabelPlace { two_only, ..LabelPlace::take(&mut l) };
             // A failed curve at the middle still appears there once in View Unplaced.
             if curves.is_some() {
                 let (text, icon) = label_boxes(&l);
@@ -9908,13 +10140,13 @@ fn place_labels_with_previews(
                     None if i < count => ready.next(),
                     None => bases.as_ref().and_then(|bases| bases.get(i - count)).zip(stacked.as_ref()).and_then(
                         |(&(x, y, angle, way), two)| {
-                            let (dx, dy) = two.moved(way?);
+                            let (dx, dy) = two.moved(way?, marks_point);
                             Some(LabelPlace { angle, ..LabelPlace::from((x + dx, y + dy)) })
                         },
                     ),
                 };
                 let Some(mut place) = place else { continue };
-                if !place.x.is_finite() || !place.y.is_finite() {
+                if !place.x.is_finite() || !place.y.is_finite() || (i < count && place.two_only) {
                     continue;
                 }
                 // Locking: a place whose anchor cannot be back-projected cannot be replayed, so never
@@ -9936,7 +10168,9 @@ fn place_labels_with_previews(
                 }
                 let (show_text, show_icon) = shows(&l, &text, &icon, taken, locked);
                 let whole = show_text == has_text && show_icon == has_icon;
-                if i == 0 || whole {
+                // (Its own place, or on two lines where only two fit it, is kept to fall back on:
+                // a callout and View Unplaced start there.)
+                if i == 0 || whole || (two_only && i == count && at.is_none()) {
                     at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {
@@ -10738,6 +10972,9 @@ thread_local! {
     static NO_TILE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A frame drawn at full resolution had cast shadows still to come (see [`shadows_said`]).
     static SHADOWS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A frame drawn at full resolution had its light's turns toward the landforms still to come
+    /// (#3149, see [`shadows_said`]).
+    static TURNS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why layers drawn on this thread were drawn without their cast shadows, each said once (see
     /// [`shadows_said`]).
     static SHADOW_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -10755,9 +10992,33 @@ pub struct ShadowsSaid {
     /// (`approximated\0{kind}`, as the map view keys them), whose text carries a count that
     /// changes from one frame to the next.
     pub keys: Vec<String>,
-    /// Some were drawn without them still being worked out (on the interface's thread, which
-    /// doesn't wait): drawn again once they land, they show them.
-    pub to_come: bool,
+    /// Some were drawn without cast shadows, sky visibility or texture still to come.
+    pub shadows_to_come: bool,
+    /// Some were drawn without the light's turns toward the landforms (#3149) still to come:
+    /// drawn with one light meanwhile.
+    pub turns_to_come: bool,
+}
+
+impl ShadowsSaid {
+    /// Some were drawn without a light grid still being worked out (on the interface's thread,
+    /// which doesn't wait): drawn again once they land, they show them. Any of the light grids:
+    /// cast shadows, sky, texture or the light's turns.
+    pub fn to_come(&self) -> bool {
+        self.shadows_to_come || self.turns_to_come
+    }
+
+    /// What was drawn without grids still to come, naming which, or none when none was.
+    pub fn to_come_text(&self) -> Option<String> {
+        let what = match (self.shadows_to_come, self.turns_to_come) {
+            (true, true) => "the cast shadows, sky visibility, texture or light adapted to the landforms",
+            (true, false) => "the cast shadows, sky visibility or texture",
+            (false, true) => "the light adapted to the landforms (drawn with one light)",
+            (false, false) => return None,
+        };
+        Some(format!(
+            "made without {what} still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
+        ))
+    }
 }
 
 /// Runs `f`, which draws maps or pages on this thread, and gives what its frames said of their
@@ -10782,7 +11043,8 @@ fn take_said() -> ShadowsSaid {
             notices.push(e);
         }
     }
-    ShadowsSaid { notices, keys, to_come: SHADOWS_TO_COME.with(|c| c.replace(false)) }
+    let (shadows_to_come, turns_to_come) = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
+    ShadowsSaid { notices, keys, shadows_to_come, turns_to_come }
 }
 
 /// Starts the kind of what an export or page says of a layer drawn from less than it needs; what
@@ -10847,13 +11109,16 @@ pub(crate) fn without_tile_wait<T>(f: impl FnOnce() -> T) -> T {
 /// Runs `f`, which draws one frame, and whether that frame had cast shadows still to come; what
 /// frames before it said is kept for [`shadows_said`].
 pub(crate) fn frame_with_shadows_to_come<T>(f: impl FnOnce() -> T) -> (T, bool) {
-    let before = SHADOWS_TO_COME.with(|c| c.replace(false));
+    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
     let out = f();
-    let to_come = SHADOWS_TO_COME.with(|c| c.replace(before));
-    if to_come {
+    let now = (SHADOWS_TO_COME.with(|c| c.replace(before.0)), TURNS_TO_COME.with(|c| c.replace(before.1)));
+    if now.0 {
         SHADOWS_TO_COME.with(|c| c.set(true));
     }
-    (out, to_come)
+    if now.1 {
+        TURNS_TO_COME.with(|c| c.set(true));
+    }
+    (out, now.0 || now.1)
 }
 
 /// Waits for the cast shadows, sky and texture of the map's Shaded Relief layers drawn in `view` (visible, in
@@ -10871,6 +11136,7 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
             rl.cast_shadows(true, owner, shadows_landed);
             rl.sky_view(true, owner, shadows_landed);
             rl.texture_light(true, owner, shadows_landed);
+            rl.light_turns(true, owner, shadows_landed);
         }
     }
 }
@@ -10905,9 +11171,10 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // What it says of cast shadows (still to come, layers drawn without them) is the last pass's
     // to say: an earlier one's may have been drawn again with them. What frames before it said
     // is kept (see `shadows_said`).
-    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices());
+    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices(), TURNS_TO_COME.with(|c| c.replace(false)));
     let r = complete_passes(map, view, record, failed_source, env);
     SHADOWS_TO_COME.with(|c| c.set(before.0 || c.get()));
+    TURNS_TO_COME.with(|c| c.set(before.2 || c.get()));
     let drawn = take_shadow_notices();
     // A layer drawn from less than it needs (a tile layer whose tiles failed, a raster read in
     // place drawn from a coarser level) leaves its part empty or coarse, which in a finished
@@ -10958,6 +11225,7 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
         }
         drawn_at = now;
         SHADOWS_TO_COME.with(|c| c.set(false));
+        TURNS_TO_COME.with(|c| c.set(false));
         take_shadow_notices();
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
@@ -11150,7 +11418,8 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     let revisions = archive_revisions([&*map]);
     // Layers drawn without their cast shadows are said as gaps, not as tile layers that failed;
     // what frames before it said is kept for `shadows_said`.
-    let (before, before_come) = (take_shadow_notices(), SHADOWS_TO_COME.with(|c| c.replace(false)));
+    let (before, before_come) =
+        (take_shadow_notices(), (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false))));
     // So is what it approximated: its own, said with it.
     let approximated_before = approximations::keep();
     let r = render_exported(map, view).map(|mut r| {
@@ -11160,7 +11429,14 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
         r.pixmap = pm.into_pixmap();
         r
     });
-    let (shadows, to_come) = (take_shadow_notices(), SHADOWS_TO_COME.with(|c| c.replace(before_come)));
+    let (shadows, to_come) = (
+        take_shadow_notices(),
+        ShadowsSaid {
+            shadows_to_come: SHADOWS_TO_COME.with(|c| c.replace(before_come.0)),
+            turns_to_come: TURNS_TO_COME.with(|c| c.replace(before_come.1)),
+            ..ShadowsSaid::default()
+        },
+    );
     SHADOW_NOTICES.with(|n| *n.borrow_mut() = before);
     let approximated = approximations::take();
     approximations::restore(approximated_before);
@@ -11168,11 +11444,8 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     // Tile layers that couldn't be drawn are among what it approximated (see `complete`).
     let mut gaps: Vec<_> = shadows.into_iter().map(rustgis_data::loss::Note::from).collect();
     gaps.extend(approximated);
-    if to_come {
-        gaps.push(
-            "made without the cast shadows, sky visibility or texture still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-                .into(),
-        );
+    if let Some(text) = to_come.to_come_text() {
+        gaps.push(text.into());
     }
     if r.tiles_pending {
         gaps.push("some tiles were still on their way when the export stopped waiting, so parts of tile layers are empty: export again once the map has drawn them".into());
@@ -11895,6 +12168,7 @@ mod tests {
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -11933,6 +12207,7 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
+            two_only: false,
             way: None,
         };
         let candidate = Candidate {
@@ -11942,6 +12217,7 @@ mod tests {
             key: (1, 0, 0, 0),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -11976,6 +12252,7 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
+            two_only: false,
             way: None,
         };
         let c = Candidate {
@@ -11985,6 +12262,7 @@ mod tests {
             key: (1, 0, 0, 0),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -12016,6 +12294,7 @@ mod tests {
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             stack: None,
             lock_stacked: false,
+            two_only: false,
             curves: None,
             line: None,
             row: 0,
@@ -12076,6 +12355,7 @@ mod tests {
                         alternatives,
                         stack: None,
                         lock_stacked: false,
+                        two_only: false,
                         curves: None,
                         line: None,
                         row: usize::MAX,
@@ -13186,8 +13466,8 @@ mod tests {
         for (name, lon) in [("Alpha", -0.1), ("Beta", 0.1)] {
             d.push(Some(Geometry::Point(Coord::new(lon, 0.0))), vec![Value::Text(name.into())]);
         }
-        d.features[0].id = 1;
-        d.features[1].id = (1_u64 << 32) + 1;
+        d.features.set_id(0, 1);
+        d.features.set_id(1, (1_u64 << 32) + 1);
         let id = m.add_dataset(d);
         m.layer_mut(id).unwrap().labels.enabled = true;
         m.label_display.locked = true;
@@ -14890,6 +15170,9 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -14933,6 +15216,9 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -14987,6 +15273,9 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -16153,9 +16442,50 @@ mod tests {
         m.layer_mut(id).unwrap().reference_scale = None;
         // A point layer seen flat draws as before, and an aggregation stays on the ground.
         if let Some(l) = m.layer_mut(id) {
-            l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
+            l.aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 20.0));
         }
         assert!(upright_markers(&mut m, &view, 0.3).is_empty());
+    }
+
+    #[test]
+    fn mixed_point_layer_draws_lines_on_ground_while_points_stand_upright() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("mixed", GeometryType::Point, vec![]);
+        let dx = 120.0 * 1000.0 / 111_319.49;
+        let dy = 60.0 * 1000.0 / 111_319.49;
+        // Point at the centre stands upright; line below it stays on the ground.
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+        d.push(Some(Geometry::Line(vec![vec![Coord::new(-dx, -dy), Coord::new(dx, -dy)]])), vec![]);
+        let id = m.add_dataset(d);
+        let red = Rgba::rgb(255, 0, 0);
+        let blue = Rgba::rgb(0, 0, 255);
+        if let Some(l) = m.layer_mut(id) {
+            l.renderer =
+                rustgis_map::Renderer::Single(Symbol { fill: red, stroke: blue, stroke_width: 4.0, size: 16.0, marker: Marker::Circle });
+        }
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 1000.0, bearing: 0.0, pitch: 60.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        // First render unselected so the ground draw loop is tested independently of selection highlight.
+        let r = render(&mut m, &view).unwrap();
+        let has_red = r.pixmap.pixels().iter().any(|p| p.red() > 200 && p.green() < 60 && p.blue() < 60);
+        assert!(has_red, "point marker should stand upright");
+        assert_eq!(upright_markers(&mut m, &view, 0.3).len(), 1);
+        let has_ground_blue = r.pixmap.pixels().iter().enumerate().any(|(k, p)| {
+            let y = k as u32 / 400;
+            y > 180 && p.blue() > 200 && p.red() < 60 && p.green() < 60
+        });
+        assert!(has_ground_blue, "line feature in a mixed Point layer should draw on the ground in tilted view");
+        // Now select the line and render again to verify its ground selection highlight (cyan).
+        if let Some(l) = m.layer_mut(id) {
+            l.selection = vec![1];
+        }
+        let r_sel = render(&mut m, &view).unwrap();
+        let has_cyan = r_sel.pixmap.pixels().iter().enumerate().any(|(k, p)| {
+            let y = k as u32 / 400;
+            y > 180 && p.red() < 40 && p.green() > 200 && p.blue() > 230
+        });
+        assert!(has_cyan, "selected line feature in a mixed Point layer should show ground selection highlight");
     }
 
     /// A diagram shows on an extruded polygon in a flat view, over the extrusion, and on a point
@@ -16220,7 +16550,7 @@ mod tests {
         assert!(magentas(&r) > 30, "the tilted point's chart: {} px", magentas(&r));
         // Aggregated, the points draw their bins and no chart (the notice says so).
         if let Some(l) = m.layer_mut(id) {
-            l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 24.0 });
+            l.aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 24.0));
         }
         let r = render(&mut m, &flat).unwrap();
         assert_eq!(magentas(&r), 0, "no chart on aggregated points");
@@ -16274,12 +16604,12 @@ mod tests {
         assert!(camera.try_to_screen(lonlat_to_merc(Coord::new(0.0, -40.0)), 400.0, 300.0).is_none(), "behind the eye");
         let mut flat_map = m.clone();
         if let Some(l) = m.layers.first_mut() {
-            l.dataset.features.clear();
+            l.dataset.features.truncate_rows(0);
             l.dataset.push(Some(Geometry::Polygon(vec![vec![long.clone()]])), vec![Value::Text("Long".into())]);
             l.touch_geometry();
         }
         if let Some(l) = flat_map.layers.first_mut() {
-            l.dataset.features.clear();
+            l.dataset.features.truncate_rows(0);
             l.dataset.push(Some(Geometry::Polygon(vec![vec![long]])), vec![Value::Text("Long".into())]);
             l.touch_geometry();
             l.extrusion = None;
@@ -16291,7 +16621,7 @@ mod tests {
         if let Some(l) = m.layers.first_mut() {
             let north =
                 vec![Coord::new(-1.0, 59.0), Coord::new(1.0, 59.0), Coord::new(1.0, 61.0), Coord::new(-1.0, 61.0), Coord::new(-1.0, 59.0)];
-            l.dataset.features.clear();
+            l.dataset.features.truncate_rows(0);
             l.dataset.push(Some(Geometry::Polygon(vec![vec![north]])), vec![Value::Text("North".into())]);
             l.touch_geometry();
         }
@@ -16316,7 +16646,7 @@ mod tests {
             d.push(Some(Geometry::Polygon(vec![vec![ring.clone()]])), vec![Value::Float(h)]);
         }
         // The first one deleted: the tall one (id 2) is row 0 and the low one (id 3) row 1.
-        d.features.remove(0);
+        d.features.remove_row(0);
         let id = m.add_dataset(d);
         m.layer_mut(id).unwrap().extrusion = Some(rustgis_map::effects::Extrusion {
             field: Some("h".into()),
@@ -16795,6 +17125,75 @@ mod tests {
         }
     }
 
+    /// A masked-out block whose middle is just below the view's edge, its walls rising into view,
+    /// doesn't stand in the frame (#3753), and the swipe divider stays where the frame's ground
+    /// draws it: a block left of it stands, one right of it doesn't.
+    #[test]
+    fn a_masked_out_block_just_below_the_view_doesnt_stand_in_the_frame() {
+        let c = Coord::new;
+        let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 60.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        let band = view.camera.tilt_bands(view.width, view.height).remove(0);
+        let ext = band.camera.extent(band.width, band.height);
+        // The ground 310 rows down the screen, 10 points past its bottom edge.
+        let below = view.camera.to_map(200.0, 310.0, view.width, view.height);
+        let divider = ext.min_x + 0.3 * (ext.max_x - ext.min_x);
+        // A map with a block whose middle is `x` map units east on that row, and (`swiped`) the
+        // swipe divider 30% across, else a mask over ground the block isn't on.
+        let build = |x: Option<f64>, swiped: bool| {
+            let square = |x0: f64, x1: f64, y0: f64, y1: f64| {
+                Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]])
+            };
+            let mut m = Map::new("Map");
+            m.basemap = rustgis_map::Basemap::Blank;
+            let mut district = Dataset::new("district", GeometryType::Polygon, vec![]);
+            district.push(Some(square(-20.0, -19.0, 10.0, 11.0)), vec![]);
+            let district = m.add_dataset(district);
+            if let Some(l) = m.layer_mut(district) {
+                l.visible = false;
+            }
+            let mut d = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+            if let Some(ll) = x.and_then(|x| m.flat().inverse(c(x, below.y))) {
+                d.push(Some(square(ll.x - 0.15, ll.x + 0.15, ll.y - 0.15, ll.y + 0.15)), vec![]);
+            }
+            let id = m.add_dataset(d);
+            if let Some(l) = m.layer_mut(id) {
+                l.extrusion = Some(rustgis_map::effects::Extrusion { height: 200_000.0, factor: 1.0, ..Default::default() });
+                if !swiped {
+                    l.mask = Some("district".into());
+                }
+            }
+            if swiped {
+                m.swipe = Some((id, 0.3));
+            }
+            (m, id)
+        };
+        let bytes = |m: &mut Map| render(m, &view).unwrap().pixmap.data().to_vec();
+        let res = band.camera.res;
+        // Masked out, its middle past the bottom edge: the frame is the frame with no block.
+        let (mut none, _) = build(None, false);
+        let (mut out, id) = build(Some(0.0), false);
+        let (flat, key) = (out.flat(), out.projection.code());
+        let middle = out.layer_mut(id).and_then(|l| l.projected_in(&flat, &key).iter().next().flatten().and_then(footprint_middle));
+        let sy = view.camera.to_screen(middle.unwrap(), view.width, view.height).1;
+        assert!((300.0..330.0).contains(&sy), "just below the view's edge: {sy}");
+        assert!(bytes(&mut out) == bytes(&mut none), "the masked-out block stands up");
+        // Its walls do reach the view: with no mask the block changes the frame.
+        let mut unmasked = out.clone();
+        if let Some(l) = unmasked.layer_mut(id) {
+            l.mask = None;
+        }
+        assert!(bytes(&mut unmasked) != bytes(&mut none), "the unmasked block's walls rise into view");
+        // Not covered: a middle beside the edge (a wall doesn't lean in from there) and one past the
+        // grown picture, which stands up by design (`a_middle_past_the_bands_picture_stands_up`).
+        // Swiped: left of the divider it stands up and right of it it doesn't.
+        let (mut bare, _) = build(None, true);
+        let (mut left, _) = build(Some(divider - 10.0 * res), true);
+        let (mut right, _) = build(Some(divider + 10.0 * res), true);
+        assert!(bytes(&mut left) != bytes(&mut bare), "the block left of the divider stands up");
+        assert!(bytes(&mut right) == bytes(&mut bare), "the block right of the divider doesn't stand up");
+    }
+
     /// Which blocks stand up is what the tilted ground shows at each one's middle (#3333): with the
     /// map turned and the swipe divider off the middle, where the bands' pictures each put the
     /// divider elsewhere on the ground, each middle is read in the band the view shows there. The
@@ -16825,7 +17224,7 @@ mod tests {
         if let Some(l) = m.layer_mut(id) {
             l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
         }
-        let shown = standing(&mut m, &view, 0.0, None, false, &mut None).unwrap().remove(&id).unwrap();
+        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, true, false, &mut None).unwrap().remove(&id).unwrap();
         // The middles on the map's projection, as `standing` reads them.
         let middles: Vec<Coord> = m.layer(id).unwrap().projected_cache().iter().map(|g| g.and_then(footprint_middle).unwrap()).collect();
         assert_eq!(middles.len(), 900);
@@ -16916,7 +17315,7 @@ mod tests {
         }
         let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 40.0 };
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
-        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, false, &mut None).unwrap().remove(&id).unwrap();
+        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, false, false, &mut None).unwrap().remove(&id).unwrap();
         assert_eq!(shown, vec![false, true], "the block in view reads its ground; the one far past it stands");
     }
 
@@ -16954,10 +17353,83 @@ mod tests {
             l.extrusion = Some(rustgis_map::effects::Extrusion { height: 10.0, factor: 1.0, ..Default::default() });
             l.mask = Some("district".into());
         }
-        let shown = standing(&mut m, &view, 0.0, None, false, &mut None).unwrap().remove(&id).unwrap();
+        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, true, false, &mut None).unwrap().remove(&id).unwrap();
         let standing_up: Vec<f64> = shown.iter().zip(&on_screen).filter(|(s, _)| **s).map(|(_, sy)| *sy).collect();
         assert!(on_screen.len() > 1000, "{} blocks", on_screen.len());
         assert!(standing_up.is_empty(), "{} stand on hidden ground, at rows {standing_up:?}", standing_up.len());
+    }
+
+    /// A middle on a row the warp's slack gives to the next band is read in that band, whose ground
+    /// the frame shows there, though the nearer band's grown picture holds it too (#3753): with the
+    /// swipe divider where the bands' pictures each put it elsewhere on the ground, every middle
+    /// by a band boundary reads what the frame draws there.
+    #[test]
+    fn a_middle_by_a_band_boundary_reads_the_swipe_of_the_band_the_frame_shows() {
+        let c = Coord::new;
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 65.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        // Overlapping blocks, a middle on each half row just above each boundary (the slack, past the
+        // nearer band's own picture), across the divider.
+        let mut d = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+        let mut at = Vec::new();
+        for band in view.camera.tilt_bands(view.width, view.height).iter().take(7) {
+            let edge = view.camera.depth_y(band.depth.1, view.height);
+            for r in -8..=-1 {
+                for k in 1..100 {
+                    let (sx, sy) = (f64::from(k) * 4.0, edge + f64::from(r) * 0.5);
+                    let p = view.camera.to_map(sx, sy, view.width, view.height);
+                    let Some(ll) = p.is_finite().then(|| m.flat().inverse(p)).flatten() else { continue };
+                    let h = 0.4;
+                    d.push(
+                        Some(Geometry::Polygon(vec![vec![vec![
+                            c(ll.x - h, ll.y - h),
+                            c(ll.x + h, ll.y - h),
+                            c(ll.x + h, ll.y + h),
+                            c(ll.x - h, ll.y + h),
+                            c(ll.x - h, ll.y - h),
+                        ]]])),
+                        vec![],
+                    );
+                    at.push((sx, sy));
+                }
+            }
+        }
+        let id = m.add_dataset(d);
+        m.swipe = Some((id, 0.3));
+        let flat = render(&mut m, &view).unwrap().pixmap;
+        let mut bare = m.clone();
+        if let Some(l) = bare.layer_mut(id) {
+            l.visible = false;
+        }
+        let ground = render(&mut bare, &view).unwrap().pixmap;
+        if let Some(l) = m.layer_mut(id) {
+            l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
+        }
+        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, true, false, &mut None).unwrap().remove(&id).unwrap();
+        let (w, h) = (flat.width() as i64, flat.height() as i64);
+        let (mut checked, mut wrong) = (0, Vec::new());
+        for (k, (sx, sy)) in at.iter().enumerate() {
+            let (x, y) = (sx.floor() as i64, sy.floor() as i64);
+            let painted: Vec<bool> = (-4..=4)
+                .map(|dx| (x + dx, y))
+                .filter(|(x, y)| (0..w).contains(x) && (0..h).contains(y))
+                .map(|(x, y)| {
+                    let i = (y * w + x) as usize;
+                    flat.pixels().get(i) != ground.pixels().get(i)
+                })
+                .collect();
+            if painted.len() < 9 || painted.iter().any(|q| *q != painted[0]) {
+                continue;
+            }
+            checked += 1;
+            if shown.get(k).copied() != Some(painted[0]) {
+                wrong.push((*sx, *sy, painted[0]));
+            }
+        }
+        assert!(checked > 300, "{checked} middles on clear ground");
+        assert!(wrong.is_empty(), "{} of {checked} read against their ground: {:?}", wrong.len(), wrong.get(..5.min(wrong.len())));
     }
 
     /// A drape past its size limit draws its bands coarser ([`drape_band`]): a masked layer drawn
@@ -19773,6 +20245,9 @@ mod tests {
 mod stream_tests;
 
 #[cfg(test)]
+mod heat_tests;
+
+#[cfg(test)]
 mod budget_tests;
 
 #[cfg(test)]
@@ -19867,3 +20342,21 @@ mod obstacle_labels_tests;
 
 #[cfg(test)]
 mod stack_labels_tests;
+
+#[cfg(test)]
+mod to_come_tests {
+    use super::ShadowsSaid;
+
+    /// What was drawn without grids still to come names which (#3149): cast shadows and the like,
+    /// the light's turns toward the landforms, both, or nothing.
+    #[test]
+    fn the_notice_names_the_grids_still_to_come() {
+        let said = |shadows_to_come, turns_to_come| ShadowsSaid { shadows_to_come, turns_to_come, ..ShadowsSaid::default() };
+        assert_eq!(said(false, false).to_come_text(), None);
+        let shadows = said(true, false).to_come_text().unwrap_or_default();
+        assert!(shadows.contains("cast shadows, sky visibility or texture") && !shadows.contains("landforms"), "{shadows}");
+        let turns = said(false, true).to_come_text().unwrap_or_default();
+        assert!(turns.contains("light adapted to the landforms") && !turns.contains("cast shadows"), "{turns}");
+        assert!(said(true, true).to_come_text().unwrap_or_default().contains("texture or light adapted to the landforms"));
+    }
+}

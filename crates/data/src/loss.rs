@@ -101,6 +101,12 @@ loss_codes! {
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
+    DroppedSourceDetails => (
+        "dropped.source-details",
+        Dropped,
+        "Unsupported details of a saved data source were left out when this session replaced its configuration.",
+        "Review the saved data source and re-enter its details in a version of RustGIS that supports them.",
+    ),
     DroppedCells => (
         "dropped.cells",
         Dropped,
@@ -131,6 +137,18 @@ loss_codes! {
         "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
         "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
     ),
+    ChangedStaleSidecar => (
+        "changed.stale-sidecar",
+        Changed,
+        "A companion file was left behind and may no longer match the data written.",
+        "Remove the named companion file before using the data in another program."
+    ),
+    DroppedShapefileCompanion => (
+        "dropped.shapefile-companion",
+        Dropped,
+        "A Shapefile had several spellings of a companion file and was read with just one of them.",
+        "Keep only the intended companion file beside the Shapefile before reading it again."
+    ),
     DroppedEpoch => (
         "dropped.epoch",
         Dropped,
@@ -154,6 +172,12 @@ loss_codes! {
         Dropped,
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
+    ),
+    DroppedTransparencyMask => (
+        "dropped.transparency-mask",
+        Dropped,
+        "A TIFF's internal transparency mask was left out, so masked pixels show their stored values.",
+        "Read the TIFF whole if it fits, or make a smaller copy that retains its transparency mask."
     ),
     DroppedPhotoPosition => (
         "dropped.photo-position",
@@ -184,6 +208,12 @@ loss_codes! {
         Dropped,
         "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
+    ),
+    DroppedCurve => (
+        "dropped.curve",
+        Dropped,
+        "A curves file held curves a raster layer's tone curve has no channel for, or more than one curve for the same channel, and those were not read: curves past the fourth in a file that lists them in order (often a CMYK or Lab file's), in a slot past blue in a version 1 file whose header is a bitmap of channels, or in a slot past blue of its Crv extension, when they change tones; and a curve its Crv extension replaces with another for the same channel. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, a bitmap header's go to the channels its bits name, and an extension's to the channels it names.",
+        "Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.",
     ),
     DroppedReference => (
         "dropped.reference",
@@ -267,7 +297,7 @@ loss_codes! {
         "approximated.overview",
         Approximated,
         "A raster's overview values were used instead of full-resolution samples.",
-        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. Load the whole raster before assigning surface elevations when full-resolution values matter."
+        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
     ),
     ApproximatedResolution => (
         "approximated.resolution",

@@ -116,6 +116,12 @@ pub enum ElementKind {
         /// What gives way when the bar's length does not fit its box.
         #[serde(default, skip_serializing_if = "is_default")]
         fit: ScaleBarFit,
+        /// The length of each division in its units, metres with automatic units (#3741): the
+        /// bar has `divisions` of exactly this length whatever its box's width, and `fit` isn't
+        /// read. `None`, the fit decides it; left out then, so layouts saved before keep their
+        /// bytes. From [`MIN_SCALE_DIVISION_VALUE`] to [`MAX_SCALE_DIVISION_VALUE`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        division_value: Option<f64>,
         /// The numbers' and unit's family, as a text's `font`; left out when sans.
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
@@ -222,6 +228,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, skip_serializing_if = "LegendPatchShape::is_rectangle")]
         patch_shape: LegendPatchShape,
+        /// The width in mm its layer names and class labels are broken to (#3854), within
+        /// [`LEGEND_WRAP_RANGE`]; left out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap_width: Option<f64>,
         /// The family of all its texts (#3639), as a text's `font`; left out when sans, so layouts
         /// saved before keep their bytes.
         #[serde(default, skip_serializing_if = "is_sans")]
@@ -758,6 +768,7 @@ impl ElementKind {
             unit_label_position: UnitLabelPosition::default(),
             decimals: None,
             fit: ScaleBarFit::default(),
+            division_value: None,
             font: FontFamily::Sans,
             font_name: None,
             halo: TextHalo::default(),
@@ -807,6 +818,12 @@ impl ElementKind {
     /// newer reader for (#3835).
     pub fn legend_patch_shape_features(&self) -> bool {
         matches!(self, ElementKind::Legend { patch_shape, .. } if !patch_shape.is_rectangle())
+    }
+
+    /// Whether this is a legend whose names and labels are broken at a width: what a layout file
+    /// needs a newer reader for (#3854).
+    pub fn legend_wrap_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { wrap_width: Some(_), .. })
     }
 
     /// Whether this is a legend with a subtitle: what a layout file needs a newer reader for.
@@ -921,8 +938,9 @@ impl ElementKind {
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
-    /// scale bar's `unitLabel` (its unit's abbreviation), a text's, north arrow's, scale bar's or
-    /// legend's `haloColor` (automatic) and `haloWidth`, a table's `sort` (none), and a profile's
+    /// scale bar's `unitLabel` (its unit's abbreviation) and `divisionValue` (the fit, #3741), a
+    /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
+    /// table's `sort` (none), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
@@ -932,7 +950,7 @@ impl ElementKind {
                 self,
                 ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
             ) && key == "textSize")
-            || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
+            || (matches!(self, ElementKind::ScaleBar { .. }) && matches!(key, "unitLabel" | "divisionValue"))
             || (matches!(
                 self,
                 ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }
@@ -1089,6 +1107,12 @@ impl ElementKind {
     /// without and save it again without.
     pub fn scale_bar_uses_halo(&self) -> bool {
         matches!(self, ElementKind::ScaleBar { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a scale bar with a division's length asked for (#3741): an older reader
+    /// would fit another bar to its box and save it again without the length.
+    pub fn scale_bar_uses_division_value(&self) -> bool {
+        matches!(self, ElementKind::ScaleBar { division_value: Some(_), .. })
     }
 
     /// Whether this is a table with its fields chosen, its text sized or its header left off

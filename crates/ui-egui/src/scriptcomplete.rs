@@ -1413,7 +1413,7 @@ fn draw_help(ui: &mut Ui, help: &Help, width: f32) {
 /// expression box keys its own offer (`exprcomplete::expr_edit_lines`). Held weakly, never as an address
 /// hashed: rows freed and new ones at their address would pass for the same.
 #[derive(Clone)]
-struct Rows(Vec<std::sync::Weak<Vec<rustgis_engine::data::Feature>>>);
+struct Rows(Vec<std::sync::Weak<rustgis_engine::data::Table>>);
 
 impl Rows {
     fn of(session: &rustgis_engine::Session) -> Self {
@@ -2014,7 +2014,9 @@ mod tests {
         let was = [rows_key(s, &layers), rows_key(s, &commands), rows_key(s, &tables)];
         let id = s.map().layer_by_name("Cities").map(|l| l.id);
         if let Some(l) = id.and_then(|id| s.map_mut().layer_mut(id)) {
-            l.dataset.features.pop();
+            l.dataset.features.edit_rows(|rows| {
+                rows.pop();
+            });
         }
         assert_ne!(rows_key(s, &layers), was[0], "a layer's count, with no command");
         assert_eq!(rows_key(s, &commands), was[1], "a command list: no count in its key");
@@ -2062,7 +2064,9 @@ mod tests {
         let session = &mut h.state_mut().session;
         let id = session.map().layer_by_name("Cities").map(|l| l.id);
         if let Some(l) = id.and_then(|id| session.map_mut().layer_mut(id)) {
-            l.dataset.features.pop();
+            l.dataset.features.edit_rows(|rows| {
+                rows.pop();
+            });
         }
         h.run();
         let (_, read) = said(&h).expect("still open");
@@ -2393,11 +2397,11 @@ mod tests {
         h.event(egui::Event::Text("y".into()));
         h.run_steps(60);
         h.get_by_label("labels.style");
-        // Scroll the box back to its top, away from the cursor: the pointer low in the pane, clear
-        // of the list and its help above the cursor (which a command with many parameters makes
-        // tall), so the wheel scrolls the box rather than the list.
-        let at = h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect().center();
-        h.event(egui::Event::PointerMoved(egui::pos2(at.x, 640.0)));
+        // Scroll near the top of the editor, above the popup next to the cursor at the bottom.
+        let editor = h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect();
+        let hint = h.get_by_label("One command per line: id {json}. Lines starting with # are comments.").rect();
+        h.event(egui::Event::PointerMoved(egui::pos2(editor.center().x, hint.bottom() + 12.0)));
+        h.run();
         h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 100_000.0),

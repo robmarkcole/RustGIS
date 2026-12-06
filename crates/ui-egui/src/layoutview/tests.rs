@@ -18,7 +18,7 @@ fn frame_approximations_are_said_once_a_kind() {
     let said = |n: u32| rustgis_engine::render::ShadowsSaid {
         notices: vec![format!("Roads: {n} dashed line(s) drawn solid").into()],
         keys: vec!["approximated\0Roads\0dashes".to_string()],
-        to_come: false,
+        ..Default::default()
     };
     super::say_frame_shadows(&mut app, &said(5));
     super::say_frame_shadows(&mut app, &said(7));
@@ -662,7 +662,7 @@ fn a_panned_frame_shows_map_beyond_its_edges() {
     // Mid-pan: the frame's map with its overscan is drawn, three frames wide and high.
     let (pid, map) = h.state().layout.pan_preview.clone().expect("a preview while panning");
     assert_eq!(pid, id);
-    let size = map.expect("the frame's map was drawn").size();
+    let size = map.expect("the frame's map was drawn").resolution();
     let frame_px = (e.w as f32 * s * h.ctx.pixels_per_point(), e.h as f32 * s * h.ctx.pixels_per_point());
     assert!(
         (size[0] as f32 - 3.0 * frame_px.0).abs() < 3.0 && (size[1] as f32 - 3.0 * frame_px.1).abs() < 3.0,
@@ -4241,6 +4241,59 @@ fn a_typed_section_name_or_crs_with_no_box_left_is_dropped() {
     super::save_drafts(&mut app);
     assert_eq!((names_and_crs(&app, li, frame), app.session.undo_depth()), before);
     assert!(app.layout.typing.is_empty());
+}
+
+#[test]
+fn moving_the_open_layout_does_not_reopen_format() {
+    let mut app = RustGisApp::with_sample();
+    for name in ["First", "Second"] {
+        app.run("layout.new", json!({"name": name})).unwrap();
+    }
+    let layout = &app.session.project.layouts[app.session.active_layout.unwrap()];
+    app.layout.selected = layout.elements.first().map(|element| element.id);
+    let mut h = format_harness(app);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.right, Some(crate::RightPane::Format));
+    h.state_mut().ui.right = None;
+    h.state_mut().run("layout.move", json!({"name": "Second", "to": 0})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.selected.is_some());
+    assert_eq!(h.state().ui.right, None);
+}
+
+#[test]
+fn moving_a_layout_keeps_the_draft_in_the_open_format_field() {
+    let mut app = RustGisApp::with_sample();
+    for name in ["First", "Second"] {
+        app.run("layout.new", json!({"name": name})).unwrap();
+    }
+    let before = app.session.active_layout.unwrap();
+    let element = app.session.project.layouts[before].elements.iter().find(|e| e.name == "Title").unwrap();
+    let (id, original) = (element.id, element.kind.clone());
+    app.layout.drawn = Some((before, id));
+    app.layout.typing.insert((before, id, "text".into()), "Still typing".into());
+    app.run("layout.move", json!({"name": "Second", "to": 0})).unwrap();
+    let after = app.session.active_layout.unwrap();
+    assert_ne!(before, after);
+    super::save_drafts(&mut app);
+    assert_eq!(app.layout.typing.get(&(after, id, "text".into())).map(String::as_str), Some("Still typing"));
+    assert_eq!(app.session.project.layouts[after].element(id).unwrap().kind, original);
+}
+
+#[test]
+fn nudge_undo_keys_follow_the_layout_when_it_moves() {
+    let mut app = RustGisApp::with_sample();
+    for name in ["First", "Second"] {
+        app.run("layout.new", json!({"name": name})).unwrap();
+    }
+    let active = |app: &RustGisApp| app.session.project.layouts[app.session.active_layout.unwrap()].instance_id();
+    let key = app.layout.nudge_key(active(&app), 1, 0.0);
+    app.run("layout.move", json!({"name": "Second", "to": 0})).unwrap();
+    let same = app.layout.nudge_key(active(&app), 1, 0.2);
+    assert_eq!(same, key);
+    app.run("layout.activate", json!({"name": "First"})).unwrap();
+    let other = app.layout.nudge_key(active(&app), 1, 0.3);
+    assert_ne!(other, key);
 }
 
 /// Text being typed for a layout's element stays that layout's when the layouts change places

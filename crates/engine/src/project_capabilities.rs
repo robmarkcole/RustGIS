@@ -475,6 +475,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-font", command_uses_north_arrow_font),
     ("layout-scale-bar-font", command_uses_scale_bar_font),
     ("layout-scale-bar-halo", command_uses_scale_bar_halo),
+    ("layout-scale-bar-division-value", command_uses_scale_bar_division_value),
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-legend-halo", command_uses_legend_halo),
@@ -492,6 +493,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-patch-shape", command_uses_legend_patch_shape),
+    ("layout-legend-wrap", command_uses_legend_wrap),
     ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-level-style", command_uses_legend_level_style),
     ("layout-legend-level-size", command_uses_legend_level_size),
@@ -507,6 +509,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
     ("label-obstacles", command_sets_obstacles),
+    (super::HEAT_MAP, command_draws_heat_map),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
@@ -514,6 +517,10 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
+    ("layout-day-first-date", command_dates_day_first),
+    ("layout-publication-language", command_writes_publication_language),
+    ("layout-publication-scale", command_gives_publication_scale),
+    ("layout-publication-locator-map", command_gives_publication_locator_map),
     ("layout-text-statistics", command_uses_text_statistics),
     ("layout-publication-parts", command_sets_publication_parts),
     ("layout-publication-legend", command_sets_publication_legend),
@@ -522,6 +529,9 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-terrain-type", command_sets_terrain_type),
     ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
+    ("shaded-relief-light-color", command_colours_light),
+    ("raster-tone-curve", command_sets_tone_curve),
+    ("shaded-relief-adapt", command_sets_adapt),
     ("raster-relief-preset", command_uses_relief_preset),
     ("shaded-relief-texture", command_sets_texture),
     ("layout-publication-crs", command_gives_publication_crs),
@@ -550,6 +560,56 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
         crate::cmd::layer::url_may_be_ascii(name)
     } else {
         rustgis_data::raster::is_ascii_name(name)
+    }
+}
+
+/// A saved `raster.symbology` that colours a Shaded Relief's light (#3772): an older reader runs it
+/// without the keys, saying nothing, so the light would be white. Read as the command reads it:
+/// `null` asks for white, which an older reader draws, a colour it refuses is never saved, and
+/// another renderer reads none. A recorded `raster.reliefPreset` step's settings are read the same way.
+fn command_colours_light(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(params, k).is_ok_and(|c| c.is_some()))
+        }
+        // A recorded preset step holds the preset's settings, which carry the light colours too.
+        "raster.reliefPreset" => params.get("settings").is_some_and(|settings| {
+            ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(settings, k).is_ok_and(|c| c.is_some()))
+        }),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_light)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.curve` or `raster.saveCurve` step (#3148), whatever it sets: an older reader has
+/// no such command, so the step would fail where it runs.
+fn command_sets_tone_curve(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.curve" | "raster.saveCurve" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tone_curve)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.symbology` that adapts a Shaded Relief's light to the landforms (#3149): an older
+/// reader runs it without the key, saying nothing, so ridges along the light would vanish. Read as
+/// the command reads it (its type, and a numeric string is its number): `null` and 0 ask for one
+/// light, which an older reader draws, a turn it refuses is never saved, and another renderer reads
+/// none. A recorded `raster.reliefPreset` step's settings are read the same way.
+fn command_sets_adapt(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && crate::cmd::f(params, "adapt").is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0))
+        }
+        // A recorded preset step holds the preset's settings, which carry the adapted light too.
+        "raster.reliefPreset" => params
+            .get("settings")
+            .and_then(|s| crate::cmd::f(s, "adapt"))
+            .is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0)),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_adapt)),
+        _ => false,
     }
 }
 
@@ -858,6 +918,16 @@ fn command_sets_obstacles(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.aggregation` that draws a heat map (#882 piece 8b): an older reader refuses the
+/// shape, so the command would fail there.
+fn command_draws_heat_map(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.aggregation" => params.get("shape").and_then(Value::as_str) == Some("heatmap"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_draws_heat_map)),
+        _ => false,
+    }
+}
+
 /// A saved `labels.placement` that gives a class a weight other than 5, read as the command reads
 /// it (#2803): an older reader runs it without the key, saying nothing, so the labels would compete
 /// as before. 5 or null is what an older reader keeps.
@@ -1109,6 +1179,23 @@ fn command_uses_legend_patch_shape(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A layout command that gives a legend a width to break its names and labels at (#3854): an
+/// older reader ignores `wrapWidth` and saves the legend again without it, drawing one line each. 0
+/// and `null` ask for what it draws.
+fn command_uses_legend_wrap(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => crate::cmd::layout::legend_wrap_width_param(params).is_ok_and(|w| w.flatten().is_some()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"wrap_width\""], legend_wrap_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_wrap)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend whose names and labels are broken at a width.
+fn legend_wrap_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_wrap_features()
+}
+
 /// Whether a layout element is a legend whose area patches aren't rectangles.
 fn legend_patch_shape_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_patch_shape_features()
@@ -1267,11 +1354,63 @@ fn command_colours_the_page(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A layout command that has a layout's `{date}` read day first (#3740): an older reader prints
+/// it year first. `layout.page`'s `"date"`, or a publication written in a language that dates so.
+fn command_dates_day_first(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.page" => params.get("date").and_then(Value::as_str).is_some_and(|d| d.trim() == "dd/mm/yyyy"),
+        "layout.publication" => {
+            params.get("language").and_then(Value::as_str).and_then(crate::cmd::layout::SheetLanguage::of).is_some_and(|l| l.day_first)
+        }
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout(id, params, &["\"day_first_date\""]).is_some_and(|l| l.day_first_date)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_dates_day_first)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` written in a language other than English (#3740): an older
+/// reader ignores `language` and writes the sheet's words in English.
+fn command_writes_publication_language(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(crate::cmd::layout::SheetLanguage::of)
+            .is_some_and(|l| l != crate::cmd::layout::SheetLanguage::ENGLISH),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_writes_publication_language)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` that asks its main frame for a scale (#3739): an older reader
+/// ignores `scale` and fits the extent at a round one.
+fn command_gives_publication_scale(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params.get("scale").is_some_and(Value::is_number),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_publication_scale)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` that draws its inset locator from another map (#3739): an older
+/// reader ignores `locatorMap` and draws the active map's.
+fn command_gives_publication_locator_map(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params.get("locatorMap").is_some_and(Value::is_string),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_publication_locator_map)),
+        _ => false,
+    }
+}
+
 /// Explicit white has a separate capability because older commands clear it.
 fn command_uses_white_blank_paper(id: &str, params: &Value) -> bool {
     command_sets_blank_paper(id, params, command_uses_white_blank_paper, true)
 }
 
+/// A `map.basemap` command that gives the blank basemap a paper colour other than white (#2532):
+/// an older reader ignores `color` and draws white.
 fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
     command_sets_blank_paper(id, params, command_uses_blank_paper, false)
 }
@@ -1279,7 +1418,10 @@ fn command_uses_blank_paper(id: &str, params: &Value) -> bool {
 fn command_sets_blank_paper(id: &str, params: &Value, scan: fn(&str, &Value) -> bool, white: bool) -> bool {
     match id {
         "map.basemap" => {
-            params.get("name").and_then(Value::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case("blank"))
+            params
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("blank") || n.trim().eq_ignore_ascii_case("none"))
                 && crate::cmd::opaque_color(params, "color")
                     .is_ok_and(|paper| paper.flatten().is_some_and(|color| (color == rustgis_map::Rgba::rgb(255, 255, 255)) == white))
         }
@@ -1799,6 +1941,25 @@ fn command_uses_scale_bar_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+fn scale_bars_with_division_value(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.scale_bar_uses_division_value()
+}
+
+/// A layout command that asks a scale bar for a division's length (#3741): an older reader
+/// fits another bar to its box. A `layout.update` doesn't say what it changes, but only a scale
+/// bar takes the key.
+fn command_uses_scale_bar_division_value(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("divisionValue").is_some_and(Value::is_number),
+        "layout.publication" => params.get("scaleBar").and_then(|b| b.get("divisionValue")).is_some_and(Value::is_number),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"division_value\""], scale_bars_with_division_value)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_scale_bar_division_value)),
+        _ => false,
+    }
+}
+
 fn north_arrows_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.north_arrow_uses_halo()
 }
@@ -2165,6 +2326,26 @@ fn sets_flats(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(_), .. }))
 }
 
+/// Whether a layer colours its Shaded Relief's light (#3772): an older reader would draw it white
+/// and save the layer again without the colours.
+fn colours_light(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| {
+        matches!(&r.style.renderer, RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } if sun_color.is_some() || shadow_color.is_some())
+    })
+}
+
+/// Whether a raster layer has a tone curve (#3148): an older reader would draw it without and save
+/// the layer again without the curve.
+fn sets_tone_curve(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| !r.style.curve.is_identity())
+}
+
+/// Whether a layer adapts its Shaded Relief's light to the landforms (#3149): an older reader would
+/// light it from one azimuth and save the layer again without the setting.
+fn sets_adapt(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { adapt, .. } if *adapt != 0.0))
+}
+
 /// Whether a layer generalises its Shaded Relief (#3145): an older reader would light every
 /// landform and save the layer again without the setting.
 fn sets_generalize(layer: &Layer) -> bool {
@@ -2262,6 +2443,12 @@ fn ascii_grid_crs(layer: &Layer) -> bool {
     })
 }
 
+/// Whether a layer is set to be drawn as a heat map (#882 piece 8b), kept even where it doesn't
+/// apply (a layer that isn't of points), since an older reader would save it as bins.
+fn heat_map(layer: &Layer) -> bool {
+    layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some())
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -2272,9 +2459,13 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_terrain_type(layer), "shaded-relief-terrain-type"),
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
+        (colours_light(layer), "shaded-relief-light-color"),
+        (sets_tone_curve(layer), "raster-tone-curve"),
+        (sets_adapt(layer), "shaded-relief-adapt"),
         (sets_texture(layer), "shaded-relief-texture"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
+        (heat_map(layer), super::HEAT_MAP),
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
@@ -2327,7 +2518,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut ascii_crs = false;
+    let mut light_color = false;
     let mut widths = false;
+    let mut tone_curve = false;
+    let mut adapt = false;
+    let mut heat = false;
     let mut texture = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
@@ -2375,9 +2570,13 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         terrain_type |= map.layers.iter().any(sets_terrain_type);
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
+        light_color |= map.layers.iter().any(colours_light);
+        tone_curve |= map.layers.iter().any(sets_tone_curve);
+        adapt |= map.layers.iter().any(sets_adapt);
         texture |= map.layers.iter().any(sets_texture);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
+        heat |= map.layers.iter().any(heat_map);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
@@ -2408,10 +2607,14 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (terrain_type, "shaded-relief-terrain-type"),
         (flats, "shaded-relief-flats"),
         (generalize, "shaded-relief-generalize"),
+        (light_color, "shaded-relief-light-color"),
+        (tone_curve, "raster-tone-curve"),
+        (adapt, "shaded-relief-adapt"),
         (texture, "shaded-relief-texture"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
+        (heat, super::HEAT_MAP),
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
@@ -2582,6 +2785,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_font), "layout-north-arrow-font"),
         (elements().any(scale_bars_with_font), "layout-scale-bar-font"),
         (elements().any(scale_bars_with_halo), "layout-scale-bar-halo"),
+        (elements().any(scale_bars_with_division_value), "layout-scale-bar-division-value"),
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
@@ -2597,6 +2801,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legend_patch_shape_features), "layout-legend-patch-shape"),
+        (elements().any(legend_wrap_features), "layout-legend-wrap"),
         (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legends_with_styles), "layout-legend-level-style"),
         (elements().any(legends_with_sized_levels), "layout-legend-level-size"),
@@ -2609,6 +2814,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
+        (layouts.iter().any(|l| l.day_first_date), "layout-day-first-date"),
         (elements().any(text_statistics), "layout-text-statistics"),
     ]
     .into_iter()
@@ -3095,6 +3301,10 @@ mod tests {
             "shaded-relief-texture" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
             }
+            "raster-tone-curve" if wanted => Project::from_json(include_str!("../../../schema/fixtures/raster_tone_curve.rgis")).unwrap(),
+            "shaded-relief-adapt" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap()
+            }
             _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
@@ -3114,6 +3324,9 @@ mod tests {
             }
             "layout-legend-patch-shape" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "patchShape": "circle"})).unwrap();
+            }
+            "layout-legend-wrap" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "wrapWidth": 30})).unwrap();
             }
             "layout-legend-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "font": "serif"})).unwrap();
@@ -3166,8 +3379,11 @@ mod tests {
             "label-obstacles",
             "shaded-relief-generalize",
             "shaded-relief-texture",
+            "raster-tone-curve",
+            "shaded-relief-adapt",
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
+            "layout-legend-wrap",
             "layout-legend-font",
             "layout-legend-level-style",
             "layout-legend-level-size",
@@ -3653,6 +3869,7 @@ mod tests {
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
+            (&["layout-legend-wrap"], "layout.update", json!({"element": 1, "wrapWidth": 30})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
             (&["layout-legend-level-style", "layout-legend-level-size"], "layout.update", json!({"element": 1, "labelSizeFactor": 2})),
@@ -3665,6 +3882,7 @@ mod tests {
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
+            (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
@@ -3672,6 +3890,10 @@ mod tests {
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["tile-style-file"], "map.addTiles", json!({"url": "/data/maps/style.json"})),
             (&["layout-page-color"], "layout.page", json!({"color": "#0B1B2B"})),
+            (&["layout-day-first-date"], "layout.page", json!({"date": "dd/mm/yyyy"})),
+            (&["layout-day-first-date", "layout-publication-language"], "layout.publication", json!({"language": "pt"})),
+            (&["layout-publication-scale"], "layout.publication", json!({"scale": 9000})),
+            (&["layout-publication-locator-map"], "layout.publication", json!({"locator": "inset", "locatorMap": "Context"})),
             (&["layout-text-statistics"], "layout.addElement", json!({"kind": "text", "text": "{count:Cities}"})),
             (&["layout-publication-parts"], "layout.publication", json!({"grid": "none"})),
             (&["layout-publication-legend"], "layout.publication", json!({"legend": "none"})),
@@ -3697,9 +3919,41 @@ mod tests {
             // the default's; false, null and an amount of 0 are the none an older reader draws, and
             // a refused one is never saved.
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0.5, "size": 4}})),
+            (&["shaded-relief-light-color"], "raster.symbology", json!({"type": "shadedRelief", "sunColor": "#FFFBF3"})),
+            (&["shaded-relief-light-color"], "raster.symbology", json!({"type": "shadedRelief", "shadowColor": "#95A7BB"})),
+            // White (null), a colour refused and another renderer: what an older reader draws.
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "sunColor": null, "shadowColor": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "sunColor": "#000000"})),
+            (&[], "raster.symbology", json!({"type": "stretch", "sunColor": "#FFFBF3"})),
             // Commands an older reader doesn't have, whatever they are given.
             (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
             (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
+            // A recorded preset step whose settings colour the light needs that too; white (null)
+            // and a colour refused don't.
+            (
+                &["shaded-relief-light-color", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"sunColor": "#FFFBF3"}}),
+            ),
+            (
+                &["raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"sunColor": null, "shadowColor": null}}),
+            ),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"shadowColor": "#000000"}})),
+            // A command an older reader doesn't have, whatever it is given.
+            (&["raster-tone-curve"], "raster.curve", json!({"reset": true})),
+            (&["raster-tone-curve"], "raster.saveCurve", json!({"path": "c.acv"})),
+            (&["shaded-relief-adapt"], "raster.symbology", json!({"type": "shadedRelief", "adapt": 30})),
+            // null, 0, a turn refused and another renderer light from one azimuth, as an older reader does.
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": "0"})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": 60})),
+            (&[], "raster.symbology", json!({"type": "stretch", "adapt": 30})),
+            // A recorded preset step whose settings adapt the light needs that too; none, null or 0 don't.
+            (&["shaded-relief-adapt", "raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": 30}})),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": 0}})),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"adapt": null}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),
@@ -3749,6 +4003,7 @@ mod tests {
             (&["layout-north-arrow-font"], "layout.addElement", json!({"kind": "northArrow", "font": "serif"})),
             (&["layout-scale-bar-font"], "layout.addElement", json!({"kind": "scaleBar", "font": "serif"})),
             (&["layout-scale-bar-halo"], "layout.addElement", json!({"kind": "scaleBar", "halo": true})),
+            (&["layout-scale-bar-division-value"], "layout.addElement", json!({"kind": "scaleBar", "divisionValue": 200})),
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
@@ -4059,11 +4314,13 @@ mod tests {
             "layout-text-halo",
             "layout-element-rotation",
             "layout-legend-halo",
+            "layout-scale-bar-division-value",
             "layout-grid-halo",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
             "layout-page-color",
+            "layout-day-first-date",
         ] {
             assert!(imported.contains(capability), "no layout fixture asks for {capability}");
         }
@@ -6305,13 +6562,17 @@ mod tests {
             "terrain_type",
             "flats",
             "generalize",
+            "adapt",
             "texture",
+            "sun_color",
+            "shadow_color",
         ] {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
                 "flats" => json!({"amount": 0.0, "size": 6}),
                 "balanced" => json!(true),
+                "sun_color" | "shadow_color" => serde_json::to_value(rustgis_map::Rgba::rgb(0xFF, 0xFB, 0xF3)).unwrap(),
                 _ => json!(0.4),
             };
             let layer: Layer = serde_json::from_value(value).unwrap();
@@ -6329,7 +6590,9 @@ mod tests {
                     "terrain_type" => "shaded-relief-terrain-type",
                     "flats" => "shaded-relief-flats",
                     "generalize" => "shaded-relief-generalize",
+                    "adapt" => "shaded-relief-adapt",
                     "texture" => "shaded-relief-texture",
+                    "sun_color" | "shadow_color" => "shaded-relief-light-color",
                     _ => "shaded-relief-effects",
                 };
                 assert_eq!(document["requires"], json!([needs]), "{field}: {document}");

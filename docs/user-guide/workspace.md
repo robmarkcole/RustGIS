@@ -450,10 +450,15 @@ their fill, outline and rounded corners; and lines and polygons as straight line
 edges, with arrowheads. Scale bars, north arrows and map overviews show the frame of the map item
 they follow, on their page: a scale bar in RustGIS's nearest style (a single box, ticks or a
 stepped line), with its label placement and, within what RustGIS takes, its units (metres,
-kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions, text
-size and unit label, each change noted; its division values chosen anew to fit its box, noted; a
-numeric scale bar as a text printing `{scale}`, the scale of the layout's first map (noted when it
-follows another); a north arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
+kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions (several
+before zero, which QGIS splits one division into, drawn each whole), text size and unit label, each
+change noted; its fixed division length kept in a length unit RustGIS
+reads (in metres where RustGIS chooses the units; a bar this makes longer than its box drawn past
+its right edge, noted), and other division values (a bar QGIS fits to
+its width, one in degrees, map units, inches or another unit RustGIS doesn't convert, or a length
+missing, zero or out of range) chosen anew to fit its box, noted; a numeric scale bar as a text
+printing `{scale}`, the scale of the layout's first map (noted when it follows another); a north
+arrow (QGIS's is a picture) as RustGIS's arrow, noted; an overview as an
 extent indicator in its outline's colour, its fill noted. A legend lists the project's layers with
 every class, or, filtered by its map, what the map draws, or its own list of layers in its order
 (the project's others left out) under its own names for them; it takes its rows' text size and
@@ -467,7 +472,7 @@ degrees a graticule, else a measured grid in its coordinate system, with its ste
 millimetres or centimetres on the page as map units at the map's scale when the grid is in its
 map's coordinate system, else RustGIS's own), lines, ticks inside the map and their length, line
 colour and width, and its annotations' sides (following a map turned a quarter), direction, format
-and size. A grid with no step across or up, unless fitted to the page, draws no lines in QGIS and
+and size. A grid with no step in either direction, unless fitted to the page, draws no lines in QGIS and
 isn't read (a zebra, line border or nautical frame it has, which QGIS still draws, is noted): the
 next grid shown is taken instead. Further grids, zebra, line border and nautical frames, crosses
 and markers (drawn as lines), ticks or annotations outside the map (drawn inside), offsets,
@@ -821,3 +826,5 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this
   computer, or in this browser for the web app. Opening files from the command line starts a blank
   map.
+  The Project › Start page's **Recent Projects** list (the desktop app, [see Projects](index.md#projects)) is
+  kept the same way and doesn't change what RustGIS opens with.

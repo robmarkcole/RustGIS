@@ -137,6 +137,13 @@ saved step, where `false`, `null` and an amount of 0 are none),
 over `generalize` metres, left out at 0, or set by a saved step's `"generalize"` on a Shaded
 Relief, where 0 and `null` are none, or held by a style, layer, map or project a saved step gives
 inline),
+`shaded-relief-light-color` (a Shaded Relief's coloured light, a sun or shadow colour stored or set by a
+saved step or a recorded relief preset's settings; `null` is white),
+`raster-tone-curve` (a raster layer's tone curve, stored when it changes a tone, or a saved
+`raster.curve` or `raster.saveCurve` step, which an older reader doesn't have),
+`shaded-relief-adapt` (a Shaded Relief's light adapted to the landforms, stored as `adapt`, left out
+at 0, or set by a saved step's `"adapt"` on a Shaded Relief or in a recorded relief preset's
+settings, where 0 and `null` are one light),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
@@ -395,6 +402,14 @@ such a bar and a saved `project.openText` whose project needs it. A saved `layou
 for the reason given for a north arrow's font. A halo turned off keeps its colour and width without
 requiring it: an older reader draws the same bar and, saving it again, forgets only those.
 
+Projects with a layout scale bar whose divisions have a length asked for (`division_value` on a
+scale bar, #3741) require `layout-scale-bar-division-value`, so an older reader refuses them
+instead of fitting another bar to the box and saving it again without the length. Saved
+`layout.addElement` and `layout.update` commands with a `divisionValue`, and a saved
+`layout.publication` whose `scaleBar` has one, require it too, as do a saved `layout.import` or
+`report.existingTemplate` carrying such a bar and a saved `project.openText` whose project needs
+it. `null` needs nothing.
+
 Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow) require
 `layout-north-arrow-halo`, so an older reader refuses them instead of drawing the `N` bare and
 saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
@@ -498,6 +513,13 @@ and saving the legend again without the shape (#3835). Saved `layout.addElement`
 and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
 legend requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a legend whose names and labels are broken at a width (`wrap_width` on a legend
+element) require `layout-legend-wrap`, so an older reader refuses them instead of drawing one line
+each and saving the legend again without the width (#3854). Saved `layout.addElement` and
+`layout.update` commands whose `wrapWidth` is a width require it too; 0 and `null` need nothing. A
+saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
+layout file (`.rgislayout`) with one lists it in its header.
+
 Projects with a legend whose title, layer names or class labels have a weight or a colour of their
 own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses
 them instead of drawing the usual weights in the legend's ink and saving the legend again without
@@ -600,6 +622,12 @@ too: a saved `layout.update` can't tell whose they are, so a number there requir
 (`.rgislayout`) with such a bar lists it in its header, so an older reader refuses the file too.
 A scale bar's text size isn't one of its details: it requires `layout-text-size`, as above.
 
+Projects with a layout whose `{date}` reads day first (`day_first_date` on the layout, #3740)
+require `layout-day-first-date`, so an older reader refuses them instead of printing the date year
+first and saving the layout again without. A saved `layout.page` with `"date": "dd/mm/yyyy"`, a
+saved `layout.publication` in a language that dates so (`pt`, `es`), and a saved `layout.import`
+whose `text` has such a layout require it too.
+
 Projects with a layout whose page isn't white (`paper` on the layout, #2855) require
 `layout-page-color`, so an older reader refuses them instead of opening the page white and saving
 it again without its colour. A saved `layout.page` that gives a `color` other than white requires
@@ -653,6 +681,13 @@ an empty `exclude` need nothing.
 A saved `layout.publication` that gives its extent in the map's coordinate system (`crs`, #3322)
 requires `layout-publication-crs`, so an older reader refuses it instead of reading the extent as
 degrees. A `crs` of `null` needs nothing.
+
+A saved `layout.publication` that asks for its main frame's `scale` (#3739) requires
+`layout-publication-scale`, so an older reader refuses it instead of fitting the extent at a round
+scale; one with a `locatorMap` requires `layout-publication-locator-map`, so an older reader refuses
+it instead of drawing the active map in the inset. One written in a `language` other than English
+(#3740) requires `layout-publication-language`, so an older reader refuses it instead of writing
+the sheet's words in English. `null` needs none of them.
 
 ## New dependencies
 

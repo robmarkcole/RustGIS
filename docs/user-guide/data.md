@@ -1796,8 +1796,49 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | --- | --- |
 | Style › Visibility Range, Effects | Scale range, transparency |
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
-| Style › Enhancement | Brightness, contrast, gamma |
+| Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+**Curve** (`raster.curve`) gives a raster layer a tone curve: points that map the tones it draws
+(0 to 255) to new ones, so you can lift the darkest shadows without greying the lit slopes, or
+steepen only the mid-tones. It acts on the layer's final colours, after its symbology (Shaded
+Relief included) and brightness, contrast and gamma. The Symbology pane's **Curve** section shows
+it over a histogram of the tones the layer draws before it (a Shaded Relief's histogram is worked
+out from its sun alone, so it is close to the drawn one, not equal; with dynamic range adjustment
+the map stretches the pixels in view, while the histogram reads the whole raster): drag a point to move it,
+double-click to add one, right-click a point to remove it. **Channel** picks the composite (**All**,
+every colour channel) or **Red**, **Green** or **Blue** alone; each channel's own curve applies
+first, then the composite. **Reset** puts the channel back to a straight line, **Reset All** every
+channel.
+
+The points are joined by a monotone cubic (Fritsch and Carlson, 1980), so between two points the
+curve never overshoots or turns a tone back; before the first point and past the last it keeps
+their tones. A curve has 2 to 19 points, each input once: 19 is the most a Photoshop curves file holds for a
+curve, so every curve saves.
+
+```json
+{"layer": "relief", "points": [[0, 30], [64, 70], [192, 200], [255, 255]], "channel": "all"}
+```
+
+**Open…** (`"path": "*.acv"`, or the file's contents as base64 `"data"` in the browser) reads a
+Photoshop curves file: its composite, red, green and blue curves replace the layer's. The file
+doesn't record the image's colour mode, so curves listed in order are read as composite, red, green
+and blue whatever they were made for: a CMYK file's cyan, magenta and yellow curves are applied to
+red, green and blue. A version 1 file whose header is a bitmap of channels sends each curve to the
+channel its bit names. A `Crv ` extension after the curves names each curve's channel: each channel
+it names takes its curve, and one it doesn't name keeps the curve before it. A file with other
+bytes after its curves is refused. Curves with no channel here (past the fourth, or a slot past
+blue) that change tones, and a curve the extension replaces with another for its channel, are
+counted and said (`dropped.curve`). Save curves from an RGB image to
+bring them here. On the desktop, a curves file dropped on the window, added with Add Data or given
+on the command line opens the same way, as the selected raster layer's tone curve.
+**Save…** (`raster.saveCurve`, `"path": "*.acv"`) writes the layer's curves as one, a channel
+without a curve as the straight line, so the curve moves between RustGIS and an image editor.
+Photoshop joins the points with its own spline, so between points the two can differ by a few
+tones. A project that holds a curve needs a RustGIS that draws one: an older one refuses it.
+A legend's class swatches (Classify, Unique Values, a colour table) show the colours the map draws,
+after brightness, contrast, gamma and the curve; the Layers pane's ramp bar shows the ramp itself,
+while a layout's colour bar shows the colours the map draws.
 
 **See-through cells** of an image with an alpha band (RGBA, or grey and alpha) are left out of
 its colour bands' statistics. These are the cells the map draws fully see-through: an alpha of no
@@ -1821,7 +1862,11 @@ drawn as they are, or a no-data the file doesn't declare, such as −32768, whic
 cliffs. Check DEM (`checkDem`, see [Checking an elevation
 model](analysis.md#checking-an-elevation-model)) finds where they are, and `raster.mask` hides
 those that aren't terrain. A change of the relief's light, such as its azimuth or shadow, posts no
-notice again.
+notice again. A Shaded Relief that arrives with a project, an imported map, a layer file or an
+offline area's map posts the same notice, and one whose model is downloaded whole after it opens
+(an S3 or login-protected address) posts it when the cells land. Several such layers that arrive
+together, or whose cells land at the same moment, share one notice, which counts them and names the
+first five with their values; downloads that finish at different moments each post their own.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge
@@ -1959,10 +2004,48 @@ said, and an export refuses it: a smaller size or view draws it whole. A value o
 in a file written by hand is set to the nearest and said as it opens. In a script,
 `"generalize": 90` sets it, and `null` or 0 removes it.
 
+**Coloured light**, on a Shaded Relief layer (`raster.symbology` `"sunColor"` and `"shadowColor"`,
+colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct light by the sun
+colour, and the ambient and fill light, which come from the sky, by the shadow colour. Hand-shaded relief
+maps have long drawn lit slopes warm and shaded ones cool; the difference of temperature can make
+the volume read more strongly than brightness alone.
+
+Each colour is scaled to unit luminance (Rec. 709 weights on the sRGB values) before it is used, so
+on a grey relief (no ramp or a grey ramp colour, and no rock or a grey rock colour; the default
+rock, `#B2ACA4`, isn't grey) it changes the light's hue, not its brightness, before brightness,
+contrast, gamma and a tone curve adjust the colour after the light. Any grey light colour, including
+`#FFFFFF`, is white light and draws as none does, but is saved, so the project needs a RustGIS that
+draws coloured light. The other settings (ambient, balanced light, aerial perspective) keep setting
+how bright the relief is.
+
+A saturated colour's factor for its own channel is well above 1 (blue's for `#0000FF` is about 14):
+where a channel would be lit past white, the colour is brought back toward the grey of its own
+luminance, not clipped alone, so it keeps its brightness. Where the light is brightest, a strongly
+coloured sun washes out to white for the same reason: brightness is kept before hue. On a coloured
+ramp each channel is lit by its own factor, so a light colour far from the ramp's (a blue sun on a
+red ramp) does change its brightness. Each channel is the ramp's colour times *ambient × shadow +
+direct × sun + fill × shadow*.
+
+The **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a
+shadow of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The
+aerial haze and the rock setting are unchanged, but rock is blended into the colour before the
+light, so the rock drawn is lit, and tinted, like the ground around it. A layout's colour bar draws
+its colours through the same light, so it shows them tinted too: under the balanced light it is the
+colour of flat ground, and under the plain light it is drawn in full light, so with a coloured sun
+it can be brighter, and of a different hue, than flat ground on the map.
+
+A colour left out of a `raster.symbology` call keeps its current value; `null` clears it to white,
+which is also what a relief that never set one draws: today's pixels. `#FFFFFF` draws exactly as
+`null` does. Black, which has no hue to scale, is refused (a colour with only some channels at 0,
+such as `#000001`, is taken as given). A black or see-through colour a project file holds is drawn
+and kept as white or opaque, said as it opens (`changed.repaired`). A project that sets one needs a
+RustGIS that draws it.
+
 **Relief presets**, at the top of a Shaded Relief layer's settings in the Symbology pane, light it
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
-terrain type, flat-area detail, generalisation, texture shading and rock. A setting a preset
+terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms,
+coloured light (the sun and shadow colours) and rock. A setting a preset
 leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
 resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
 A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an
@@ -2018,6 +2101,33 @@ value outside 0 to 1 is refused; in a file written by hand it is set to the near
 below 0 or not a number, none) and said as it opens. In a script, `"texture": 0.6` sets it, and
 `null` or 0 removes it; a saved step that sets it needs a RustGIS that draws it
 (`shaded-relief-texture`). It is saved with the project only when set.
+
+**Adapt light to landforms**, on a Shaded Relief layer (`raster.symbology` `"adapt"`, 0 to 45
+degrees), turns the light locally so the major landforms are lit across, as manual relief artists of
+the Swiss school do. A ridge or scarp running along the light is lit equally on both sides and
+vanishes; with this setting the light turns toward its face, or its back, whichever is nearer the
+sun's azimuth, by at most that many degrees, so one flank comes out lit and the other shaded. The
+landforms are read from the heights generalised with a Gaussian of 8 cells, so gullies don't turn
+the light. Each cell's landform axis is weighted by its generalised slope (fully from 10°, not at
+all on flat ground) and the axes are smoothed with that weight, so gentle ground follows the slopes
+around it; the turn is worked out from them, at most the setting where a landform runs along the
+light, and smoothed over 4 cells, so the light changes gradually. On
+a ridge exactly along the light either turn serves, and the light may turn either way. The method
+follows Marston and Jenny (2015, *Improving the representation of major landforms in analytical
+relief shading*). The fill light turns with the sun; cast shadows keep the sun's own azimuth. Up to
+about 30° is a sensible limit (a rule of thumb, not measured): a large turn brings the light round
+toward the south in places, which can make the relief harder to read. 0, the default, lights everything from one azimuth;
+below about a third of a degree (the turn is held in steps of 45/127°), no cell turns. The turns are
+worked out once for the layer's band, mask, azimuth and setting, off the map's frame on the desktop
+(like cast shadows: drawn without them for the moment that takes, then with them; an export run
+in the background waits, while one drawn on the interface's thread, such as a script's, is written
+with one light and a warning that the turns were still to come: export it again once they have
+landed); they hold about 6 times the band's memory while worked out (more for a raster a row or a
+column wide) and a byte a cell after, and a DEM past the memory planned for them is drawn with one
+light, which is said; a raster archive export refuses it then, as it does when cast shadows can't
+be worked out, rather than write the archive without them. In the browser they are worked out for rasters of at most 500,000 cells. A
+value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
+(`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

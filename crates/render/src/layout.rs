@@ -782,7 +782,7 @@ fn draw_page(
         // Its background under its content (#2257), on the whole page only: an element drawn
         // alone is an SVG's picture of it, whose background the SVG writes as a shape of its own.
         if element.is_none() {
-            draw_background(&mut pm, e, k, (f64::from(bounds.x()), f64::from(bounds.y())));
+            draw_background(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())));
         }
         let (x, y, ew, eh) =
             ((e.x * k - f64::from(bounds.x())) as f32, (e.y * k - f64::from(bounds.y())) as f32, (e.w * k) as f32, (e.h * k) as f32);
@@ -993,6 +993,7 @@ fn draw_page(
                 patch_width,
                 patch_height,
                 patch_shape,
+                wrap_width,
                 font,
                 font_name,
                 styles,
@@ -1040,6 +1041,7 @@ fn draw_page(
                         text_size: *text_size,
                         sizes: *sizes,
                         patch: Patch { shape: patch_shape.kept(), ..Patch::new(*patch_width, *patch_height) },
+                        wrap: *wrap_width,
                         face: legend_face(*font, font_name.as_deref()),
                         styles: *styles,
                         halo: *halo,
@@ -1268,9 +1270,9 @@ fn dashed(stroke: Stroke, dash: Option<&rustgis_map::symbology::Dash>, ppp: f64,
 /// An element's background (#2257): its box grown by the padding, at `k` pixels a millimetre from
 /// `origin` (pixels), filled, outlined when the outline has a width, its corners rounded, turned
 /// about the element's centre as the element is.
-fn draw_background(pm: &mut Canvas, e: &rustgis_map::layout::Element, k: f64, origin: (f64, f64)) {
+fn draw_background(pm: &mut Canvas, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64, origin: (f64, f64)) {
     let Some(b) = e.background else { return };
-    let (bx, by, bw, bh) = e.background_box();
+    let (bx, by, bw, bh) = drawn_background_box(layout, maps, e, k);
     let Some(r) =
         Rect::from_xywh((bx * k - origin.0) as f32, (by * k - origin.1) as f32, ((bw * k) as f32).max(1.0), ((bh * k) as f32).max(1.0))
     else {
@@ -1538,6 +1540,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
             patch_shape: Default::default(),
+            wrap_width: None,
             font: Default::default(),
             font_name: None,
             styles: Default::default(),

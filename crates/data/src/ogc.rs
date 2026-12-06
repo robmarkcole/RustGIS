@@ -4259,7 +4259,7 @@ pub enum Step {
     Done(Vec<u8>, Option<String>),
     /// An ArcGIS layer read in protocol buffer pages (`f=pbf`, see [`begin_with_pbf`]): its
     /// features, what reading them said, and a note when some were left unread.
-    Decoded(Box<crate::Dataset>, crate::ReadReport, Option<String>),
+    Decoded(Box<crate::Dataset>, Box<crate::ReadReport>, Option<String>),
     /// The features couldn't be fetched at all: why.
     Failed(String),
 }
@@ -4429,12 +4429,9 @@ fn first_value(features: &[Box<RawValue>]) -> Option<serde_json::Value> {
 /// (ids are numbered within each page, two pages may start with the same row, and a page sent
 /// again may be cut shorter by the limit).
 fn first_mark(page: &crate::esripbf::Page) -> Option<serde_json::Value> {
-    let f = page.dataset.features.first()?;
-    let id = page
-        .object_id_field
-        .and_then(|i| f.attrs.get(i))
-        .filter(|id| **id != crate::Value::Null)
-        .and_then(|id| serde_json::to_value(id).ok());
+    let f = page.dataset.features.row(0)?;
+    let id =
+        page.object_id_field.and_then(|i| f.get(i)).filter(|id| **id != crate::Value::Null).and_then(|id| serde_json::to_value(id).ok());
     id.or_else(|| Some(serde_json::Value::String(format!("{:016x}", page.fingerprint))))
 }
 
@@ -5159,7 +5156,7 @@ impl Pages {
         let max = self.max;
         self.features.truncate(max);
         if let Some((ds, ..)) = &mut self.decoded {
-            ds.features.truncate(max);
+            ds.features.truncate_rows(max);
         }
         // Not through `stop`, whose "N WFS features read:" would say the count twice.
         let note = match self.phase {
@@ -5235,7 +5232,7 @@ impl Pages {
                 }
             }
             report.messages.extend(losses.messages());
-            return Step::Decoded(Box::new(ds), report, note);
+            return Step::Decoded(Box::new(ds), Box::new(report), note);
         }
         // Done before a page was read (a limit of none).
         if self.doc.is_null() {
@@ -5653,7 +5650,7 @@ struct PlacedAs {
 }
 
 fn placed_as(ds: &crate::Dataset, losses: &crate::esripbf::Losses, asked: Option<crate::raster::Crs>) -> Option<PlacedAs> {
-    if !ds.features.iter().any(|f| f.geometry.is_some()) {
+    if !ds.features.rows().any(|f| f.geometry().is_some()) {
         return None;
     }
     let projected_asked = asked.is_some();
@@ -6955,7 +6952,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { page.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -7067,7 +7064,7 @@ mod tests {
                         };
                         step = (*pages).land(Ok(a));
                     }
-                    Step::Decoded(ds, report, note) => break (*ds, report, note),
+                    Step::Decoded(ds, report, note) => break (*ds, *report, note),
                     other => panic!("{other:?}"),
                 }
             };
@@ -7164,7 +7161,7 @@ mod tests {
                     };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -7193,7 +7190,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { bad_wkt.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -7212,7 +7209,7 @@ mod tests {
                     let a = if pages.next_url().contains("/query") { degrees.clone() } else { layer.to_vec() };
                     step = (*pages).land(Ok(a));
                 }
-                Step::Decoded(ds, report, _) => break (*ds, report),
+                Step::Decoded(ds, report, _) => break (*ds, *report),
                 other => panic!("{other:?}"),
             }
         };
@@ -8486,7 +8483,7 @@ mod tests {
         let blank = |ids: &[u64]| {
             let mut p = page(ids, lonlat, point);
             let i = p.object_id_field.unwrap();
-            p.dataset.features[0].attrs[i] = crate::Value::Null;
+            p.dataset.features.set_value(0, i, crate::Value::Null);
             p
         };
         let Step::Fetch(first) = fresh().join_page(blank(&[0, 1])) else { panic!("the first page") };
