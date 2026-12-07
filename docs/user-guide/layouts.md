@@ -19,7 +19,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 
 - **Publication layouts**: Home › New Layout › **Publication Layout** builds a finished sheet or
   figure of the map view in one step, with `layout.publication` behind it:
-  - **Sheets** (on every page size New Layout lists: Letter, Legal, Tabloid and A5 to A0,
+  - **Paper sheets** (Letter, Legal, Tabloid and A5 to A0,
     portrait or landscape; the menu lists the sizes, each with its styles under Portrait and
     under Landscape): a frame and margin, the title and subtitle,
     the map, and a footer of two boxed columns (sources, and the cartographic reference; one
@@ -35,6 +35,21 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     against north to south, on the map's projection, with the room the style leaves the map. The
     result names the profile chosen (`"profile": "a4-landscape"`); give it with its orientation
     (`"a4-portrait"`) to have the other.
+  - **Slides**: `slide-16x9` (about 338.67 × 190.5 mm) and `slide-4x3`
+    (254 × 190.5 mm) are fixed landscape canvases. They default to **Panel**, with the map
+    beside the title, locator, legend and reference; every sheet style can also be chosen
+    explicitly. Titles are 30 pt, subtitles 16 pt, and footer captions at least 12 pt. Margins
+    keep their own scale, so larger text does not enlarge the decorative spacing. Unlike paper
+    Panel and Editorial layouts, slides do not shorten their canvas to fit a wide map: their
+    aspect ratio stays 16:9 or 4:3 for export. At 96 dpi these sizes export to 1280 × 720 or
+    960 × 720 pixels. Choose them in the wizard's **Size** step (Landscape is fixed), or in
+    **New Layout** and **Page Size** for a blank or existing layout. A portrait canvas can use
+    custom width and height instead of a slide preset.
+
+    ```text
+    layout.publication={"profile": "slide-16x9", "title": "Europe at a glance", "extent": [-10, 35, 30, 60]}
+    ```
+
   - **Figures** for a journal (90, 140 or 190 mm wide, as tall as the map's shape asks) or a
     thesis (160 × 225 or 160 × 110 mm): the map edge to edge with a line of its projection and
     datum under it, at 7 pt. A figure's title and sources belong in its caption, so they are

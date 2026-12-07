@@ -3,6 +3,9 @@ use super::*;
 
 /// The size step: a sheet on any page size New Layout offers, turned as asked, or a figure.
 pub(super) fn size_step(ui: &mut egui::Ui, d: &mut Draft) {
+    let previous = d.size.clone();
+    let accent = Tokens::get(ui.ctx()).accent;
+    let chosen_accent = d.chosen_accent(accent);
     egui::Grid::new("publication_wizard_size").num_columns(2).spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
         let label = ui.label(tl!("Size"));
         egui::ComboBox::from_id_salt("publication_wizard_size_pick")
@@ -20,8 +23,19 @@ pub(super) fn size_step(ui: &mut egui::Ui, d: &mut Draft) {
             .response
             .labelled_by(label.id);
         ui.end_row();
+        let slide = rustgis_engine::map::layout::is_slide_page(&d.size);
+        let previous_default = if rustgis_engine::map::layout::is_slide_page(&previous) { "panel" } else { "classic" };
+        if d.size != previous && !d.style_chosen && d.style == previous_default {
+            d.style = if slide { "panel" } else { "classic" }.into();
+            if d.accent.is_some() && chosen_accent.is_none() {
+                d.accent = Some(style_accent(&d.style, accent));
+            }
+        }
+        if slide {
+            d.orientation = Orientation::Landscape;
+        }
         ui.label(tl!("Orientation"));
-        ui.add_enabled_ui(!d.figure(), |ui| {
+        ui.add_enabled_ui(!d.figure() && !slide, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.radio_value(&mut d.orientation, Orientation::Auto, tl!("Auto")).on_hover_text(tl!("The way the map comes out larger."));
                 ui.radio_value(&mut d.orientation, Orientation::Portrait, tl!("Portrait"));
@@ -30,6 +44,9 @@ pub(super) fn size_step(ui: &mut egui::Ui, d: &mut Draft) {
         });
         ui.end_row();
     });
+    if rustgis_engine::map::layout::is_slide_page(&d.size) {
+        ui.label(tl!("Slide presets are landscape only."));
+    }
     if d.figure() {
         figure_note(ui);
     }
@@ -39,6 +56,55 @@ pub(super) fn size_step(ui: &mut egui::Ui, d: &mut Draft) {
 mod tests {
     use super::harness::*;
     use super::*;
+
+    #[test]
+    fn slide_wizard_offers_slides_and_preserves_an_explicit_style() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = app();
+        open(&mut app);
+        let mut h = harness(app);
+        h.get_by_role(Role::ComboBox).click();
+        h.run_steps(4);
+        h.get_by_label(&size_label("slide-16x9")).scroll_to_me();
+        h.run_steps(4);
+        h.get_by_label(&size_label("slide-16x9")).click();
+        h.run_steps(4);
+        let d = h.state().dialogs.publication.as_ref().unwrap();
+        assert_eq!(d.style, "panel");
+        assert_eq!(d.params()["profile"], "slide-16x9");
+        assert_eq!(d.orientation, Orientation::Landscape);
+        assert!(h.get_by_label("Portrait").accesskit_node().is_disabled());
+        h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Style;
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::RadioButton, "Classic").click();
+        h.run_steps(4);
+        h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Size;
+        h.run_steps(4);
+        h.get_by_role(Role::ComboBox).click();
+        h.run_steps(4);
+        h.get_by_label(&size_label("slide-4x3")).scroll_to_me();
+        h.run_steps(4);
+        h.get_by_label(&size_label("slide-4x3")).click();
+        h.run_steps(4);
+        let d = h.state().dialogs.publication.as_ref().unwrap();
+        assert_eq!(d.params()["style"], "classic");
+        assert_eq!(d.params()["profile"], "slide-4x3");
+    }
+
+    #[test]
+    fn slide_wizard_keeps_the_fixed_profile_despite_a_stale_orientation() {
+        let mut app = app();
+        open(&mut app);
+        for size in ["slide-16x9", "slide-4x3"] {
+            for orientation in [Orientation::Auto, Orientation::Portrait, Orientation::Landscape] {
+                let d = app.dialogs.publication.as_mut().unwrap();
+                d.size = size.into();
+                d.orientation = orientation;
+                assert_eq!(d.params()["profile"], size);
+            }
+        }
+    }
 
     /// A figure is made from its size alone, through the same command, and Undo takes it away.
     #[test]
