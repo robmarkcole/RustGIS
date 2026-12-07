@@ -1821,6 +1821,9 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
 position on the stretch without rounding that position to a 256-step grid. Continuous ramps
 interpolate between their stops, so closely spaced stops remain distinct even over wide custom bounds.
+Qualitative ramps still choose a single swatch without blending, but Stretch and Shaded Relief
+may choose a different swatch near a boundary than older versions that rounded the position.
+Classify keeps its explicit class breaks and swatch assignments.
 The output colour channels are still 8-bit; brightness, contrast, gamma and the tone curve apply
 after the ramp.
 

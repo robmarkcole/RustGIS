@@ -3784,6 +3784,47 @@ mod tests {
         assert_eq!(Colorizer::new(&style, &r, None).color(&[1.0 / 512.0], None), None);
     }
 
+    #[test]
+    fn qualitative_stretch_uses_exact_boundary_positions() {
+        let (r, mut style) = heights_relief(RasterRenderer::Stretch { band: 0, ramp: Ramp::Harbour, invert: false });
+        // Harbour's first swatch boundary is at 100 / 18; these fractional inputs straddle it.
+        let c = Colorizer::new(&style, &r, None);
+        assert_eq!(c.color(&[5.55], None), Some([0x3B, 0x7D, 0xD8, 255]));
+        assert_eq!(c.color(&[5.56], None), Some([0xE8, 0x7A, 0x41, 255]));
+        style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::Harbour, invert: true };
+        let c = Colorizer::new(&style, &r, None);
+        // At the exact middle, the raw-integer cache must pick swatch 5, not the old grid's 4.
+        assert_eq!(c.color(&[49.99], None), Some([0x6F, 0x5B, 0xC9, 255]));
+        assert_eq!(c.color(&[50.0], None), Some([0x6F, 0x5B, 0xC9, 255]));
+        assert_eq!(c.color(&[50.01], None), Some([0xE3, 0xBE, 0x3C, 255]));
+    }
+
+    #[test]
+    fn qualitative_relief_and_its_key_use_exact_boundary_positions() {
+        let (r, style) = heights_relief(lit_relief(Some(Ramp::Harbour), 45.0, Some(0.0), false, None, 0.0));
+        let c = Colorizer::new(&style, &r, None);
+        // Full light leaves the chosen swatch unchanged. Relief and its key share the boundary.
+        for (v, expected) in [(5.55, [0x3B, 0x7D, 0xD8, 255]), (5.56, [0xE8, 0x7A, 0x41, 255]), (50.0, [0x6F, 0x5B, 0xC9, 255])] {
+            assert_eq!(c.color(&[v], Some(255)), Some(expected), "relief at {v}");
+            assert_eq!(c.key_color(&[v], Some(255)), Some(expected), "key at {v}");
+        }
+    }
+
+    #[test]
+    fn qualitative_classify_keeps_its_explicit_breaks() {
+        let (r, style) = heights_relief(RasterRenderer::Classify {
+            band: 0,
+            ramp: Ramp::Harbour,
+            method: ClassMethod::EqualInterval,
+            classes: 2,
+            breaks: vec![50.0, 100.0],
+        });
+        let c = Colorizer::new(&style, &r, None);
+        assert_eq!(c.color(&[49.99], None), Some([0x3B, 0x7D, 0xD8, 255]));
+        assert_eq!(c.color(&[50.0], None), Some([0x3B, 0x7D, 0xD8, 255]));
+        assert_eq!(c.color(&[50.01], None), Some([0xE8, 0x7A, 0x41, 255]));
+    }
+
     /// A Shaded Relief without a ramp or rock, lit from `azimuth` and `altitude`.
     fn grey_relief(azimuth: f64, altitude: f64, z_factor: f64, shadow: f64, sky: f64) -> RasterRenderer {
         RasterRenderer::ShadedRelief {
