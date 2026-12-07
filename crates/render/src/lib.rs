@@ -2725,16 +2725,104 @@ fn visit_complete(
     source: &dyn rustgis_data::source::FeatureSource,
     visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
 ) -> rustgis_data::Result<rustgis_data::source::Batch> {
-    visit_within(source, None, visit)
+    let result = source.visit_chunks(None, COMPLETE_CHUNK_BYTES, visit)?;
+    complete_batch(result)
 }
 
-/// What a streamed layer's frame reads to draw its view ([`visit_within`]).
+/// What a streamed layer's frame reads to draw its view ([`visit_draw`]).
 enum ViewRead {
     /// The features a request gives: those whose boxes meet its extent, or its box in the
     /// source's own system.
     Request(rustgis_data::source::Request),
+    /// A view with more index candidates than its draw budget.
+    Sample(rustgis_data::source::Request),
     /// The features with these ids, in order, found by their boxes as drawn (#2788).
     Ids(Vec<u64>),
+}
+
+/// How a streamed source can be narrowed for this frame. Established before the
+/// whole-source thinning probe so a capped drawing only processes its sample.
+struct StreamView {
+    crs: rustgis_data::raster::Crs,
+    own_map: bool,
+    own: bool,
+    lonlat: bool,
+    drawn: bool,
+    unchanged: bool,
+    grids: u64,
+    path_key: String,
+    index: Option<std::sync::Arc<rustgis_map::source::DrawnBoxes>>,
+    sample: Option<(ViewRead, u64)>,
+}
+
+/// Attribute positions used by a draw chunk. The schema stays intact so alias resolution,
+/// expression parsing and field indices are the same as in the layer's full rows.
+fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
+    // Graphics features store their style in the row itself.
+    if layer.graphics {
+        return None;
+    }
+    let ds = &layer.dataset;
+    let mut used = vec![false; ds.fields.len()];
+    let mut names = vec![layer.renderer.field()];
+    let mut expressions = vec![layer.renderer.expression(), layer.definition_query.as_deref()];
+    if let Some(r) = &layer.marker_rotation {
+        names.push(Some(&r.field));
+    }
+    if let Some(size) = &layer.size_by {
+        names.push(Some(&size.field));
+    }
+    if let Some(time) = &layer.time {
+        names.push(Some(&time.field));
+    }
+    if let Some(extrusion) = &layer.extrusion {
+        names.extend([extrusion.field.as_deref(), extrusion.base_field.as_deref()]);
+    }
+    if let Some(weight) = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()) {
+        names.push(Some(weight));
+        expressions.push(Some(weight));
+    }
+    expressions.extend(layer.display_filters.iter().map(|f| Some(f.where_.as_str())));
+    let by = &layer.symbol_by;
+    expressions.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
+    for class in layer.labels.in_order().filter(|_| layer.labels.enabled) {
+        names.extend([Some(class.field.as_str()), class.guide.as_ref().and_then(|guide| guide.field.as_deref())]);
+        expressions.extend([
+            class.where_.as_deref(),
+            class.by.text.as_deref(),
+            class.by.size.as_deref(),
+            class.by.color.as_deref(),
+            class.by.angle.as_deref(),
+        ]);
+    }
+    for name in names.into_iter().flatten() {
+        if let Some(slot) = ds.field_index(name).and_then(|i| used.get_mut(i)) {
+            *slot = true;
+        }
+    }
+    for expr in expressions.into_iter().flatten().filter_map(|text| rustgis_data::query::parse_fields(text, ds).ok()) {
+        for (i, slot) in used.iter_mut().enumerate() {
+            *slot |= rustgis_data::query::reads_field(&expr, i);
+        }
+    }
+    Some(used.into_iter().enumerate().filter_map(|(i, yes)| yes.then_some(i)).collect())
+}
+
+fn visit_draw(
+    source: &dyn rustgis_data::source::FeatureSource,
+    read: Option<&ViewRead>,
+    fields: Option<&[usize]>,
+    visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
+) -> rustgis_data::Result<rustgis_data::source::Batch> {
+    use rustgis_data::source::DrawRows;
+    let rows = match read {
+        Some(ViewRead::Request(req)) => DrawRows::Request(req),
+        Some(ViewRead::Sample(req)) => DrawRows::Sample(req),
+        Some(ViewRead::Ids(ids)) => DrawRows::Ids(ids),
+        None => DrawRows::Whole,
+    };
+    let result = source.visit_draw_chunks(rows, fields, COMPLETE_CHUNK_BYTES, visit)?;
+    if matches!(read, Some(ViewRead::Sample(_))) { Ok(result) } else { complete_batch(result) }
 }
 
 /// `e` rounded outward to f32, as an index of boxes keeps them.
@@ -2750,17 +2838,7 @@ fn f32_box(e: &Extent) -> [f32; 4] {
     [down(e.min_x), down(e.min_y), up(e.max_x), up(e.max_y)]
 }
 
-/// As [`visit_complete`], for the features a read gives, or every feature for `None`.
-fn visit_within(
-    source: &dyn rustgis_data::source::FeatureSource,
-    read: Option<&ViewRead>,
-    visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
-) -> rustgis_data::Result<rustgis_data::source::Batch> {
-    let result = match read {
-        Some(ViewRead::Request(req)) => source.visit_request_chunks(req, COMPLETE_CHUNK_BYTES, visit)?,
-        Some(ViewRead::Ids(ids)) => source.visit_ids_chunks(ids, COMPLETE_CHUNK_BYTES, visit)?,
-        None => source.visit_chunks(None, COMPLETE_CHUNK_BYTES, visit)?,
-    };
+fn complete_batch(result: rustgis_data::source::Batch) -> rustgis_data::Result<rustgis_data::source::Batch> {
     if !result.complete {
         return Err(rustgis_data::DataError::Format("source traversal was incomplete".into()));
     }
@@ -2849,9 +2927,10 @@ struct Candidate {
     /// Replaying a lock that took a place in another form, that form's number (0: as built): its own
     /// place is that one.
     lock_form: u8,
-    /// Its own place is one only two lines fit, as a tilted view leaves a label with no place for
-    /// one in sight: tried on two, with the others.
-    two_only: bool,
+    /// The forms its own place is tried in, as [`LabelPlace::fits`] says: not as built where a
+    /// tilted view leaves a label with no place for that in sight, only in the forms that fit its
+    /// first one there.
+    fits: u8,
     curves: Option<label_places::Curves>,
     line: Option<LinePlaces>,
     /// Offered row hint (a streamed chunk's row), verified against the feature id before use;
@@ -2942,11 +3021,12 @@ struct LinePlaces {
 const ROUND_PLACES: usize = 8;
 /// The places further inside it (#3500): those ways a text box away, then two.
 const INSIDE_PLACES: usize = 2 * ROUND_PLACES;
-/// The places on one line of a polygon's label that may stack and tries others: its first, its
-/// label point and those. A lock numbers each on two lines from here.
+/// The places as built of a polygon's label that may take another form and tries others: its
+/// first, its label point and those. A lock numbers each in a later form from here.
 const STACKING_PLACES: u8 = (2 + INSIDE_PLACES + ROUND_PLACES) as u8;
-/// (A lock's number, a `u8`, counts them on one line and again on two.)
-const _: () = assert!(2 * (2 + INSIDE_PLACES + ROUND_PLACES) <= u8::MAX as usize);
+/// (A lock's number, a `u8`, counts them as built and again in each of a label's forms: on two
+/// lines too and at every smaller size, which is 2 * (1 + `SHRINK_STEPS`) forms at most.)
+const _: () = assert!(2 * (1 + SHRINK_STEPS as usize) * (2 + INSIDE_PLACES + ROUND_PLACES) <= u8::MAX as usize);
 
 /// Geometry of a possible text placement; style and the stationary icon belong to the candidate.
 #[derive(Clone, Debug, PartialEq)]
@@ -2958,10 +3038,19 @@ struct LabelPlace {
     /// Which way a point's place lies from it, for a label that may take another form there
     /// ([`Candidate::way`]).
     way: Option<LabelPlacement>,
-    /// A place further inside a polygon that two lines fit and one doesn't: tried on two only. Its
-    /// `x` and `y` are still those on one line, which `way` moves.
-    two_only: bool,
+    /// The forms of its label ([`Forms`], by number: bit `f` for form `f`) that fit this place, where
+    /// a polygon's label can tell before it is placed: a place further inside the polygon that two
+    /// lines fit and one doesn't, or only a smaller size does, is tried in those forms alone
+    /// (#3849, #3898). Its `x` and `y` are still those as built, which `way` moves for the others.
+    fits: u8,
 }
+
+/// A [`LabelPlace::fits`] bit: the label as built.
+const AS_BUILT: u8 = 1;
+
+/// A place every form of a label may be tried at: any of a point's, and those of a polygon's that
+/// are known only when they are placed.
+const EVERY_FORM: u8 = u8::MAX;
 
 /// How many smaller sizes a label with a minimum tries (#3898): fixed, so a lock's form number stays
 /// in range whatever size the label has since. A form's size is worked from the label's size when
@@ -3020,19 +3109,19 @@ impl Forms {
 /// Point places only: these labels stay upright and never carry an angle or curved glyphs.
 impl From<(f32, f32)> for LabelPlace {
     fn from((x, y): (f32, f32)) -> Self {
-        Self { x, y, angle: None, glyphs: Vec::new(), way: None, two_only: false }
+        Self { x, y, angle: None, glyphs: Vec::new(), way: None, fits: EVERY_FORM }
     }
 }
 
 impl LabelPlace {
     #[cfg(test)]
     fn of(l: &PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None, two_only: false }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None, fits: EVERY_FORM }
     }
 
     /// Move glyph ownership out; the label has no glyphs until a place is swapped back in.
     fn take(l: &mut PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None, two_only: false }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None, fits: EVERY_FORM }
     }
 
     fn swap(&mut self, l: &mut PlacedLabel) {
@@ -3080,7 +3169,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             way: None,
             forms: Forms::default(),
             lock_form: 0,
-            two_only: false,
+            fits: EVERY_FORM,
             curves: None,
             line: None,
             row: usize::MAX,
@@ -3932,7 +4021,8 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
     let mut seen_repeat = std::collections::HashSet::new();
     let near = |c: &Candidate| ((c.label.x / 4.0).round() as i64, (c.label.y / 4.0).round() as i64);
     // The labels some band has a place for on one line.
-    let on_one_line: std::collections::HashSet<_> = candidates.iter().filter(|c| c.line.is_none() && !c.two_only).map(|c| c.key).collect();
+    let on_one_line: std::collections::HashSet<_> =
+        candidates.iter().filter(|c| c.line.is_none() && c.fits & AS_BUILT != 0).map(|c| c.key).collect();
     candidates.retain(|c| match c.key {
         (u32::MAX, ..) => seen_tile.insert((c.label.text.clone(), near(c))),
         // A line's repeats: each band numbers those on its own stretch, so they are told apart by
@@ -3941,7 +4031,7 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         // Non-repeated line alternatives claim the key only once a band is placed.
         _ if c.line.is_some() => true,
         // A band with a place for one line stands for the label over a nearer one with none.
-        key if c.two_only && on_one_line.contains(&key) => false,
+        key if c.fits & AS_BUILT == 0 && on_one_line.contains(&key) => false,
         key => seen.insert(key),
     });
     raise_labels(map, view, &mut candidates);
@@ -5151,6 +5241,16 @@ fn sample_band(v: &View, pm: &Pixmap, m: Coord) -> Option<[f32; 4]> {
     }))
 }
 
+/// How far text drawn on a frame must be turned (radians, clockwise) to read upright in the view
+/// it is shown in: a turned view's frame is drawn facing north and turned into place
+/// ([`render_turned`]). None for a frame shown as drawn.
+fn upright_turn(labels_to: &Labels, ctx: &Ctx) -> f32 {
+    match labels_to {
+        Labels::Turned(to) => (to.camera.bearing - ctx.view.camera.bearing).to_radians() as f32,
+        _ => 0.0,
+    }
+}
+
 /// A view turned to a bearing, on the CPU: the map is drawn facing north over the box around
 /// the turned view, then turned into place. Labels are placed in the turned view and drawn
 /// upright, as MapLibre keeps them.
@@ -5301,27 +5401,7 @@ impl Drop for TiltGlint {
     }
 }
 
-/// Leaves out of `rows` the features of `dataset` entirely beyond `d` metres of `centre` (the
-/// map's view distance, lon/lat): one reaching into it (its box's nearest point within the
-/// distance) is kept, one with no geometry isn't.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "View Clipping's draw distance, tested for each feature every frame: a cut-off, not a measurement, within 0.6% of the ellipsoid's at its edge; the renderer and the map view test it alike"
-)]
-pub(crate) fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Dataset, centre: Coord, d: f64) {
-    // Each box in longitude/latitude, from the dataset's own coordinates: none is drawn when they
-    // can't be converted, as `Layer::projected_in` draws none.
-    let to = dataset.lonlat_conversion().ok();
-    for (r, keep) in rows.iter_mut().enumerate() {
-        if *keep {
-            let e = dataset.features.geometry(r).and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent()))).filter(|e| !e.is_empty());
-            *keep = e.is_some_and(|e| {
-                let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
-                rustgis_geom::haversine_m(centre, near) <= d
-            });
-        }
-    }
-}
+pub(crate) use rustgis_map::within_view_distance;
 
 /// The terrain's water a frame's Shaded Relief layers draw flat at its level with the even light
 /// of flat ground (#1915), and whether shore tiles it was read from are still on their way (see
@@ -6169,12 +6249,134 @@ fn render_frame(
             *failed_source = Some(layer.instance_id());
             return None;
         }
+        let stream = if let (Some(source), Some(owner)) = (&source, &layer.source) {
+            // Only the features near the view are read when nothing the layer draws comes from
+            // beyond them (#1065): those whose boxes meet the cull extent. Otherwise every
+            // feature: labels, shadows and other effects reach in from beyond the view. The box
+            // must hold every feature drawn in the cull extent, straight edges and all:
+            // - on a map drawn in the source's own system (a UTM file on a UTM map, a Web Mercator
+            //   file on Web Mercator), the cull extent itself, in the file's units (#2788): the
+            //   map draws its geometry as it is;
+            // - on Web Mercator, for a source in longitude/latitude, the cull extent's box in
+            //   longitude/latitude, short of the latitudes Web Mercator clamps (a view reaching
+            //   them reads everything): Web Mercator maps longitude and latitude each on its own,
+            //   so a feature whose box misses that box is drawn wholly outside the cull extent.
+            // In another projection, or from another system, an edge drawn straight between two
+            // places can cross the view while the feature's box misses it, so those read
+            // everything. So does a source whose reads by area leave some features out (a
+            // Shapefile's records without a usable box), and a GPU frame, whose meshes are made a
+            // batch at a time: which features share a batch decides which fall back to the CPU.
+            // And a box over most of the layer reads it all, in file order: asking the index which
+            // records nearly all of them are costs more than reading the few left over.
+            let crs = source.coord_crs();
+            let view_only = globe.is_none()
+                && !gpu
+                && matches!(labels_to, Labels::Own | Labels::Turned(_))
+                && draws_in_view_only(layer, !display.paused, shore.is_some());
+            // On a map drawn in the file's own system.
+            let own_map = globe.is_none()
+                && crs != rustgis_data::raster::Crs::LonLat
+                && source.reads_own_box()
+                && flat.held(crs).is_ok_and(|held| held.is_identity());
+            let own_units = view_only && own_map;
+            let lonlat_box_holds = view_only
+                && !own_units
+                && crs == rustgis_data::raster::Crs::LonLat
+                && matches!(flat, rustgis_map::projection::Flat::Mercator)
+                && within_mercator_lats(&ctx.cull);
+            // Both read by the file's own boxes, once a whole read has found them holding their
+            // shapes.
+            let own = own_units && source.finds_all_by_area();
+            let lonlat = lonlat_box_holds && source.finds_all_by_area();
+            // Every other pairing reads by the features' boxes as drawn, once a frame that read
+            // them all has indexed them (#2788); not one the file's own boxes serve, even before
+            // they are found holding, which an index would only duplicate, nor a file in
+            // longitude/latitude on Web Mercator, which draws from its display copy, whose boxes
+            // aren't gathered (at the latitudes Web Mercator clamps it reads every feature).
+            let mercator_lonlat = crs == rustgis_data::raster::Crs::LonLat && matches!(flat, rustgis_map::projection::Flat::Mercator);
+            let drawn = view_only && !own_units && !lonlat_box_holds && !mercator_lonlat && source.visits_ids();
+            // Only while the source is as it was opened: a file changed since reads again, and
+            // one gone fails as a read of it would.
+            let unchanged = match (own || lonlat || drawn).then(|| source.same_as_opened()) {
+                Some(Err(e)) => {
+                    if let Some(s) = &mut layer.source {
+                        s.error = Some(e.to_string());
+                    }
+                    *failed_source = Some(layer.instance_id());
+                    return None;
+                }
+                Some(Ok(same)) => same,
+                None => false,
+            };
+            let grids = rustgis_data::raster::crs::grid_generation();
+            let path_key = format!(
+                "{key} {grids} {}",
+                if own {
+                    "own"
+                } else if lonlat {
+                    "lonlat"
+                } else {
+                    "drawn"
+                }
+            );
+            // Looked up for every frame that may read only its view, so that a packing for another
+            // key (a projection, datum grids or way of reading since left) no longer counts.
+            let index = view_only.then(|| owner.drawn_index(&path_key)).flatten().filter(|_| drawn && unchanged);
+            // Sample only with a proven drawn extent and when the frame can use a subset of
+            // its painter-order rows. Definition queries, filters and time retain their full
+            // traversal so a rare match is not lost before they are evaluated.
+            let sampling = !full_res_rasters
+                && !record
+                && matches!(labels_to, Labels::Own)
+                && layer.selection.is_empty()
+                && layer.definition_query.is_none()
+                && layer.display_filters.is_empty()
+                && layer.time.is_none()
+                && !layer.stroke_levels;
+            let sample = (|| {
+                let _stop = cancel::current().map(rustgis_data::progress::also_stop_when);
+                let most = owner.draw_limit();
+                sampling.then_some(())?;
+                // The exact-read cull margin may contain features wholly outside the viewport.
+                // Count only the viewport before deciding that a sample is needed.
+                let viewport = cull_extent(view, 0.0);
+                if let Some(index) = &index {
+                    return index.sample(f32_box(&viewport), most, cancel::requested).map(|(ids, n)| (ViewRead::Ids(ids), n as u64));
+                }
+                let mut req = rustgis_data::source::Request {
+                    extent: lonlat.then(|| lonlat_box(&flat, &viewport)).flatten(),
+                    limit: most,
+                    own: own.then_some((crs, viewport)),
+                };
+                // Without boxes known to cover the drawing, continue the complete traversal
+                // and gather an index as before. A read error gets the normal source error path.
+                if !unchanged || (req.extent.is_none() && req.own.is_none()) || source.info().count.is_some_and(|n| n <= most as u64) {
+                    return None;
+                }
+                let matched = source.count_draw_candidates(&req).ok()??;
+                if matched <= most as u64 {
+                    return None;
+                }
+                // In its own system the request is narrowed by that box alone.
+                if req.own.is_some() {
+                    req.extent = None;
+                }
+                Some((ViewRead::Sample(req), matched))
+            })();
+            Some(StreamView { crs, own_map, own, lonlat, drawn, unchanged, grids, path_key, index, sample })
+        } else {
+            None
+        };
+        if cancel::requested() {
+            return None;
+        }
         // LOD is chosen for the entire layer, not separately for each chunk. Both the
         // activation threshold and the required saving must match an ordinary whole read.
         let thin_tol = view.lod_tolerance();
         let mut thin_complete = false;
         if globe.is_none()
             && layer.geometry_type() != GeometryType::Point
+            && stream.as_ref().is_none_or(|stream| stream.sample.is_none())
             && let (Some(owner), Some(source), Some(level)) = (&layer.source, &source, rustgis_map::lod::level(thin_tol))
         {
             let result = owner.cached_thinning(&key, level, || {
@@ -6183,7 +6385,7 @@ fn render_frame(
                 // held there.
                 let crs = source.coord_crs();
                 let held = (crs != rustgis_data::raster::Crs::LonLat).then(|| flat.held(crs).ok()).flatten();
-                visit_complete(source.as_ref(), &mut |features| {
+                visit_draw(source.as_ref(), None, Some(&[]), &mut |features| {
                     for feature in features {
                         let (_, geometry, _) = feature.into_parts();
                         if let Some(g) = geometry {
@@ -6234,6 +6436,10 @@ fn render_frame(
         // A heat map's densities, made at the first batch that has points to add.
         let mut heat_grid: Option<effects::HeatGrid> = None;
         let mut aggregate_symbol = None;
+        // Its clusters (#882 piece 8c), gathered over all its parts, and the colour of its first
+        // symbol, which a cluster of points of more than one colour takes.
+        let mut clusters = effects::ClusterGroups::default();
+        let mut cluster_base: Option<Rgba> = None;
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
         let selected_order: std::collections::HashMap<u64, usize> = if complete_source {
@@ -6394,6 +6600,18 @@ fn render_frame(
             } else {
                 layer.projected_extents()
             };
+            // A point that joins others in a cluster is drawn as its cluster once all the layer's
+            // points are in (#882 piece 8c): the layer draws those alone, with all they carry.
+            if let Some(c) = layer.clusters() {
+                // In the map's coordinates at the view's map units a pixel, as the map's hit tests
+                // group them (on the globe too, its lon/lat points projected as the flat map's, so a
+                // click reaches the points of the circle drawn).
+                let (points, _) = c.drawn();
+                let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+                let fill = |r: usize| styler.symbol(r).fill;
+                clusters.add(&geoms, &mut rows, points * view.camera.res, globe.is_some().then_some(&flat), fill, |r| picked.contains(&r));
+                cluster_base.get_or_insert_with(|| layer.symbol(0).fill);
+            }
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
             // "wrong" geometry type still falls back — conservative and correct).
@@ -6757,6 +6975,11 @@ fn render_frame(
             if !complete_source {
                 if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
                     draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
+                }
+                if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
+                    clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                    cpu_dirty = true;
+                    layer_drew = true;
                 }
                 // The water layer's shore band, over its fill and with its opacity, mask and blend.
                 if let Some((water, darkness)) = &shore {
@@ -7461,6 +7684,13 @@ fn render_frame(
                         // (#3779, #3849).
                         let may_stack =
                             class.stack && (is_point || matches!(g, Geometry::Polygon(_))) && moved.is_none() && !class.show_all;
+                        // And at a smaller size, down to its class's minimum (#3898).
+                        let may_shrink = class.min_size.is_some()
+                            && (is_point || matches!(g, Geometry::Polygon(_)))
+                            && moved.is_none()
+                            && !class.show_all;
+                        // The forms a polygon's lock numbers count by, however it is placed now.
+                        let numbered = Forms::new(may_stack, csize, class.min_size.filter(|_| may_shrink));
                         // Where it goes, each with its repeat's index: by its feature (0), or along
                         // a line at its middle and, repeated, every so far either side.
                         let mut places: Vec<(usize, f32, f32, Option<f32>, Vec<LabelGlyph>)> = Vec::new();
@@ -7716,7 +7946,7 @@ fn render_frame(
                                                 angle: Some(angle),
                                                 glyphs: Vec::new(),
                                                 way: None,
-                                                two_only: false,
+                                                fits: EVERY_FORM,
                                             });
                                         } else {
                                             places.push((i, x, y, Some(angle), Vec::new()));
@@ -7729,7 +7959,7 @@ fn render_frame(
                                             angle: None,
                                             glyphs: Vec::new(),
                                             way: None,
-                                            two_only: false,
+                                            fits: EVERY_FORM,
                                         });
                                     }
                                 }
@@ -7829,18 +8059,18 @@ fn render_frame(
                             // or guided one has its own course, which this is only what's left of.
                             let tries = moved.is_none() && goes_inside(class, g);
                             let key = (lid, label_id(row), ci, 0);
-                            // A polygon's label that may stack and tries other places keeps a slot for
-                            // each it may try, so a lock's number on two lines names the same one at
-                            // any view: its first place, its label point, those further inside, then
-                            // those round its box.
-                            let fixed_places = may_stack && tries;
-                            // With its places kept (`fixed_places`), a lock's number on two lines maps
-                            // back to that place on one; otherwise the number is used as it is here.
-                            let locked_at =
-                                lock.as_ref().and_then(|k| k.get(&key)).map(|won| match won.place.checked_sub(STACKING_PLACES) {
-                                    Some(on_two) if fixed_places => on_two,
-                                    _ => won.place,
-                                });
+                            // A polygon's label that may take another form (stack, shrink) and tries
+                            // other places keeps a slot for each it may try, so a lock's number in
+                            // another form names the same one at any view: its first place, its
+                            // label point, those further inside, then those round its box.
+                            let fixed_places = (may_stack || may_shrink) && tries;
+                            // With its places kept (`fixed_places`), a lock's number in another form
+                            // maps back to that place as built; otherwise the number is used as it is
+                            // here.
+                            let locked_at = lock
+                                .as_ref()
+                                .and_then(|k| k.get(&key))
+                                .map(|won| if fixed_places { won.place % STACKING_PLACES } else { won.place });
                             // Whether a place in the frame's points is in the view shown.
                             let on_shown = |(x, y): (f64, f64)| (0.0..=shown_w).contains(&x) && (0.0..=shown_h).contains(&y);
                             let in_view = |at: (f32, f32)| to_shown(at).is_some_and(|(x, y)| on_shown((f64::from(x), f64::from(y))));
@@ -7956,19 +8186,29 @@ fn render_frame(
                                     })
                                     .collect();
                                 let (w, h) = (bw * label_factor, bh * label_factor);
-                                // Its text's box on two lines, where it may stack and breaks, and how
-                                // far the centre of a label set `p` moves for it.
-                                let broken = may_stack
-                                    .then(|| rustgis_map::symbology::stacked(&text))
-                                    .flatten()
-                                    .map(|t| (text::spaced_block_width(&t, csize, face, class.spacing), text::block_height(&t, csize)));
-                                let on_two_lines = |p: LabelPlacement| {
-                                    broken.map(|(tw, th)| {
-                                        let at = |w, h| p.offset(w, h, marker, is_point);
-                                        let ((x2, y2), (x1, y1)) = (at(tw, th), at(bw, bh));
-                                        ((tw * label_factor, th * label_factor), ((x2 - x1) * label_factor, (y2 - y1) * label_factor))
+                                // Its text's box in each form it may take (#3779, #3898), where it has
+                                // it (it may stack and the text breaks; it may shrink and is above its
+                                // minimum), and how far the centre of a label set `p` moves for it.
+                                let shapes: Vec<Option<(f32, f32)>> = (0..numbered.count())
+                                    .map(|f| {
+                                        if f == 0 {
+                                            return Some((bw, bh));
+                                        }
+                                        let (two, share) = numbered.get(f)?;
+                                        let at = csize * share;
+                                        let t = if two { rustgis_map::symbology::stacked(&text)? } else { text.clone() };
+                                        Some((text::spaced_block_width(&t, at, face, class.spacing), text::block_height(&t, at)))
                                     })
+                                    .collect();
+                                let in_form = |f: usize, p: LabelPlacement| {
+                                    let (tw, th) = shapes.get(f).copied().flatten()?;
+                                    let at = |w, h| p.offset(w, h, marker, is_point);
+                                    let ((x2, y2), (x1, y1)) = (at(tw, th), at(bw, bh));
+                                    Some(((tw * label_factor, th * label_factor), ((x2 - x1) * label_factor, (y2 - y1) * label_factor)))
                                 };
+                                // The forms (as a `LabelPlace::fits`) that `fit` says fit a place.
+                                let forms_that =
+                                    |fit: &dyn Fn(usize) -> bool| (0..numbered.count()).filter(|&f| fit(f)).fold(0u8, |m, f| m | 1 << f);
                                 if w > right - left || h > bottom - top {
                                     let along = |way: f32, lo: f32, hi: f32| (lo + hi) / 2.0 + way * (hi - lo) / 2.0;
                                     if fixed_places {
@@ -7976,12 +8216,12 @@ fn render_frame(
                                     }
                                     later.extend(ways.iter().map(|&(p, x, y)| {
                                         let there = nudged((along(x, left, right), along(y, top, bottom)), p);
-                                        // On one line and on two, each where its centre is in view.
+                                        // In each form, where its centre is in view.
                                         let seen = |(x, y): (f32, f32)| on_shown((f64::from(x), f64::from(y)));
-                                        let on_one = seen(there);
-                                        let on_two = on_two_lines(p).is_some_and(|(_, (dx, dy))| seen((there.0 + dx, there.1 + dy)));
-                                        let place = slot((on_one || on_two).then_some(there));
-                                        LabelPlace { way: on_two.then_some(p), two_only: on_two && !on_one, ..place }
+                                        let fits =
+                                            forms_that(&|f| in_form(f, p).is_some_and(|(_, (dx, dy))| seen((there.0 + dx, there.1 + dy))));
+                                        let place = slot((fits != 0).then_some(there));
+                                        LabelPlace { way: (fits & !AS_BUILT != 0).then_some(p), fits, ..place }
                                     }));
                                 } else if let Some(((x0, y0), clip)) = search_origin
                                     && let Some(rings) = ringed(clip)
@@ -7995,23 +8235,26 @@ fn render_frame(
                                             .into_iter()
                                             .all(|(x, y)| on_shown((f64::from(x), f64::from(y))))
                                     };
-                                    // The box its text takes on two lines and how far its centre moves
-                                    // for it there. Each place is asked of both, as two lines may fit
-                                    // where one doesn't; whether two are inside only of a place in
-                                    // view on two (the test copies the rings).
-                                    let two = on_two_lines(class.placement);
-                                    let holds_two = std::cell::OnceCell::new();
-                                    for boxes in [1.0, 2.0] {
+                                    // Each place is asked of every form, as two lines or a smaller size
+                                    // may fit where the label as built doesn't; whether a form is inside
+                                    // only of a place in view in it (each test copies the rings).
+                                    let holds_in: [std::cell::OnceCell<_>; 2 * (1 + SHRINK_STEPS as usize)] = Default::default();
+                                    for n in [1.0, 2.0] {
                                         later.extend(ways.iter().map(|&(_, x, y)| {
-                                            let there = nudged((x0 + x * boxes * across, y0 + y * boxes * down), class.placement);
-                                            let on_one = seen(there, (w, h)) && holds(there);
-                                            let on_two = two.is_some_and(|(size, (dx, dy))| {
-                                                let there = (there.0 + dx, there.1 + dy);
-                                                seen(there, size)
-                                                    && holds_two.get_or_init(|| area_labels::holds(rings.clone(), size))(there)
+                                            let there = nudged((x0 + x * n * across, y0 + y * n * down), class.placement);
+                                            let fits = forms_that(&|f| {
+                                                in_form(f, class.placement).is_some_and(|(size, (dx, dy))| {
+                                                    let there = (there.0 + dx, there.1 + dy);
+                                                    seen(there, size)
+                                                        && if f == 0 {
+                                                            holds(there)
+                                                        } else {
+                                                            holds_in[f].get_or_init(|| area_labels::holds(rings.clone(), size))(there)
+                                                        }
+                                                })
                                             });
-                                            let place = slot((on_one || on_two).then_some(there));
-                                            LabelPlace { way: on_two.then_some(class.placement), two_only: on_two && !on_one, ..place }
+                                            let place = slot((fits != 0).then_some(there));
+                                            LabelPlace { way: (fits & !AS_BUILT != 0).then_some(class.placement), fits, ..place }
                                         }));
                                     }
                                 }
@@ -8028,12 +8271,15 @@ fn render_frame(
                                     anchors.push(own.then(|| on_map(label_point)).flatten());
                                 }
                                 anchors.extend(later.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
-                                // On two lines, each is locked by its place on one: with every slot
+                                // In another form, each is locked by its place as built: with every slot
                                 // kept, there are `STACKING_PLACES` of them, and a lock's number
-                                // `STACKING_PLACES + i` on two lines reads anchor `i` again.
+                                // `STACKING_PLACES * form + i` reads anchor `i` again.
                                 if fixed_places {
                                     debug_assert_eq!(anchors.len(), usize::from(STACKING_PLACES));
-                                    anchors.extend_from_within(..);
+                                    let built = anchors.clone();
+                                    for _ in 1..numbered.count() {
+                                        anchors.extend_from_slice(&built);
+                                    }
                                 }
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
                             }
@@ -8047,10 +8293,10 @@ fn render_frame(
                                     angle: turned,
                                     glyphs: Vec::new(),
                                     way: Some(class.placement),
-                                    two_only: false,
+                                    fits: EVERY_FORM,
                                 });
                                 line_alternatives.append(&mut later);
-                                // Its first place and these: what a lock's two-line numbers count from.
+                                // Its first place and these: what a lock's form numbers count from.
                                 debug_assert!(!fixed_places || line_alternatives.len() + 1 == usize::from(STACKING_PLACES));
                             }
                             let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
@@ -8075,10 +8321,12 @@ fn render_frame(
                             // locked, it goes where it went then, and nowhere else.
                             // (Along its guide or square to a line, a label has `squared`; curved along
                             // a polygon's centre line, characters one by one. A polygon's turned by
-                            // its expression doesn't stack.)
-                            let stacks = may_stack && !squared && (is_point || (angle.is_none() && glyphs.is_empty()));
-                            // A point's may take a smaller size instead of being left out (#3898).
-                            let least = class.min_size.filter(|_| is_point && moved.is_none() && !class.show_all && !squared);
+                            // its expression doesn't stack or shrink: its forms come to one.)
+                            let upright = is_point || (angle.is_none() && glyphs.is_empty());
+                            let stacks = may_stack && !squared && upright;
+                            // A point's or a polygon's may take a smaller size instead of being left
+                            // out (#3898).
+                            let least = class.min_size.filter(|_| may_shrink && !squared && upright);
                             let forms = Forms::new(stacks, csize, least);
                             let reshapes = forms.count() > 1;
                             let others = || {
@@ -8091,7 +8339,7 @@ fn render_frame(
                                         .collect::<Vec<_>>()
                                 } else {
                                     let mut places = line_alternatives.clone();
-                                    if !stacks {
+                                    if !reshapes {
                                         places.iter_mut().for_each(|p| p.way = None);
                                     }
                                     places
@@ -8104,9 +8352,9 @@ fn render_frame(
                                     let mut slots = others();
                                     let mut won_place = usize::from(won.place);
                                     // A place past those as built is one of them again, in the
-                                    // same order, in a later form. A polygon's that no longer stacks
-                                    // (turned by an expression, or on a course, since) keeps that
-                                    // place, on one line. So does a point's whose form this size has
+                                    // same order, in a later form. A polygon's that no longer takes
+                                    // other forms (turned by an expression, or on a course, since)
+                                    // keeps that place, as built. So does a point's whose form this size has
                                     // no more (an expression lowered it, or its text no longer
                                     // stacks): the place it took, as built; one with no other forms
                                     // at all (no minimum or stacking any more) goes back to its own.
@@ -8114,12 +8362,12 @@ fn render_frame(
                                     if won_place >= each {
                                         let form = won_place / each;
                                         if reshapes && form < forms.count() {
-                                            // (Fits: `form < forms.count()`, at most 2 * (1 + SHRINK_STEPS); the `const _` assertion by
-                                            // `SHRINK_STEPS` keeps a lock's place number within a `u8` for all of them.)
+                                            // (`form < forms.count()`, which is at most 2 * (1 + SHRINK_STEPS): the
+                                            // `const _` assertions keep a lock's number within a `u8`.)
                                             lock_form = u8::try_from(form).unwrap_or(0);
                                             won_place %= each;
-                                        } else if may_stack && !is_point {
-                                            won_place -= each;
+                                        } else if !is_point && form < numbered.count() {
+                                            won_place %= each;
                                         }
                                     }
                                     if let Some(i) = won_place.checked_sub(1) {
@@ -8201,7 +8449,7 @@ fn render_frame(
                                 way,
                                 forms,
                                 lock_form,
-                                two_only: false,
+                                fits: EVERY_FORM,
                                 curves: curves.take(),
                                 line: line_places.take(),
                                 row,
@@ -8224,86 +8472,15 @@ fn render_frame(
             }
             Ok(())
         };
-        if let Some(source) = source {
+        if let (Some(source), Some(stream)) = (source, stream) {
             let mut chunk = layer.clone();
             chunk.source = None;
             // Its chunks come in the source's own system.
             chunk.dataset.held_in = source.coord_crs();
             chunk.clear_cache();
             chunk.dataset.features = Vec::new().into();
-            // Only the features near the view are read when nothing the layer draws comes from
-            // beyond them (#1065): those whose boxes meet the cull extent. Otherwise every
-            // feature: labels, shadows and other effects reach in from beyond the view. The box
-            // must hold every feature drawn in the cull extent, straight edges and all:
-            // - on a map drawn in the source's own system (a UTM file on a UTM map, a Web Mercator
-            //   file on Web Mercator), the cull extent itself, in the file's units (#2788): the
-            //   map draws its geometry as it is;
-            // - on Web Mercator, for a source in longitude/latitude, the cull extent's box in
-            //   longitude/latitude, short of the latitudes Web Mercator clamps (a view reaching
-            //   them reads everything): Web Mercator maps longitude and latitude each on its own,
-            //   so a feature whose box misses that box is drawn wholly outside the cull extent.
-            // In another projection, or from another system, an edge drawn straight between two
-            // places can cross the view while the feature's box misses it, so those read
-            // everything. So does a source whose reads by area leave some features out (a
-            // Shapefile's records without a usable box), and a GPU frame, whose meshes are made a
-            // batch at a time: which features share a batch decides which fall back to the CPU.
-            // And a box over most of the layer reads it all, in file order: asking the index which
-            // records nearly all of them are costs more than reading the few left over.
-            let crs = source.coord_crs();
-            let view_only = globe.is_none()
-                && !gpu
-                && matches!(labels_to, Labels::Own | Labels::Turned(_))
-                && draws_in_view_only(&chunk, !display.paused, shore.is_some());
-            // On a map drawn in the file's own system.
-            let own_map = globe.is_none()
-                && crs != rustgis_data::raster::Crs::LonLat
-                && source.reads_own_box()
-                && flat.held(crs).is_ok_and(|held| held.is_identity());
-            let own_units = view_only && own_map;
-            let lonlat_box_holds = view_only
-                && !own_units
-                && crs == rustgis_data::raster::Crs::LonLat
-                && matches!(flat, rustgis_map::projection::Flat::Mercator)
-                && within_mercator_lats(&ctx.cull);
-            // Both read by the file's own boxes, once a whole read has found them holding their
-            // shapes.
-            let own = own_units && source.finds_all_by_area();
-            let lonlat = lonlat_box_holds && source.finds_all_by_area();
-            // Every other pairing reads by the features' boxes as drawn, once a frame that read
-            // them all has indexed them (#2788); not one the file's own boxes serve, even before
-            // they are found holding, which an index would only duplicate, nor a file in
-            // longitude/latitude on Web Mercator, which draws from its display copy, whose boxes
-            // aren't gathered (at the latitudes Web Mercator clamps it reads every feature).
-            let mercator_lonlat = crs == rustgis_data::raster::Crs::LonLat && matches!(flat, rustgis_map::projection::Flat::Mercator);
-            let drawn = view_only && !own_units && !lonlat_box_holds && !mercator_lonlat && source.visits_ids();
-            // Only while the source is as it was opened: a file changed since reads again, and
-            // one gone fails as a read of it would.
-            let unchanged = match (own || lonlat || drawn).then(|| source.same_as_opened()) {
-                Some(Err(e)) => {
-                    if let Some(s) = &mut layer.source {
-                        s.error = Some(e.to_string());
-                    }
-                    *failed_source = Some(layer.instance_id());
-                    return None;
-                }
-                Some(Ok(same)) => same,
-                None => false,
-            };
+            let StreamView { crs, own_map, own, lonlat, drawn, unchanged, grids, path_key, index, sample } = stream;
             let owner = layer.source.as_ref();
-            let grids = rustgis_data::raster::crs::grid_generation();
-            let path_key = format!(
-                "{key} {grids} {}",
-                if own {
-                    "own"
-                } else if lonlat {
-                    "lonlat"
-                } else {
-                    "drawn"
-                }
-            );
-            // Looked up for every frame that may read only its view, so that a packing for another
-            // key (a projection, datum grids or way of reading since left) no longer counts.
-            let index = view_only.then(|| owner?.drawn_index(&path_key)).flatten().filter(|_| drawn && unchanged);
             // What a frame asks the source for to draw the map extent `e` (the cull extent, or a
             // wider one to keep): `None` reads every feature. The box must hold every feature
             // drawn in `e`, straight edges and all:
@@ -8339,7 +8516,8 @@ fn render_frame(
             };
             // The source's long loops that only look at Cancel see the frame's stop too.
             let _stop = cancel::current().map(rustgis_data::progress::also_stop_when);
-            let near_read = read_of(&ctx.cull);
+            let (sample, sample_matches) = sample.map_or((None, 0), |(read, matched)| (Some(read), matched));
+            let near_read = sample.is_none().then(|| read_of(&ctx.cull)).flatten();
             let near = near_read.is_some().then_some(ctx.cull);
             // A view read this way is kept with the geometry drawn from it, for the frames of the
             // views inside it: the same view again, a short pan, a zoom in, a restyle, an export.
@@ -8347,12 +8525,20 @@ fn render_frame(
             // this coarse was too large to keep. It is kept for the projection, the datum grids and
             // the way the frame read, within what the source's share of the map's view memory
             // leaves beside its interaction rows and its index; its boxes are in map units.
+            // These paths make drawing decisions per chunk. Pruning changes row sizes and
+            // thus chunk boundaries, which can change layering, tessellation or thinning.
+            let fields = if gpu || chunk.stroke_levels || chunk.diagram.is_some() || !selected_order.is_empty() {
+                None
+            } else {
+                draw_fields(&chunk)
+            };
+            let view_key = format!("{path_key} {fields:?}");
             let res = view.camera.res;
             let share = owner.map_or(0, |o| o.budget().saturating_sub(layer.view_cache_bytes()));
             let room = share.saturating_sub(owner.map_or(0, |o| o.drawn_index_bytes())).min(rustgis_map::source::KEPT_VIEW_BYTES);
-            let kept = near.filter(|_| unchanged).and_then(|n| owner?.kept_view(&path_key, &n, room));
+            let kept = near.filter(|_| unchanged).and_then(|n| owner?.kept_view(&view_key, &n, room));
             let wide = cull_extent(view, KEEP_MARGIN);
-            let keep = (near.is_some() && unchanged && kept.is_none() && owner.is_some_and(|o| o.view_worth_keeping(&path_key, res)))
+            let keep = (near.is_some() && unchanged && kept.is_none() && owner.is_some_and(|o| o.view_worth_keeping(&view_key, res)))
                 .then(|| read_of(&wide).map(|r| (wide, r)))
                 .flatten();
             let mut keeping: Option<(Vec<rustgis_map::Layer>, usize)> = (keep.is_some() || kept.is_some()).then(|| (Vec::new(), 0));
@@ -8364,6 +8550,7 @@ fn render_frame(
                 && unchanged
                 && index.is_none()
                 && near_read.is_none()
+                && sample.is_none()
                 && owner.is_some_and(|o| o.drawn_index_wanted(&path_key, share));
             let count = source.info().count.and_then(|n| usize::try_from(n).ok());
             let gathered_too_much = wanted && count.is_some_and(|n| n.saturating_mul(rustgis_map::source::PACKING_BYTES) > share);
@@ -8440,9 +8627,9 @@ fn render_frame(
                             own: Some((crs, rustgis_data::source::whole_plane())),
                         })
                     });
-                    let read = keep.as_ref().map(|(_, r)| r).or(near_read.as_ref()).or(whole.as_ref());
+                    let read = sample.as_ref().or_else(|| keep.as_ref().map(|(_, r)| r)).or(near_read.as_ref()).or(whole.as_ref());
                     let mut row_offset = 0usize;
-                    visit_within(source.as_ref(), read, &mut |features| {
+                    visit_draw(source.as_ref(), read, fields.as_deref(), &mut |features| {
                         // A frame no longer wanted reads no further (see `cancel`).
                         if cancel::requested() {
                             return Err(rustgis_data::DataError::Cancelled);
@@ -8454,7 +8641,24 @@ fn render_frame(
                         chunk.touch_geometry();
                         draw_rows(&mut chunk, offset)
                     })
-                    .map(|batch| skipped = batch.skipped)
+                    .map(|batch| {
+                        skipped = batch.skipped;
+                        let matched = match &sample {
+                            Some(ViewRead::Sample(_)) if !batch.complete => batch.matched,
+                            Some(ViewRead::Ids(_)) => sample_matches,
+                            _ => 0,
+                        };
+                        if matched > row_offset as u64 {
+                            let name = &layer.name;
+                            approximations::note_loss(
+                                format!("feature sample: {name}"),
+                                rustgis_data::loss::LossCode::ApproximatedFeatureSample,
+                                format!(
+                                    "{name}: drew a sample of {row_offset} of the {matched} features in view (zoom in to see them all)"
+                                ),
+                            );
+                        }
+                    })
                 }
             };
             // Kept only when drawn whole, for the datum grids there still are.
@@ -8466,8 +8670,8 @@ fn render_frame(
                 if let Some((chunks, bytes)) = keeping.filter(|_| skipped == 0) {
                     let fits = bytes <= room;
                     match (keep, &kept) {
-                        (Some((read, _)), _) => owner.keep_view(&path_key, read, res, fits.then_some((chunks, bytes))),
-                        (None, Some(drawn)) if fits => owner.refresh_kept_view(&path_key, drawn, chunks, bytes),
+                        (Some((read, _)), _) => owner.keep_view(&view_key, read, res, fits.then_some((chunks, bytes))),
+                        (None, Some(drawn)) if fits => owner.refresh_kept_view(&view_key, drawn, chunks, bytes),
                         _ => {}
                     }
                 }
@@ -8530,6 +8734,11 @@ fn render_frame(
         if complete_source {
             if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
                 draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
+            }
+            if let (Some(c), Some(base)) = (layer.clusters(), cluster_base) {
+                clusters.draw(if direct { &mut pm } else { &mut target }, ctx, c, base, upright_turn(&labels_to, ctx));
+                cpu_dirty = true;
+                layer_drew = true;
             }
             // The water layer's shore band, over its fill and with its opacity, mask and blend.
             if let Some((water, darkness)) = &shore {
@@ -8933,7 +9142,7 @@ fn layer_masks(
                                 own: Some((crs, rustgis_data::source::whole_plane())),
                             })
                         });
-                        let result = visit_within(source.as_ref(), whole.as_ref(), &mut |features| {
+                        let result = visit_draw(source.as_ref(), whole.as_ref(), Some(&[]), &mut |features| {
                             for feature in features {
                                 let (_, geometry, _) = feature.into_parts();
                                 if let Some(g) = geometry {
@@ -9785,26 +9994,26 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
     } else {
         let mut first = None;
         let mut alternatives = Vec::new();
-        let own = LabelPlace { way: c.way, ..LabelPlace::take(&mut c.label) };
+        let own = LabelPlace { way: c.way, fits: c.fits, ..LabelPlace::take(&mut c.label) };
         for mut p in std::iter::once(own).chain(std::mem::take(&mut c.alternatives)) {
             if p.transform(&mut c.label, at) {
-                // (Its own place is tried on one line, so not one only two fit.)
-                if first.is_none() && !p.two_only {
+                // (Its own place is tried as built, so not one only another form fits.)
+                if first.is_none() && p.fits & AS_BUILT != 0 {
                     first = Some(p);
                 } else {
                     alternatives.push(p);
                 }
             }
         }
-        // With none in sight for one line, the first only two lines fit.
+        // With none in sight as built, the first that fits another form.
         let mut first: LabelPlace = match first {
             Some(first) => first,
             None => {
-                let i = alternatives.iter().position(|p| p.two_only)?;
-                c.two_only = true;
+                let i = alternatives.iter().position(|p| p.fits != 0)?;
                 alternatives.remove(i)
             }
         };
+        c.fits = first.fits;
         c.way = first.way;
         first.swap(&mut c.label);
         c.alternatives = alternatives;
@@ -10171,7 +10380,7 @@ fn place_labels_with_previews(
             way,
             forms,
             lock_form,
-            two_only,
+            fits,
             curves,
             line,
             remove_duplicates,
@@ -10213,11 +10422,13 @@ fn place_labels_with_previews(
             // may, whether or not its own does.
             let may_reshape = lock_form == 0 && forms.available() > 1 && (way.is_some() || alternatives.iter().any(|p| p.way.is_some()));
             let bases: Option<Vec<_>> = may_reshape.then(|| {
-                std::iter::once((l.x, l.y, l.angle, way)).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
+                std::iter::once((l.x, l.y, l.angle, way, fits))
+                    .chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way, p.fits)))
+                    .collect()
             });
             // The form `l` holds, by its number.
             let mut form = 0;
-            let original = LabelPlace { two_only, ..LabelPlace::take(&mut l) };
+            let original = LabelPlace { fits, ..LabelPlace::take(&mut l) };
             // A failed curve at the middle still appears there once in View Unplaced.
             if curves.is_some() {
                 let (text, icon) = label_boxes(&l);
@@ -10248,15 +10459,19 @@ fn place_labels_with_previews(
                         curves.place(i, &mut l)
                     }
                     None if i < count => ready.next(),
-                    None => {
-                        bases.as_ref().and_then(|bases| bases.get(i % count)).zip(reshaped.as_ref()).and_then(|(&(x, y, angle, way), r)| {
+                    None => bases.as_ref().and_then(|bases| bases.get(i % count)).zip(reshaped.as_ref()).and_then(
+                        |(&(x, y, angle, way, fits), r)| {
+                            // Only in a form that fits this place.
+                            if (fits >> form) & 1 == 0 {
+                                return None;
+                            }
                             let (dx, dy) = r.moved(way?, marks_point);
                             Some(LabelPlace { angle, ..LabelPlace::from((x + dx, y + dy)) })
-                        })
-                    }
+                        },
+                    ),
                 };
                 let Some(mut place) = place else { continue };
-                if !place.x.is_finite() || !place.y.is_finite() || (i < count && place.two_only) {
+                if !place.x.is_finite() || !place.y.is_finite() || (i < count && place.fits & AS_BUILT == 0) {
                     continue;
                 }
                 // Locking: a place whose anchor cannot be back-projected cannot be replayed, so never
@@ -10278,9 +10493,10 @@ fn place_labels_with_previews(
                 }
                 let (show_text, show_icon) = shows(&l, &text, &icon, taken, locked);
                 let whole = show_text == has_text && show_icon == has_icon;
-                // (Its own place, or on two lines where only two fit it, is kept to fall back on:
-                // a callout and View Unplaced start there.)
-                if i == 0 || whole || (two_only && i == count && at.is_none()) {
+                // (Its own place is kept to fall back on, as built, or, where only later forms fit it,
+                // in the lowest of them (that form's first slot): a callout and View Unplaced start
+                // there. `fits` has a bit set then, or no form is ever reached.)
+                if i == 0 || whole || (fits & AS_BUILT == 0 && i == count * fits.trailing_zeros() as usize && at.is_none()) {
                     at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {
@@ -12276,7 +12492,7 @@ mod tests {
             way: None,
             forms: Forms::default(),
             lock_form: 0,
-            two_only: false,
+            fits: EVERY_FORM,
             curves: None,
             line: None,
             row: 0,
@@ -12315,7 +12531,7 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
-            two_only: false,
+            fits: EVERY_FORM,
             way: None,
         };
         let candidate = Candidate {
@@ -12326,7 +12542,7 @@ mod tests {
             way: None,
             forms: Forms::default(),
             lock_form: 0,
-            two_only: false,
+            fits: EVERY_FORM,
             curves: None,
             line: None,
             row: 0,
@@ -12361,7 +12577,7 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
-            two_only: false,
+            fits: EVERY_FORM,
             way: None,
         };
         let c = Candidate {
@@ -12372,7 +12588,7 @@ mod tests {
             way: None,
             forms: Forms::default(),
             lock_form: 0,
-            two_only: false,
+            fits: EVERY_FORM,
             curves: None,
             line: None,
             row: 0,
@@ -12405,7 +12621,7 @@ mod tests {
             way: None,
             forms: Forms::default(),
             lock_form: 0,
-            two_only: false,
+            fits: EVERY_FORM,
             curves: None,
             line: None,
             row: 0,
@@ -12467,7 +12683,7 @@ mod tests {
                         way: None,
                         forms: Forms::default(),
                         lock_form: 0,
-                        two_only: false,
+                        fits: EVERY_FORM,
                         curves: None,
                         line: None,
                         row: usize::MAX,
@@ -20358,6 +20574,9 @@ mod stream_tests;
 
 #[cfg(test)]
 mod heat_tests;
+
+#[cfg(test)]
+mod cluster_tests;
 
 #[cfg(test)]
 mod budget_tests;

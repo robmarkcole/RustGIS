@@ -22,6 +22,7 @@ pub mod esripbf;
 pub mod export;
 pub mod filegdb;
 mod footprint;
+pub mod formats;
 pub mod geometry;
 pub mod georss;
 pub mod gml;
@@ -46,6 +47,8 @@ pub mod photo;
 pub mod png;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
+mod process_setting;
+pub use process_setting::SettingWrite;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
@@ -506,10 +509,14 @@ impl std::ops::Deref for Features {
     }
 }
 
-/// For tests only (`row-slice`): the rows as a list to change as tests did before they became
-/// columns, stored again as columns afterwards (each row given as many values as the longest).
+/// Storage helpers for tests only (`row-slice`).
 #[cfg(any(test, feature = "row-slice"))]
 impl Features {
+    /// Maximum rows in a storage part, for fixtures that cross part boundaries.
+    #[doc(hidden)]
+    pub const ROWS_PER_PART: usize = columns::PART;
+
+    /// Changes the rows as a list and stores them again as columns, sizing values to the longest row.
     pub fn edit_rows<R>(&mut self, f: impl FnOnce(&mut Vec<Feature>) -> R) -> R {
         let mut rows = self.to_rows();
         let r = f(&mut rows);
@@ -1288,6 +1295,10 @@ impl ReadPlaces {
             None if !c.is_finite() => {}
             None => ok = false,
         });
+        self.record(e, ok);
+    }
+
+    pub(crate) fn record(&mut self, e: Extent, ok: bool) {
         if ok {
             self.placed += 1;
             self.beyond += usize::from(e.beyond_lonlat());

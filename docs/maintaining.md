@@ -147,6 +147,8 @@ settings, where 0 and `null` are one light),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
+`raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
+applied, stored as `scaled`, which an older reader would read as stored and save without),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
@@ -420,6 +422,12 @@ Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
 saving it again without (#3722). Saved commands require it as for a scale bar's halo, and a saved
 `layout.update` doesn't, for the reason given for a north arrow's font.
+
+Projects with a layout element anchored to a place on a map frame (`anchor` on the element) require
+`layout-element-anchor`, so an older reader refuses them instead of drawing the element at the box
+it was saved with, which the map no longer shows it at (#3925). Saved commands require it as for a
+scale bar's halo, and a saved `layout.update` that gives an anchor does too (`null` doesn't), as it
+does for a background.
 
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and

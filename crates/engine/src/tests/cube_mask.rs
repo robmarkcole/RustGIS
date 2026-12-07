@@ -336,3 +336,194 @@ fn items_sharing_a_data_file_keep_their_own_masks() {
     let data = s.map().layer(r["layers"][0].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert!(data.bands[0].data.iter().all(|v| *v == 1.0), "{:?}", data.bands[0].data);
 }
+
+/// What a read with callbacks gives, its reads answered on their own threads.
+pub(super) fn with_callbacks<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(Result<T, String>) + Send>)) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    start(Box::new(move |r| tx.send(r).unwrap_or_default()));
+    // test-wait: the files are served on threads of their own
+    rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the read ended")
+}
+
+/// Whether two slices hold the same cells (NaN for none), on one grid.
+pub(super) fn same_slice(
+    a: &Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>,
+    b: &Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>,
+) {
+    let ((a, ab), (b, bb)) = (a.as_ref().unwrap(), b.as_ref().unwrap());
+    assert_eq!((a.width, a.height, ab, a.bands.len()), (b.width, b.height, bb, b.bands.len()));
+    assert_eq!(a.transform, b.transform);
+    for (x, y) in a.bands.iter().zip(&b.bands) {
+        for (c, (u, v)) in x.data.iter().zip(&y.data).enumerate() {
+            assert!(u == v || (u.is_nan() && v.is_nan()), "cell {c}: {u} vs {v}");
+        }
+    }
+}
+
+/// A STAC cube's slice read with callbacks, as the browser will read it (#3883), is the slice
+/// waited for: each date's mean, its first with the cells already decided left out, its mask
+/// applied, and its clear share.
+#[test]
+fn a_slice_read_with_callbacks_is_the_one_waited_for() {
+    use crate::cmd::cube::TimeCube;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let (api, _) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}});
+    let cube = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    let decided = |c: usize| c % 8 < 2;
+    assert_eq!(cube.dates().len(), 3);
+    for i in 0..cube.dates().len() {
+        let waited = cube.slice_of(i, 0).unwrap();
+        let called = with_callbacks(|done| cube.read_slice_with_callbacks(i, 0, None, Arc::default(), done)).unwrap();
+        same_slice(&waited, &called);
+        let waited = cube.first_slice_of(i, 0, &decided).unwrap();
+        let called = with_callbacks(|done| cube.read_slice_with_callbacks(i, 0, Some(Box::new(decided)), Arc::default(), done)).unwrap();
+        same_slice(&waited, &called);
+        let waited = cube.clear_share(i, &AtomicBool::new(false)).unwrap();
+        let called = with_callbacks(|done| cube.clear_share_with_callbacks(i, Arc::default(), done)).unwrap();
+        assert_eq!(waited, called, "date {i}'s clear share");
+        assert!(waited.is_some());
+    }
+}
+
+/// The requests reads with callbacks made for the files under `files`, as they were made.
+fn dispatched(files: &str) -> Vec<String> {
+    let files = format!("{files}/");
+    crate::cmd::stac::DISPATCHED.lock().unwrap().iter().filter(|r| r.contains(&files)).cloned().collect()
+}
+
+/// A read with callbacks cancelled makes no request after the Cancel, counted where the requests
+/// are made (#3883): cancelled before it starts, none at all; cancelled between its reads (as
+/// first looks at the cells decided, once the band's header is in), neither its mask nor its
+/// bands. It ends as cancelled.
+#[test]
+fn a_cancelled_slice_read_asks_for_nothing_more() {
+    use crate::cmd::stac::Stop;
+    use std::sync::Arc;
+    let (api, files) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}});
+    let cube = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    let stop = Arc::new(Stop::default());
+    stop.cancel();
+    let before = dispatched(&files).len();
+    let e = with_callbacks(|done| cube.read_slice_with_callbacks(0, 0, None, stop, done)).unwrap_err();
+    assert_eq!(e, "cancelled");
+    assert_eq!(dispatched(&files).len(), before, "nothing asked for");
+    // Cancelled as first looks at the cells decided: the requests made by then, and none after.
+    let stop = Arc::new(Stop::default());
+    let (cancel, at) = (stop.clone(), Arc::new(std::sync::Mutex::new(None)));
+    let (seen, under) = (at.clone(), files.clone());
+    let decided = move |_: usize| {
+        if !cancel.is_stopped() {
+            cancel.cancel();
+            *seen.lock().unwrap() = Some(dispatched(&under).len());
+        }
+        false
+    };
+    let e = with_callbacks(|done| cube.read_slice_with_callbacks(1, 0, Some(Box::new(decided)), stop, done)).unwrap_err();
+    assert_eq!(e, "cancelled");
+    let at = at.lock().unwrap().expect("cancelled between its reads");
+    let made = dispatched(&files);
+    assert!(made.len() == at, "nothing asked for after the cancel: {:?}", made.get(at..));
+    // Cancelled before it had its reads, the read says nothing met the area.
+    use crate::cmd::cube::TimeCube;
+    assert!(cube.nothing_read().is_some(), "nothing read, so nothing met");
+}
+
+/// A clear share read in several bands of rows, a band's read needed before it is had (as a read
+/// with callbacks finds them), looks at each band's window once and lets it go: the share is the
+/// one waited for (#3883).
+#[test]
+fn a_clear_share_taken_again_reads_each_band_once() {
+    use crate::cmd::cube::TimeCube;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let (api, _) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}});
+    let cube = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    // A few points, so each mask is read in several bands of rows.
+    crate::cmd::stac::SHARE_POINTS.with(|n| n.set(Some(16.0)));
+    for i in 0..cube.dates().len() {
+        let waited = cube.clear_share(i, &AtomicBool::new(false)).unwrap();
+        let (stepped, looks) = cube.clear_share_needing_each_read(i).unwrap();
+        assert_eq!(stepped, waited, "date {i}");
+        assert_eq!(looks, 1, "date {i}: each band's window looked at once");
+    }
+    crate::cmd::stac::SHARE_POINTS.with(|n| n.set(None));
+}
+
+/// First with every cell of a date's piece already decided, its mask covering the window, reads
+/// neither the item's mask window nor its band (#3883): only headers are asked for, with
+/// callbacks as when waited for, and the slice has nothing from it.
+#[test]
+fn a_date_whose_cells_are_all_decided_reads_no_values() {
+    use crate::cmd::stac::Stop;
+    use std::sync::Arc;
+    let (api, files) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}});
+    let cube = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    let before = dispatched(&files).len();
+    let slice =
+        with_callbacks(|done| cube.read_slice_with_callbacks(1, 0, Some(Box::new(|_| true)), Arc::new(Stop::default()), done)).unwrap();
+    let made = dispatched(&files);
+    let values: Vec<&String> = made.get(before..).unwrap_or_default().iter().filter(|r| r.starts_with("values:")).collect();
+    assert!(values.is_empty(), "no window read: {values:?}");
+    let (r, _) = slice.unwrap();
+    assert!(r.bands[0].data.iter().all(|v| v.is_nan()), "nothing placed");
+}
+
+/// What a cube's build said, from the session: each notice's text and whether it is a warning.
+pub(super) fn said_since(s: &Session, mark: u64) -> Vec<(String, bool)> {
+    use rustgis_data::diagnostics::Severity;
+    s.notices_since(mark).iter().map(|n| (n.text.clone(), n.severity == Severity::Warning)).collect()
+}
+
+/// A STAC cube built with callbacks, as the browser will build it (#3883), is the one waited for:
+/// the same dates, grid and slices, and the same notices (an item without a mask left out, a
+/// warning; the cell size read, a note).
+#[test]
+fn a_cube_built_with_callbacks_is_the_one_waited_for() {
+    use crate::cmd::cube::TimeCube;
+    use std::sync::Arc;
+    let (api, _) = collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "mask": {"asset": "SCL", "keep": [4, 5, 6]}, "cellSize": 0.2});
+    let mark = s.notice_mark();
+    let waited = Arc::new(crate::cmd::stac::stac_cube(&mut s, &p).unwrap());
+    let said = said_since(&s, mark);
+    let mark = s.notice_mark();
+    let (called, notices) = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &p, Arc::default(), done)).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "the build with callbacks says nothing itself");
+    assert_eq!(notices, said);
+    assert!(notices.iter().any(|(t, warn)| *warn && t.contains("1 item(s) left out") && t.contains("SCL")), "{notices:?}");
+    assert!(notices.iter().any(|(t, warn)| !*warn && t.contains("cellSize 0.2 is read as 0.125")), "{notices:?}");
+    let called = Arc::new(called);
+    assert_eq!(called.dates(), waited.dates());
+    assert_eq!(called.dates().len(), 3);
+    for i in 0..waited.dates().len() {
+        same_slice(&waited.slice_of(i, 0).unwrap(), &called.slice_of(i, 0).unwrap());
+    }
+    // Cancelled before its headers are asked for: no cube, and "cancelled".
+    let stop = Arc::new(crate::cmd::stac::Stop::default());
+    stop.cancel();
+    let e = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &p, stop, done)).err();
+    assert_eq!(e.as_deref(), Some("cancelled"));
+    // What can't be built fails the same way both ways.
+    // An area no file covers: the cover's headers read with callbacks too.
+    let mut away = p.clone();
+    away["bbox"] = json!([20, 45, 21, 46]);
+    let waited = crate::cmd::stac::stac_cube(&mut s, &away).err();
+    let called = with_callbacks(|done| crate::cmd::stac::stac_cube_with_callbacks(&mut s, &away, Arc::default(), done)).err();
+    assert!(waited.as_deref().is_some_and(|e| e.contains("covers the area")), "{waited:?}");
+    assert_eq!(called, waited);
+}

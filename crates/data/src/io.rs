@@ -10,10 +10,18 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value as Json, json};
 
 use crate::capped::Limit;
+use crate::formats::{CrsSupport, by_extension};
 use crate::raster::{Crs, planetary};
 use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 pub use crate::dbf::{CPG_SPELLINGS, DBF_SPELLINGS};
+
+pub(crate) mod vector_read;
+use vector_read::Mode;
+pub use vector_read::{ReadInput, ReadOptions, ReadSource, read};
+
+pub(crate) mod vector_write;
+use vector_write::{ByteWriter, Losses, PathInput, PathWriter, TextInput, TextWriter};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod shapefile_export;
@@ -193,42 +201,8 @@ pub fn file_size_error_args(error: &str) -> Option<(&str, &str, FileSizeAdvice)>
 }
 
 /// File types the readers understand, for open dialogs.
-pub const READ_EXTENSIONS: &[&str] = &[
-    "geojson",
-    "json",
-    "csv",
-    "tsv",
-    "txt",
-    "dat",
-    "gz",
-    "shp",
-    "dbf",
-    "zip",
-    "kml",
-    "kmz",
-    "gpx",
-    "gpkg",
-    "parquet",
-    "geoparquet",
-    "fgb",
-    "xlsx",
-    "xlsm",
-    "xlsb",
-    "xls",
-    "ods",
-    "rss",
-    "atom",
-    "georss",
-    "landxml",
-    "xml",
-    "gml",
-    "dxf",
-    "mif",
-    "pbf",
-    "topojson",
-    "las",
-    "laz",
-];
+pub const READ_EXTENSIONS: &[&str] =
+    &crate::formats::ExtensionList::Readable.extensions::<{ crate::formats::ExtensionList::Readable.count() }>();
 
 /// Most XML nodes parsed from one document (KML, GPX): each costs tens of bytes, and the
 /// browser's memory is smaller (a 1M-point GPX track is about 8M nodes).
@@ -246,11 +220,7 @@ pub struct LayerRead {
 /// `.city.json`, among others.
 pub fn is_multi_layer_name(name: &str) -> bool {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    crate::cityjson::is_cityjson_name(name)
-        || matches!(
-            ext.as_str(),
-            "zip" | "kml" | "kmz" | "gpx" | "rss" | "atom" | "georss" | "landxml" | "xml" | "gml" | "dxf" | "pbf" | "topojson"
-        )
+    crate::cityjson::is_cityjson_name(name) || crate::formats::by_extension(&ext).is_some_and(|format| format.multi_layer_name)
 }
 
 /// Whether a `.json` file is CityJSON, by its name or its contents.
@@ -293,87 +263,7 @@ fn read_city_member(file_name: &str, bytes: &[u8], crs: Option<Crs>) -> Result<V
 /// LandXML, RSS, Atom, GeoRSS, XML that isn't a city model) stays within [`BYTES_FLOOR`], as
 /// before #2408; the others take [`max_bytes`].
 pub fn read_layers(file_name: &str, bytes: &[u8]) -> Result<Vec<LayerRead>> {
-    read_layers_inner(file_name, bytes, true, None)
-}
-
-/// Keeps the loose-file GML fallback off when reading archive members.
-fn read_layers_inner(file_name: &str, bytes: &[u8], gml_application_members: bool, encoding: Option<&str>) -> Result<Vec<LayerRead>> {
-    let ext = Path::new(file_name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    // KML and KMZ, LandXML, RSS, Atom, GeoRSS and other XML that isn't a city model are read as
-    // they are added, on the desktop's UI thread, never ahead: within [`BYTES_FLOOR`] whatever the
-    // memory (#2408), wherever they come from.
-    let as_added = matches!(ext.as_str(), "kml" | "kmz" | "rss" | "atom" | "georss" | "landxml")
-        || (ext == "xml" && !crate::citygml::looks_like_citygml(bytes));
-    let max = if as_added { BYTES_FLOOR } else { max_bytes() };
-    if bytes.len() as u64 > max {
-        return Err(DataError::Format(file_size_error(file_name, max)));
-    }
-    let plain =
-        |v: Vec<(Dataset, ReadReport)>| v.into_iter().map(|(dataset, report)| LayerRead { dataset, report, styles: Vec::new() }).collect();
-    let mut out: Vec<LayerRead> = match ext.as_str() {
-        "zip" => read_zip_layers_with_encoding(file_name, bytes, &CsvOptions::default(), encoding)?,
-        "kml" | "kmz" => crate::kml::read(file_name, bytes)?
-            .into_iter()
-            .map(|l| LayerRead { dataset: l.dataset, report: l.report, styles: l.styles })
-            .collect(),
-        "gpx" => plain(crate::gpx::read(file_name, bytes)?),
-        "rss" | "atom" | "georss" => plain(crate::georss::read(file_name, bytes)?),
-        "landxml" => plain(crate::landxml::read(file_name, bytes, None)?),
-        // Plain XML: whichever of the XML formats its contents say.
-        "xml" => {
-            let text = String::from_utf8_lossy(bytes.get(..bytes.len().min(8192)).unwrap_or(bytes));
-            if crate::citygml::looks_like_citygml(bytes) {
-                plain(crate::citygml::read(file_name, bytes, None)?)
-            } else if crate::landxml::looks_like_landxml(&text) {
-                plain(crate::landxml::read(file_name, bytes, None)?)
-            } else if crate::georss::looks_like_georss(&text) {
-                plain(crate::georss::read(file_name, bytes)?)
-            } else if text.contains("<gpx") {
-                plain(crate::gpx::read(file_name, bytes)?)
-            } else if text.contains("<kml") {
-                crate::kml::read(file_name, bytes)?
-                    .into_iter()
-                    .map(|l| LayerRead { dataset: l.dataset, report: l.report, styles: l.styles })
-                    .collect()
-            } else {
-                return Err(DataError::Format(format!(
-                    "{file_name}: an XML file RustGIS doesn't read (it reads GeoRSS, LandXML, CityGML, KML and GPX)"
-                )));
-            }
-        }
-        // A CityGML city model, or the features of a collection.
-        "gml" if crate::citygml::looks_like_citygml(bytes) => plain(crate::citygml::read(file_name, bytes, None)?),
-        "gml" => plain(crate::gml::read_with_members(file_name, bytes, gml_application_members)?),
-        "dxf" => plain(crate::dxf::read(file_name, bytes, &crate::dxf::Options::default())?),
-        // OpenStreetMap PBF, not a vector tile (`.pbf` too).
-        "pbf" if crate::osm::looks_like_osm_pbf(bytes) => plain(crate::osm::read(file_name, bytes)?),
-        // An ArcGIS feature service's answer to a query (`f=pbf`), fetched or saved: told by its
-        // content, as `.pbf` names OpenStreetMap too.
-        "pbf" if crate::esripbf::is_esripbf(bytes) => {
-            let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
-            plain(vec![crate::esripbf::read(bytes, name)?])
-        }
-        "pbf" => {
-            return Err(DataError::Unsupported(format!(
-                "{file_name}: a .pbf that isn't OpenStreetMap data or an ArcGIS feature service's answer (vector tiles are added with Add Tile Layer)"
-            )));
-        }
-        // A CityJSON model, named .city.json or .json.
-        "json" if is_cityjson(file_name, bytes) => plain(crate::cityjson::read(file_name, bytes, None)?),
-        // A TopoJSON topology, named .topojson or .json.
-        "topojson" | "json" if ext == "topojson" || std::str::from_utf8(bytes).is_ok_and(crate::topojson::looks_like_topojson) => {
-            let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format(format!("{file_name} is not UTF-8 text")))?;
-            plain(crate::topojson::read(file_name, text)?)
-        }
-        _ => plain(vec![read_bytes(file_name, bytes)?]),
-    };
-    if out.is_empty() {
-        return Err(DataError::Format(format!("{file_name}: nothing to draw")));
-    }
-    for l in &mut out {
-        l.dataset.source.get_or_insert_with(|| file_name.to_string());
-    }
-    Ok(out)
+    vector_read::read_named(ReadInput::bytes(file_name, bytes), Mode::Layers)
 }
 
 /// The extension of a file from its first bytes, for a download whose address doesn't say:
@@ -428,19 +318,6 @@ pub fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
     })
 }
 
-/// The first layer of a file holding several ([`read_layers`]), saying what else it holds.
-fn first_layer(file_name: &str, bytes: &[u8], encoding: Option<&str>) -> Result<(Dataset, ReadReport)> {
-    let layers = read_layers_inner(file_name, bytes, true, encoding)?;
-    let rest: Vec<String> = layers.iter().skip(1).map(|l| l.dataset.name.clone()).collect();
-    let first = layers.into_iter().next().ok_or_else(|| DataError::Format(format!("{file_name}: empty")))?;
-    let mut first = (first.dataset, first.report);
-    if !rest.is_empty() {
-        let leaf = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or(file_name);
-        first.1.messages.push(format!("{leaf}: read its first layer; it also holds {}", rest.join(", ")));
-    }
-    Ok(first)
-}
-
 /// Reads vector data held in memory (a browser upload or a drop), choosing the reader by the
 /// file name's extension. A Shapefile needs its sidecar files, so it comes zipped (`.zip`, whose
 /// first layer is read).
@@ -450,64 +327,12 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<(Dataset, ReadReport)
 
 /// Reads an upload, optionally choosing the encoding for dBASE text in a table or ZIP.
 pub fn read_bytes_with_encoding(file_name: &str, bytes: &[u8], encoding: Option<&str>) -> Result<(Dataset, ReadReport)> {
-    let path = Path::new(file_name);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-    let max = max_bytes();
-    if bytes.len() as u64 > max {
-        return Err(DataError::Format(file_size_error(file_name, max)));
-    }
-    let text = || std::str::from_utf8(bytes).map_err(|_| DataError::Format(format!("{file_name} is not UTF-8 text")));
-    let mut out = match ext.as_str() {
-        // A CityJSON model or a TopoJSON topology named .json: its first layer, saying what else
-        // it holds.
-        "json" if is_cityjson(file_name, bytes) => return first_layer(file_name, bytes, encoding),
-        "json" if crate::topojson::looks_like_topojson(text()?) => return first_layer(file_name, bytes, encoding),
-        "geojson" | "json" => read_geojson(text()?, &name)?,
-        "csv" | "tsv" | "txt" | "dat" => read_delimited_bytes(file_name, bytes, &CsvOptions::default())?,
-        "gz" => read_gzip_text(bytes, file_name, &CsvOptions::default())?,
-        // A MIF without its .mid (an upload of the one file): no attributes.
-        "mif" => crate::mapinfo::read_bytes(bytes, None, &name)?,
-        // Picked or dropped with its .dbf, a Shapefile comes zipped (`gather_shapefiles`).
-        "shp" => {
-            return Err(DataError::Unsupported(
-                "shp on its own: add it together with its .dbf, which it needs, and its .shx and .prj if it has them (pick or drop them at once), or add them zipped".into(),
-            ));
-        }
-        "dbf" => read_dbf(bytes.to_vec(), None, &name, &mut csv_memory_budget(), encoding)?,
-        "shx" | "prj" | "cpg" => {
-            return Err(DataError::Unsupported(format!("{ext} on its own: it is part of a Shapefile; add it together with its .shp")));
-        }
-        // The first layer (`read_layers` reads them all), saying what else the file holds.
-        "xml" if is_citygml(file_name, bytes) => return first_layer(file_name, bytes, encoding),
-        "zip" | "kml" | "kmz" | "gpx" | "gml" | "dxf" | "pbf" | "topojson" => return first_layer(file_name, bytes, encoding),
-        "las" | "laz" => crate::lidar::read_bytes(bytes, &name, None)?,
-        // A copy, since only borrowed bytes are given; `read_owned` takes them without one.
-        e if crate::source::EXTENSIONS.contains(&e) => return read_owned(file_name, bytes.to_vec()),
-        other => return Err(DataError::Unsupported(other.to_string())),
-    };
-    out.0.source = Some(file_name.to_string());
-    Ok(out)
+    vector_read::first(ReadInput::bytes(file_name, bytes).with_encoding(encoding))
 }
 
-/// Reads a GeoPackage, GeoParquet, FlatGeobuf or LAS/LAZ held in memory without copying it
-/// (other types go to [`read_bytes`]).
+/// Reads owned vector bytes, letting a provider take the allocation if it needs to retain them.
 pub fn read_owned(file_name: &str, bytes: Vec<u8>) -> Result<(Dataset, ReadReport)> {
-    if !crate::source::is_source_name(file_name) {
-        return read_bytes(file_name, &bytes);
-    }
-    let max = max_bytes();
-    if bytes.len() as u64 > max {
-        return Err(DataError::Format(file_size_error(file_name, max)));
-    }
-    let mut out = if crate::lidar::is_lidar_name(file_name) {
-        let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
-        crate::lidar::read_bytes(&bytes, name, None)?
-    } else {
-        crate::source::materialize(crate::source::open_bytes(file_name, bytes, None)?.as_ref())?
-    };
-    out.0.source = Some(file_name.to_string());
-    Ok(out)
+    vector_read::first(ReadInput::owned(file_name, bytes))
 }
 
 /// Reads a vector file by extension.
@@ -517,75 +342,7 @@ pub fn read_path(path: &Path) -> Result<(Dataset, ReadReport)> {
 
 /// Reads a vector file, optionally overriding the dBASE encoding of a loose or zipped Shapefile or table.
 pub fn read_path_with_encoding(path: &Path, encoding: Option<&str>) -> Result<(Dataset, ReadReport)> {
-    if let Some(shp) = shapefile_for_dbf(path) {
-        return read_path_with_encoding(&shp, encoding);
-    }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-    let mut out = match ext.as_str() {
-        "geojson" | "json" => {
-            check_size(path)?;
-            let text = crate::provenance::read_to_string(path)?;
-            // A CityJSON model or a TopoJSON topology named .json, as read_bytes reads it.
-            let leaf = path.file_name().and_then(|n| n.to_str()).unwrap_or("layer.json");
-            if ext == "json" && (is_cityjson(leaf, text.as_bytes()) || crate::topojson::looks_like_topojson(&text)) {
-                first_layer(leaf, text.as_bytes(), None)?
-            } else {
-                read_geojson(&text, &name)?
-            }
-        }
-        "csv" | "tsv" | "txt" | "dat" => {
-            check_size(path)?;
-            let leaf = path.file_name().and_then(|n| n.to_str()).unwrap_or("layer.csv");
-            read_delimited_bytes(leaf, &crate::provenance::read(path)?, &CsvOptions::default())?
-        }
-        "gz" => {
-            check_size(path)?;
-            read_gzip_text(std::io::BufReader::new(crate::provenance::open(path)?), &path.display().to_string(), &CsvOptions::default())?
-        }
-        "dbf" => {
-            check_size(path)?;
-            let mut notes = crate::loss::Notes::new();
-            let bytes = std::fs::read(path)?;
-            let ldid = bytes.get(29).copied().unwrap_or(0);
-            let cpg = crate::dbf::cpg_for_read(path, ldid, encoding, &mut notes)?;
-            let (ds, mut report) = read_dbf(bytes, cpg.as_deref(), &name, &mut csv_memory_budget(), encoding)?;
-            report.messages.extend(notes.prefixed(&name));
-            (ds, report)
-        }
-        "shp" => read_shapefile_with_encoding(path, &name, None, encoding)?,
-        "zip" | "kml" | "kmz" | "gpx" | "gml" | "dxf" | "pbf" | "topojson" => {
-            check_size(path)?;
-            read_bytes_with_encoding(&path.display().to_string(), &crate::provenance::read(path)?, encoding)?
-        }
-        "xml" => {
-            check_size(path)?;
-            let bytes = crate::provenance::read(path)?;
-            if !is_citygml(&path.display().to_string(), &bytes) {
-                return Err(DataError::Unsupported("xml".into()));
-            }
-            read_bytes(&path.display().to_string(), &bytes)?
-        }
-        // With its .mid beside it (spelt mid, MID or Mid).
-        "mif" => {
-            check_size(path)?;
-            let mid = ["mid", "MID", "Mid"].iter().map(|e| path.with_extension(e)).find(|p| p.is_file());
-            let mid = match mid {
-                Some(m) => {
-                    check_size(&m)?;
-                    Some(crate::provenance::read(m)?)
-                }
-                None => None,
-            };
-            crate::mapinfo::read_bytes(&crate::provenance::read(path)?, mid.as_deref(), &name)?
-        }
-        "las" | "laz" => crate::lidar::read(std::io::BufReader::new(crate::provenance::open(path)?), &name, None)?,
-        // Read in place by a provider, so there's no size cap on the file, only on the features.
-        e if crate::source::EXTENSIONS.contains(&e) => crate::source::materialize(crate::source::open_path(path, None)?.as_ref())?,
-        other => return Err(DataError::Unsupported(other.to_string())),
-    };
-    out.0.source = Some(path.display().to_string());
-    Ok(out)
+    vector_read::first(ReadInput::path(path).with_encoding(encoding))
 }
 
 /// Refuses an oversized file before any attempt to read it into memory.
@@ -623,7 +380,8 @@ pub fn write_bytes(ds: &Dataset, ext: &str) -> Result<(Vec<u8>, usize)> {
 /// The formats that can be written in a coordinate system other than WGS 84 longitude/latitude
 /// (GeoJSON, KML and GPX are longitude/latitude by definition). GeoParquet takes only a system with
 /// an EPSG code ([`check_projected`]).
-pub const PROJECTED_FORMATS: [&str; 6] = ["gpkg", "shp", "zip", "fgb", "parquet", "geoparquet"];
+pub const PROJECTED_FORMATS: [&str; crate::formats::ExtensionList::Projected.count()] =
+    crate::formats::ExtensionList::Projected.extensions();
 
 /// Whether a format of extension `ext` can be written in a coordinate system other than WGS 84
 /// longitude/latitude when one is asked for: those of [`PROJECTED_FORMATS`], and CSV, whose x and
@@ -631,14 +389,22 @@ pub const PROJECTED_FORMATS: [&str; 6] = ["gpkg", "shp", "zip", "fgb", "parquet"
 /// ([`csv_system_note`]); CSV is never written in another by default.
 pub fn holds_a_system(ext: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
-    PROJECTED_FORMATS.contains(&ext.as_str()) || ext == "csv"
+    write_spec(&ext).is_some_and(|write| !matches!(write.crs, CrsSupport::Wgs84))
+}
+
+fn write_spec(ext: &str) -> Option<crate::formats::Write> {
+    by_extension(ext).and_then(|format| format.write)
+}
+
+fn export_loss_kind(ext: &str) -> Losses {
+    if ext == "wkt" { Losses::Wkt } else { write_spec(ext).map_or(Losses::None, |write| write.losses) }
 }
 
 /// What is said of a CSV export of a point layer written in `crs` other than longitude/latitude:
 /// the file can't say its system, so adding it back needs it given. `None` otherwise.
 pub fn csv_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Option<crate::loss::Note> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    (ext == "csv" && geometry_type == GeometryType::Point && crs != Crs::LonLat)
+    (export_loss_kind(&ext) == Losses::Csv && geometry_type == GeometryType::Point && crs != Crs::LonLat)
         .then(|| {
             format!("{path}: its coordinates are in {}, which a CSV file can't say; give that system when adding it back", crs.label())
         })
@@ -673,7 +439,7 @@ pub fn default_export_note(ds: &Dataset, path: &str) -> Option<String> {
 
 /// Why a system can't be written to a file with extension `ext` ([`check_projected`]).
 fn unwritable(ext: &str, crs: Crs) -> &'static str {
-    if !matches!(ext, "parquet" | "geoparquet") {
+    if !write_spec(ext).is_some_and(|write| matches!(write.crs, CrsSupport::Epsg)) {
         "has no EPSG code and no WKT definition RustGIS can write"
     } else if crs.epsg() == 0 {
         "has no EPSG code"
@@ -1036,15 +802,18 @@ pub fn define_projection(ds: &Dataset, crs: Crs) -> Result<Dataset> {
 /// EPSG code is declared by its WKT definition, and without one (a projection WKT1 has no name
 /// for) the file would read as longitude/latitude.
 pub(crate) fn check_projected(ext: &str, crs: Crs) -> Result<()> {
-    // GeoParquet says a system by PROJJSON with its EPSG code, which every release reads.
-    if matches!(ext, "parquet" | "geoparquet") && crs != Crs::LonLat && crate::source::parquet::projjson(crs).is_none() {
-        return Err(DataError::Unsupported(format!(".{ext} in {}: {}", crs.label(), crate::source::parquet::projjson_refusal(crs))));
-    }
-    if crs.epsg() == 0 && matches!(ext, "gpkg" | "fgb") && crate::raster::wkt::to_wkt(crs).is_none() {
-        return Err(DataError::Unsupported(format!(
-            ".{ext} in {}: it has no EPSG code or WKT definition; give the system as an EPSG code",
-            crs.label()
-        )));
+    let Some(write) = write_spec(ext) else { return Ok(()) };
+    match write.crs {
+        CrsSupport::Epsg if crs != Crs::LonLat && crate::source::parquet::projjson(crs).is_none() => {
+            return Err(DataError::Unsupported(format!(".{ext} in {}: {}", crs.label(), crate::source::parquet::projjson_refusal(crs))));
+        }
+        CrsSupport::Definition if write.requires_wkt && crs.epsg() == 0 && crate::raster::wkt::to_wkt(crs).is_none() => {
+            return Err(DataError::Unsupported(format!(
+                ".{ext} in {}: it has no EPSG code or WKT definition; give the system as an EPSG code",
+                crs.label()
+            )));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1107,12 +876,12 @@ pub fn write_bytes_noted_within(
         return Ok((bytes, left_out, notes, ds.lonlat_extent()));
     }
     if limit.bounded() {
-        if goes_a_feature_at_a_time(&ext) {
+        if let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes) {
             let to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
             // A layer of no features never looks at Cancel as it is written.
             crate::progress::check()?;
             let tally = Cell::default();
-            let (bytes, left_out) = walked_bytes_within(ds, &ext, crs, Walk::for_export(ds, &to), &tally, limit)?;
+            let (bytes, left_out) = walked_bytes_within(ds, writer, crs, Walk::for_export(ds, &to), &tally, limit)?;
             let Tally { unplaced, placed, .. } = tally.get();
             let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().collect();
             return Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, (!to.is_identity()).then_some(placed))));
@@ -1144,38 +913,17 @@ fn projected_bytes(ds: &Dataset, ext: &str, crs: Crs) -> Result<(Vec<u8>, usize)
 
 /// [`projected_bytes`] within `limit` ([`write_bytes_noted_within`]).
 fn projected_bytes_within(ds: &Dataset, ext: &str, crs: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
-    if goes_a_feature_at_a_time(ext) {
-        return walked_bytes_within(ds, ext, crs, Walk::held(ds), &Cell::default(), limit);
+    match write_spec(ext).map(|write| write.bytes) {
+        Some(ByteWriter::Text(writer)) => walked_bytes_within(ds, writer, crs, Walk::held(ds), &Cell::default(), limit),
+        writer => {
+            crate::progress::begin(ds.features.len());
+            let made = match writer {
+                Some(ByteWriter::Binary(write)) => write(ds, crs, limit),
+                _ => Err(DataError::Unsupported(ext.to_string())),
+            };
+            limit.whole(made)
+        }
     }
-    crate::progress::begin(ds.features.len());
-    let mut out = limit.buffer();
-    let made = (|| {
-        Ok(match ext {
-            "fgb" => {
-                let left_out = without_geometry(ds);
-                crate::source::fgb::write_features(&ds.name, ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| {
-                    ds.features.visit_row_chunks(add)
-                })?;
-                (out.into_inner(), left_out)
-            }
-            "parquet" | "geoparquet" => {
-                crate::source::parquet::write_features(ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| {
-                    ds.features.visit_rows_by(crate::source::parquet::WRITE_GROUP_ROWS, add)
-                })?;
-                (out.into_inner(), 0)
-            }
-            "shp" | "zip" => {
-                let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, limit)?;
-                let base: String =
-                    ds.name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
-                let base = if base.trim().is_empty() { "layer".to_string() } else { base };
-                let entries: Vec<(String, Vec<u8>)> = parts.into_iter().map(|(e, b)| (format!("{base}.{e}"), b)).collect();
-                (crate::zip::write_within(&entries, limit)?, left_out)
-            }
-            other => return Err(DataError::Unsupported(other.to_string())),
-        })
-    })();
-    limit.whole(made)
 }
 
 /// Refuses, before it is made, the copy of `ds`'s features in `crs` that a writer needing the
@@ -1204,55 +952,24 @@ pub fn sizes_apart(more: usize, less: usize) -> (String, String) {
     (format!("{more} bytes"), format!("{less} bytes"))
 }
 
-/// Whether a file of extension `ext` is written from one feature after another, so each can be
-/// converted as it is reached.
-fn goes_a_feature_at_a_time(ext: &str) -> bool {
-    matches!(ext, "geojson" | "json" | "csv" | "kml" | "kmz" | "gpx")
-}
-
-/// [`projected_bytes_within`] for those formats, its features as `walk` gives them, in `crs`'s
-/// coordinates; `tally` counts what the walk met.
-fn walked_bytes_within(ds: &Dataset, ext: &str, crs: Crs, walk: Walk<'_>, tally: &Cell<Tally>, limit: &Limit) -> Result<(Vec<u8>, usize)> {
-    crate::progress::begin(ds.features.len());
-    let mut out = limit.buffer();
-    let made = write_text(ds, ext, walk, tally, name_field(ds), crs, &mut out).and_then(|()| {
-        let file = out.into_inner();
-        Ok(match ext {
-            "kmz" => crate::zip::write_within(&[("doc.kml".to_string(), file)], limit)?,
-            _ => file,
-        })
-    });
-    let left_out = match ext {
-        "kml" | "kmz" => tally.get().without_geometry,
-        "gpx" => tally.get().gpx_left_out,
-        _ => 0,
-    };
-    limit.whole(made.map(|file| (file, left_out)))
-}
-
-/// The text of a file of extension (or `data.convert` format) `format`: GeoJSON, CSV, KML (a
-/// KMZ's document), GPX, else WKT in a CSV. `ds` gives its name, fields and kind, `walk` its
-/// features, in `crs`'s coordinates.
-fn write_text(
+/// [`projected_bytes_within`] for text, with features given by `walk` in `crs`'s coordinates.
+fn walked_bytes_within(
     ds: &Dataset,
-    format: &str,
+    writer: TextWriter,
+    crs: Crs,
     walk: Walk<'_>,
     tally: &Cell<Tally>,
-    name_field: Option<usize>,
-    crs: Crs,
-    out: &mut impl std::io::Write,
-) -> Result<()> {
-    match format {
-        "geojson" | "json" => write_geojson_of(ds, walk.rows(Some(tally)), false, out),
-        "csv" => write_csv_of(ds, walk.rows(Some(tally)), crs, out),
-        "kml" | "kmz" => crate::interop::write_kml_of(ds, walk.rows(Some(tally)), name_field, out),
-        "gpx" => {
-            // GPX goes through the features twice: they are counted the first time.
-            let mut counted = Some(tally);
-            crate::interop::write_gpx_of(ds, || walk.rows(counted.take()), name_field, out)
-        }
-        _ => crate::interop::write_wkt_csv_of(ds, walk.rows(Some(tally)), out),
-    }
+    limit: &Limit,
+) -> Result<(Vec<u8>, usize)> {
+    crate::progress::begin(ds.features.len());
+    let mut out = limit.buffer();
+    let input = TextInput { ds, walk, tally, name_field: name_field(ds), crs };
+    let made = writer.write(input, &mut out).and_then(|left_out| {
+        let file = out.into_inner();
+        let file = if writer.zip_document { crate::zip::write_within(&[("doc.kml".to_string(), file)], limit)? } else { file };
+        Ok((file, left_out))
+    });
+    limit.whole(made)
 }
 
 /// A feature as a writer takes it: its attributes borrowed, and its geometry too unless it was
@@ -1358,10 +1075,15 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// A `data.convert` format as [`write_text`] takes it: what isn't one of the four is WKT in a CSV,
-/// a file's other extensions for them included.
-fn text_format(format: &str) -> &str {
-    if matches!(format, "geojson" | "csv" | "kml" | "gpx") { format } else { "wkt" }
+/// The text formats of `data.convert`. Other spellings, including file aliases like
+/// `json` and `kmz`, fall back to WKT.
+fn text_format(format: &str) -> TextWriter {
+    if matches!(format, "geojson" | "csv" | "kml" | "gpx")
+        && let Some(ByteWriter::Text(writer)) = write_spec(format).map(|write| write.bytes)
+    {
+        return writer;
+    }
+    TextWriter::WKT
 }
 
 /// The text `data.convert` makes of a dataset in longitude/latitude, in `format` (`geojson`,
@@ -1369,8 +1091,9 @@ fn text_format(format: &str) -> &str {
 /// field `name_field`.
 pub fn text_bytes_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<Vec<u8>> {
     let mut out = limit.buffer();
-    let made = write_text(ds, text_format(format), Walk::held(ds), &Cell::default(), name_field, Crs::LonLat, &mut out);
-    limit.whole(made.map(|()| out.into_inner()))
+    let input = TextInput { ds, walk: Walk::held(ds), tally: &Cell::default(), name_field, crs: Crs::LonLat };
+    let made = text_format(format).write(input, &mut out);
+    limit.whole(made.map(|_| out.into_inner()))
 }
 
 /// What [`text_bytes_in_lonlat_within`] made, and what it counted as it went.
@@ -1393,9 +1116,10 @@ pub fn text_bytes_in_lonlat_within(ds: &Dataset, format: &str, name_field: Optio
     crate::progress::check()?;
     let tally = Cell::default();
     let mut out = limit.buffer();
-    let made = write_text(ds, text_format(format), Walk::in_lonlat(ds, &to), &tally, name_field, Crs::LonLat, &mut out);
+    let input = TextInput { ds, walk: Walk::in_lonlat(ds, &to), tally: &tally, name_field, crs: Crs::LonLat };
+    let made = text_format(format).write(input, &mut out);
     let Tally { unplaced, without_geometry, gpx_left_out, .. } = tally.get();
-    limit.whole(made.map(|()| LonLatText { bytes: out.into_inner(), unplaced, without_geometry, gpx_left_out }))
+    limit.whole(made.map(|_| LonLatText { bytes: out.into_inner(), unplaced, without_geometry, gpx_left_out }))
 }
 
 /// Writes a dataset by extension (`.geojson`/`.json`, `.csv`, `.fgb`, `.gpkg` on the desktop,
@@ -1585,54 +1309,25 @@ fn write_path_as(
         }
         notes
     };
-    match ext.as_str() {
-        "gpkg" => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                crate::progress::begin(ds.features.len());
-                // Every feature is written: a layer of several kinds of geometry gets a GEOMETRY
-                // column, and one that declares no type takes its geometry's.
-                let table = crate::source::gpkg::write_table_in(ds, path, crs, gpkg)?;
-                Ok((
-                    PathWritten { left_out: 0, table: Some(table), notes: notes(), declaration_changes: DeclarationChanges::Unchanged },
-                    placed,
-                ))
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = gpkg;
-                Err(DataError::Unsupported("GeoPackage in the browser".into()))
-            }
-        }
-        "shp" => {
-            let mut written = save_shapefile(path, crs, &ds.fields, leaving_out, compare, |files| {
-                crate::progress::begin(ds.features.len());
-                let (parts, left_out) = shapefile_parts_in(ds, crs)?;
-                let staged = parts
-                    .into_iter()
-                    .map(|(ext, bytes)| {
-                        stage_at(files.path(ext), 8 << 10, |out| std::io::Write::write_all(out, &bytes)).map(|(stage, ())| (ext, stage))
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                Ok((staged, left_out))
-            })?;
-            written.notes.splice(..0, notes());
-            Ok((written, placed))
-        }
+    let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
+    let mut written = match writer {
+        PathWriter::Special(write) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
         _ if crs != Crs::LonLat && !holds_a_system(&ext) => {
-            Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())))
+            return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
         }
         _ => {
             let (bytes, left_out) = projected_bytes(ds, &ext, crs)?;
-            let declaration_changes = if compare && ext == "zip" && path.try_exists().unwrap_or(true) {
+            let declaration_changes = if compare && matches!(writer, PathWriter::Archive) && path.try_exists().unwrap_or(true) {
                 DeclarationChanges::Unavailable
             } else {
                 DeclarationChanges::Unchanged
             };
             write_atomic(path, &bytes)?;
-            Ok((PathWritten { left_out, table: None, notes: notes(), declaration_changes }, placed))
+            PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes }
         }
-    }
+    };
+    written.notes.splice(..0, notes());
+    Ok((written, placed))
 }
 
 /// Stages all parts before replacing any destination. Both writers use the same sidecar
@@ -5282,7 +4977,7 @@ fn read_zip_layers_budget(
                     Err(e) => skipped.push(format!("{n}'s ground overlays, which couldn't be counted ({e})")),
                 }
             }
-            read_layers_inner(leaf, &b, false, None).and_then(|layers| {
+            vector_read::read_named(ReadInput::bytes(leaf, &b), Mode::ArchiveMember).and_then(|layers| {
                 // A KML's styles stay with its layers.
                 let styles = layers.iter().flat_map(|l| &l.styles).fold(0usize, |sum, (id, _)| {
                     sum.saturating_add(std::mem::size_of::<(String, crate::kml::Style)>()).saturating_add(id.capacity())
@@ -6093,19 +5788,18 @@ fn names_note(fields: &[Field], names: Vec<String>, target: &str, what: &str) ->
 /// whose dates are text anyway or are written as dates, or without such fields.
 pub fn dates_as_text_note(fields: &[Field], target: &str) -> Option<String> {
     let ext = Path::new(target).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let as_text = |ty: FieldType| match ext.as_str() {
-        "shp" | "zip" => ty == FieldType::DateTime,
-        _ => false,
-    };
-    let dates: Vec<String> = fields.iter().filter(|f| as_text(f.ty)).map(|f| format!("'{}'", dbf_notice_name(&f.name))).collect();
+    if export_loss_kind(&ext) != Losses::Dbf {
+        return None;
+    }
+    let dates: Vec<String> =
+        fields.iter().filter(|f| f.ty == FieldType::DateTime).map(|f| format!("'{}'", dbf_notice_name(&f.name))).collect();
     if dates.is_empty() {
         return None;
     }
     let target: String = target.chars().map(dbf_notice_char).collect();
     let listed: Vec<&str> = dates.iter().take(5).map(String::as_str).collect();
     let more = if dates.len() > 5 { format!(" and {} more", dates.len() - 5) } else { String::new() };
-    let kind = if matches!(ext.as_str(), "shp" | "zip") { "date-time field" } else { "date field" };
-    let count = if dates.len() == 1 { format!("1 {kind} was") } else { format!("{} {kind}s were", dates.len()) };
+    let count = if dates.len() == 1 { "1 date-time field was".to_string() } else { format!("{} date-time fields were", dates.len()) };
     Some(format!("{target}: {count} written as text (ISO 8601), not as dates: {}{more}", listed.join(", ")))
 }
 
@@ -6343,7 +6037,7 @@ struct DbfLosses {
 
 /// Shapefile value losses are counted on the dataset the writer sees after any reprojection.
 fn shapefile_export_values_notes(ds: &Dataset, ext: &str, target: &str, check: fn() -> Result<()>) -> Result<Vec<crate::loss::Note>> {
-    if matches!(ext, "shp" | "zip") { shapefile_values_notes_checked(ds, target, check) } else { Ok(Vec::new()) }
+    if export_loss_kind(ext) == Losses::Dbf { shapefile_values_notes_checked(ds, target, check) } else { Ok(Vec::new()) }
 }
 
 /// Counts text cut to 254 bytes, non-null values left empty, and numbers rounded to the field's
@@ -6559,8 +6253,8 @@ fn dbf_boolean(value: &Value) -> Option<bool> {
 /// writes no null shapes, though the format has them); FlatGeobuf, KML and GPX exports write only
 /// features with geometry; the other formats leave nothing out.
 pub fn left_out_note(name: &str, ext: &str, left_out: usize) -> Option<crate::loss::Note> {
-    (left_out > 0).then(|| match ext {
-        "shp" | "zip" => format!(
+    (left_out > 0).then(|| match export_loss_kind(ext) {
+        Losses::Dbf => format!(
             "{name}: {left_out} features left out of the Shapefile: without drawable geometry, or with geometry of another kind than the layer's"
         ),
         _ => format!("{name}: {left_out} features without drawable geometry were left out"),
@@ -6844,7 +6538,9 @@ impl TextLosses {
 
     /// [`TextLosses::of`] for features given a row at a time.
     fn of_rows<'a>(rows: impl Iterator<Item = Row<'a>>, fields: &[Field], gt: GeometryType, ext: &str, name_field: Option<usize>) -> Self {
-        let (csv, shp, kml, gpx) = (matches!(ext, "csv" | "wkt"), matches!(ext, "shp" | "zip"), matches!(ext, "kml" | "kmz"), ext == "gpx");
+        let kind = export_loss_kind(ext);
+        let (csv, shp, kml, gpx) =
+            (matches!(kind, Losses::Csv | Losses::Wkt), kind == Losses::Dbf, kind == Losses::Kml, kind == Losses::Gpx);
         if !(csv || shp || kml || gpx) {
             return Self::default();
         }
@@ -6915,7 +6611,7 @@ impl TextLosses {
                 if let Some(column) = &mut loss.column
                     && !column.is_text()
                 {
-                    let (guard, cell) = if ext == "csv" || ext == "wkt" { csv_cell(v) } else { ("", v.file_text()) };
+                    let (guard, cell) = if csv { csv_cell(v) } else { ("", v.file_text()) };
                     // Guarded text types its column as text, as its apostrophe alone does.
                     let text = if guard.is_empty() { cell.as_ref() } else { guard };
                     // CSV's `<Null>` reads as null, so it types a column no more than an empty cell.
@@ -7135,8 +6831,8 @@ fn csv_guarded_cells_note(fields: &[Field], guarded: &[usize], target: &str) -> 
 
 /// As [`export_losses_notes`], for an export written in `crs`.
 pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>, target: &str, crs: Crs) -> Result<crate::loss::Notes> {
-    let mut notes = match ext {
-        "csv" => {
+    let mut notes = match export_loss_kind(ext) {
+        Losses::Csv => {
             // Of the coordinates the file is written in: longitude/latitude, or another
             // geographic system's, whose points alone are converted to be checked (no copy of the
             // layer). A projected system's, and the layer's own geographic one, are counted as
@@ -7159,20 +6855,20 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             };
             csv_notes(&losses, &ds.fields, target, crs)
         }
-        "wkt" => {
+        Losses::Wkt => {
             let mut notes = Vec::new();
             notes.extend(csv_guarded_headers_note(&ds.fields, target));
             let guarded_cells = CsvLosses::of(ds.features.rows(), GeometryType::None, &ds.fields)?;
             notes.extend(csv_guarded_cells_note(&ds.fields, &guarded_cells.guarded, target));
             notes
         }
-        "kml" | "kmz" => {
+        Losses::Kml => {
             let placed = written_with_geometry(ds)?;
             let mut losses = XmlLosses::new(&ds.fields);
             losses.count(ds.features.rows().zip(placed).filter_map(|(row, placed)| placed.then_some(row)))?;
             losses.kml_notes(&ds.fields, target)
         }
-        "gpx" => gpx_notes(ds, name_field, target)?,
+        Losses::Gpx => gpx_notes(ds, name_field, target)?,
         _ => Vec::new(),
     };
     notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
@@ -7202,7 +6898,7 @@ fn csv_losses_in_lonlat(ds: &Dataset, to: &crate::raster::Reprojection) -> Resul
 /// ([`Dataset::in_lonlat_leaving_out`]), without that copy being held. (KML's and GPX's are
 /// worked out from `ds` as it is, which converts as they go.)
 pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option<usize>, target: &str) -> Result<crate::loss::Notes> {
-    if ext != "csv" {
+    if export_loss_kind(ext) != Losses::Csv {
         return export_losses_notes(ds, ext, name_field, target);
     }
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
@@ -7217,7 +6913,11 @@ pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option
 /// puts them: a run of features' geometry converted at a time (no copy of the layer), one with a place
 /// that can't be given there without its geometry, as it is written.
 fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Result<TextLosses> {
-    let to = if matches!(ext, "kml" | "kmz" | "gpx") { Some(ds.lonlat_conversion().map_err(DataError::of_conversion)?) } else { None };
+    let to = if matches!(export_loss_kind(ext), Losses::Kml | Losses::Gpx) {
+        Some(ds.lonlat_conversion().map_err(DataError::of_conversion)?)
+    } else {
+        None
+    };
     let Some(to) = to.filter(|to| !to.is_identity()) else {
         return Ok(TextLosses::of(ds.features.rows(), &ds.fields, ds.geometry_type, ext, name_field));
     };
@@ -7434,18 +7134,41 @@ fn shapefile_keeps(g: Option<&Geometry>, gt: GeometryType) -> bool {
 /// once a projected export has made every coordinate finite (`project` refuses one it can't):
 /// none of another kind than the layer's, and of a line or a polygon only the parts it can draw,
 /// a line part of two vertices, a ring of three (a polygon's holes go with its outer ring).
-pub(crate) fn shapefile_vertices(g: &Geometry, gt: GeometryType, f: impl FnMut(Coord)) {
+pub(crate) fn shapefile_vertices(g: &Geometry, gt: GeometryType, mut f: impl FnMut(Coord)) {
+    shapefile_coords(g, gt, ShapefileCoords::Drawable, |c, _| f(c));
+}
+
+/// Which vertices to visit when counting Shapefile export statistics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShapefileCoords {
+    Drawable,
+    All,
+}
+
+/// Visits the vertices in order, marking which the writer can draw.
+pub(crate) fn shapefile_coords(g: &Geometry, gt: GeometryType, selection: ShapefileCoords, mut f: impl FnMut(Coord, bool)) {
+    let all = selection == ShapefileCoords::All;
+    let mut part = |coords: &[Coord], drawn: bool| {
+        if all || drawn {
+            coords.iter().copied().for_each(|c| f(c, drawn));
+        }
+    };
     match (g, gt) {
-        (Geometry::Point(_) | Geometry::MultiPoint(_), GeometryType::Point) => g.for_each_coord(f),
-        (Geometry::Line(parts), GeometryType::Polyline) => parts.iter().filter(|p| p.len() >= 2).flatten().copied().for_each(f),
-        (Geometry::Polygon(polys), GeometryType::Polygon) => polys
-            .iter()
-            .filter(|p| p.first().is_some_and(|outer| outer.len() >= 3))
-            .flatten()
-            .filter(|r| r.len() >= 3)
-            .flatten()
-            .copied()
-            .for_each(f),
+        (Geometry::Point(_) | Geometry::MultiPoint(_), GeometryType::Point) => g.for_each_coord(|c| f(c, true)),
+        (Geometry::Line(parts), GeometryType::Polyline) => {
+            for line in parts {
+                part(line, line.len() >= 2);
+            }
+        }
+        (Geometry::Polygon(polys), GeometryType::Polygon) => {
+            for rings in polys {
+                let outer = rings.first().is_some_and(|ring| ring.len() >= 3);
+                for ring in rings {
+                    part(ring, outer && ring.len() >= 3);
+                }
+            }
+        }
+        _ if all => g.for_each_coord(|c| f(c, false)),
         _ => {}
     }
 }

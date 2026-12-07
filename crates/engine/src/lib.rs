@@ -84,10 +84,51 @@ impl UrlRequest {
     }
 }
 
+/// Preference key for the whole-read cap, shared by the desktop and browser.
+pub const READ_BUDGET_KEY: &str = "whole_read_budget";
+
+/// The prefix for this version's whole-read cap preference.
+pub const READ_BUDGET_VERSION: &str = "v1:";
+
 pub type CmdResult = Result<Value, String>;
 
 /// A download that landed read already: its layer, and what reading it skipped or noticed.
 pub(crate) type LandedRead = Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>;
+
+/// A command's desktop background execution path, when its parameters call for it.
+#[derive(Clone, Copy)]
+pub(crate) enum OffTheWindow {
+    None,
+    TableEdit { name: &'static str, handler: cmd::edit::TableHandler, read: Option<cmd::reads::ReadSpec> },
+    Read(cmd::reads::ReadSpec),
+    Export { name: &'static str, start: cmd::exports::Start },
+    Raster { name: &'static str, start: cmd::workflows::Start },
+}
+
+impl OffTheWindow {
+    pub(crate) const fn read(self) -> Option<cmd::reads::ReadSpec> {
+        match self {
+            Self::Read(read) => Some(read),
+            Self::TableEdit { read, .. } => read,
+            _ => None,
+        }
+    }
+}
+
+/// Whether a script can run a command on a copy and replay the line on the live session.
+/// The copy can run a line whose results replay takes, or one that changes only state compared by
+/// value, such as a selection or definition query. Layer edits make their own rows on each run.
+/// Standalone table edits record their result and have a separate selector check.
+#[derive(Clone, Copy)]
+pub(crate) enum OnACopy {
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Run on the live session, subject to the standalone table rule.
+    No,
+    /// Replay takes the recorded work. Models and batches still check the tools they run.
+    Yes,
+    /// Check the invocation with the file and authority classifier before running on the copy.
+    UnlessItTouchesFiles,
+}
 
 /// A command.
 #[derive(Clone, Copy)]
@@ -117,6 +158,9 @@ pub struct CommandSpec {
     /// As a step of another command, it is atomic: it runs in a [`Session::savepoint`], undone
     /// whole when it fails, since a plugin may handle the error and go on.
     pub(crate) atomic: bool,
+    pub(crate) off_the_window: OffTheWindow,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_a_copy: OnACopy,
 }
 
 fn always(_: &Session) -> Option<&'static str> {
@@ -156,6 +200,54 @@ impl CommandSpec {
             inputs: None,
             transition: None,
             atomic: false,
+            off_the_window: OffTheWindow::None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_a_copy: OnACopy::No,
+        }
+    }
+    /// A table write prepared on a worker, with its progress label and a handler that runs
+    /// on a session containing only the input table.
+    pub(crate) const fn table_edit(mut self, name: &'static str, handler: cmd::edit::TableHandler) -> Self {
+        self.off_the_window = OffTheWindow::TableEdit { name, handler, read: self.off_the_window.read() };
+        self
+    }
+    /// Declares the preparation, label and worker-start fallback for a read before the command.
+    pub(crate) const fn read_ahead(mut self, name: &'static str, refuses_without_thread: bool, ahead: cmd::reads::Ahead) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = refuses_without_thread;
+        let read = cmd::reads::ReadSpec {
+            name,
+            #[cfg(not(target_arch = "wasm32"))]
+            refuses_without_thread,
+            ahead,
+        };
+        self.off_the_window = match self.off_the_window {
+            // Adding a feature can prepare an elevation read or a standalone table write.
+            OffTheWindow::TableEdit { name, handler, .. } => OffTheWindow::TableEdit { name, handler, read: Some(read) },
+            _ => OffTheWindow::Read(read),
+        };
+        self
+    }
+    /// An export's progress label and the preparation function that captures its inputs.
+    pub(crate) const fn export(mut self, name: &'static str, start: cmd::exports::Start) -> Self {
+        self.off_the_window = OffTheWindow::Export { name, start };
+        self
+    }
+    /// A raster command's progress label and the preparation function that captures its inputs.
+    pub(crate) const fn raster(mut self, name: &'static str, start: cmd::workflows::Start) -> Self {
+        self.off_the_window = OffTheWindow::Raster { name, start };
+        self
+    }
+    /// Declares whether the script worker can run this command on a session copy.
+    pub(crate) const fn on_a_copy(self, mode: OnACopy) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self { on_a_copy: mode, ..self }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = mode;
+            self
         }
     }
     /// See [`CommandSpec::atomic`].
@@ -783,7 +875,6 @@ struct PutAside {
     url_requests: Vec<UrlRequest>,
     policy_work: policy::downloads::Work,
     landed_reads: Vec<(u64, LandedRead)>,
-    #[cfg(not(target_arch = "wasm32"))]
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
     landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
@@ -1156,7 +1247,6 @@ pub struct Session {
     pub(crate) landed_reads: Vec<(u64, LandedRead)>,
     /// Windows of cloud-optimised GeoTIFFs the app read off the frame, waiting for
     /// `layer.addDownload` too.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
     /// for `layer.addDownload` too (#2336).
@@ -1661,7 +1751,6 @@ impl Session {
             downloaded: Vec::new(),
             downloaded_reach: Vec::new(),
             landed_reads: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             landed_windows: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages: Vec::new(),
@@ -1798,7 +1887,6 @@ impl Session {
     /// Hands over a window of a cloud-optimised GeoTIFF read off the frame
     /// ([`cmd::layer::read_cog_window`]), for `layer.addDownload {"id"}` as
     /// [`Session::download_landed`] does.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn download_landed_window(&mut self, id: u64, window: cmd::layer::CogWindow) -> bool {
         let landed = self.landed(id);
         if landed {
@@ -2959,7 +3047,6 @@ impl Session {
             downloaded: take(&mut self.downloaded),
             downloaded_reach: take(&mut self.downloaded_reach),
             landed_reads: take(&mut self.landed_reads),
-            #[cfg(not(target_arch = "wasm32"))]
             landed_windows: take(&mut self.landed_windows),
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages: take(&mut self.landed_pages),
@@ -3019,7 +3106,6 @@ impl Session {
             downloaded,
             downloaded_reach,
             landed_reads,
-            #[cfg(not(target_arch = "wasm32"))]
             landed_windows,
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages,
@@ -3055,9 +3141,9 @@ impl Session {
         self.downloaded_reach = downloaded_reach;
         self.restore_policy_work(policy_work);
         self.landed_reads = landed_reads;
+        self.landed_windows = landed_windows;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.landed_windows = landed_windows;
             self.landed_pages = landed_pages;
         }
         (self.trend_results, self.raster_results, self.raster_runs) = (trend_results, raster_results, raster_runs);

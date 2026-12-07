@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{f, need_layer, need_layers, need_selection, ps};
 use crate::notice_text::NoticeText;
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 #[path = "select_info.rs"]
 mod info;
@@ -18,15 +18,19 @@ mod info;
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
             .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"}"#),
         C::new("select.byRect", "Select (rectangle)", "Home › Selection", by_rect).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"minLon", "minLat", "maxLon", "maxLat", "mode"?: "new"|"add"|"remove"}"#),
         C::new("select.byPolygon", "Select by Polygon", "Home › Selection", by_polygon).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"points": [[lon,lat],...], "mode"?: "new"|"add"|"remove"}"#),
         C::new("select.byRadius", "Select by Radius", "Home › Selection", by_radius).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"lon", "lat", "radius": metres (0 < radius <= 5000000), "mode"?: "new"|"add"|"remove"}"#),
-        C::new("select.atPoint", "Select (click)", "Home › Selection", at_point).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"lon", "lat", "tolerancePx"?, "mode"?}"#),
+        C::new("select.atPoint", "Select (click)", "Home › Selection", at_point).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"lon", "lat", "tolerancePx"?, "mode"?}"#),
         C::new("select.rows", "Select Rows", "Attribute Table", |s, p| {
             let id = s.layer_id(p)?;
             let rows: Vec<usize> = p
@@ -37,18 +41,20 @@ pub fn commands() -> Vec<C> {
             set(s, id, rows, mode(p));
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .params(r#"{"layer"?, "rows": [number], "mode"?}"#),
         C::new("select.clear", "Clear", "Home › Selection", |s, _| {
             clear(s);
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .when(need_selection),
         C::new("select.all", "Select All", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
             set(s, id, (0..n).collect(), Mode::New);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
         C::new("select.switch", "Switch Selection", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
@@ -56,7 +62,7 @@ pub fn commands() -> Vec<C> {
             let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| !l.selection.contains(r)).collect();
             set(s, id, rows, Mode::New);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
         C::new("select.zoomTo", "Zoom To Selection", "Home › Selection", |s, _| {
             let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
@@ -88,7 +94,9 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"layer": nid}))
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer, which need not be the layer last selected in)}"#)
         .when(need_selection),
-        C::new("identify", "Identify", "Home › Inspect", identify).inputs(identify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+        C::new("identify", "Identify", "Home › Inspect", identify).inputs(identify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            .read_ahead("Read Full-resolution Pixels", true, prepare_identify)
+            .params(
             r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, rounded counts bands rounded to f32; true returns pending candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
         ),
         C::new("map.popupMode", "Pop-up Mode", "Home › Navigate", popup_mode).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -155,15 +163,14 @@ fn apply(s: &mut Session, id: u32, rows: Vec<usize>, m: Mode) {
     let rows: Vec<usize> = rows.into_iter().filter(|r| *r < n).collect();
     match m {
         Mode::New => l.selection = rows,
-        Mode::Add => {
-            for r in rows {
-                if !l.selection.contains(&r) {
-                    l.selection.push(r);
-                }
-            }
+        // Kept sorted and without repeats below, so a large set of rows (a cluster, a rectangle)
+        // costs no search of the selection for each.
+        Mode::Add => l.selection.extend(rows),
+        Mode::Remove | Mode::Subset => {
+            let rows: std::collections::HashSet<usize> = rows.into_iter().collect();
+            let keep = m == Mode::Subset;
+            l.selection.retain(|r| rows.contains(r) == keep);
         }
-        Mode::Remove => l.selection.retain(|r| !rows.contains(r)),
-        Mode::Subset => l.selection.retain(|r| rows.contains(r)),
     }
     l.normalize_selection();
 }
@@ -206,10 +213,12 @@ fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
     // that reach into the requested rectangle.
     if !matches!(s.map().flat(), rustgis_map::projection::Flat::Mercator) {
         for (id, rows) in &mut hits {
+            // A cluster's points are selected by its circle, wherever they lie (#882 piece 8c).
+            let clustered = s.map_mut().clustered_rows(*id, scale);
             if let Some(l) = s.map().layer(*id) {
                 // The rectangle in the layer's own coordinates, as its features' boxes are.
                 let own = l.dataset.extent_from_lonlat(&ll);
-                rows.retain(|r| l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own)));
+                rows.retain(|r| clustered.contains(r) || l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own)));
             }
         }
         hits.retain(|(_, rows)| !rows.is_empty());
@@ -331,21 +340,25 @@ fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResu
     Ok(json!({"selected": total}))
 }
 
-fn hit(s: &mut Session, p: &Value) -> Result<Option<(u32, usize)>, String> {
+fn hit(s: &mut Session, p: &Value) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
     let lon = f(p, "lon").ok_or("lon is required")?;
     let lat = f(p, "lat").ok_or("lat is required")?;
     let tol = f(p, "tolerancePx").unwrap_or(4.0).clamp(0.0, 50.0) * s.map().camera.res;
     let scale = s.scale();
     let Some(p) = s.map().to_map(Coord::new(lon, lat)) else { return Ok(None) };
     // The feature drawn on top among the selectable layers: one in a layer that isn't selectable
-    // doesn't hide those below it.
-    Ok(s.map_mut().hit(p, tol, scale, |l| l.selectable))
+    // doesn't hide those below it. A cluster's circle brings all its points (#882 piece 8c).
+    Ok(s.map_mut().hit_rows(p, tol, scale, |l| l.selectable))
 }
 
 fn at_point(s: &mut Session, p: &Value) -> CmdResult {
     let m = mode(p);
     match hit(s, p)? {
-        Some((id, row)) => {
+        Some((id, row, rows)) if rows.len() > 1 => {
+            set(s, id, rows.clone(), m);
+            Ok(json!({"layer": id, "row": row, "rows": rows}))
+        }
+        Some((id, row, _)) => {
             set(s, id, vec![row], m);
             Ok(json!({"layer": id, "row": row}))
         }
@@ -396,33 +409,32 @@ fn identify(s: &mut Session, p: &Value) -> CmdResult {
     prepared.land(s)
 }
 
-pub(super) struct IdentifyAhead {
-    pub(super) work: Option<super::reads::ReadWork>,
-    pub(super) info: Option<Value>,
-    pub(super) ready: Option<super::reads::Ready>,
-}
-
-pub(super) fn identify_ahead(s: &mut Session, p: &Value) -> Result<IdentifyAhead, String> {
+fn prepare_identify(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    use super::reads::Preparation;
     if super::b(p, "defer") == Some(true) {
-        return Ok(IdentifyAhead { work: None, info: None, ready: None });
+        return Ok(Preparation::default());
     }
     let plan = point::prepare(s, p)?;
     let info = Some(plan.prepared.info.clone());
     if !plan.needs_read() {
         let ready = super::reads::Ready { key: point::key(p), value: Box::new(Ok::<_, String>(plan.prepared)) };
-        return Ok(IdentifyAhead { work: None, info, ready: Some(ready) });
+        return Ok(Preparation { identify: info, ready: Some(ready), ..Preparation::default() });
     }
     let key = point::key(p);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Ok(IdentifyAhead { work: Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())), info, ready: None })
+        Ok(Preparation {
+            work: Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())),
+            identify: info,
+            ..Preparation::default()
+        })
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Ok(IdentifyAhead {
+        Ok(Preparation {
             work: Some(super::reads::ahead_async("Read Full-resolution Pixels", key, move |done| plan.read_async(done))),
-            info,
-            ready: None,
+            identify: info,
+            ..Preparation::default()
         })
     }
 }

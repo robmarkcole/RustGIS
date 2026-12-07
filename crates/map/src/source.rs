@@ -1420,6 +1420,11 @@ impl SourceLayer {
         self.handle.as_ref().filter(|h| h.visits_extent_chunks()).cloned()
     }
 
+    pub(super) fn extent_source(&self) -> Option<(&Arc<dyn FeatureSource>, Extent)> {
+        let source = self.handle.as_ref()?;
+        Some((source, source.complete_extent_bounds()?))
+    }
+
     /// A source capable of a complete, ordered render traversal. An incompatible schema must
     /// not bypass its refusal. Other read/render errors retain the handle for recovery/retry.
     pub fn chunk_source(&self) -> Option<Arc<dyn FeatureSource>> {
@@ -1879,7 +1884,7 @@ impl SourceLayer {
             // A file that can't be read in place is downloaded whole into the same slot, by the
             // first copy to see it; the others wait on that download rather than start their own.
             let claimed = slot.lock().ok().is_some_and(|mut s| {
-                let whole = matches!(&*s, Some(Err(e)) if e.contains(rustgis_data::source::remote::READ_WHOLE));
+                let whole = matches!(&*s, Some(Err(e)) if rustgis_data::source::remote::reads_whole(e));
                 if whole {
                     *s = None;
                 }
@@ -1900,8 +1905,8 @@ impl SourceLayer {
         }
         match rustgis_data::source::open_url_now(url) {
             Ok(s) => self.opened(Ok(Arc::from(s))),
-            Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => self.open_whole(url, OpeningState::new()),
-            Err(e) if e.to_string().contains(rustgis_data::source::remote::NEED) => {
+            Err(e) if rustgis_data::source::remote::reads_whole(&e.to_string()) => self.open_whole(url, OpeningState::new()),
+            Err(e) if rustgis_data::source::remote::own_words(&e.to_string()).contains(rustgis_data::source::remote::NEED) => {
                 let slot = OpeningState::new();
                 let land = slot.clone();
                 self.opening = Some(slot);
@@ -2002,11 +2007,7 @@ impl SourceLayer {
     /// holds). `None` until open.
     pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize)> {
         let h = self.handle.as_ref()?;
-        let most = match self.limit {
-            0 if h.remote().is_some() => REMOTE_VIEW_LIMIT,
-            0 => VIEW_LIMIT,
-            n => n,
-        };
+        let most = self.view_limit();
         let count = h.info().count;
         let query = Query { text: query.to_string(), fields: fields.to_vec(), env: Default::default() };
         let crowded = count.is_none_or(|c| c > most as u64) || self.sampled().is_some();
@@ -2047,7 +2048,7 @@ impl SourceLayer {
         }
         let r = read(h.as_ref()).map_err(|e| e.to_string());
         match r {
-            Err(e) if e.contains(rustgis_data::source::remote::NEED) => {
+            Err(e) if rustgis_data::source::remote::own_words(&e).contains(rustgis_data::source::remote::NEED) => {
                 Err("the web app reads a file by its address a view at a time: download it to load it whole".into())
             }
             r => r,
@@ -2375,9 +2376,8 @@ impl SourceLayer {
         let Wanted { extent, own } = wanted;
         self.ready_cache = None;
         let Some(h) = self.handle.clone() else { return };
-        let most = if h.remote().is_some() { REMOTE_VIEW_LIMIT } else { VIEW_LIMIT };
         let own_box = own.map(|o| (h.coord_crs(), o));
-        let req = Request { extent: Some(extent), limit: if self.limit == 0 { most } else { self.limit }, own: own_box };
+        let req = Request { extent: Some(extent), limit: self.view_limit(), own: own_box };
         let budget = self.budget();
         let projection = self.projection.clone().unwrap_or(crate::Projection::WebMercator);
         let estimate = self.estimated_row_bytes;
@@ -2514,6 +2514,20 @@ impl SourceLayer {
                 None => return Polled::Waiting,
             }
         }
+    }
+
+    fn view_limit(&self) -> usize {
+        match self.limit {
+            0 if self.handle.as_ref().is_some_and(|h| h.remote().is_some()) => REMOTE_VIEW_LIMIT,
+            0 => VIEW_LIMIT,
+            n => n,
+        }
+    }
+
+    /// Current interactive draw limit, using the same row size and budget as the in-place
+    /// window. Before its first read lands there is no byte estimate, only the row cap.
+    pub fn draw_limit(&self) -> usize {
+        window::count_for(self.view_limit(), self.budget(), self.estimated_row_bytes)
     }
 
     /// (features read, features matching) when the window is a sample of the view.

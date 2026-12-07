@@ -64,6 +64,14 @@ Copyright text could not be read or written in a raster's tag, or differs from t
 
 **What to do:** Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all.
 
+### `dropped.georeference` { #dropped.georeference }
+
+A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.
+
+**Where you see it:** adding a local GeoTIFF whose sidecar and embedded georeferencing differ.
+
+**What to do:** Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.
+
 ### `dropped.value` { #dropped.value }
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
@@ -76,7 +84,7 @@ A value could not be kept and was read or written as empty (null). Examples are 
 
 A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.
 
-**Where you see it:** reading a GeoTIFF whose GDAL metadata or `.aux.xml` sidecar gives a band a scale or offset.
+**Where you see it:** reading a GeoTIFF whose GDAL metadata or `.aux.xml` sidecar gives a band a scale or offset that isn't applied: added with `"scaled": false`, read in place (a cloud-optimised GeoTIFF), in a project saved before RustGIS applied scales, or a band whose values are classes or indexes, a raster with an alpha band, and a scale that isn't usable.
 
 **What to do:** Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.
 
@@ -200,6 +208,29 @@ said here. Placing, moving or resizing an element, or changing the page's size, 
 before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
+
+### `dropped.anchored` { #dropped.anchored }
+
+A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.
+
+**Where you see it:** exporting a layout to PNG, PDF or SVG (or a region of its page to PNG), or a
+map series, with an element whose anchor the frame doesn't show on the page, or on some page of the
+series: the place is outside the frame, off the Earth in its projection, or on the far side of a
+globe, or the frame's map isn't in the project. The Layout view leaves it out the same way, without
+a code.
+
+**What to do:** Move the frame's centre or change its scale so the place is inside it, change the
+element's anchor, or remove the anchor. If the frame's map is missing, put the map back or point
+the frame at another one.
+
+### `dropped.anchor-unlinked` { #dropped.anchor-unlinked }
+
+A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.
+
+**Where you see it:** deleting a map frame (Delete Element, `layout.removeElement`, a script or a
+task) that other elements are anchored to. The notice names them.
+
+**What to do:** Anchor the element to another map frame, or move it to where it should be.
 
 ### `dropped.curve` { #dropped.curve }
 
@@ -360,6 +391,12 @@ A raster's overview values were used instead of full-resolution samples.
 **Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
 **What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter.
+
+### `approximated.feature-sample` { #approximated.feature-sample }
+
+The map drew a sample of the features in view.
+
+**What to do:** Zoom in to see all features.
 
 ### `approximated.resolution` { #approximated.resolution }
 

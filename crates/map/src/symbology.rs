@@ -3082,8 +3082,8 @@ pub struct LabelClass {
     /// #3779). Off by default: placed so, it may take the place another label has today.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub stack: bool,
-    /// A point's label that fits nowhere at its size tries smaller ones down to this (points,
-    /// within [`LABEL_SIZE`]; #3898). None keeps its size.
+    /// A point's or a polygon's label that fits nowhere at its size tries smaller ones down to this
+    /// (within [`LABEL_SIZE`]; #3898). None keeps its size.
     #[serde(default, deserialize_with = "de_label_min_size", skip_serializing_if = "Option::is_none")]
     pub min_size: Option<f32>,
     /// Slanted (an italic face where the font has one).
@@ -3574,6 +3574,11 @@ pub const LABEL_DUPLICATES: std::ops::RangeInclusive<f64> = 1.0..=2000.0;
 
 /// The distance a class removes duplicates within when it is turned on in the Labeling pane.
 pub const DEFAULT_LABEL_DUPLICATES: f32 = 200.0;
+
+/// The smallest size a class's labels shrink to when it is turned on in the Labeling pane (#3898):
+/// a 12 pt label tries 10, 8 and 6. Fixed, not relative to the class's size, which an expression
+/// may set.
+pub const DEFAULT_LABEL_MIN_SIZE: f32 = 6.0;
 
 /// A distance to remove duplicates within: held to [`LABEL_DUPLICATES`]; NaN or infinity (which no
 /// JSON number holds) is [`DEFAULT_LABEL_DUPLICATES`]. A file's value that isn't a number at all

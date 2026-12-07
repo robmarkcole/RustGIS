@@ -95,6 +95,12 @@ loss_codes! {
         "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
         "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
     ),
+    DroppedGeoreference => (
+        "dropped.georeference",
+        Dropped,
+        "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
+        "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
@@ -209,6 +215,18 @@ loss_codes! {
         "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
         "Move or resize the element so it lies inside the page, or make the page larger.",
     ),
+    DroppedAnchored => (
+        "dropped.anchored",
+        Dropped,
+        "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
+        "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
+    ),
+    DroppedAnchorUnlinked => (
+        "dropped.anchor-unlinked",
+        Dropped,
+        "A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.",
+        "Anchor the element to another map frame, or move it to where it should be.",
+    ),
     DroppedChartShape => (
         "dropped.chart-shape",
         Dropped,
@@ -304,6 +322,12 @@ loss_codes! {
         Approximated,
         "A raster's overview values were used instead of full-resolution samples.",
         "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
+    ),
+    ApproximatedFeatureSample => (
+        "approximated.feature-sample",
+        Approximated,
+        "The map drew a sample of the features in view.",
+        "Zoom in to see all features.",
     ),
     ApproximatedResolution => (
         "approximated.resolution",

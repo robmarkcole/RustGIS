@@ -10,11 +10,17 @@ pub(crate) enum Error {
     Read(String),
 }
 
+thread_local! {
+    // One handler for every refusal, without a Rust task retained by a never-settling promise.
+    static IGNORE_CANCEL: wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)> =
+        wasm_bindgen::closure::Closure::new(|_| {});
+}
+
 /// Request cancellation without waiting for a stream's underlying source to settle. Consume a
 /// rejection too: cancellation is best effort, and must not mask the original refusal or hang it.
 pub(crate) fn cancel(promise: js_sys::Promise) {
-    wasm_bindgen_futures::spawn_local(async move {
-        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    IGNORE_CANCEL.with(|ignore| {
+        let _ = promise.catch(ignore);
     });
 }
 
@@ -25,11 +31,12 @@ pub(crate) fn cancel(promise: js_sys::Promise) {
 /// the user asked for have none (`cache::gives_up_when_stalled`).
 pub(crate) const STALL_MS: i32 = 30_000;
 
-/// What a step of a fetch waits for, or `None` once it has gone [`STALL_MS`] with nothing (the
+/// What a step of a fetch waits for, or `None` once it has gone `ms` with nothing (the
 /// fetch is then aborted through `abort`).
 pub(crate) async fn unless_stalled(
     step: js_sys::Promise,
     abort: Option<&web_sys::AbortController>,
+    ms: i32,
 ) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     let Some(abort) = abort else { return Some(wasm_bindgen_futures::JsFuture::from(step).await) };
     let stalled = wasm_bindgen::JsValue::from_str("rustgis-stalled");
@@ -37,7 +44,7 @@ pub(crate) async fn unless_stalled(
     let handle = std::cell::Cell::new(None);
     let timer = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
-            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, STALL_MS, &marker).ok());
+            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, ms, &marker).ok());
         }
     });
     let raced = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&step, &timer))).await;
@@ -78,7 +85,7 @@ pub(crate) async fn read(
         loop {
             // Headers came and then the body stalled: given up as a fetch that doesn't answer.
             // (Aborting the fetch has cancelled its body too.)
-            let Some(chunk) = unless_stalled(reader.read(), abort).await else {
+            let Some(chunk) = unless_stalled(reader.read(), abort, STALL_MS).await else {
                 return Err(Error::Stalled);
             };
             let chunk = chunk.map_err(|e| Error::Read(err(e)))?;

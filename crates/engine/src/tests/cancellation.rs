@@ -16,7 +16,7 @@ pub(super) fn long_commands(boundaries: bool) {
     std::fs::create_dir_all(&dir.0).unwrap();
     let out = |f: &str| dir.0.join(f).display().to_string();
     // The reads made ahead that run here, checked at the end against every one there is
-    // (`reads::IN_BACKGROUND` and the table edits).
+    // (declared reads and table edits).
     let covered = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let read = |fixture: &Session, command: &'static str, p: &Value| {
         covered.borrow_mut().insert(command);
@@ -132,7 +132,10 @@ pub(super) fn long_commands(boundaries: bool) {
     fn listed<'a>(l: &[(&'a str, Value)]) -> std::collections::BTreeSet<&'a str> {
         l.iter().map(|(c, _)| *c).collect()
     }
-    let registered = crate::cmd::workflows::IN_BACKGROUND.iter().map(|(c, ..)| *c).collect::<std::collections::BTreeSet<_>>();
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::Raster { .. }).then_some(spec.id))
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(listed(&rasters), registered, "add a new background raster command here");
     for (command, p) in &rasters {
         // Embeddings and STAC bands read from the network beyond their first check. Keep the
@@ -161,7 +164,10 @@ pub(super) fn long_commands(boundaries: bool) {
     s.run("report.new", &json!({"layer": "Cities"})).unwrap();
     // A standalone table to export ranked and limited.
     s.run("layer.addDataText", &json!({"fileName": "ranks.csv", "text": "name,score\na,1\nb,3\n"})).unwrap();
-    let registered = crate::cmd::exports::IN_BACKGROUND.iter().map(|(c, ..)| *c).collect::<std::collections::BTreeSet<_>>();
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::Export { .. }).then_some(spec.id))
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(listed(&exports), registered, "add a new background export here");
     // Reuse the same origin and generation on every retry (each package's own identity is new, and
     // `comparable` blanks it). The open area includes a real streamed layer to exercise
@@ -404,7 +410,11 @@ pub(super) fn long_commands(boundaries: bool) {
         ("edit.calculateField", json!({"table": "calc", "field": "n", "expression": "n * 2"})),
         ("edit.delete", json!({"table": "calc", "rows": [0]})),
     ];
-    assert_eq!(listed(&edits), crate::cmd::edit::TABLE_EDITS.iter().map(|(id, ..)| *id).collect(), "add a new table worker here");
+    let table_edits = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| matches!(spec.off_the_window, crate::OffTheWindow::TableEdit { .. }).then_some(spec.id))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(listed(&edits), table_edits, "add a new table worker here");
     for (command, p) in edits {
         read(&s, command, &p);
         let script = json!({"script": format!("{command} {p}")});
@@ -522,16 +532,16 @@ pub(super) fn long_commands(boundaries: bool) {
     for (command, why) in exempt {
         assert!(!covered.contains(command), "{command} is run here: take it out of the exemptions ({why})");
     }
-    let registered = crate::cmd::reads::IN_BACKGROUND
-        .iter()
-        .map(|(c, _)| *c)
-        .chain(crate::cmd::edit::TABLE_EDITS.iter().map(|(c, ..)| *c))
+    let registered = crate::cmd::all()
+        .into_iter()
+        .filter_map(|spec| spec.off_the_window.read().is_some().then_some(spec.id))
+        .chain(table_edits)
         .collect::<std::collections::BTreeSet<_>>();
     let known = covered.iter().copied().chain(exempt.iter().map(|(c, _)| *c)).collect::<std::collections::BTreeSet<_>>();
     // The boundary sweep leaves out the reads that keep first-check coverage only, so the first-check
     // run is the one that must reach every read.
     if !boundaries {
-        assert_eq!(known, registered, "a command read ahead (reads::IN_BACKGROUND) is run here, or exempted with the reason it isn't");
+        assert_eq!(known, registered, "a declared read-ahead command is run here, or exempted with the reason it isn't");
     }
 }
 
@@ -645,7 +655,7 @@ fn session(fixture: &Session) -> Session {
             && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
             && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
         {
-            std::sync::Arc::make_mut(data).set_source_revision(revision);
+            std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
         }
     }
     s.active_layout = fixture.active_layout;

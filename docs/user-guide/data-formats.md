@@ -211,8 +211,8 @@ A GeoTIFF in strips, a rotated image or an unsupported tiled image downloads who
 GeoTIFF added with `"whole": true` (for raster tools that need every pixel at full resolution).
 The web app needs the server to allow range requests (CORS with the `Range` header).
 
-On the desktop and the command line, `"bbox"` reads just an area of a cloud-optimised GeoTIFF as
-a raster layer, for files too large to download whole (a national land-cover map, a 1° elevation
+On the desktop, the command line and in the web app, `"bbox"` reads just an area of a
+cloud-optimised GeoTIFF as a raster layer, for files too large to download whole (a national land-cover map, a 1° elevation
 tile), without a STAC catalogue:
 
 ```json
@@ -232,7 +232,12 @@ tile), without a STAC catalogue:
 - A window holds 64 million values at most, all bands together (256 MB), and 4,096 of the file's
   tiles a band. A window over the first limit is refused, naming the cell size that fits when an
   overview does, or asking for a smaller box; one over the second asks for a coarser level or a
-  smaller box. The header and then each band's tiles are waited for up to two minutes each. No
+  smaller box. The tiles a window crosses are held decoded while it is read, so a window whose
+  tiles would take more than the read may hold (what the computer can spare, from 1 GiB to
+  16 GiB, on the desktop; 256 MiB in the web app), such as a narrow strip across very large tiles,
+  is refused once the file's header is read, before any of its tiles are asked for, asking for a
+  smaller box or a larger `"cellSize"`. The header and then each band's tiles are waited for up
+  to two minutes each. No
   band is started after five minutes in all, the header's read counted (the last one started
   may take two minutes more): past that the window is given up, saying how many bands were read.
   A read of more than 1 MiB (a large tile) is no longer cut at the 30 seconds of a map tile, but the
@@ -248,7 +253,17 @@ tile), without a STAC catalogue:
   script or model is answered `"pending"` and goes on, as with a whole file it downloads). These
   are read one at a time, with 16 under way at most, and the next starts once the app has taken
   the last. If another project is opened meanwhile, one still waiting isn't read, and one being
-  read can't be cancelled yet: it runs to its end and isn't added. Each is said in a notice.
+  read is stopped and isn't added; Cancel in the status bar stops one too. Each is said in a
+  notice.
+  In the web app every window of a cloud-optimised GeoTIFF (`layer.addUrl` with `"bbox"`) is read
+  this way, from a script or a plugin's command alike, with callbacks on the page's later turns
+  instead of a thread, under the same limits and with the same notices; the rows of a GRIB
+  record's box (`"bytes"` with `"bbox"`) are still read on the desktop and the command line only.
+  There the waits above don't apply (the browser's own request limits do, and a request that
+  sends nothing for 30 seconds is given up), and windows are read one at a time, as on the
+  desktop: the others wait their turn in the status bar, where each can be cancelled. Cancel in the status
+  bar, or another project opened, asks for no more of its tiles and starts no next batch of bands;
+  tiles already asked for may still be fetched and decoded.
 - The file's no-data, colour table (a palette file draws in its colours) and band names come
   with it, and class names given as `CLASS_<value>` items in GDAL's metadata tag, as the MapBiomas
   files on Source Cooperative give theirs. These come from the file's own tags: an `.aux.xml`
@@ -257,8 +272,7 @@ tile), without a STAC catalogue:
 - The window is kept in the project as a GeoTIFF, with its colour table and class names, not
   read again from the address. A window of several bands that aren't colour (or grey and alpha)
   keeps only its first band once the project is reopened, with a notice. Files stored bottom up
-  aren't read this way yet. In the web app, `"bbox"` is refused for now: the file is drawn in
-  place without it. An address that names another kind of file (`.geojson`, `.fgb`) is refused
+  aren't read this way yet. An address that names another kind of file (`.geojson`, `.fgb`) is refused
   with `"bbox"` before anything is read; `"cog": true` takes a GeoTIFF by another name. A
   window is a raster layer that the time slider doesn't step through, so `"cube": true` is
   refused with it.
@@ -728,6 +742,17 @@ databases](data.md#sql-queries-and-duckdb-databases).
 | DTED | `.dt0`, `.dt1`, `.dt2` | Add Data, or upload (desktop and browser) | DTED levels 0, 1 and 2, read natively per MIL-PRF-89020B: the UHL header gives the south-west post, the spacing (wider in longitude at high latitudes) and the counts. Posts are cells centered on them, as for SRTM. Voids (−32767) are no data and counted in a notice. In a two's-complement file, a void stored as 0x8001 reads as −1 m and no notice counts it; a height of −1 m stored as 0xFFFF reads as no data. A column whose record lacks its 0xAA sentinel is read as no data, and a notice counts those columns; a whole cell whose longitude counts number its columns from 1 rather than 0 is read by place, and a notice counts those columns; a file with any other longitude count that doesn't match its place (leading columns left out, counts offset, or a stray count), or a record whose latitude count isn't 0, is refused, naming the record, since its heights would land in the wrong place; a column whose checksum doesn't match its heights (some producers write them wrongly) is read as stored, and a notice counts those too. Heights some producers write in two's complement rather than signed magnitude (those that would read below −16000 m) are read as two's complement, and counted in a notice. A complete cell cut short opens with its missing columns as no data, and says so. A partial cell is read in the full-grid layout of CD-ROM files, its missing posts as voids; one in the magnetic-tape layout is refused when its DSI counts only the lines that have heights. A tape cell with a height on every line counts the whole cell too, but its file is shorter than the full grid's, so it's refused as well; a partial cell cut short is refused the same way, since the two can't be told apart. The level is the one the DSI record names (the extension's when it names none, and a notice says when the two differ). A spacing other than the specification's for the level and latitude, a DSI record that disagrees with the UHL, or a horizontal datum other than WGS 84 is said. The vertical datum (EGM96, or mean sea level) is said once, as for SRTM. |
 | Rasters GDAL reads | `.img`, `.dem`, `.nc`, `.nc4`, `.hdf`, `.hdf5`, `.h5`, `.he5`, `.bil`, `.bsq`, `.bip`, `.envi`, `.grd`, `.rst`, `.sdat`, `.kea`, `.ers`, `.ntf`, `.nitf`, `.ecw`, `.sid`, `.gsb`, `.bt`, `.rsw` | Add Data (desktop, with [GDAL](https://gdal.org): `gdal_translate`, `gdalinfo` and `gdalwarp`; the installed build must include the driver) | Converted once to a cached cloud-optimised GeoTIFF. NetCDF/HDF variables are subdatasets: the first is added, the others named in a notice; `"layer"` picks one. Without a declared coordinate system, longitude/latitude-like coordinates use WGS 84 (0–360° longitudes are moved to −180–180°) and a notice says so, every time the file is read, not only when it is added; otherwise give `"crs"`. JPEG 2000 is listed separately above. |
 
+A local GeoTIFF can take its north-up transform and coordinate system from the adjacent GDAL
+`.aux.xml` sidecar. For each field it supplies, the sidecar takes precedence over the embedded
+georeferencing, matching GDAL's default order.
+A [loss notice](loss-codes.md#dropped.georeference) names the fields that differ and are replaced.
+Loading records the selected sidecar and its metadata. Original image grids, Identify, and tools
+reading part or all of a displayed TIFF use the same metadata. Use Reload Data after editing the
+TIFF or its sidecar. A usable embedded no-data value takes precedence over sidecar no-data.
+If unsupported sidecar metadata prevents reading in place, Add Data reports the reason and
+uses the ordinary file reader.
+[GDAL GeoTIFF georeferencing](https://gdal.org/en/stable/drivers/raster/gtiff.html#georeferencing)
+
 For GDAL subdatasets, the notice counts the other variables, names at most the first 20, and
 counts any names omitted from that list.
 
@@ -754,7 +779,7 @@ were rounded, and Export Raster, which writes the rounded values, says so again.
 | GeoPackage | Data › Export to `.gpkg` (desktop) | A new file with one feature table (an attributes table for a layer without geometry) in the layer's coordinate system (see below), with an R-tree and GeoPackage 1.4 triggers to maintain it. An existing destination is refused unless the export adds a table to it or replaces one of its feature or attribute tables (`mode`, see [Exporting](sharing.md)), leaving its other tables as they were. A layer holding more than one kind of geometry (a GeoJSON of points and polygons, say) is written whole, in a `GEOMETRY` column, which holds any kind; a layer of one kind gets that kind's column. Unique feature ids that fit signed 64-bit integers are kept; otherwise SQLite assigns new ids. Date fields are written as `DATE` and date-time fields as `DATETIME` (`2026-03-05T12:30:00.000Z`): one with a zone in UTC, as GeoPackage asks, with a notice counting those that had another offset (the moment is kept, the offset isn't); one without a zone without the `Z`. The table's `last_change` is the time of the export; with `SOURCE_DATE_EPOCH` set (whole seconds since 1970, as reproducible builds use it) it is that time instead, so the same export run twice writes the same file. |
 | GeoParquet (`.parquet`, `.geoparquet`) | Data › Export | GeoParquet 1.1: WKB geometry in the layer's coordinate system when it has an EPSG code (given as PROJJSON in the file), else WGS 84, Zstd level 9 compression, row groups of up to 65,536 features and a `bbox` covering column with byte-stream-split encoding. The covering keeps spatial range reads available; compression favours smaller files over export speed. Reading the file needs Zstd support, and reading its `bbox` column needs byte-stream-split support, which current GDAL, PyArrow and DuckDB have and some older readers lack (some of those refuse the file). A standalone table without geometry writes plain Parquet. |
 | Shapefile | Data › Export to `.shp` (or `.zip` for the files zipped) | Writes `.shp`, `.shx`, `.dbf`, `.prj` (the coordinate system, see below) and `.cpg` (UTF-8). Field names are cut to 10 bytes (made unique ignoring case, and reported), text to at most 254 bytes, and numbers that do not fit their dBase field are left empty. Date fields are written as dBase dates; date-time fields as ISO 8601 text, since dBase has no date-time field other programs read (said in a notice). Export notices count shortened text, non-null values left empty (including incompatible types), and numbers rounded to the field's precision, and name the affected source fields; features without geometry, and lines of a single point, are left out (and reported). An export in longitude/latitude leaves out vertices with a missing (NaN) or infinite coordinate; an export in a projected system refuses any coordinate that doesn't project to a finite one, naming its feature. In either, line parts and polygon rings too short to draw (fewer than 2 or 3 drawable vertices, whether written so or left so) and the holes of a polygon whose outer ring goes are left out. The export counts the vertices, and the parts or rings, in the features it writes; a feature with nothing drawable left is counted with the features left out. |
-| FlatGeobuf | Data › Export to `.fgb` | In the layer's coordinate system (see below), with a spatial index. Features are written in spatial-index order, so record order can change; keep an attribute key to match records after export. Features without geometry are left out (and reported). The web app stages the encoded features in memory and holds the finished download in memory. For layers that exceed the browser's export limits, export a smaller layer or use the desktop app. |
+| FlatGeobuf | Data › Export to `.fgb` | In the layer's coordinate system (see below), with a spatial index. Features are written in spatial-index order, so record order can change; keep an attribute key to match records after export. Features without geometry are left out (and reported). The web app estimates up to 256 MiB for writer staging, with a separate 256 MiB cap on reading features for a download. It also holds the finished download in memory. If an export exceeds these limits, export a smaller layer or use the desktop app. |
 | KML, KMZ, GPX | Data › Export to `.kml`, `.kmz` or `.gpx` | Placemarks named by a `name` field, if there is one; KML/KMZ writes a text field named exactly `description` as the placemark description, keeping its text and column name on re-import. A description containing characters XML 1.0 cannot represent is refused with a count and feature location. KML/KMZ write non-null attributes to extended data. A text field named exactly `id` is explicitly typed as a string, preserving numeric-looking identifiers and whitespace on re-import. KML/KMZ declare field names in a Schema, including columns with no non-null values. Blank field names and empty declarations coalesced into fixed KML columns cannot retain their original definition and are reported. Reserved-name collisions are reported when read. GPX writes only the name and geometry, so other attributes are not kept, and the export names them. Features without geometry are left out. |
 | GeoJSON, KML, GPX, CSV, CSV with WKT | Analyze › Workflows › Data Interop (`data.convert`; `"format": "geojson"`, `"kml"`, `"gpx"`, `"csv"` or `"wkt"`) | Returns text when `"path"` is omitted; a streamed layer requires a path to avoid returning only its loaded view. Desktop conversion asks for a file first, then reads the whole source in the background with progress and Cancel. GeoJSON and CSV read a chunk at a time where supported; KML, GPX and WKT need the whole layer within the memory limit. |
 | GeoTIFF / Cloud-optimised GeoTIFF | Data › Export Raster (`share.exportRaster`) | Untiled GeoTIFF by default; `"cog": true` writes 512-pixel tiles, Deflate compression and overviews. Writes the loaded raster's resolution (an overview when that is what was opened), the selected band or its colour bands. A WMS, WMTS or XYZ tile layer (`"tiles"`) is written as its tiles at one zoom, RGBA in Web Mercator (see [Sharing](sharing.md#exporting)). The web app's Export Raster downloads an ordinary GeoTIFF. |
