@@ -1,6 +1,7 @@
 //! The browser shell: file picker, downloads, drag-and-drop, the unsaved-changes guard and the
 //! eframe web runner.
 
+use crate::body::{STALL_MS, unless_stalled};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -707,40 +708,6 @@ fn read_bitmap(bitmap: &web_sys::ImageBitmap, w: u32, h: u32) -> Result<Vec<u8>,
     Ok(ctx.get_image_data(0.0, 0.0, f64::from(w), f64::from(h))?.data().0)
 }
 
-/// How long a tile or document fetch may go without anything coming in: the answer's headers,
-/// or the next part of its body. A slow but steady answer is never cut off; one that stalls is
-/// given up, so it doesn't stay under way forever, holding its server's place in the queue.
-/// So are a picture the pop-up fetches and the parts of a file read in place. Whole downloads
-/// the user asked for have none (`cache::gives_up_when_stalled`).
-const STALL_MS: i32 = 30_000;
-
-/// What a step of a fetch waits for, or `None` once it has gone [`STALL_MS`] with nothing (the
-/// fetch is then aborted through `abort`).
-async fn unless_stalled(
-    step: js_sys::Promise,
-    abort: Option<&web_sys::AbortController>,
-) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
-    let Some(abort) = abort else { return Some(wasm_bindgen_futures::JsFuture::from(step).await) };
-    let stalled = wasm_bindgen::JsValue::from_str("rustgis-stalled");
-    let marker = stalled.clone();
-    let handle = std::cell::Cell::new(None);
-    let timer = js_sys::Promise::new(&mut |resolve, _| {
-        if let Some(w) = web_sys::window() {
-            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, STALL_MS, &marker).ok());
-        }
-    });
-    let raced = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&step, &timer))).await;
-    // Answered in time: the timer goes, rather than one waiting out every step of every fetch.
-    if let (Some(w), Some(h)) = (web_sys::window(), handle.get()) {
-        w.clear_timeout_with_handle(h);
-    }
-    if raced.as_ref().is_ok_and(|v| *v == stalled) {
-        abort.abort();
-        return None;
-    }
-    Some(raced)
-}
-
 /// A refusal's text (`HTTP 503`), with how long the server asked to be left when it says so in a
 /// `Retry-After` header the browser lets the page read (its CORS rules must expose it).
 fn refused(resp: &web_sys::Response) -> String {
@@ -921,65 +888,25 @@ async fn fetch_reached(
             // The last bytes asked for and the whole file answered: fine when it is no longer.
             let whole_tail = tail.filter(|_| resp.status() != 206);
             // A range answered whole (200): accept only a prefix range that holds the whole file
-            // (a small archive), checking its length from the header or as its chunks arrive.
+            // (a small archive), checking decoded length as its chunks arrive.
             let whole = range.is_some() && resp.status() != 206;
             if range.is_some_and(|(a, _)| whole && a > 0) {
                 if let Some(body) = resp.body() {
-                    let _ = wasm_bindgen_futures::JsFuture::from(body.cancel()).await;
+                    crate::body::cancel(body.cancel());
                 }
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
             let whole_len = range.filter(|_| whole).and_then(|(a, b)| cache::range_len(a, b)).or(whole_tail);
-            let max = whole_len.map_or(max, |n| n.saturating_add(1).min(max));
-            // Fonts are at most about 10 MB and plugins 64 MB; refuse anything larger than allowed, by
-            // header when there is one and by the downloaded size otherwise.
-            if let Ok(Some(len)) = resp.headers().get("content-length").map(|v| v.and_then(|s| s.parse::<u64>().ok()))
-                && (len > max || whole_len.is_some_and(|n| len > n))
-            {
-                // Reject an ignored range from its length when known, cancelling the unread body.
-                if whole_tail.is_some() || whole_len.is_some_and(|n| len > n) {
-                    if let Some(body) = resp.body() {
-                        let _ = wasm_bindgen_futures::JsFuture::from(body.cancel()).await;
-                    }
-                    return Err(message_with_address(&url, cache::NO_RANGES));
+            let bytes = crate::body::read(&resp, max, whole_len, abort.as_ref(), err).await.map_err(|error| match error {
+                crate::body::Error::Range => message_with_address(&url, cache::NO_RANGES),
+                crate::body::Error::TooLarge(limit) => format!("{LARGER_THAN} {limit} bytes"),
+                crate::body::Error::HeaderTooLarge(len) => format!("{len} bytes is too large"),
+                crate::body::Error::Stalled => {
+                    diagnostics.timed_out();
+                    stalled()
                 }
-                return Err(format!("{len} bytes is too large"));
-            }
-            // Read a chunk at a time, so a body larger than allowed (whatever its header said) is cut
-            // off as soon as it is, never held whole.
-            // Sized by the header when there is one (checked above), so the chunks don't reallocate.
-            let len = resp.headers().get("content-length").ok().flatten().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let mut bytes: Vec<u8> = Vec::with_capacity(usize::try_from(len.min(max)).unwrap_or(0));
-            if let Some(body) = resp.body() {
-                let reader: web_sys::ReadableStreamDefaultReader =
-                    body.get_reader().dyn_into().map_err(|_| "the response has no readable body".to_string())?;
-                loop {
-                    // Headers came and then the body stalled: given up as a fetch that doesn't answer.
-                    // (Aborting the fetch has cancelled its body too.)
-                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref()).await else {
-                        diagnostics.timed_out();
-                        return Err(stalled());
-                    };
-                    let chunk = chunk.map_err(err)?;
-                    if js_sys::Reflect::get(&chunk, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(true) {
-                        break;
-                    }
-                    let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(err)?);
-                    let n = value.length() as usize;
-                    let read = (bytes.len() as u64).saturating_add(n as u64);
-                    let past_range = whole_len.is_some_and(|n| read > n);
-                    if read > max || past_range {
-                        let _ = wasm_bindgen_futures::JsFuture::from(reader.cancel()).await;
-                        if whole_tail.is_some() || past_range {
-                            return Err(message_with_address(&url, cache::NO_RANGES));
-                        }
-                        return Err(format!("{LARGER_THAN} {max} bytes"));
-                    }
-                    let at = bytes.len();
-                    bytes.resize(at + n, 0);
-                    value.copy_to(bytes.get_mut(at..).unwrap_or_default());
-                }
-            }
+                crate::body::Error::Read(why) => why,
+            })?;
             let validators = cache::Validators::from_headers(
                 resp.headers().get("etag").ok().flatten().as_deref(),
                 resp.headers().get("last-modified").ok().flatten().as_deref(),

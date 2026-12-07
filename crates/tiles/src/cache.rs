@@ -4178,10 +4178,10 @@ mod native {
                 // Read one byte past `n` (no more, and no error at the limit): a longer file is
                 // reported as a server without ranges, leaving any whole-file fallback to the caller.
                 let limit = n.min(max as u64).saturating_add(1);
-                Wanted::part(resp.body_mut().with_config().limit(limit.saturating_add(1)).reader())
-                    .take(limit)
-                    .read_to_end(&mut buf)
-                    .map_err(cut)?;
+                let total = body_length(&resp);
+                let body = resp.body_mut().with_config().limit(limit.saturating_add(1)).reader();
+                let wanted = if whole { Wanted::new(body, total) } else { Wanted::part(body) };
+                wanted.take(limit).read_to_end(&mut buf).map_err(cut)?;
                 if buf.len() as u64 > n {
                     return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
                 }
@@ -6780,10 +6780,13 @@ Connection: close
         });
         let url = format!("{LIMITED_DOWNLOAD}{LENGTH}:http://{address}/large.tif{RANGE}0-65535");
         let progress = Arc::new(Progress::default());
+        // A preceding part's known total must be replaced, including by an unknown total.
+        progress.total.store(999, std::sync::atomic::Ordering::Relaxed);
         let answer = with_progress(Some(progress.clone()), || native::get_detailed(&native::agent(), &url));
         let (sent, request) = server.join().unwrap();
         assert!(answer.unwrap_err().message.contains(NO_RANGES));
         assert!(request.to_ascii_lowercase().contains("range: bytes=0-65535\r\n"));
+        assert_eq!(progress.total.load(std::sync::atomic::Ordering::Relaxed), if chunked { 0 } else { LENGTH as u64 });
         assert!(progress.received() <= 65537, "read {} bytes for a 64 KiB prefix", progress.received());
         assert!(sent < LENGTH, "downloaded the entire {sent}-byte body before refusing its ignored range");
     }
