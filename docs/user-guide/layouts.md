@@ -1420,6 +1420,10 @@ previews it and sets it up.
   Template** and **Existing Template** (a page layout drawn as a report page), a **Related
   Report** appended after this one, and **Subreports** (each record's related records through a
   relationship, listed beneath it).
+- The `page` options of `report.new`, `report.update` and `report.newTemplate` accept the
+  layout page presets, including `slide-16x9` and `slide-4x3`. Without an explicit orientation,
+  slide presets use Landscape and paper presets use Portrait. A named slide preset combined
+  with an explicit Portrait request is refused.
 - A where clause or the layer's selection limits the records; a sort field orders them within
   their groups.
 - **Publish › Report**: **Export Report** writes a PDF, kept as vectors as a layout's is (or

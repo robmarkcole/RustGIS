@@ -162,3 +162,66 @@ fn a_created_slide_can_be_turned_as_a_custom_page_and_undone() {
         dimensions(s.project.layouts.last().unwrap(), ratio);
     }
 }
+
+#[test]
+fn report_slide_presets_work_for_creation_update_and_undo() {
+    for (page, ratio) in [("slide-16x9", 16.0 / 9.0), ("slide-4x3", 4.0 / 3.0), ("SLIDE-16X9", 16.0 / 9.0), ("Slide 4:3", 4.0 / 3.0)] {
+        let mut s = world();
+        s.run("report.new", &json!({"layer": "Countries", "fields": ["name"], "page": page})).unwrap();
+        let report = &s.project.reports[0];
+        assert_eq!(report.height, 190.5);
+        assert!((report.width / report.height - ratio).abs() < 1e-9, "{page}");
+        s.run("report.update", &json!({"page": "a4"})).unwrap();
+        s.run("report.update", &json!({"page": page})).unwrap();
+        let report = &s.project.reports[0];
+        assert_eq!(report.height, 190.5);
+        assert!((report.width / report.height - ratio).abs() < 1e-9, "{page}");
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert_eq!((s.project.reports[0].width, s.project.reports[0].height), (210.0, 297.0));
+        let before = s.project.reports.len();
+        let err = s.run("report.new", &json!({"layer": "Countries", "page": page, "orientation": "portrait"})).unwrap_err();
+        assert!(err.contains("landscape only"), "{err}");
+        assert_eq!(s.project.reports.len(), before);
+        let err = s.run("report.update", &json!({"page": page, "orientation": "portrait"})).unwrap_err();
+        assert!(err.contains("landscape only"), "{err}");
+        assert_eq!((s.project.reports[0].width, s.project.reports[0].height), (210.0, 297.0));
+    }
+}
+
+#[test]
+fn report_slide_templates_use_landscape_and_keep_explicit_portrait_errors_atomic() {
+    for (page, ratio) in [("slide-16x9", 16.0 / 9.0), ("slide-4x3", 4.0 / 3.0), ("SLIDE-16X9", 16.0 / 9.0), ("Slide 4:3", 4.0 / 3.0)] {
+        let mut s = world();
+        s.run("report.new", &json!({"layer": "Countries", "fields": ["name"]})).unwrap();
+        let sections = s.project.reports[0].sections.len();
+        s.run("report.newTemplate", &json!({"page": page, "template": "blank"})).unwrap();
+        dimensions(s.project.layouts.last().unwrap(), ratio);
+        assert_eq!(s.project.reports[0].sections.len(), sections + 1);
+        assert!(s.active_layout.is_none());
+        s.run("edit.undo", &Value::Null).unwrap();
+        assert!(s.project.layouts.is_empty());
+        assert_eq!(s.project.reports[0].sections.len(), sections);
+        let err = s.run("report.newTemplate", &json!({"page": page, "orientation": "portrait"})).unwrap_err();
+        assert!(err.contains("landscape only"), "{err}");
+        assert!(s.project.layouts.is_empty());
+        assert_eq!(s.project.reports[0].sections.len(), sections);
+    }
+}
+
+#[test]
+fn report_paper_orientation_defaults_and_custom_dimensions_stay_unchanged() {
+    let mut s = world();
+    s.run("report.new", &json!({"layer": "Countries", "page": "a4", "width": 320, "height": 200})).unwrap();
+    assert_eq!((s.project.reports[0].width, s.project.reports[0].height), (200.0, 320.0));
+    s.run("report.update", &json!({"page": "a4"})).unwrap();
+    assert_eq!((s.project.reports[0].width, s.project.reports[0].height), (210.0, 297.0));
+    for (params, size) in [
+        (json!({"template": "blank"}), (215.9, 279.4)),
+        (json!({"page": "a4", "template": "blank"}), (210.0, 297.0)),
+        (json!({"page": "a4", "orientation": "landscape", "template": "blank"}), (297.0, 210.0)),
+    ] {
+        s.run("report.newTemplate", &params).unwrap();
+        let layout = s.project.layouts.last().unwrap();
+        assert_eq!((layout.width, layout.height), size);
+    }
+}
