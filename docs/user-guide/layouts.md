@@ -36,15 +36,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     result names the profile chosen (`"profile": "a4-landscape"`); give it with its orientation
     (`"a4-portrait"`) to have the other.
   - **Slides**: `slide-16x9` (about 338.67 × 190.5 mm) and `slide-4x3`
-    (254 × 190.5 mm) are fixed landscape canvases. They default to **Panel**, with the map
+    (254 × 190.5 mm) create landscape canvases. They default to **Panel**, with the map
     beside the title, locator, legend and reference; every sheet style can also be chosen
     explicitly. Titles are 30 pt, subtitles 16 pt, and footer captions at least 12 pt. Margins
     keep their own scale, so larger text does not enlarge the decorative spacing. Unlike paper
-    Panel and Editorial layouts, slides do not shorten their canvas to fit a wide map: their
+    Panel and Editorial layouts, slides do not shorten their canvas to fit a wide map: the generated
     aspect ratio stays 16:9 or 4:3 for export. At 96 dpi these sizes export to 1280 × 720 or
     960 × 720 pixels. Choose them in the wizard's **Size** step (Landscape is fixed), or in
     **New Layout** and **Page Size** for a blank or existing layout. A portrait canvas can use
-    custom width and height instead of a slide preset.
+    custom width and height instead of a slide preset. Layouts save dimensions, not a permanent
+    slide identity: after creation, **Page Size → Portrait** (or `layout.page` with only
+    `"orientation": "portrait"`) rotates the page into a custom portrait canvas. Resizing is also
+    allowed. These edits change the original slide ratio; Undo restores it. Passing a named slide
+    preset together with Portrait is refused.
 
     ```text
     layout.publication={"profile": "slide-16x9", "title": "Europe at a glance", "extent": [-10, 35, 30, 60]}

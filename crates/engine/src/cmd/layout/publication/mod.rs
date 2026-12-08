@@ -2291,7 +2291,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     tick_side: TickSide::End,
                     reverse: false,
                     color: legend_ink,
-                    text_size: COLORBAR_TEXT_PT,
+                    text_size: COLORBAR_TEXT_PT * if slide { text_k } else { 1.0 },
                     decimals: None,
                 },
             );

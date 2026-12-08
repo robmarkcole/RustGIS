@@ -111,3 +111,54 @@ fn slide_defaults_do_not_change_existing_paper_profiles() {
     let title = l.elements.iter().find(|e| e.name == "Title").unwrap();
     assert!(matches!(&title.kind, ElementKind::Text { size, .. } if (*size - 18.0).abs() < 1e-9));
 }
+
+#[test]
+fn slide_colorbar_labels_are_larger_and_fit_without_changing_paper() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let name = "Measured elevation above the local reference datum";
+    let raster = Raster::new(
+        name,
+        2,
+        2,
+        vec![vec![0.0, 25.0, 75.0, 100.0]],
+        GeoTransform { origin_x: -2.0, origin_y: 2.0, pixel_width: 2.0, pixel_height: -2.0 },
+        Crs::LonLat,
+        None,
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    let bytes = geotiff::write(&raster, 0).unwrap();
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster(name, rustgis_map::RasterLayer::from_bytes(raster, "elevation.tif", bytes));
+    for (profile, expected) in
+        [("slide-16x9", 12.0), ("slide-4x3", 12.0), ("a4-portrait", 8.0), ("a0-landscape", 8.0), ("figure-2col", 8.0)]
+    {
+        for style in crate::cmd::layout::PUBLICATION_STYLES.iter().map(|(id, _)| *id) {
+            publish_slide(&mut s, profile, json!({"style": style, "legend": "none"}));
+            let l = s.project.layouts.last().unwrap();
+            let bar = l.elements.iter().find(|e| e.name == "Colorbar").unwrap();
+            let ElementKind::Colorbar { text_size, .. } = &bar.kind else { panic!("not a colorbar") };
+            assert_eq!(*text_size, expected, "{profile} {style}");
+            for dpi in [96.0, 300.0] {
+                let loss = crate::render::layout::text_loss(l, &s.project.maps, dpi, &Default::default(), bar.id);
+                assert!(loss.is_none(), "{profile} {style} at {dpi} dpi: {loss:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_created_slide_can_be_turned_as_a_custom_page_and_undone() {
+    for (id, ratio) in SLIDES {
+        let mut s = world();
+        publish_slide(&mut s, id, json!({}));
+        let l = s.project.layouts.last().unwrap();
+        let before = (l.width, l.height);
+        s.run("layout.page", &json!({"orientation": "portrait"})).unwrap();
+        let l = s.project.layouts.last().unwrap();
+        assert_eq!((l.width, l.height), (before.1, before.0));
+        s.run("edit.undo", &Value::Null).unwrap();
+        dimensions(s.project.layouts.last().unwrap(), ratio);
+    }
+}

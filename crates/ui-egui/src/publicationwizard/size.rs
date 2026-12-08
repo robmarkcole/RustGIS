@@ -31,15 +31,16 @@ pub(super) fn size_step(ui: &mut egui::Ui, d: &mut Draft) {
                 d.accent = Some(style_accent(&d.style, accent));
             }
         }
-        if slide {
-            d.orientation = Orientation::Landscape;
-        }
+        // Slides display a fixed orientation without overwriting the choice used by paper.
+        let orientation_enabled = !d.figure() && !slide;
+        let mut slide_orientation = Orientation::Landscape;
+        let orientation = if slide { &mut slide_orientation } else { &mut d.orientation };
         ui.label(tl!("Orientation"));
-        ui.add_enabled_ui(!d.figure() && !slide, |ui| {
+        ui.add_enabled_ui(orientation_enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut d.orientation, Orientation::Auto, tl!("Auto")).on_hover_text(tl!("The way the map comes out larger."));
-                ui.radio_value(&mut d.orientation, Orientation::Portrait, tl!("Portrait"));
-                ui.radio_value(&mut d.orientation, Orientation::Landscape, tl!("Landscape"));
+                ui.radio_value(orientation, Orientation::Auto, tl!("Auto")).on_hover_text(tl!("The way the map comes out larger."));
+                ui.radio_value(orientation, Orientation::Portrait, tl!("Portrait"));
+                ui.radio_value(orientation, Orientation::Landscape, tl!("Landscape"));
             });
         });
         ui.end_row();
@@ -58,6 +59,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visiting_slides_preserves_each_paper_orientation() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for (orientation, expected) in
+            [(Orientation::Auto, "a4"), (Orientation::Portrait, "a4-portrait"), (Orientation::Landscape, "a4-landscape")]
+        {
+            let mut app = app();
+            open(&mut app);
+            app.dialogs.publication.as_mut().unwrap().orientation = orientation;
+            let mut h = harness(app);
+            for size in ["slide-16x9", "slide-4x3", "figure-1col", "a4"] {
+                h.get_by_role(Role::ComboBox).click();
+                h.run_steps(4);
+                h.get_by_label(&size_label(size)).scroll_to_me();
+                h.run_steps(4);
+                h.get_by_label(&size_label(size)).click();
+                h.run_steps(4);
+            }
+            let d = h.state().dialogs.publication.as_ref().unwrap();
+            assert_eq!(d.orientation, orientation);
+            assert_eq!(d.params()["profile"], expected);
+        }
+    }
+
+    #[test]
     fn slide_wizard_offers_slides_and_preserves_an_explicit_style() {
         use egui::accesskit::Role;
         use egui_kittest::kittest::{NodeT, Queryable};
@@ -73,7 +99,7 @@ mod tests {
         let d = h.state().dialogs.publication.as_ref().unwrap();
         assert_eq!(d.style, "panel");
         assert_eq!(d.params()["profile"], "slide-16x9");
-        assert_eq!(d.orientation, Orientation::Landscape);
+        assert_eq!(d.orientation, Orientation::Auto);
         assert!(h.get_by_label("Portrait").accesskit_node().is_disabled());
         h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Style;
         h.run_steps(4);
