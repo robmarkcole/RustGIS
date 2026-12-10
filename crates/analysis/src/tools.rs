@@ -2028,6 +2028,44 @@ fn clip_part(g: &Geometry, own: &Geometry, mask: &MultiPolygon<f64>) -> Option<(
     }
 }
 
+/// [`part`] for the tools that cut by overlay polygons (Erase, Intersect and the other overlay tools,
+/// Update, Split), with a polygon's own vertices put back where the overlay moved them, as Clip puts
+/// them back ([`with_own_vertices`]), so its borders with features the tool leaves whole still match
+/// (#4158); and whether it is instead as the overlay gave it. `whole` is the feature as [`dissolved`]
+/// gives it, `own` as the layer has it.
+fn cut_part(whole: &Geometry, own: &Geometry, mask: &MultiPolygon<f64>, inside: bool) -> Option<(Geometry, bool)> {
+    match to_multipolygon(whole) {
+        Some(m) => own_part(&m, own, mask, inside),
+        None => part(whole, mask, inside).map(|g| (g, false)),
+    }
+}
+
+/// [`cut_part`] of a polygon feature already in the run's plane (`m`), as the overlay takes it.
+fn own_part(m: &MultiPolygon<f64>, own: &Geometry, mask: &MultiPolygon<f64>, inside: bool) -> Option<(Geometry, bool)> {
+    let piece = if inside { m.intersection(mask) } else { m.difference(mask) };
+    if piece.0.is_empty() {
+        return None;
+    }
+    let step = rustgis_data::overlay::grid_step(m.coords_iter().chain(mask.coords_iter()).map(|c| (c.x, c.y)));
+    let (g, rounded) = with_own_vertices(&piece, own, step);
+    g.map(|g| (g, rounded))
+}
+
+/// `own`'s polygons with the others' after them, as one feature whose vertices [`cut_part`] puts
+/// back: for a part that borders a feature the tool writes too, whole or its rest, or another of
+/// its parts cut from one of those, so that border keeps their vertices as well as `own`'s (#4158).
+/// `own` as it is when the others have no polygon. Their rings are copied on each call, once for
+/// each part cut with them; the largest copy is charged in the memory estimate
+/// ([`putting_back_bytes`]).
+fn with_others<'a>(own: &'a Geometry, others: impl Iterator<Item = &'a Geometry>) -> std::borrow::Cow<'a, Geometry> {
+    let Geometry::Polygon(polys) = own else { return std::borrow::Cow::Borrowed(own) };
+    let more: Vec<&Vec<Vec<Coord>>> = others.filter_map(|g| if let Geometry::Polygon(p) = g { Some(p) } else { None }).flatten().collect();
+    if more.is_empty() {
+        return std::borrow::Cow::Borrowed(own);
+    }
+    std::borrow::Cow::Owned(Geometry::Polygon(polys.iter().chain(more).cloned().collect()))
+}
+
 /// `piece`, a part of `own` in the run's plane that the overlay rounded to its grid of `step`, in the
 /// layer's coordinates with `own`'s vertices put back ([`OwnVertices::put_back`]) within about half
 /// a step, the overlay's rounding (and half a step of `own`'s own grid more for a feature of several
@@ -2054,10 +2092,27 @@ fn with_own_vertices(piece: &MultiPolygon<f64>, own: &Geometry, step: Option<f64
 /// union of one of several polygons kept whole. A feature of one polygon kept whole is written as the
 /// layer has it, and never counted.
 fn overlay_rounded(tool: &str, n: usize, layer: &str) -> rustgis_data::loss::LossMessage {
+    overlay_rounded_said(tool, &format!("{n} polygon feature(s) of '{layer}'"))
+}
+
+/// [`overlay_rounded`] for several layers' features, in one notice giving each layer's count, as
+/// Union and Symmetrical Difference write both layers' parts; a layer with none isn't named, and
+/// `None` when none has any.
+fn overlay_rounded_in(tool: &str, counts: &[(usize, &str)]) -> Option<rustgis_data::loss::LossMessage> {
+    let said: Vec<String> = counts
+        .iter()
+        .filter(|&&(n, _)| n > 0)
+        .enumerate()
+        .map(|(i, &(n, layer))| if i == 0 { format!("{n} polygon feature(s) of '{layer}'") } else { format!("{n} of '{layer}'") })
+        .collect();
+    (!said.is_empty()).then(|| overlay_rounded_said(tool, &said.join(" and ")))
+}
+
+fn overlay_rounded_said(tool: &str, which: &str) -> rustgis_data::loss::LossMessage {
     rustgis_data::loss::LossMessage {
         code: rustgis_data::loss::LossCode::ChangedOverlayGrid,
         text: format!(
-            "{tool}: {n} polygon feature(s) of '{layer}' were written as the boolean overlay gave them, which rounds coordinates to a fine grid and leaves out vertices in the middle of straight edges: the borders they share with features it left whole may no longer match"
+            "{tool}: {which} were written as the boolean overlay gave them, which rounds coordinates to a fine grid and leaves out vertices in the middle of straight edges: the borders they share with features it left whole may no longer match"
         ),
     }
 }
@@ -2066,11 +2121,20 @@ fn overlay_rounded(tool: &str, n: usize, layer: &str) -> rustgis_data::loss::Los
 /// `largest_polygon` for a polygon) and `candidates` masks it may meet, as [`clip_on`] says. Only a
 /// polygon's part gets its vertices put back, so a layer with none is charged as before (#4122).
 fn clip_feature_work(largest: usize, largest_polygon: usize, candidates: usize) -> usize {
-    let putting_back = match largest_polygon {
+    largest
+        .saturating_mul(2)
+        .saturating_add(putting_back_bytes(largest_polygon))
+        .saturating_add(candidates.saturating_mul(std::mem::size_of::<usize>()))
+}
+
+/// What putting a polygon feature's vertices back in its part ([`with_own_vertices`]) holds for one of
+/// `n` bytes of coordinates, none for no polygon: its vertices sorted (24 bytes for each 16), the part
+/// rebuilt, and the validity check of up to [`KEEP_WHOLE_COORDS`] coordinates.
+fn putting_back_bytes(n: usize) -> usize {
+    match n {
         0 => 0,
         n => n.saturating_mul(6).saturating_add(n / 2).saturating_add(KEEP_WHOLE_COORDS.saturating_mul(136)),
-    };
-    largest.saturating_mul(2).saturating_add(putting_back).saturating_add(candidates.saturating_mul(std::mem::size_of::<usize>()))
+    }
 }
 
 /// The step of the grid the overlay would round a polygon feature to on its own, in the run's plane.
@@ -2208,6 +2272,17 @@ impl<'a> OwnVertices<'a> {
         best.map(|(_, r, i)| (r as usize, i as usize))
     }
 
+    /// The feature's other vertices at the very place of vertex `(r, i)` in the run's plane: those of
+    /// another of its polygons, or of a polygon put with it ([`with_others`]), that share the vertex.
+    fn alike(&self, (r, i): (usize, usize)) -> Vec<(usize, usize)> {
+        let Some(p) = self.rings.get(r).and_then(|ring| ring.get(i)).map(|c| crate::convert::to_plane(*c)) else { return Vec::new() };
+        let k = self.column(p.x);
+        let place = |v: &(f64, f64, u32, u32)| self.column(v.0).total_cmp(&k);
+        let from = self.by_column.partition_point(|v| place(v).is_lt() || (place(v).is_eq() && v.1 < p.y));
+        let same = self.by_column.get(from..).unwrap_or_default().iter().take_while(|v| place(v).is_eq() && v.1 <= p.y);
+        same.filter(|v| v.0 == p.x && v.1 == p.y).map(|&(_, _, r, i)| (r as usize, i as usize)).filter(|&v| v != (r, i)).collect()
+    }
+
     /// Where the feature's vertex `c` lies along the edge from `a` to `b`, in the run's plane, as a
     /// share of the way from `a` (strictly between 0 and 1), if it is on the edge: more than `within`
     /// from either end on some axis, and no further from the line through them than a point
@@ -2226,9 +2301,11 @@ impl<'a> OwnVertices<'a> {
 
     /// The feature's vertices the overlay left out of the edge from `a` to `b`, in order from `a`:
     /// the runs along a ring, from a vertex an end was taken back to, of vertices on the edge
-    /// ([`Self::along`]), each further along it than the one before. With both ends taken back to
-    /// one ring, the run from one to the other if there is one; else the run from `a`'s vertex on
-    /// whichever side has one, if only one does, or else `b`'s; with neither, none.
+    /// ([`Self::along`]), each further along it than the one before. With both ends taken back, the
+    /// run from one to the other if there is one; else the run from `a`'s vertex on whichever side
+    /// has one, if only one does, or else `b`'s; with neither, none. An end's vertex shared by other
+    /// rings at its very place ([`Self::alike`]) is tried on each of them, its own first, so the edge
+    /// gets the vertices of whichever ring runs along it.
     fn left_out(&self, (a, at_a): EdgeEnd, (b, at_b): EdgeEnd) -> Vec<Coord> {
         // From vertex `i` of ring `r`, one way round, away from `a` (or from `b`): the vertices on
         // the edge, skipping one repeated, until a vertex at `stop`'s place or one that isn't on it;
@@ -2258,20 +2335,25 @@ impl<'a> OwnVertices<'a> {
             }
             (got, false)
         };
+        // An end's vertex, then the other rings' at its place, looked up only when wanted.
+        let each = |end: (usize, usize)| std::iter::once(end).chain(std::iter::once(()).flat_map(move |()| self.alike(end)));
         if let (Some(start), Some(stop)) = (at_a, at_b)
-            && let Some((got, _)) =
-                [true, false].into_iter().map(|forward| run(start, forward, true, Some(stop))).find(|(_, reached)| *reached)
+            && let Some((got, _)) = each(start)
+                .flat_map(|start| [true, false].map(|forward| (start, forward)))
+                .map(|(start, forward)| run(start, forward, true, Some(stop)))
+                .find(|(_, reached)| *reached)
         {
             return got;
         }
         // The run on one side of an end's vertex, if only one side has any.
         let one_side = |end: Option<(usize, usize)>, from_a: bool| {
             let Some(end) = end else { return Vec::new() };
-            match (run(end, true, from_a, None).0, run(end, false, from_a, None).0) {
+            let side = |end| match (run(end, true, from_a, None).0, run(end, false, from_a, None).0) {
                 (ahead, behind) if behind.is_empty() => ahead,
                 (ahead, behind) if ahead.is_empty() => behind,
                 _ => Vec::new(),
-            }
+            };
+            each(end).map(side).find(|got| !got.is_empty()).unwrap_or_default()
         };
         let got = one_side(at_a, true);
         if !got.is_empty() {
@@ -2574,7 +2656,14 @@ const PREPARE_ERASE_CHECK_WORK: u64 = 256;
 /// graph when a polygon meets enough masks. Its coordinate cap allows for growth during dissolve.
 /// The index's candidate references can exceed the number of zones before deduplication.
 /// Like Clip's estimate this sizes coordinate storage, not a worst-case bound on edge crossings.
-fn overlay_scratch(ds: &Dataset, rows: &[usize], zones: &[Zone], near: (&ExtentIndex, &AtPoles), inside: bool) -> Result<usize, String> {
+fn overlay_scratch(
+    ds: &Dataset,
+    rows: &[usize],
+    zones: &[Zone],
+    near: (&ExtentIndex, &AtPoles),
+    inside: bool,
+    written: Option<&Dataset>,
+) -> Result<usize, String> {
     crate::control::begin(rows.len().saturating_add(zones.len()));
     let mut sizes = Vec::with_capacity(zones.len());
     for zone in zones {
@@ -2595,7 +2684,21 @@ fn overlay_scratch(ds: &Dataset, rows: &[usize], zones: &[Zone], near: (&ExtentI
             } else {
                 0
             };
-            largest = largest.max(coord_bytes(g).saturating_mul(copies).saturating_add(masks.saturating_mul(3)).saturating_add(prepared));
+            // A cut polygon gets its own vertices back (#4158), and those of the zones `written`
+            // writes too (Union's, Symmetrical Difference's and Update's), from a copy of them all,
+            // as the layer has them.
+            let others = written.map_or(0, |w| {
+                hits.iter().filter_map(|&i| w.features.geometry(zones.get(i)?.row)).fold(0usize, |n, g| n.saturating_add(coord_bytes(g)))
+            });
+            let own = coord_bytes(g).saturating_add(others);
+            let putting_back = if matches!(g, Geometry::Polygon(_)) { putting_back_bytes(own) } else { 0 };
+            largest = largest.max(
+                coord_bytes(g)
+                    .saturating_mul(copies)
+                    .saturating_add(masks.saturating_mul(3))
+                    .saturating_add(prepared)
+                    .saturating_add(putting_back),
+            );
         }
         crate::control::advance(1);
     }
@@ -2923,37 +3026,44 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let mut out = copy_schema(ds, out_name(p, format!("{}_Erase", ds.name)), ds.geometry_type);
     keep_source_crs(&mut out, ds, er);
     let input_rows = rows(inp, p, "input", ds);
-    let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), threads)?;
+    let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), None, threads)?;
+    let mut rounded = 0;
     for (r, rest) in input_rows.into_iter().zip(rests) {
         let Some(f) = ds.features.row(r) else { continue };
-        if let Some(Some(rest)) = rest {
+        if let Some(Some((rest, overlaid))) = rest {
+            rounded += usize::from(overlaid);
             out.push_next(Some(rest), f.values().cloned().collect());
         }
     }
     let n = out.features.len();
     let mut r = result(out, format!("Erase: {n} features remain"))?;
+    if rounded > 0 {
+        r.losses.push(overlay_rounded("Erase", rounded, &ds.name));
+    }
     say_uncut(&mut r, "Erase", ds, &rows(inp, p, "input", ds), true);
     r.messages.extend(left_out.notes("Erase", &er.name));
     Ok(r)
 }
 
-/// Each of `input_rows`' parts outside every zone, as [`outside`] gives it, in their order: `None`
-/// for a row with no feature or no geometry, `Some(None)` for one left with nothing. Made on
-/// `threads` threads (by rows and estimated per-feature scratch when `None`), each feature on
-/// its own (#1252); Cancel is looked at, and progress counted, between features.
+/// Each of `input_rows`' parts outside every zone, as [`outside`] gives it (with whether it is as the
+/// overlay gave it), in their order: `None` for a row with no feature or no geometry, `Some(None)`
+/// for one left with nothing; `written` as for [`outside`]. Made on `threads` threads (by rows and
+/// estimated per-feature scratch when `None`), each feature on its own (#1252); Cancel is looked
+/// at, and progress counted, between features.
 fn outside_each(
     ds: &Dataset,
     input_rows: &[usize],
     zones: &[Zone],
     near: (&ExtentIndex, &AtPoles),
+    written: Option<&Dataset>,
     threads: Option<usize>,
-) -> Result<Vec<Option<Option<Geometry>>>, String> {
-    let threads = geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, input_rows, zones, near, false))?;
+) -> Result<Vec<Option<Option<(Geometry, bool)>>>, String> {
+    let threads = geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, input_rows, zones, near, false, written))?;
     crate::parallel::try_map_on(
         input_rows,
         threads,
         || (),
-        |_, _, &r| Ok::<_, String>(ds.features.geometry(r).map(|g| outside(g, zones, near))),
+        |_, _, &r| Ok::<_, String>(ds.features.geometry(r).map(|g| outside(g, zones, near, written))),
     )
 }
 
@@ -3145,23 +3255,42 @@ impl Overlay {
 /// A feature cut by overlay zones: its part in each zone it overlaps, with the zone's index, in
 /// zone order; and, when `outside` is set, its part outside them all. Parts that only touch are
 /// left out. A feature no zone overlaps is its own part outside, coordinates untouched; one that
-/// is cut comes out rebuilt, its overlapping parts unioned (see [`dissolved`]).
-fn cut(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), outside: bool) -> (Vec<(usize, Geometry)>, Option<Geometry>) {
+/// is cut comes out rebuilt, its overlapping parts unioned (see [`dissolved`]), a polygon's own
+/// vertices put back ([`cut_part`]) in the parts outside and, when `inside` is set, the parts in
+/// zones (without it, those are only found, as the overlay gives them); and those of the zones
+/// that cut each part when `written`, the layer they come from, writes them too ([`with_zones`]),
+/// so the parts meet that layer's where its vertices are. Each part says whether it is as the
+/// overlay gave it instead.
+fn cut(
+    g: &Geometry,
+    zones: &[Zone],
+    index: (&ExtentIndex, &AtPoles),
+    outside: bool,
+    inside: bool,
+    written: Option<&Dataset>,
+) -> (Vec<(usize, (Geometry, bool))>, Option<(Geometry, bool)>) {
     if polygon_not_finite(g) {
-        return (Vec::new(), outside.then(|| g.clone()));
+        return (Vec::new(), outside.then(|| (g.clone(), false)));
     }
     let ext = g.extent();
     let meets = meeting(g, &ext, zones, index);
     // A feature of overlapping parts is unioned once, for all the zones it may meet, and only
     // when it may meet one.
     let whole = if meets.is_empty() { std::borrow::Cow::Borrowed(g) } else { dissolved(g) };
-    let inside: Vec<(usize, Geometry)> = meets.into_iter().filter_map(|zi| Some((zi, part(&whole, &zones.get(zi)?.poly, true)?))).collect();
+    let in_zone = |z: &Zone| {
+        if inside {
+            cut_part(&whole, &with_zones(g, &[z], written), &z.poly, true)
+        } else {
+            part(&whole, &z.poly, true).map(|p| (p, false))
+        }
+    };
+    let parts: Vec<(usize, (Geometry, bool))> = meets.into_iter().filter_map(|zi| Some((zi, in_zone(zones.get(zi)?)?))).collect();
     if !outside {
-        return (inside, None);
+        return (parts, None);
     }
-    let hit: Vec<&Zone> = inside.iter().filter_map(|(zi, _)| zones.get(*zi)).collect();
-    let rest = rest_outside(g, &whole, &hit);
-    (inside, rest)
+    let hit: Vec<&Zone> = parts.iter().filter_map(|(zi, _)| zones.get(*zi)).collect();
+    let rest = rest_outside(g, &whole, &hit, &with_zones(g, &hit, written));
+    (parts, rest)
 }
 
 /// The zones that may meet a feature (`ext` its extent), in zone order: those whose extent meets
@@ -3181,12 +3310,14 @@ fn meeting(g: &Geometry, ext: &Extent, zones: &[Zone], (index, at_poles): (&Exte
 /// something; `outside` makes none, so it tests each zone with a predicate. `whole` is the feature
 /// as [`dissolved`] gives it. With no zone, the feature as it is, coordinates untouched; with one,
 /// cut by that zone itself (a union would move its edges by a rounding error, and a line along one
-/// could come out on both sides of it); with several, by their union.
-fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone]) -> Option<Geometry> {
+/// could come out on both sides of it); with several, by their union. A cut polygon gets its own
+/// vertices back ([`cut_part`]), `own`'s: the feature's, with those of the zones that cut it when
+/// the tool writes them too ([`with_zones`]); and whether it is instead as the overlay gave it.
+fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone], own: &Geometry) -> Option<(Geometry, bool)> {
     match hit {
-        [] => Some(g.clone()),
-        [only] => part(whole, &only.poly, false),
-        _ => part(whole, &union_all(hit.iter().flat_map(|z| z.poly.0.iter())), false),
+        [] => Some((g.clone(), false)),
+        [only] => cut_part(whole, own, &only.poly, false),
+        _ => cut_part(whole, own, &union_all(hit.iter().flat_map(|z| z.poly.0.iter())), false),
     }
 }
 
@@ -3216,15 +3347,17 @@ fn polygon_zone_hits<'a>(near: Vec<&'a Zone>, whole: &geo::Geometry<f64>, polygo
 /// (Erase, Update): it is cut once, by the zones that cut it (that zone itself, so its edges stay
 /// exactly where they are, or their union), without [`cut`]'s part in each zone. Only zones whose
 /// extent meets the feature's are tested. A feature no zone cuts is kept as it is, coordinates
-/// untouched: a polygon that at most touches them, a line or point that doesn't meet them.
-fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles)) -> Option<Geometry> {
+/// untouched: a polygon that at most touches them, a line or point that doesn't meet them. A cut
+/// polygon gets its own vertices back, and the zones' when `written` writes them whole
+/// ([`rest_outside`]), and says whether it is instead as the overlay gave it.
+fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), written: Option<&Dataset>) -> Option<(Geometry, bool)> {
     if polygon_not_finite(g) {
-        return Some(g.clone());
+        return Some((g.clone(), false));
     }
     let ext = g.extent();
     let near: Vec<&Zone> = meeting(g, &ext, zones, index).into_iter().filter_map(|zi| zones.get(zi)).collect();
     if near.is_empty() {
-        return Some(g.clone());
+        return Some((g.clone(), false));
     }
     // The feature as the cut takes it: overlapping parts unioned, for the tests and the cut alike.
     let whole = dissolved(g);
@@ -3238,7 +3371,29 @@ fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles)) -> Opt
         let points = matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_));
         near.into_iter().filter(|z| (points && meet_at_a_pole(poles(&ext), poles(&z.ext))) || z.poly.intersects(&geo_g)).collect()
     };
-    rest_outside(g, &whole, &hit)
+    rest_outside(g, &whole, &hit, &zones_first(g, &hit, written))
+}
+
+/// [`with_zones`] with the zones' polygons first, for Update, which writes them whole: where the
+/// feature's rest has an edge along one of theirs and both have vertices of their own in the middle
+/// of it, [`OwnVertices::left_out`] tries their ring first, so the rest gets their vertices, as
+/// they're written (#4158). Nothing else the tool writes has the feature's own there.
+fn zones_first<'a>(g: &'a Geometry, hit: &[&Zone], written: Option<&'a Dataset>) -> std::borrow::Cow<'a, Geometry> {
+    let own = if let Geometry::Polygon(polys) = g { polys.len() } else { 0 };
+    match with_zones(g, hit, written) {
+        std::borrow::Cow::Owned(Geometry::Polygon(mut polys)) => {
+            let own = own.min(polys.len());
+            polys.rotate_left(own);
+            std::borrow::Cow::Owned(Geometry::Polygon(polys))
+        }
+        kept => kept,
+    }
+}
+
+/// `g` with the polygons of the zones `hit` after it ([`with_others`]), as `written`, the layer
+/// they come from, has them, for a tool that writes them too; `g` as it is without `written`.
+fn with_zones<'a>(g: &'a Geometry, hit: &[&Zone], written: Option<&'a Dataset>) -> std::borrow::Cow<'a, Geometry> {
+    with_others(g, written.into_iter().flat_map(|w| hit.iter().filter_map(|z| w.features.geometry(z.row))))
 }
 
 /// Intersect, Identity, Union and Symmetrical Difference. Each input feature in turn gives its
@@ -3278,15 +3433,19 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     // Each input feature is cut on its own: its parts in the zones it overlaps (the part only for
     // the tools that keep it, the zone's index for all) and its part outside them.
     let input_rows = rows(inp, p, "input", ds);
-    let workers = geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, &input_rows, &zones, (&index, &at_poles), true))?;
+    // Union and Symmetrical Difference write the overlay polygons' rest too: an input polygon's
+    // parts get back the vertices of those that cut them, so they meet it there (#4158).
+    let written = op.keeps_overlay_rest().then_some(ov);
+    let workers =
+        geometry_threads(input_rows.len(), threads, || overlay_scratch(ds, &input_rows, &zones, (&index, &at_poles), true, written))?;
     let cuts = crate::parallel::try_map_on(
         &input_rows,
         workers,
         || (),
         |_, _, &r| {
             let cut = ds.features.geometry(r).map(|g| {
-                let (inside, rest) = cut(g, &zones, (&index, &at_poles), op.keeps_outside());
-                let inside: Vec<(usize, Option<Geometry>)> =
+                let (inside, rest) = cut(g, &zones, (&index, &at_poles), op.keeps_outside(), op.keeps_inside(), written);
+                let inside: Vec<(usize, Option<(Geometry, bool)>)> =
                     inside.into_iter().map(|(zi, piece)| (zi, op.keeps_inside().then_some(piece))).collect();
                 (inside, rest)
             });
@@ -3295,6 +3454,8 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     )?;
     // For Union and Symmetrical Difference, the rows of the input polygons that overlap each zone.
     let mut covering: Vec<Vec<usize>> = vec![Vec::new(); zones.len()];
+    // The input's and the overlay's polygon features written as the overlay gave them.
+    let (mut rounded, mut rounded_rest) = (0, 0);
     for (&r, cut) in input_rows.iter().zip(cuts) {
         let Some(f) = ds.features.row(r) else { continue };
         let Some((inside, rest)) = cut else {
@@ -3304,8 +3465,10 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             }
             continue;
         };
+        let mut as_overlaid = false;
         for (zi, piece) in inside {
-            if let Some(piece) = piece {
+            if let Some((piece, overlaid)) = piece {
+                as_overlaid |= overlaid;
                 out.push_next(Some(piece), overlay_row(ds, Some(f), ov, zones.get(zi).and_then(zone_attrs)));
             }
             if op.keeps_overlay_rest()
@@ -3314,9 +3477,11 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                 c.push(r);
             }
         }
-        if let Some(rest) = rest {
+        if let Some((rest, overlaid)) = rest {
+            as_overlaid |= overlaid;
             out.push_next(Some(rest), overlay_row(ds, Some(f), ov, None));
         }
+        rounded += usize::from(as_overlaid);
     }
     if op.keeps_overlay_rest() {
         let pairs: Vec<(&Zone, &Vec<usize>)> = zones.iter().zip(&covering).collect();
@@ -3332,7 +3497,15 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
                     crate::control::check()?;
                     cover = cover.saturating_add(ds.features.geometry(row).map_or(0, coord_bytes));
                 }
-                scratch = scratch.max(cover.saturating_mul(3).saturating_add(kept_union_bytes(&[], &z.poly).saturating_mul(2)));
+                // The zone's own vertices, and the covering input polygons', are put back in its
+                // rest, from a copy of them all (#4158).
+                let own = ov.features.geometry(z.row).map_or(0, coord_bytes).saturating_add(cover);
+                scratch = scratch.max(
+                    cover
+                        .saturating_mul(3)
+                        .saturating_add(kept_union_bytes(&[], &z.poly).saturating_mul(2))
+                        .saturating_add(putting_back_bytes(own)),
+                );
                 crate::control::advance(1);
             }
             Ok(scratch)
@@ -3343,25 +3516,45 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
             || (),
             |_, _, &(z, inputs)| {
                 let rest = if inputs.is_empty() {
-                    from_multipolygon(&z.poly)
+                    // As the layer has it, as Clip writes a feature it keeps whole, not taken to the
+                    // plane and back, which can move a coordinate by a bit (#4158); one of several
+                    // polygons with their vertices put back where a union moved them.
+                    match ov.features.geometry(z.row) {
+                        Some(Geometry::Polygon(polys)) if polys.len() == 1 => Some((wound(polys), false)),
+                        Some(own) => {
+                            let (kept, rounded) = with_own_vertices(&z.poly, own, own_grid_step(own));
+                            kept.map(|g| (g, rounded))
+                        }
+                        None => from_multipolygon(&z.poly).map(|g| (g, true)),
+                    }
                 } else {
                     let polygons = inputs.iter().filter_map(|r| ds.features.geometry(*r)).filter_map(to_multipolygon).flat_map(|m| m.0);
                     // A redundant union rounds a lone polygon's vertices. That can open a
                     // passage where it touches the zone boundary, joining separate pieces.
                     let cover = mask_of(MultiPolygon::new(polygons.collect()));
-                    from_multipolygon(&z.poly.difference(&cover))
+                    // The zone's own vertices put back, as an input feature's are, and the covering
+                    // input polygons' too: the zone's rest borders their parts in it, which have them.
+                    match ov.features.geometry(z.row) {
+                        Some(own) => {
+                            let own = with_others(own, inputs.iter().filter_map(|r| ds.features.geometry(*r)));
+                            own_part(&z.poly, &own, &cover, false)
+                        }
+                        None => from_multipolygon(&z.poly.difference(&cover)).map(|g| (g, true)),
+                    }
                 };
                 Ok::<_, String>(rest)
             },
         )?;
         for (z, rest) in zones.iter().zip(rests) {
-            if let Some(rest) = rest {
+            if let Some((rest, overlaid)) = rest {
+                rounded_rest += usize::from(overlaid);
                 out.push_next(Some(rest), overlay_row(ds, None, ov, zone_attrs(z)));
             }
         }
     }
     let n = out.features.len();
     let mut r = result(out, format!("{}: {n} features", op.name()))?;
+    r.losses.extend(overlay_rounded_in(op.name(), &[(rounded, &ds.name), (rounded_rest, &ov.name)]));
     say_uncut(&mut r, op.name(), ds, &input_rows, op.keeps_outside());
     r.messages.extend(left_out.notes(op.name(), &ov.name));
     Ok(r)
@@ -3471,12 +3664,17 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     let mut out = copy_schema(ds, out_name(p, format!("{}_Update", ds.name)), GeometryType::Polygon);
     keep_source_crs(&mut out, ds, up);
     let input_rows = rows(inp, p, "input", ds);
-    let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), threads)?;
+    // Its update polygons are written whole: an input polygon's rest gets their vertices back too.
+    let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), Some(up), threads)?;
+    let mut cut_as_overlaid = 0;
     for (r, rest) in input_rows.into_iter().zip(rests) {
         let Some(f) = ds.features.row(r) else { continue };
         match rest {
             None => out.push_next(None, f.values().cloned().collect()),
-            Some(Some(rest)) => out.push_next(Some(rest), f.values().cloned().collect()),
+            Some(Some((rest, overlaid))) => {
+                cut_as_overlaid += usize::from(overlaid);
+                out.push_next(Some(rest), f.values().cloned().collect());
+            }
             Some(None) => {}
         }
     }
@@ -3550,6 +3748,9 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
             code: rustgis_data::loss::LossCode::ChangedRounded,
             text: format!("Update: {values} {was} rounded to the digits a decimal holds, in {fields}"),
         });
+    }
+    if cut_as_overlaid > 0 {
+        losses.push(overlay_rounded("Update", cut_as_overlaid, &ds.name));
     }
     let mut r = ToolResult { losses, output: Output::Layer(out), messages };
     say_uncut(&mut r, "Update", ds, &rows(inp, p, "input", ds), true);
@@ -3781,6 +3982,13 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     }
     let needed: Vec<usize> = needed.iter().enumerate().filter_map(|(li, &n)| n.then_some(li)).collect();
     let largest_feature = needed.iter().filter_map(|&li| ds.features.geometry(located.get(li)?.0)).map(coord_bytes).max().unwrap_or(0);
+    let largest_polygon = needed
+        .iter()
+        .filter_map(|&li| ds.features.geometry(located.get(li)?.0))
+        .filter(|g| matches!(g, Geometry::Polygon(_)))
+        .map(coord_bytes)
+        .max()
+        .unwrap_or(0);
     let area_bytes = |polys: &[&Zone]| polys.iter().map(|z| kept_union_bytes(&[], &z.poly)).fold(0usize, usize::saturating_add);
     let largest_area = areas.iter().map(|(_, polys, ..)| area_bytes(polys)).max().unwrap_or(0);
     // Only an area of several polygons has its mask made (a union); one polygon's is borrowed.
@@ -3812,10 +4020,13 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             crate::parallel::threads_for_each(areas.len(), 2, largest_union.saturating_mul(SPLIT_AREA_BATCH + 1).saturating_mul(2))
         })
         .max(1);
-    // A part's work: the feature and its part, and the overlay's own copy of the mask, about.
-    let part_work = largest_feature.saturating_add(largest_area).saturating_mul(2);
+    // A part's work: the feature and its part, and the overlay's own copy of the mask, about; and
+    // for a polygon, putting its vertices back (#4158).
+    let part_work = largest_feature.saturating_add(largest_area).saturating_mul(2).saturating_add(putting_back_bytes(largest_polygon));
     let mut layers = Vec::new();
     let mut empty = 0usize;
+    // The input features a part of which was written as the overlay gave it.
+    let mut rounded = vec![false; located.len()];
     for batch in areas.chunks(mask_threads.saturating_mul(SPLIT_AREA_BATCH)) {
         // The batch's masks: one area's polygon as it is, several unioned.
         let masks = crate::parallel::try_map_each_on(
@@ -3839,20 +4050,26 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             .collect();
         // Every feature each area meets, area by area in order, their parts made on several
         // threads [`SPLIT_PART_CHUNK`] at a time and added to their layers in that order.
-        let make = |work: &[(usize, usize)], outs: &mut Vec<Dataset>| -> Result<(), String> {
+        let make = |work: &[(usize, usize)], outs: &mut Vec<Dataset>, rounded: &mut Vec<bool>| -> Result<(), String> {
             let parts = crate::parallel::try_map_on(
                 work,
                 threads_for(work.len(), part_work),
                 || (),
                 |_, _, &(ai, li)| {
-                    let (Some(mask), Some(Some(g))) = (masks.get(ai), whole.get(li)) else { return Ok::<_, String>(None) };
-                    Ok(part(g, mask, true))
+                    let own = located.get(li).and_then(|(r, _)| ds.features.geometry(*r));
+                    let (Some(mask), Some(Some(g)), Some(own)) = (masks.get(ai), whole.get(li), own) else { return Ok::<_, String>(None) };
+                    Ok(cut_part(g, own, mask, true))
                 },
             )?;
             for (&(ai, li), c) in work.iter().zip(parts) {
-                let (Some(out), Some(c), Some(f)) = (outs.get_mut(ai), c, located.get(li).and_then(|(r, _)| ds.features.row(*r))) else {
+                let (Some(out), Some((c, overlaid)), Some(f)) =
+                    (outs.get_mut(ai), c, located.get(li).and_then(|(r, _)| ds.features.row(*r)))
+                else {
                     continue;
                 };
+                if let Some(r) = rounded.get_mut(li) {
+                    *r |= overlaid;
+                }
                 out.push_next(Some(c), f.values().cloned().collect());
             }
             Ok(())
@@ -3863,12 +4080,12 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             for &li in &cand_buf {
                 work.push((ai, li));
                 if work.len() >= SPLIT_PART_CHUNK {
-                    make(&work, &mut outs)?;
+                    make(&work, &mut outs, &mut rounded)?;
                     work.clear();
                 }
             }
         }
-        make(&work, &mut outs)?;
+        make(&work, &mut outs, &mut rounded)?;
         for out in outs {
             if out.features.is_empty() {
                 empty += 1;
@@ -3883,7 +4100,11 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         msg = format!("{msg} ({empty} {areas} held no features)");
     }
     let mut r = ToolResult {
-        losses: Vec::new(),
+        losses: Some(rounded.iter().filter(|&&r| r).count())
+            .filter(|&n| n > 0)
+            .map(|n| overlay_rounded("Split", n, &ds.name))
+            .into_iter()
+            .collect(),
         output: Output::Layers(layers),
         messages: std::iter::once(msg).chain(left_out.notes("Split", &sp.name)).collect(),
     };
@@ -16738,10 +16959,10 @@ mod tests {
         let zones: Vec<Zone> = (0..64).map(|row| Zone { row, ext: Extent::new(-2.0, -2.0, 2.0, 2.0), poly: mask.clone() }).collect();
         let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
         let poles = AtPoles::new(zones.iter().map(|z| super::poles(&z.ext)));
-        let estimated = overlay_scratch(&ds, &[0], &zones, (&index, &poles), true).unwrap();
-        let (pieces, _) = cut(&geometry, &zones, (&index, &poles), false);
+        let estimated = overlay_scratch(&ds, &[0], &zones, (&index, &poles), true, None).unwrap();
+        let (pieces, _) = cut(&geometry, &zones, (&index, &poles), false, true, None);
         assert_eq!(pieces.len(), 64);
-        let retained: usize = pieces.iter().map(|(_, g)| coord_bytes(g)).sum();
+        let retained: usize = pieces.iter().map(|(_, (g, _))| coord_bytes(g)).sum();
         assert!(estimated >= retained, "{estimated} estimated bytes, {retained} in output coordinates alone");
     }
 
@@ -17471,6 +17692,266 @@ mod tests {
         got.sort_by(|p, q| p.partial_cmp(q).unwrap());
         got.dedup();
         assert_eq!(got, [(0.0, 0.0), (0.0, s), (s, 0.0)]);
+    }
+
+    /// Every polygon of `tool`'s output, from every layer it writes, once it says nothing was lost:
+    /// the cells of [`cells_sharing_a_border`] as its layer `cells`, `cutter` as `cutter`.
+    fn cut_cells(tool: &str, p: serde_json::Value, cutter: Geometry) -> Vec<Geometry> {
+        let (a, b, _) = cells_sharing_a_border();
+        let mut cells = Dataset::new("cells", GeometryType::Polygon, vec![]);
+        cells.push(Some(a), vec![]);
+        cells.push(Some(b), vec![]);
+        let mut cutters = Dataset::new("cutter", GeometryType::Polygon, vec![]);
+        cutters.push(Some(cutter), vec![]);
+        let m = Map(HashMap::from([("cells".into(), cells), ("cutter".into(), cutters)]));
+        let r = crate::run(tool, &m, &p).unwrap();
+        assert!(r.losses.is_empty(), "{tool}: {:?}", r.losses);
+        let layers = match r.output {
+            Output::Layer(d) => vec![d],
+            Output::Layers(ls) => ls.into_iter().filter_map(|l| if let OutputLayer::Vector(d) = l { Some(d) } else { None }).collect(),
+            _ => panic!("{tool}: no layer"),
+        };
+        layers.iter().flat_map(|d| d.features.iter().filter_map(|f| f.geometry.clone())).collect()
+    }
+
+    /// The tools that cut by overlay polygons keep the border a cut cell shares with one they leave
+    /// whole, vertex for vertex and bit for bit, as Clip does (#4158): the overlay rounded the cut
+    /// cell's vertices to its grid and left out the middle one, a gap and a T-junction. Each output
+    /// polygon on the border has its three vertices, and there is one on each side of it.
+    #[test]
+    fn overlay_tools_keep_a_border_shared_with_a_cell_they_leave_whole() {
+        let (_, _, border) = cells_sharing_a_border();
+        let [south, _, north] = border;
+        let s = 1.0 / 240.0;
+        let c = Coord::new;
+        // The west half of A, and the east half of A with all of B; large, as a basin's outline
+        // is, so the overlay's grid is coarse.
+        let (x, y0, y1) = (south.x - s / 2.0, south.y - 1.0, north.y + 1.0);
+        let west = Geometry::Polygon(vec![vec![vec![c(x - 1.0, y0), c(x, y0), c(x, y1), c(x - 1.0, y1), c(x - 1.0, y0)]]]);
+        let east = sq(x, y0, 2.0);
+        use serde_json::json;
+        for (tool, p, cutter) in [
+            ("erase", json!({"input": "cells", "erase": "cutter"}), &west),
+            ("intersect", json!({"input": "cells", "overlay": "cutter"}), &east),
+            ("identity", json!({"input": "cells", "overlay": "cutter"}), &west),
+            ("update", json!({"input": "cells", "update": "cutter"}), &west),
+            ("split", json!({"input": "cells", "split": "cutter"}), &east),
+            ("union", json!({"input": "cutter", "overlay": "cells"}), &west),
+            ("symmetricalDifference", json!({"input": "cutter", "overlay": "cells"}), &west),
+        ] {
+            let out = cut_cells(tool, p, cutter.clone());
+            let mut sides = [false, false];
+            for g in &out {
+                let Geometry::Polygon(polys) = g else { panic!("{tool}: a polygon") };
+                let ring = || polys.iter().flatten().flat_map(|r| r.split_last().map_or(&[][..], |(_, open)| open));
+                let mut on: Vec<Coord> = ring().filter(|c| (c.x - south.x).abs() < 1e-6).copied().collect();
+                if on.is_empty() {
+                    continue;
+                }
+                on.sort_by(|p, q| p.y.total_cmp(&q.y));
+                assert_eq!(on, border, "{tool}: {g:?}");
+                let east_side = ring().any(|c| c.x > south.x + 1e-6);
+                if let Some(side) = sides.get_mut(usize::from(east_side)) {
+                    *side = true;
+                }
+            }
+            assert_eq!(sides, [true, true], "{tool}: {out:?}");
+        }
+    }
+
+    /// Union's and Update's own outputs share their borders, bit for bit (#4158): Union's part of an
+    /// input polygon in a zone and the zone's rest outside it both have the input's vertices there,
+    /// and Update's rest of an input polygon has the update polygon's vertex it writes whole. Here
+    /// the north-east corner of a cell, with a vertex in the middle of its east side, lies in a
+    /// larger zone, whose south-west corner lies in the cell.
+    #[test]
+    fn union_and_update_outputs_share_their_borders() {
+        let (x, y) = (-49.970833333333, -20.4875);
+        let c = |dx: f64, dy: f64| Coord::new(x + dx, y + dy);
+        let cell = Geometry::Polygon(vec![vec![vec![c(0.1, 0.1), c(0.3, 0.1), c(0.3, 0.2), c(0.3, 0.3), c(0.1, 0.3), c(0.1, 0.1)]]]);
+        let zone = sq(x + 0.2, y + 0.15, 1.0);
+        let layer_of = |name: &str, g: Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([layer_of("cell", cell), layer_of("zone", zone)]));
+        let vertices = |g: Option<&Geometry>, inside: &dyn Fn(&Coord) -> bool| {
+            let Some(Geometry::Polygon(polys)) = g else { panic!("a polygon: {g:?}") };
+            let mut v: Vec<(f64, f64)> = polys.iter().flatten().flatten().filter(|p| inside(p)).map(|p| (p.x, p.y)).collect();
+            v.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
+            v.dedup();
+            v
+        };
+        // Union: the cell's part in the zone, its part outside, then the zone's rest. The cell's
+        // vertices inside the zone, clear of its edges, are the same in both pieces.
+        let union = layer(crate::run("union", &m, &serde_json::json!({"input": "cell", "overlay": "zone"})).unwrap());
+        let in_zone = |p: &Coord| p.x > x + 0.2 + 1e-9 && p.x < x + 1.2 - 1e-9 && p.y > y + 0.15 + 1e-9 && p.y < y + 1.15 - 1e-9;
+        let own = vec![(c(0.3, 0.2).x, c(0.3, 0.2).y), (c(0.3, 0.3).x, c(0.3, 0.3).y)];
+        assert_eq!(vertices(union.features.geometry(0), &in_zone), own);
+        assert_eq!(vertices(union.features.geometry(2), &in_zone), own);
+        // Update: the cell's rest, then the zone as it is. The rest's vertex inside the cell, clear
+        // of its edges, is the zone's corner.
+        let update = layer(crate::run("update", &m, &serde_json::json!({"input": "cell", "update": "zone"})).unwrap());
+        let in_cell = |p: &Coord| p.x > x + 0.1 + 1e-9 && p.x < x + 0.3 - 1e-9 && p.y > y + 0.1 + 1e-9 && p.y < y + 0.3 - 1e-9;
+        assert_eq!(vertices(update.features.geometry(0), &in_cell), [(c(0.2, 0.15).x, c(0.2, 0.15).y)]);
+    }
+
+    /// An edge of one layer between two vertices both layers share gets back the vertex the overlay
+    /// left out of it (#4158): Update's rest of a square cut along its diagonal by an update polygon
+    /// with a vertex in the middle of it, and Union's rest of a square zone an input triangle with
+    /// that vertex covers. Off the overlay's grid, in a projected system's own plane.
+    #[test]
+    fn update_and_union_put_back_a_vertex_between_vertices_both_layers_share() {
+        let (lo, hi, mid) = (0.3, 0.3 + 100.0, 0.3 + 50.0);
+        let c = Coord::new;
+        let square = Geometry::Polygon(vec![vec![vec![c(lo, lo), c(hi, lo), c(hi, hi), c(lo, hi), c(lo, lo)]]]);
+        let triangle = Geometry::Polygon(vec![vec![vec![c(lo, lo), c(hi, lo), c(hi, hi), c(mid, mid), c(lo, lo)]]]);
+        let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
+        let layer_of = |name: &str, g: &Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g.clone()), vec![]);
+            (name.to_string(), ds)
+        };
+        let has_mid =
+            |g: Option<&Geometry>| matches!(g, Some(Geometry::Polygon(p)) if p.iter().flatten().flatten().any(|v| *v == c(mid, mid)));
+        let m = Map(HashMap::from([layer_of("input", &square), layer_of("update", &triangle)]));
+        let update = layer(update_on(&m, &serde_json::json!({"input": "input", "update": "update"}), Some(1)).unwrap());
+        assert!(has_mid(update.features.geometry(0)), "{:?}", update.features.geometry(0));
+        let m = Map(HashMap::from([layer_of("input", &triangle), layer_of("zone", &square)]));
+        let union = layer(overlay_on(&m, &serde_json::json!({"input": "input", "overlay": "zone"}), Overlay::Union, Some(1)).unwrap());
+        // The triangle's part in the zone, then the zone's rest.
+        assert!(has_mid(union.features.geometry(0)), "{:?}", union.features.geometry(0));
+        assert!(has_mid(union.features.geometry(1)), "{:?}", union.features.geometry(1));
+    }
+
+    /// Update's rest of an input polygon whose edge an update polygon's runs along, each with a
+    /// vertex of its own in the middle of it, gets the update polygon's, which Update writes whole
+    /// (#4158): it got its own ring's, a T-junction against the update polygon. Review round 4's
+    /// rings, off the overlay's grid in a projected system's own plane.
+    #[test]
+    fn update_rest_takes_the_update_polygons_vertices_along_an_edge_both_run_along() {
+        let c = |x: f64, y: f64| Coord::new(0.3 + 10.0 * x, 0.3 + 10.0 * y);
+        let ring = |pts: &[(f64, f64)]| Geometry::Polygon(vec![vec![pts.iter().chain(pts.first()).map(|&(x, y)| c(x, y)).collect()]]);
+        let input = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 2.0), (10.0, 5.0), (10.0, 10.0), (0.0, 10.0)]);
+        let update = ring(&[(10.0, 0.0), (20.0, 0.0), (20.0, 15.0), (5.0, 15.0), (5.0, 5.0), (10.0, 5.0), (10.0, 3.0)]);
+        let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
+        let layer_of = |name: &str, g: Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([layer_of("input", input), layer_of("update", update)]));
+        let r = update_on(&m, &serde_json::json!({"input": "input", "update": "update"}), Some(1)).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        let out = layer(r);
+        let Some(Geometry::Polygon(rest)) = out.features.geometry(0) else { panic!("{:?}", out.features.geometry(0)) };
+        let on_edge: Vec<Coord> = rest.iter().flatten().flatten().copied().filter(|v| v.x == c(10.0, 0.0).x).collect();
+        assert!(on_edge.contains(&c(10.0, 3.0)), "{rest:?}");
+        assert!(!on_edge.contains(&c(10.0, 2.0)), "{rest:?}");
+    }
+
+    /// A part whose vertices can't all be put back is written as the overlay gave it, and the tool
+    /// says how many were, with Clip's loss code: Intersect and Split with the corner of
+    /// [`clip_says_how_many_parts_it_wrote_as_the_overlay_gave_them`].
+    #[test]
+    fn overlay_tools_say_how_many_parts_they_wrote_as_the_overlay_gave_them() {
+        let s = 2f64.powi(-20);
+        let (a, c) = (0.495 * s, 1.2 * s);
+        let corner = Geometry::Polygon(vec![vec![vec![
+            Coord::new(-512.0 - c, -512.0 - c),
+            Coord::new(512.0 + c, -512.0),
+            Coord::new(-512.0, 512.0 + c),
+            Coord::new(-512.0 - c, -512.0 - c),
+        ]]]);
+        let _plane = crate::convert::install(crate::convert::run_plane_for(Crs::WebMercator));
+        let layer_of = |name: &str, g: Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([layer_of("input", sq(a, a, 512.0 - a)), layer_of("corner", corner)]));
+        let intersect = overlay_on(&m, &serde_json::json!({"input": "input", "overlay": "corner"}), Overlay::Intersect, Some(1)).unwrap();
+        let split = split_on(&m, &serde_json::json!({"input": "input", "split": "corner"}), Some(1)).unwrap();
+        for (tool, r) in [("Intersect", intersect), ("Split", split)] {
+            let [loss] = r.losses.as_slice() else { panic!("{tool}: {:?}", r.losses) };
+            assert_eq!(loss.code, rustgis_data::loss::LossCode::ChangedOverlayGrid);
+            let lead = format!("{tool}: 1 polygon feature(s) of 'input' were written as the boolean overlay");
+            assert!(loss.text.starts_with(&lead), "{:?}", r.losses);
+        }
+        // Union says it in one notice, which gives each layer's count (only the input's here).
+        let union = overlay_on(&m, &serde_json::json!({"input": "input", "overlay": "corner"}), Overlay::Union, Some(1)).unwrap();
+        let [loss] = union.losses.as_slice() else { panic!("Union: {:?}", union.losses) };
+        assert!(loss.text.starts_with("Union: 1 polygon feature(s) of 'input' were written as"), "{:?}", union.losses);
+        let both = overlay_rounded_in("Union", &[(2, "input"), (1, "corner")]).unwrap();
+        assert_eq!(both.code, rustgis_data::loss::LossCode::ChangedOverlayGrid);
+        assert!(both.text.starts_with("Union: 2 polygon feature(s) of 'input' and 1 of 'corner' were written as"), "{both:?}");
+        let one = overlay_rounded_in("Union", &[(0, "input"), (1, "corner")]).unwrap();
+        assert_eq!(one.text, overlay_rounded("Union", 1, "corner").text);
+        assert!(overlay_rounded_in("Union", &[(0, "input"), (0, "corner")]).is_none());
+    }
+
+    /// Union's pieces that meet at an overlay polygon's corner inside an input's edge put it back
+    /// alike, bit for bit (#4158): it was put back in the rest of the overlay polygon, which has
+    /// it, but left rounded in the input's parts in and outside it, which didn't.
+    #[test]
+    fn overlay_pieces_meeting_at_a_corner_put_it_back_alike() {
+        let (x0, y0, s) = (-49.970833333333, -20.4875, 1.0 / 240.0);
+        let c = Coord::new;
+        let corner = c(x0 + s / 3.0, y0);
+        let (east, south, north) = (x0 + 2.0 * s / 3.0, y0 - s / 2.0, y0 + s / 2.0);
+        let triangle = Geometry::Polygon(vec![vec![vec![corner, c(east, south), c(east, north), corner]]]);
+        let layer_of = |name: &str, g: Geometry| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([layer_of("input", sq(x0, y0, s)), layer_of("overlay", triangle)]));
+        let r = crate::run("union", &m, &serde_json::json!({"input": "input", "overlay": "overlay"})).unwrap();
+        assert!(r.losses.is_empty(), "{:?}", r.losses);
+        let out: Vec<Geometry> = layer(r).features.iter().filter_map(|f| f.geometry.clone()).collect();
+        // The input's part in the triangle and outside it, and the triangle's rest, each have it.
+        let at: Vec<Coord> = out
+            .iter()
+            .flat_map(|g| if let Geometry::Polygon(p) = g { p.concat() } else { panic!("{g:?}") })
+            .flat_map(|ring| ring.split_last().map_or(Vec::new(), |(_, open)| open.to_vec()))
+            .filter(|v| (v.x - corner.x).abs() < 1e-7 && (v.y - corner.y).abs() < 1e-7)
+            .collect();
+        assert_eq!(at.len(), 3, "{out:?}");
+        assert!(at.iter().all(|&v| v == corner), "{at:?}");
+    }
+
+    /// The overlay tools and Split charge a thread for putting a cut polygon's vertices back, as Clip
+    /// does, and only for a polygon; Update for its update polygons' vertices too.
+    #[test]
+    fn overlay_tools_charge_putting_vertices_back_to_polygons() {
+        assert_eq!(putting_back_bytes(0), 0);
+        assert_eq!(putting_back_bytes(800), 800 * 6 + 400 + KEEP_WHOLE_COORDS * 136);
+        let zones = vec![Zone { row: 0, ext: Extent::new(-2.0, -2.0, 2.0, 2.0), poly: polygon_of(&sq(-2.0, -2.0, 4.0)).unwrap() }];
+        let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
+        let poles = AtPoles::new(zones.iter().map(|z| super::poles(&z.ext)));
+        let zone = sq(-2.0, -2.0, 4.0);
+        let mut written = Dataset::new("update", GeometryType::Polygon, vec![]);
+        written.push(Some(zone.clone()), vec![]);
+        let scratch_with = |g: Geometry, ty: GeometryType, written: Option<&Dataset>| {
+            let mut ds = Dataset::new("input", ty, vec![]);
+            ds.push(Some(g), vec![]);
+            overlay_scratch(&ds, &[0], &zones, (&index, &poles), false, written).unwrap()
+        };
+        let scratch = |g: Geometry, ty: GeometryType| scratch_with(g, ty, None);
+        let square = sq(-1.0, -1.0, 2.0);
+        let line = Geometry::Line(vec![vec![
+            Coord::new(-1.0, -1.0),
+            Coord::new(1.0, -1.0),
+            Coord::new(1.0, 1.0),
+            Coord::new(-1.0, 1.0),
+            Coord::new(-1.0, -1.0),
+        ]]);
+        let (polygon, lines) = (scratch(square.clone(), GeometryType::Polygon), scratch(line, GeometryType::Polyline));
+        assert_eq!(polygon - lines, putting_back_bytes(coord_bytes(&square)));
+        // Update puts back the update polygons' vertices as well as the feature's.
+        let update = scratch_with(square.clone(), GeometryType::Polygon, Some(&written));
+        assert_eq!(update - lines, putting_back_bytes(coord_bytes(&square) + coord_bytes(&zone)));
     }
 
     /// A sliver of an overlap along a diagonal is kept and said; a diagonal only shared is no overlap.
