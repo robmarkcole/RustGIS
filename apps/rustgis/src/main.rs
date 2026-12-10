@@ -801,6 +801,15 @@ impl App {
     }
 }
 
+/// Chooses the interface language before anything on this thread speaks: opening the autosave
+/// store (and saying why it couldn't) comes before `with_services` reads the rest.
+fn choose_startup_language(app: &mut RustGisApp, saved: Option<String>) {
+    if let Some(language) = saved {
+        app.ui.language = language;
+    }
+    rustgis_ui_egui::i18n::set_current(app.chosen_lang());
+}
+
 /// This run's recovery folder, `recovery` in the app-data folder `data` (see
 /// `docs/installation.md`), or why there is none: the app then starts without autosave and says so.
 fn recovery_store(data: Option<std::path::PathBuf>) -> Result<Box<dyn rustgis_ui_egui::RecoveryStore>, String> {
@@ -914,7 +923,10 @@ fn main() -> eframe::Result {
     // Autosave, in a recovery folder only the copy holding the run marker uses: a second copy
     // running alongside would offer, or overwrite, the first one's unsaved work.
     // Without the marker to itself, a run can't tell whether another copy uses the folder: it
-    // doesn't autosave, and says why.
+    // doesn't autosave, and says why, in the user's language: the store opens before
+    // `with_services` reads the preference, so choose it first.
+    let startup_language = services.load_pref.as_ref().and_then(|load| load("language"));
+    choose_startup_language(&mut app, startup_language);
     let no_autosave = match &marker {
         Ok(m) if m.locked() => match recovery_store(rustgis_engine::data::dirs::app_data_dir()) {
             Ok(store) => {
@@ -1058,6 +1070,39 @@ fn main() -> eframe::Result {
 mod tests {
     use super::{backends, crash, flag, prefs, running};
     use eframe::wgpu::Backends;
+
+    /// The autosave store opens before `with_services` reads the preference: the startup choice
+    /// must already be the saved one. The worker's use of the language it is given is covered by
+    /// `rustgis_ui_egui::autosave::tests::the_worker_follows_a_language_change`; this test keeps
+    /// the order that matters here, which a store opened in a test would not exercise.
+    #[test]
+    fn the_startup_language_is_the_saved_one() {
+        const CHILD: &str = "RUSTGIS_TEST_STARTUP_LANGUAGE";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = prefs::dir().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(rustgis_engine::prefs::FILE), r#"{"language":"de"}"#).unwrap();
+            let services = prefs::services();
+            let saved = services.load_pref.as_ref().and_then(|load| load("language"));
+            let mut app = super::RustGisApp::with_sample();
+            super::choose_startup_language(&mut app, saved);
+            assert_eq!(rustgis_ui_egui::i18n::current().code(), "de");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustgis-startup-language-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempDir(dir.clone());
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_startup_language_is_the_saved_one"])
+            .env("RUSTGIS_CONFIG_DIR", &dir)
+            .env("RUSTGIS_APP_DATA_DIR", &dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains("1 passed"), "{out}");
+    }
 
     #[test]
     fn malformed_preferences_keep_assistant_access_at_ask() {
