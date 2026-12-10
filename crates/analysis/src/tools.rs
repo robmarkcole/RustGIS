@@ -1718,10 +1718,13 @@ fn copy_schema(ds: &Dataset, name: String, g: GeometryType) -> Dataset {
 
 /// Gives an overlay tool's output its input's source CRS, for export, and marks it incomplete
 /// when the input or the layer it is overlaid with lost features on reading, so it isn't taken
-/// for complete.
+/// for complete. It also keeps the input's mark of Z or M values dropped on reading, so an export
+/// says so (`rustgis_data::zm_export_note`); a tool that copies the overlay's geometry too (Union,
+/// Symmetrical Difference, Update) adds the overlay's mark.
 fn keep_source_crs(out: &mut Dataset, ds: &Dataset, overlay: &Dataset) {
     out.crs = ds.crs;
     out.crs_incomplete = ds.crs_incomplete || overlay.crs_incomplete;
+    out.zm_dropped = ds.zm_dropped;
 }
 
 /// Finds the index of a field by case-insensitive name, explicitly detecting collisions.
@@ -2984,6 +2987,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
         }
     }
     let n = out.features.len();
+    keep_source_crs(&mut out, ds, clip_ds);
     let mut r = result(out, format!("Clip: {n} features kept"))?;
     if without > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
@@ -3429,6 +3433,8 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     let index = ExtentIndex::new(zones.iter().map(|z| z.ext));
     let at_poles = AtPoles::new(zones.iter().map(|z| poles(&z.ext)));
     let mut out = overlay_schema(ds, ov, out_name(p, format!("{}_{}", ds.name, op.suffix())), ds.geometry_type);
+    // The overlay's parts outside the input are its own geometry, with what it lost on reading.
+    out.zm_dropped |= op.keeps_overlay_rest() && ov.zm_dropped;
     let zone_attrs = |z: &Zone| ov.features.row(z.row);
     // Each input feature is cut on its own: its parts in the zones it overlaps (the part only for
     // the tools that keep it, the zone's index for all) and its part outside them.
@@ -3663,6 +3669,8 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
     let at_poles = AtPoles::new(zones.iter().map(|z| poles(&z.ext)));
     let mut out = copy_schema(ds, out_name(p, format!("{}_Update", ds.name)), GeometryType::Polygon);
     keep_source_crs(&mut out, ds, up);
+    // The update features go in with their own geometry, with what it lost on reading.
+    out.zm_dropped |= up.zm_dropped;
     let input_rows = rows(inp, p, "input", ds);
     // Its update polygons are written whole: an input polygon's rest gets their vertices back too.
     let rests = outside_each(ds, &input_rows, &zones, (&index, &at_poles), Some(up), threads)?;
