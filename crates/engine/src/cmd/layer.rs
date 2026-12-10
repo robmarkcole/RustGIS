@@ -8739,6 +8739,7 @@ pub(crate) fn add_data_text_after(s: &mut Session, p: &Value, zoom: Option<bool>
     }
     // An ASCII grid's text takes its CRS like an upload's bytes do: checked, and kept for replay.
     if rustgis_data::raster::is_ascii_name(name) {
+        super::raster::ascii_text_fits(name, text.len())?;
         // Read ahead off the window on the desktop ([`super::raster::add_text_ahead`]).
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(read) = super::raster::take_ascii_text(s, p, name) {

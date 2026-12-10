@@ -256,3 +256,12 @@ fn ascii_grid_text_is_read_ahead_with_its_crs() {
     reopen(&s);
     assert!(!crate::cmd::raster::reads_text_ahead(&json!({"fileName": "sites.csv", "text": "a\n1\n"})));
 }
+
+#[test]
+fn ascii_grid_text_past_the_upload_limit_is_refused_before_it_is_read() {
+    // The shared limit (the browser's and the desktop's differ), without holding that much text.
+    let limit = crate::cmd::raster::MAX_UPLOAD_BYTES;
+    assert!(crate::cmd::raster::ascii_text_fits("grid.asc", limit).is_ok());
+    let error = crate::cmd::raster::ascii_text_fits("grid.asc", limit + 1).unwrap_err();
+    assert_eq!(error, rustgis_data::io::file_size_error("grid.asc", limit as u64));
+}

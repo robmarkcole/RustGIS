@@ -1715,6 +1715,16 @@ pub(crate) fn add_bytes_ahead(_: &Value) -> Option<super::reads::ReadWork> {
     None
 }
 
+/// Refuses an ASCII grid's text of `len` bytes past the upload limit `layer.addDataBytes` applies
+/// (256 MiB in the browser, 512 MiB on the desktop), before it is read: the text route is capped as
+/// its bytes are.
+pub(crate) fn ascii_text_fits(name: &str, len: usize) -> Result<(), String> {
+    if len > MAX_UPLOAD_BYTES {
+        return Err(rustgis_data::io::file_size_error(name, MAX_UPLOAD_BYTES as u64));
+    }
+    Ok(())
+}
+
 /// The key of `layer.addDataText`'s read of an ASCII grid made ahead (see [`super::reads`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ascii_text_key(name: &str, crs: Option<&str>) -> String {
@@ -1738,7 +1748,8 @@ pub fn reads_text_ahead(p: &Value) -> bool {
 /// to the command, which refuses it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_text_ahead(p: &Value) -> Option<super::reads::ReadWork> {
-    if !reads_text_ahead(p) {
+    // Past the upload limit, the command refuses it as it runs, with nothing read.
+    if !reads_text_ahead(p) || ps(p, "text").is_some_and(|t| ascii_text_fits("", t.len()).is_err()) {
         return None;
     }
     let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
