@@ -199,3 +199,46 @@ fn ascii_grid_explicit_crs_says_when_it_sets_aside_a_differing_prj() {
         assert_eq!(set_aside, usize::from(said), "{crs}: {:?}", s.notices);
     }
 }
+
+#[test]
+fn ascii_grid_explicit_crs_says_an_unreadable_prj_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("rustgis-2285-badprj-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("grid.asc");
+    std::fs::write(&path, GRID).unwrap();
+    std::fs::write(dir.join("grid.prj"), "not a definition").unwrap();
+    let mut s = Session::new(Project::default());
+    let result = s.run("layer.addData", &json!({"path": path, "crs": "EPSG:32630"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    check(&s);
+    assert!(s.notices.iter().any(|n| n.text.contains("the .prj file isn't read")), "{:?}", s.notices);
+}
+
+#[test]
+fn ascii_grid_proj_definition_without_a_datum_shift_is_said() {
+    use base64::Engine;
+    for (crs, count) in [("+proj=utm +zone=30 +ellps=clrk66 +units=m +no_defs", 1), ("EPSG:32630", 0)] {
+        let mut s = Session::new(Project::default());
+        s.run(
+            "layer.addDataBytes",
+            &json!({"fileName": "grid.asc", "data": base64::engine::general_purpose::STANDARD.encode(GRID), "crs": crs}),
+        )
+        .unwrap();
+        let losses = s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedDatum)).count();
+        assert_eq!(losses, count, "{crs}: {:?}", s.notices);
+    }
+}
+
+#[test]
+fn ascii_grid_upload_with_fields_is_refused_where_the_command_runs() {
+    use base64::Engine;
+    let mut s = Session::new(Project::default());
+    let p = json!({"fileName": "grid.asc", "data": base64::engine::general_purpose::STANDARD.encode(GRID), "crs": "EPSG:32630", "fields": ["a"]});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+    assert!(!ahead.reads(), "an ASCII grid isn't opened as a table off the frame");
+    // The command line's answer: "fields" is refused for a grid, not an unsupported ".asc".
+    let error = s.run("layer.addDataBytes", &p).unwrap_err();
+    assert!(error.contains("\"fields\" reads chosen columns"), "{error}");
+    assert!(s.map().layers.is_empty());
+}

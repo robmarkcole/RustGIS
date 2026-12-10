@@ -15,13 +15,13 @@ pub(crate) fn looks_like(text: &str) -> bool {
         fields |= match key.to_ascii_lowercase().as_str() {
             "ncols" if size => 1,
             "nrows" if size => 2,
-            "xllcorner" | "xllcenter" if value.is_finite() => 4,
+            "xllcorner" | "xleftcorner" | "xllcenter" if value.is_finite() => 4,
             "yllcorner" | "yllcenter" if value.is_finite() => 8,
             "cellsize" if positive => 16 | 32,
             "dx" if positive => 16,
             "dy" if positive => 32,
-            "nodata_value" => 0,
-            _ => return false,
+            // Other keys are passed over, as the reader passes them over; the six above must still appear.
+            _ => 0,
         };
         if fields == 63 {
             return true;
@@ -68,7 +68,8 @@ pub(super) fn read_with_nodata(
         match key.as_str() {
             "ncols" => ncols = Some(value),
             "nrows" => nrows = Some(value),
-            "xllcorner" => x = Some(value),
+            // `xleftcorner`: another name for the lower left corner's x some writers use.
+            "xllcorner" | "xleftcorner" => x = Some(value),
             "yllcorner" => y = Some(value),
             "xllcenter" => {
                 x = Some(value);

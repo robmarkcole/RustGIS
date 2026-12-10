@@ -10599,6 +10599,8 @@ mod tests {
         for grid in [
             "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 4500000\ncellsize 10\n1 2\n3 4\n",
             "NCOLS\t2\nNROWS 2\nXLLCENTER 5\nYLLCENTER 5\nDX 10\nDY 20\nNODATA_VALUE -9999\n1 2\n3 4\n",
+            "ncols 2\nnrows 2\nxleftcorner 0\nyllcorner 0\ncellsize 10\n1 2\n3 4\n",
+            "ncols 2\nnrows 2\nbyteorder 1\nxllcorner 0\nyllcorner 0\ncellsize 10\n1 2\n3 4\n",
         ] {
             assert_eq!(sniff_extension(grid.as_bytes()), Some("asc"));
         }

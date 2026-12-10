@@ -3328,6 +3328,8 @@ mod tests {
             ("layer.addDownload", json!({"url": "https://example.org/grid.asc", "crs": "EPSG:32630"})),
             ("layer.addDownload", json!({"url": "https://example.org/coverage?id=1", "crs": "EPSG:2180"})),
             ("layer.addDownload", json!({"id": 1, "crs": "EPSG:2180"})),
+            // Cut to 120 characters as the reader cuts it, a long model name is sniffed.
+            ("layer.addUrl", json!({"url": format!("https://example.org/{}.city.json", "x".repeat(121)), "crs": "EPSG:2180"})),
             ("script.run", json!({"script": "layer.addData {\"path\":\"grid.asc\",\"crs\":\"EPSG:32630\"}"})),
         ] {
             assert!(requires("ascii-grid-crs", id, params), "{id}");
@@ -3338,6 +3340,7 @@ mod tests {
             ("layer.addDataBytes", json!({"fileName": "grid.asc", "crs": null})),
             ("layer.addUrl", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:2180"})),
             ("layer.addUrl", json!({"url": "https://example.org/data.pmtiles", "crs": "EPSG:2180"})),
+            ("layer.addUrl", json!({"url": "https://example.org/survey.city.json", "crs": "EPSG:2180"})),
             ("layer.addData", json!({"path": "grid.tif", "crs": "EPSG:32630"})),
             ("layer.addDataText", json!({"fileName": "sites.csv", "text": "", "crs": "EPSG:2180"})),
             ("layer.addDownload", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:2180"})),

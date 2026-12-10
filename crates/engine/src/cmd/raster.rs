@@ -1662,7 +1662,8 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
             Ok((bytes, raster))
         }));
     }
-    if !reads_bytes_ahead(p) || decoded_len(data) > MAX_UPLOAD_BYTES {
+    // An ASCII grid the branch above left (one given "fields") is read where the command runs.
+    if !reads_bytes_ahead(p) || raster::is_ascii_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES {
         return None;
     }
     let fields = super::layer::chosen_fields(p).ok()?;

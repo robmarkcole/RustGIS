@@ -2830,7 +2830,11 @@ fn ascii_crs(text: &str) -> Result<(Crs, Option<crate::loss::Note>)> {
         (crs, note)
     } else {
         let crs = Crs::parse(text).map_err(DataError::Format)?;
-        (crs, wkt::typed_crs_note(text, crs))
+        // A PROJ definition naming an ellipsoid and no shift to WGS 84 is said, as a WKT's datum is.
+        let note = wkt::typed_crs_note(text, crs).or_else(|| {
+            crs.lacks_datum_shift().then(|| crate::loss::Note::loss(crate::loss::LossCode::ApproximatedDatum, zarr::NO_DATUM_SHIFT))
+        });
+        (crs, note)
     };
     Ok((crs, note.map(|n| n.prefixed("crs"))))
 }
@@ -2871,15 +2875,17 @@ fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: O
         Some(system) => {
             let (crs, note) = ascii_crs(system)?;
             // A readable `.prj` naming another system is set aside for the one given: said.
-            if let Ok((Some(prj), _)) = sidecar_crs(path)
-                && prj != crs
-            {
-                set_aside = Some(crate::loss::Note::plain(format!(
-                    "the .prj file's coordinate system ({}) is set aside for the one given ({})",
-                    prj.label(),
-                    crs.label()
-                )));
+            set_aside = match sidecar_crs(path) {
+                Ok((Some(prj), _)) if prj != crs => {
+                    Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), crs.label()))
+                }
+                // A `.prj` there that can't be read, or names a system RustGIS doesn't know.
+                Ok((None, Some(_))) | Err(_) => {
+                    Some(format!("the .prj file isn't read: the coordinate system given ({}) is used", crs.label()))
+                }
+                _ => None,
             }
+            .map(crate::loss::Note::plain);
             (Some(crs), note)
         }
         None => {
