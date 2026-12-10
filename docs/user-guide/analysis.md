@@ -989,8 +989,16 @@ Difference's parts their own. Where borders must match exactly, check them with 
 part whose vertices can't be put back is written as the overlay gave it, and the tool says, in one
 notice, of how many input (and overlay) features it wrote such a part (`changed.overlay-grid`).
 Union and Symmetrical Difference write an overlay polygon of one part that no input polygon
-overlaps as the layer has it, as Clip writes a feature it keeps whole. A line's vertices are still
-rounded to the overlay's grid where it is cut.
+overlaps as the layer has it, as Clip writes a feature it keeps whole.
+
+Clip, Erase, Intersect, Identity and Split cut lines with the same overlay: every line a mask or
+overlay polygon meets goes through it, even one wholly inside, and gets its own vertices back in the
+same way, within half a step on each axis, so an end it shares with another line still meets it. A
+vertex put back next to a polygon's edge can be up to that far on the other side of it: outside a
+mask whose inside is kept, inside an erase or overlay polygon whose outside is kept. A line's part
+in which putting its vertices back would leave a stretch with a single vertex is written as the
+overlay gave it, all its stretches, and the tool says of how many line features it did that
+(`changed.overlay-grid`).
 
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
