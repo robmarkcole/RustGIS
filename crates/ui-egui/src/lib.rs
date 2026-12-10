@@ -4371,6 +4371,10 @@ impl RustGisApp {
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);
             }
+            // An ASCII grid's text is read off the frame too, as its bytes are.
+            if id == "layer.addDataText" && rustgis_engine::cmd::raster::reads_text_ahead(&params) {
+                return readjob::run(self, "layer.addDataText", params);
+            }
             let archive = match id {
                 "map.reloadTiles" => Some("map.reloadTiles"),
                 "map.repairTiles" => Some("map.repairTiles"),

@@ -242,3 +242,17 @@ fn ascii_grid_upload_with_fields_is_refused_where_the_command_runs() {
     assert!(error.contains("\"fields\" reads chosen columns"), "{error}");
     assert!(s.map().layers.is_empty());
 }
+
+#[test]
+fn ascii_grid_text_is_read_ahead_with_its_crs() {
+    let mut s = Session::new(Project::default());
+    let p = json!({"fileName": "grid.asc", "text": GRID, "crs": "EPSG:32630"});
+    assert!(crate::cmd::raster::reads_text_ahead(&p));
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataText", &p).unwrap();
+    assert!(ahead.reads(), "an ASCII grid's text must be read off the desktop frame");
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    check(&s);
+    reopen(&s);
+    assert!(!crate::cmd::raster::reads_text_ahead(&json!({"fileName": "sites.csv", "text": "a\n1\n"})));
+}

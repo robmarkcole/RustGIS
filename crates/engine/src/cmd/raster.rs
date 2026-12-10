@@ -1715,6 +1715,49 @@ pub(crate) fn add_bytes_ahead(_: &Value) -> Option<super::reads::ReadWork> {
     None
 }
 
+/// The key of `layer.addDataText`'s read of an ASCII grid made ahead (see [`super::reads`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ascii_text_key(name: &str, crs: Option<&str>) -> String {
+    format!("ascii-text:{}", json!([name, crs.map(str::trim).filter(|c| !c.is_empty())]))
+}
+
+/// The ASCII grid `layer.addDataText` reads ahead with `p`, taken where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_ascii_text(s: &mut Session, p: &Value, name: &str) -> Option<Result<(Vec<u8>, Raster), String>> {
+    super::reads::take::<AsciiBytes>(s, &ascii_text_key(name, ps(p, "crs")))
+}
+
+/// Whether the desktop app sends `layer.addDataText` with `p` to its read queue: an ASCII grid's
+/// text, whose read grows with it. Other text is read where the command runs.
+pub fn reads_text_ahead(p: &Value) -> bool {
+    ps(p, "fileName").and_then(bytes_file_name).is_some_and(raster::is_ascii_name) && ps(p, "text").is_some()
+}
+
+/// `layer.addDataText`'s read of an ASCII grid, made ahead on a thread of its own in the desktop
+/// app with Cancel, as an uploaded grid's is ([`add_bytes_ahead`]). A crs that isn't text is left
+/// to the command, which refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_text_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+    if !reads_text_ahead(p) {
+        return None;
+    }
+    let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
+    let crs = ascii_crs(p, &name).ok()?.map(str::to_string);
+    let text = ps(p, "text")?.to_string();
+    let key = ascii_text_key(&name, crs.as_deref());
+    Some(super::reads::ahead("Add Data", key, move || -> AsciiBytes {
+        let bytes = text.into_bytes();
+        let raster = raster::read_ascii_bytes(&name, &bytes, crs.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        Ok((bytes, raster))
+    }))
+}
+
+/// Without threads, `layer.addDataText` reads where it runs.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn add_text_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+    None
+}
+
 /// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one
 /// its GetCoverage address `url` names ([`coverage_request_system`](rustgis_data::ogc::coverage_request_system)),
 /// which is what the server was asked for; when the address names no system, `"coverageCrs"`
