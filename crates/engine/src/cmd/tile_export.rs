@@ -287,7 +287,7 @@ fn block(spec: &rustgis_tiles::Spec, frame: &Frame, w: u32, h: u32) -> Result<(t
     loop {
         let since = cache::generation();
         pm.fill(tiny_skia::Color::TRANSPARENT);
-        let d = rustgis_tiles::draw(&mut pm, spec, 1.0, frame, false);
+        let d = rustgis_tiles::draw_without_status(&mut pm, spec, 1.0, frame, false);
         let left = WAIT.saturating_sub(start.elapsed());
         // Waits that bring nothing new end it: a tile that failed is tried again later, not now.
         if !d.pending || left.is_zero() || idle >= IDLE_PASSES || cancelled() {

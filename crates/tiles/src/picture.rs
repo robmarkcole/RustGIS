@@ -223,27 +223,33 @@ fn draws_shapes(r: &Resolved, zoom: f32) -> bool {
 /// The pictures of `r`'s shapes over `view`, drawing those missing, and out to `reach` (only
 /// those already drawn), bottom first; `None` when the style draws no vector shapes here, or the
 /// view is too wide for pictures (the whole world on the globe). `frame` gives the scale.
+#[expect(clippy::too_many_arguments, reason = "viewport diagnostics, status viewport and outcome ride with picture selection")]
 pub(crate) fn cover(
     r: &Arc<Resolved>,
     frame: &Frame,
     view: &Extent,
     reach: Option<&Extent>,
+    status_view: Option<&Extent>,
     pending: &mut bool,
     error: &mut Option<String>,
     absent: &mut Option<String>,
+    outcome: &mut crate::status::FetchOutcome,
 ) -> Option<Vec<Item>> {
     let detail = template::detail(frame.ppp);
-    template::with_optional_detail(Some(detail), || cover_at_detail(r, frame, view, reach, pending, error, absent))
+    template::with_optional_detail(Some(detail), || cover_at_detail(r, frame, view, reach, status_view, pending, error, absent, outcome))
 }
 
+#[expect(clippy::too_many_arguments, reason = "viewport diagnostics, status viewport and outcome ride with picture selection")]
 fn cover_at_detail(
     r: &Arc<Resolved>,
     frame: &Frame,
     view: &Extent,
     reach: Option<&Extent>,
+    status_view: Option<&Extent>,
     pending: &mut bool,
     error: &mut Option<String>,
     absent: &mut Option<String>,
+    outcome: &mut crate::status::FetchOutcome,
 ) -> Option<Vec<Item>> {
     let ppp = frame.ppp;
     if !(ppp.is_finite() && ppp > 0.0 && frame.m_per_px.is_finite() && frame.m_per_px > 0.0) || view.width() > template::HALF_WORLD {
@@ -280,7 +286,9 @@ fn cover_at_detail(
     // Pictures include padding and may stand in at another zoom. Their preparation errors
     // do not describe this viewport: gather current diagnostics without repainting shapes.
     let mut visible = Drawn::default();
-    draw_layers(None, (0, 0), view, r, &picture_frame, Pass::Shapes, &mut visible);
+    let (_, shape_outcome) =
+        crate::draw::draw_layers_outcome(None, (0, 0), view, status_view, r, &picture_frame, Pass::Shapes, &mut visible);
+    outcome.merge(shape_outcome);
     *pending |= visible.pending;
     if let Some(none) = visible.absent {
         crate::draw::add_error(absent, none);
@@ -570,7 +578,7 @@ mod tests {
         pending: &mut bool,
         error: &mut Option<String>,
     ) -> Option<Vec<Item>> {
-        super::cover(r, frame, view, reach, pending, error, &mut None)
+        super::cover(r, frame, view, reach, None, pending, error, &mut None, &mut crate::status::FetchOutcome::default())
     }
 
     /// Pattern failures follow prepared pixels, while absent patterns leave no sprite warning.
@@ -615,7 +623,7 @@ mod tests {
             cache::wait(Duration::from_secs(2));
             let d = draw(&mut pm, &spec, 1.0, &f, false);
             assert_eq!(d.error.as_deref().is_some_and(|e| e.contains("pattern")), min == 3, "draw at pattern minzoom {min}: {:?}", d.error);
-            let placed = place(&spec, 1.0, &f, &view, &view, None).unwrap();
+            let placed = place(&spec, 1.0, &f, &view, &view, None, &view).unwrap();
             assert_eq!(
                 placed.error.as_deref().is_some_and(|e| e.contains("pattern")),
                 min == 3,
@@ -1227,13 +1235,14 @@ mod tests {
         let f = frame(2.2, 1.0);
         drawn(&spec, &f, 1.0);
         let view = f.extent(300, 200);
-        let placed = || place(&spec, 1.0, &f, &view, &view, None).unwrap().tiles;
+        let placed = || place(&spec, 1.0, &f, &view, &view, None, &view).unwrap().tiles;
         let (a, b) = (placed(), placed());
         assert!(!a.is_empty());
         assert!(a.iter().zip(&b).all(|(a, b)| Arc::ptr_eq(&a.picture, &b.picture)), "the same pictures");
         // A step along keeps those still in view, and the labels come with them.
         let moved = Frame { left: f.left + 90.0 * f.m_per_px, ..f };
-        let p = place(&spec, 1.0, &moved, &moved.extent(300, 200), &moved.extent(300, 200), Some((300, 200))).unwrap();
+        let moved_view = moved.extent(300, 200);
+        let p = place(&spec, 1.0, &moved, &moved_view, &moved_view, Some((300, 200)), &moved_view).unwrap();
         assert!(p.tiles.iter().any(|t| a.iter().any(|o| Arc::ptr_eq(&o.picture, &t.picture))));
         assert_eq!(p.labels.len(), 1);
         // Wider than the world (the globe's mosaic) or a broken scale: drawn straight instead.

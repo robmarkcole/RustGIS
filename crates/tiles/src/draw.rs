@@ -87,6 +87,8 @@ pub(crate) struct TileSelection {
     pub(crate) retry: bool,
     /// See [`Drawn::absent`].
     pub(crate) absent: Option<String>,
+    /// Visible-tile fetch counts for non-blocking per-layer status (#4086).
+    pub(crate) outcome: crate::status::FetchOutcome,
 }
 
 /// What of a resolved style was left out, as a drawing's error (the style still draws): what
@@ -156,6 +158,17 @@ fn sprite_notes(
 
 /// Draws `spec` into `pm` at `opacity`. Labels are collected when `labels` is set.
 pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: bool) -> Drawn {
+    draw_as(pm, spec, opacity, frame, labels, true)
+}
+
+/// Like [`draw`], without updating the layer's shared fetch status (#4086): for off-viewport
+/// exports (`share.exportRaster`) that draw another bounding box and must not clear or overwrite
+/// the map's status.
+pub fn draw_without_status(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: bool) -> Drawn {
+    draw_as(pm, spec, opacity, frame, labels, false)
+}
+
+fn draw_as(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: bool, record_status: bool) -> Drawn {
     let mut out = Drawn::default();
     let r = match resolve(spec) {
         Resolve::Ready(r) => r,
@@ -164,6 +177,9 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
             return out;
         }
         Resolve::Failed(e) => {
+            if record_status {
+                crate::status::record_source_failed(spec, &e);
+            }
             out.error = Some(e);
             return out;
         }
@@ -174,10 +190,18 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
         out.error = left_out(&r, frame, false);
         return out;
     }
+    if record_status && r.style.sources.is_empty() && !r.waiting {
+        crate::status::record_ready(spec);
+    }
     let (w, h) = (pm.width(), pm.height());
+    let view = frame.extent(w, h);
+    let status_view = record_status.then_some(&view);
     // A style drawing vector shapes draws them from tile pictures drawn once (see `picture`):
     // a map moving across them only puts them in place.
-    if let Some(pictures) = crate::picture::cover(&r, frame, &frame.extent(w, h), None, &mut out.pending, &mut out.error, &mut out.absent) {
+    let mut outcome = crate::status::FetchOutcome::default();
+    if let Some(pictures) =
+        crate::picture::cover(&r, frame, &view, None, status_view, &mut out.pending, &mut out.error, &mut out.absent, &mut outcome)
+    {
         for it in &pictures {
             // A picture already holds its raster layers as their `raster-resampling` drew them
             // (crisp blocks for `nearest`): placed between its zoom levels it is blended as the
@@ -185,7 +209,11 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
             draw_raster(pm, it, frame, opacity, false);
         }
         if labels {
-            draw_layers(None, (w, h), &frame.extent(w, h), &r, frame, Pass::Labels, &mut out);
+            let (_, label_outcome) = draw_layers_outcome(None, (w, h), &view, status_view, &r, frame, Pass::Labels, &mut out);
+            outcome.merge(label_outcome);
+        }
+        if record_status {
+            crate::status::record_outcome(spec, &outcome);
         }
         return out;
     }
@@ -195,7 +223,11 @@ pub fn draw(pm: &mut Pixmap, spec: &Spec, opacity: f32, frame: &Frame, labels: b
         Some(p) => p,
         None => pm,
     };
-    draw_layers(Some(target), (w, h), &frame.extent(w, h), &r, frame, if labels { Pass::All } else { Pass::Shapes }, &mut out);
+    let (_, drawn_outcome) =
+        draw_layers_outcome(Some(target), (w, h), &view, status_view, &r, frame, if labels { Pass::All } else { Pass::Shapes }, &mut out);
+    if record_status {
+        crate::status::record_outcome(spec, &drawn_outcome);
+    }
     if let Some(lp) = layer_pm {
         pm.draw_pixmap(0, 0, lp.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
     }
@@ -218,15 +250,32 @@ pub(crate) enum Pass {
 /// target includes neighbouring vector tiles whose paint can reach the viewport.
 /// Returns whether a failed or partial tile read could add pixels when the cache changes.
 pub(crate) fn draw_layers(
-    mut target: Option<&mut Pixmap>,
-    (w, h): (u32, u32),
+    target: Option<&mut Pixmap>,
+    size: (u32, u32),
     view: &Extent,
     r: &Resolved,
     frame: &Frame,
     pass: Pass,
     out: &mut Drawn,
 ) -> bool {
+    draw_layers_outcome(target, size, view, None, r, frame, pass, out).0
+}
+
+/// [`draw_layers`], also returning visible-tile fetch counts across the sources evaluated
+/// (restricted to `status_view` when given).
+#[expect(clippy::too_many_arguments, reason = "internal layer-drawing pass with optional status viewport")]
+pub(crate) fn draw_layers_outcome(
+    mut target: Option<&mut Pixmap>,
+    (w, h): (u32, u32),
+    view: &Extent,
+    status_view: Option<&Extent>,
+    r: &Resolved,
+    frame: &Frame,
+    pass: Pass,
+    out: &mut Drawn,
+) -> (bool, crate::status::FetchOutcome) {
     let mut retry = false;
+    let mut outcome = crate::status::FetchOutcome::default();
     let zoom = template::style_zoom(frame.m_per_px * f64::from(frame.ppp));
     let mut items: HashMap<String, Vec<Item>> = HashMap::new();
     let mut boxes: Boxes = HashMap::new();
@@ -291,8 +340,9 @@ pub(crate) fn draw_layers(
             };
             let pad = if matches!(src, Source::RasterDem { .. }) { 2.0 * frame.m_per_px } else { f64::from(pixels) * frame.m_per_px };
             let reach = Extent::new(view.min_x - pad, view.min_y - pad, view.max_x + pad, view.max_y + pad);
-            let selected = tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error);
+            let selected = tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error, status_view.map(|sv| (src_id, sv)));
             retry |= selected.retry;
+            outcome.merge(selected.outcome);
             if let Some(none) = selected.absent {
                 add_error(&mut out.absent, of_source(r, src_id, none));
             }
@@ -352,7 +402,7 @@ pub(crate) fn draw_layers(
     }
     // The cap keeps the labels placed first, whichever layers they came from.
     crate::symbols::keep_first(&mut out.labels, crate::symbols::MAX_LABELS);
-    retry
+    (retry, outcome)
 }
 
 /// One raster tile placed on the map, for a renderer that draws each tile itself (the GPU map
@@ -389,19 +439,36 @@ pub struct PlacedTiles {
 /// already in the cache, so a camera moving there finds tiles to show), or `None` when it can't
 /// be, which [`draw`] then draws into a pixmap. Raster tiles are placed as they are, vector tiles
 /// as pictures of their shapes (see `picture`); their labels are collected for a `labels`-sized
-/// pixmap at `frame` when that is given.
-pub fn place(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent, labels: Option<(u32, u32)>) -> Option<PlacedTiles> {
-    place_as(spec, opacity, frame, view, reach, labels, true)
+/// pixmap at `frame` when that is given. Fetch status counts only tiles intersecting `status_view`
+/// (the actual viewport, excluding any fetch margin).
+pub fn place(
+    spec: &Spec,
+    opacity: f32,
+    frame: &Frame,
+    view: &Extent,
+    reach: &Extent,
+    labels: Option<(u32, u32)>,
+    status_view: &Extent,
+) -> Option<PlacedTiles> {
+    place_as(spec, opacity, frame, view, reach, labels, true, Some(status_view))
 }
 
 /// `spec`'s raster tiles placed over `view` and out to `reach`, as [`place`] places them, or
 /// `None` when it draws anything but raster tiles. Cheap (cache lookups, nothing drawn): the GPU
-/// map's tile layer places them again for every frame it shows (#635).
-pub fn place_raster(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent) -> Option<PlacedTiles> {
-    place_as(spec, opacity, frame, view, reach, None, false)
+/// map's tile layer places them again for every frame it shows (#635). Fetch status counts only
+/// tiles intersecting `status_view` (the actual viewport, excluding any fetch margin).
+pub fn place_raster(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent, status_view: &Extent) -> Option<PlacedTiles> {
+    place_as(spec, opacity, frame, view, reach, None, false, Some(status_view))
+}
+
+/// Like [`place_raster`], for discarded coarse prefetches that should not overwrite the layer's
+/// fetch status (#4086).
+pub fn prefetch_raster(spec: &Spec, opacity: f32, frame: &Frame, view: &Extent, reach: &Extent) -> Option<PlacedTiles> {
+    place_as(spec, opacity, frame, view, reach, None, false, None)
 }
 
 /// Places raster or prepared vector pictures and retains both shape and label refusals.
+#[expect(clippy::too_many_arguments, reason = "internal helper shared by place, place_raster and prefetch_raster")]
 fn place_as(
     spec: &Spec,
     opacity: f32,
@@ -410,6 +477,7 @@ fn place_as(
     reach: &Extent,
     labels: Option<(u32, u32)>,
     pictures: bool,
+    status_view: Option<&Extent>,
 ) -> Option<PlacedTiles> {
     let mut out = PlacedTiles::default();
     let r = match resolve(spec) {
@@ -421,6 +489,9 @@ fn place_as(
             return Some(out);
         }
         Resolve::Failed(e) => {
+            if status_view.is_some() {
+                crate::status::record_source_failed(spec, &e);
+            }
             out.error = Some(e);
             return Some(out);
         }
@@ -431,21 +502,43 @@ fn place_as(
         out.error = left_out(&r, frame, false);
         return Some(out);
     }
+    if status_view.is_some() && r.style.sources.is_empty() && !r.waiting {
+        crate::status::record_ready(spec);
+    }
     // Without pictures, a style drawing shapes is left to the check below (no raster layers only).
-    if let Some(pictures) =
-        pictures.then(|| crate::picture::cover(&r, frame, view, Some(reach), &mut out.pending, &mut out.error, &mut out.absent)).flatten()
+    let mut pic_outcome = crate::status::FetchOutcome::default();
+    if let Some(pictures) = pictures
+        .then(|| {
+            crate::picture::cover(
+                &r,
+                frame,
+                view,
+                Some(reach),
+                status_view,
+                &mut out.pending,
+                &mut out.error,
+                &mut out.absent,
+                &mut pic_outcome,
+            )
+        })
+        .flatten()
     {
         let opacity = opacity.clamp(0.0, 1.0);
         out.tiles =
             pictures.into_iter().map(|it| Placement { picture: it.payload, at: it.at, clip: it.clip, opacity, nearest: false }).collect();
         if let Some(size) = labels {
             let mut d = Drawn::default();
-            draw_layers(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
+            let (_, label_outcome) =
+                draw_layers_outcome(None, size, &frame.extent(size.0, size.1), status_view, &r, frame, Pass::Labels, &mut d);
+            pic_outcome.merge(label_outcome);
             if let Some(refused) = d.error {
                 add_error(&mut out.error, refused);
             }
             out.labels = d.labels;
             out.pending |= d.pending;
+        }
+        if status_view.is_some() {
+            crate::status::record_outcome(spec, &pic_outcome);
         }
         return Some(out);
     }
@@ -457,11 +550,13 @@ fn place_as(
         return None;
     }
     let mut items: HashMap<&str, Vec<Item>> = HashMap::new();
+    let mut outcome = crate::status::FetchOutcome::default();
     for layer in shown {
         let Some(src_id) = layer.source.as_deref() else { continue };
         if !items.contains_key(src_id) {
             let Some(src) = r.style.sources.iter().find(|s| s.0 == src_id).map(|s| &s.1) else { continue };
-            let list = tiles_in(src, view, Some(reach), frame, zoom, &mut out.pending, &mut out.error);
+            let list = tiles_in(src, view, Some(reach), frame, zoom, &mut out.pending, &mut out.error, status_view.map(|sv| (src_id, sv)));
+            outcome.merge(list.outcome);
             if let Some(none) = list.absent {
                 add_error(&mut out.absent, of_source(&r, src_id, none));
             }
@@ -474,6 +569,9 @@ fn place_as(
                 out.tiles.push(Placement { picture: it.payload.clone(), at: it.at, clip: it.clip, opacity: o, nearest });
             }
         }
+    }
+    if status_view.is_some() {
+        crate::status::record_outcome(spec, &outcome);
     }
     Some(out)
 }
@@ -627,7 +725,7 @@ fn hits(f: &crate::mvt::Feature, kind: LayerKind, p: [f32; 2], reach: f32) -> bo
 
 /// The tiles of a source in view, with stand-ins for those not here yet.
 fn tiles_for(src: &Source, view: &Extent, frame: &Frame, zoom: f32, pending: &mut bool, error: &mut Option<String>) -> Vec<Item> {
-    tiles_in(src, view, None, frame, zoom, pending, error).items
+    tiles_in(src, view, None, frame, zoom, pending, error, None).items
 }
 
 /// The zoom of a raster source's `tile_size`-pixel tiles drawn at `frame` over `view`: by the
@@ -648,6 +746,7 @@ fn raster_zoom(frame: &Frame, view: &Extent, tile_size: u32, min_zoom: u8, max_z
 /// server hasn't (404, 410) is routine past a source's coverage and left clear unsaid, but when
 /// the server has none of those in view, which is how a moved or retired service looks, that
 /// is its `absent` ([`none_on_the_server`]).
+#[expect(clippy::too_many_arguments, reason = "tile selection carries fetch/cache extents and optional status viewport")]
 pub(crate) fn tiles_in(
     src: &Source,
     view: &Extent,
@@ -656,6 +755,7 @@ pub(crate) fn tiles_in(
     zoom: f32,
     pending: &mut bool,
     error: &mut Option<String>,
+    status: Option<(&str, &Extent)>,
 ) -> TileSelection {
     // Only a source of pictures says it has no tile in view (see `none_on_the_server`).
     let pictures = matches!(src, Source::Raster { .. });
@@ -667,10 +767,24 @@ pub(crate) fn tiles_in(
         Source::Vector { tiles, from, min_zoom, max_zoom, .. } => {
             (tiles, from, *min_zoom, *max_zoom, Want::Vector, (zoom.floor() as u8).min(*max_zoom))
         }
-        Source::Other => return TileSelection { items: Vec::new(), mesh_gaps: true, retry: false, absent: None },
+        Source::Other => {
+            return TileSelection {
+                items: Vec::new(),
+                mesh_gaps: true,
+                retry: false,
+                absent: None,
+                outcome: crate::status::FetchOutcome::default(),
+            };
+        }
     };
     if tiles.is_empty() || z < min_z || zoom + 0.5 < f32::from(min_z) {
-        return TileSelection { items: Vec::new(), mesh_gaps: true, retry: false, absent: None };
+        return TileSelection {
+            items: Vec::new(),
+            mesh_gaps: true,
+            retry: false,
+            absent: None,
+            outcome: crate::status::FetchOutcome::default(),
+        };
     }
     // A mosaic over half the world wide (the globe's, a world projection's) takes the zoom whose
     // tiles all fit, as its far edges are in view; a flat view keeps those nearest its centre.
@@ -707,6 +821,7 @@ pub(crate) fn tiles_in(
     let mut first_partial = None;
     // Tiles in view asked for, and those of them the server hasn't (404, 410).
     let (mut asked, mut not_there, mut first_status) = (0, 0, None);
+    let mut outcome = crate::status::FetchOutcome::default();
     // A missing tile is stood in for by its nearest ancestor in the cache and, for raster tiles,
     // by its children in the cache, the ancestor only in the quarters they leave: zooming in, the
     // tiles of the zoom being passed through are often missing while those of the zoom it ends
@@ -735,6 +850,9 @@ pub(crate) fn tiles_in(
         let area = p.extent();
         // A tile merely touching the view's edge has no visible pixels.
         let visible = area.min_x < view.max_x && area.max_x > view.min_x && area.min_y < view.max_y && area.max_y > view.min_y;
+        let in_status = status
+            .filter(|(_, sv)| visible && area.min_x < sv.max_x && area.max_x > sv.min_x && area.min_y < sv.max_y && area.max_y > sv.min_y)
+            .map(|(src_id, _)| src_id);
         asked += usize::from(visible);
         let u = match url(p.id) {
             Ok(Some(u)) => u,
@@ -744,6 +862,9 @@ pub(crate) fn tiles_in(
                     cache::note_refusal(&url, &e);
                     mesh_gaps = true;
                     omitted += 1;
+                    if let Some(src_id) = in_status {
+                        outcome.record_tile(src_id, p.id, crate::status::TileState::Failed, Some(&e));
+                    }
                     first_error.get_or_insert(e);
                 }
                 continue;
@@ -769,6 +890,9 @@ pub(crate) fn tiles_in(
         };
         match state {
             State::Ready(payload) => {
+                if let Some(src_id) = in_status {
+                    outcome.record_tile(src_id, p.id, crate::status::TileState::Ready, None);
+                }
                 mesh_gaps |= visible && !matches!(payload.as_ref(), Payload::Vector(_));
                 exact.push(Item { payload, at: area, z: p.id.z, clip: area });
             }
@@ -777,14 +901,27 @@ pub(crate) fn tiles_in(
                 mesh_gaps |= visible;
                 if !cache::routine_tile_failure(&e) {
                     omitted += 1;
+                    if let Some(src_id) = in_status {
+                        outcome.record_tile(src_id, p.id, crate::status::TileState::Failed, Some(&e));
+                    }
                     first_error.get_or_insert(e);
-                } else if let Some(status) = cache::http_status(&e).filter(|_| visible) {
+                } else if e == cache::DROPPED && visible {
+                    if let Some(src_id) = in_status {
+                        outcome.record_tile(src_id, p.id, crate::status::TileState::Pending, None);
+                    }
+                } else if let Some(status_code) = cache::http_status(&e).filter(|_| visible) {
                     not_there += 1;
-                    first_status.get_or_insert(status);
+                    first_status.get_or_insert(status_code);
+                    if let Some(src_id) = in_status {
+                        outcome.record_tile(src_id, p.id, crate::status::TileState::Absent, None);
+                    }
                 }
             }
             State::Pending => {
                 *pending = true;
+                if let Some(src_id) = in_status {
+                    outcome.record_tile(src_id, p.id, crate::status::TileState::Pending, None);
+                }
                 let first = stand_ins.len();
                 stand_in(&mut stand_ins, &p);
                 // Vector stand-ins are a single ancestor covering this tile's whole square.
@@ -801,7 +938,7 @@ pub(crate) fn tiles_in(
         add_error(error, format!("{partial} tiles are partial (first: {reason})"));
     }
     let absent = first_status.filter(|_| pictures && not_there == asked).map(none_on_the_server);
-    TileSelection { items: stand_ins, mesh_gaps, retry, absent }
+    TileSelection { items: stand_ins, mesh_gaps, retry, absent, outcome }
 }
 
 /// What says that source `id` has no tile in view: named in a style of several, as the others may
@@ -1445,7 +1582,7 @@ pub(crate) mod tests {
             let frame = world_frame();
             let ask = || {
                 let (mut pending, mut error) = (false, None);
-                let selected = super::tiles_in(src, &frame.extent(64, 64), None, &frame, 0.0, &mut pending, &mut error);
+                let selected = super::tiles_in(src, &frame.extent(64, 64), None, &frame, 0.0, &mut pending, &mut error, None);
                 assert_eq!(error, None, "{kind}: not a failure");
                 (pending, selected.absent)
             };
@@ -2001,5 +2138,285 @@ pub(crate) mod tests {
         assert_eq!(pieces.len(), 2);
         assert_eq!(pieces[0], vec![(0.0, 5.0), (5.0, 5.0), (5.0, 10.0)]);
         assert!(clip_line(&[(f32::NAN, 0.0), (1.0, 1.0)], [0.0, 0.0, 10.0, 10.0]).len() <= 1);
+    }
+
+    fn test_spec(kind: crate::source::Kind, url: &str) -> Spec {
+        Spec {
+            kind,
+            url: url.into(),
+            subdomains: Vec::new(),
+            min_zoom: 0,
+            max_zoom: 19,
+            tile_size: 256,
+            tms: false,
+            attribution: String::new(),
+            layers: Vec::new(),
+            style_layers: String::new(),
+            hidden_layers: Vec::new(),
+            nearest: false,
+        }
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let mut pm = Pixmap::new(16, 16).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        pm.encode_png().unwrap()
+    }
+
+    #[test]
+    fn mixed_400_and_404_tiles_do_not_claim_every_tile_failed() {
+        let _turn = cache::turn();
+        cache::clear();
+        cache::set_fetcher(|url, done| {
+            let col = url.strip_prefix("https://mixed-400-404.example/1/").and_then(|s| s.split('/').next()?.parse::<u32>().ok());
+            if col == Some(0) {
+                done(Err("http status: 400".into()));
+            } else {
+                done(Err("http status: 404".into()));
+            }
+        });
+        let spec = test_spec(crate::source::Kind::Raster, "https://mixed-400-404.example/{z}/{x}/{y}.png");
+        let half = crate::template::HALF_WORLD;
+        let frame = Frame { left: -half, top: half, m_per_px: 2.0 * half / 512.0, ppp: 1.0 };
+        let mut pm = Pixmap::new(512, 512).unwrap();
+        draw(&mut pm, &spec, 1.0, &frame, false);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw(&mut pm, &spec, 1.0, &frame, false);
+        assert_eq!(crate::status::fetch_error(&spec).as_deref(), Some("2 of 4 tiles in view failed: http status: 400"));
+        cache::clear();
+    }
+
+    #[test]
+    fn margin_only_ready_tile_does_not_hide_on_screen_failures() {
+        let _turn = cache::turn();
+        cache::clear();
+        let png = tiny_png();
+        cache::set_fetcher(move |url, done| {
+            if url.ends_with("/1/0/0.png") {
+                done(Err("http status: 400".into()));
+            } else {
+                done(Ok(png.clone()));
+            }
+        });
+        let spec = test_spec(crate::source::Kind::Raster, "https://margin-ready.example/{z}/{x}/{y}.png");
+        let half = crate::template::HALF_WORLD;
+        let nw = TileId { z: 1, x: 0, y: 0 }.extent();
+        let ne = TileId { z: 1, x: 1, y: 0 }.extent();
+        let frame = Frame { left: nw.min_x, top: nw.max_y, m_per_px: 2.0 * half / 512.0, ppp: 1.0 };
+        // On-screen view sits strictly inside tile 1/0/0 (which fails); the enlarged fetch extent
+        // reaches into tile 1/1/0 (which is Ready).
+        let screen = Extent::new(
+            nw.min_x + nw.width() * 0.25,
+            nw.min_y + nw.height() * 0.25,
+            nw.max_x - nw.width() * 0.25,
+            nw.max_y - nw.height() * 0.25,
+        );
+        let fetch = Extent::new(screen.min_x, screen.min_y, ne.min_x + ne.width() * 0.25, screen.max_y);
+
+        assert!(place_raster(&spec, 1.0, &frame, &fetch, &fetch, &screen).is_some());
+        cache::wait(std::time::Duration::from_secs(5));
+        let placed = place_raster(&spec, 1.0, &frame, &fetch, &fetch, &screen).unwrap();
+        assert!(!placed.tiles.is_empty(), "margin tile should still be fetched and placed");
+        assert_eq!(
+            crate::status::fetch_error(&spec).as_deref(),
+            Some("every tile in view failed: http status: 400 (1 tile)"),
+            "margin-only Ready tile must not hide all-failed on-screen tiles"
+        );
+        cache::clear();
+    }
+
+    #[test]
+    fn empty_source_style_recovers_in_placement_and_preserves_waiting_error() {
+        let _turn = cache::turn();
+        cache::clear();
+        let parked: Arc<std::sync::Mutex<Vec<Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let parked_cb = parked.clone();
+        let recover = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recover_flag = recover.clone();
+        cache::set_fetcher(move |url, done| {
+            if url == "https://empty-recovery.example/style.json" {
+                if recover_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    done(Ok(br#"{"version":8,"sources":{},"layers":[]}"#.to_vec()));
+                } else {
+                    done(Err("http status: 500".into()));
+                }
+            } else if url == "https://waiting-recovery.example/style.json" {
+                done(Ok(
+                    br#"{"version":8,"sources":{"dem":{"type":"raster-dem","url":"https://waiting-recovery.example/dem.json"}},"layers":[{"id":"hs","type":"hillshade","source":"dem"}]}"#
+                        .to_vec(),
+                ));
+            } else if url == "https://waiting-recovery.example/dem.json" {
+                parked_cb.lock().unwrap().push(done);
+            } else {
+                done(Err("http status: 404".into()));
+            }
+        });
+
+        let frame = world_frame();
+        let view = frame.extent(64, 64);
+        let spec = test_spec(crate::source::Kind::Style, "https://empty-recovery.example/style.json");
+        assert!(place(&spec, 1.0, &frame, &view, &view, None, &view).is_some());
+        cache::wait(std::time::Duration::from_secs(5));
+        assert!(place(&spec, 1.0, &frame, &view, &view, None, &view).is_some());
+        assert_eq!(
+            crate::status::fetch_error(&spec).as_deref(),
+            Some("the source failed: https://empty-recovery.example/style.json: http status: 500")
+        );
+
+        // Style now returns an empty-source document. Simulate retry by clearing the cached style
+        // while keeping the recorded failure.
+        recover.store(true, std::sync::atomic::Ordering::SeqCst);
+        cache::clear();
+        crate::status::record_source_failed(&spec, "http status: 500");
+
+        // `prefetch_raster` has `record_status = false` and must not clear the warning.
+        let _ = prefetch_raster(&spec, 1.0, &frame, &view, &view);
+        cache::wait(std::time::Duration::from_secs(5));
+        let _ = prefetch_raster(&spec, 1.0, &frame, &view, &view);
+        assert_eq!(
+            crate::status::fetch_error(&spec).as_deref(),
+            Some("the source failed: http status: 500"),
+            "prefetch must not clear recorded status"
+        );
+
+        // Placement succeeds with zero tiles (GPU skips `draw`) and clears the recovered error.
+        let placed = place(&spec, 1.0, &frame, &view, &view, None, &view).unwrap();
+        assert!(placed.tiles.is_empty());
+        assert_eq!(crate::status::fetch_error(&spec), None, "empty-source recovery must clear in place_as");
+
+        // A style still waiting on source resolution keeps any recorded error.
+        let waiting = test_spec(crate::source::Kind::Style, "https://waiting-recovery.example/style.json");
+        crate::status::record_source_failed(&waiting, "http status: 500");
+        let _ = place(&waiting, 1.0, &frame, &view, &view, None, &view);
+        // Wait briefly for `style.json` to resolve while `dem.json` stays parked.
+        let start = std::time::Instant::now();
+        while parked.lock().unwrap().is_empty() && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: wait for style.json to queue parked dem.json
+            let _ = place(&waiting, 1.0, &frame, &view, &view, None, &view);
+        }
+        assert!(!parked.lock().unwrap().is_empty(), "dem.json should be pending");
+        let _ = place(&waiting, 1.0, &frame, &view, &view, None, &view);
+        assert_eq!(
+            crate::status::fetch_error(&waiting).as_deref(),
+            Some("the source failed: http status: 500"),
+            "waiting source resolution must keep the recorded error"
+        );
+        for done in std::mem::take(&mut *parked.lock().unwrap()) {
+            done(Err("http status: 404".into()));
+        }
+        cache::wait(std::time::Duration::from_secs(5));
+        cache::clear();
+    }
+
+    #[test]
+    fn label_only_sources_add_up_while_shared_source_deduplicates() {
+        let _turn = cache::turn();
+        cache::clear();
+        cache::set_fetcher(|url, done| {
+            if url == "https://split-sources.example/style.json" {
+                done(Ok(serde_json::json!({
+                    "version": 8,
+                    "sources": {
+                        "fills": {"type": "vector", "tiles": ["https://split-fills.example/{z}/{x}/{y}.pbf"]},
+                        "labels": {"type": "vector", "tiles": ["https://split-labels.example/{z}/{x}/{y}.pbf"]}
+                    },
+                    "layers": [
+                        {"id": "f", "type": "fill", "source": "fills", "source-layer": "l", "paint": {"fill-color": "#f00"}},
+                        {"id": "l", "type": "symbol", "source": "labels", "source-layer": "l", "layout": {"text-field": "name"}}
+                    ]
+                })
+                .to_string()
+                .into_bytes()));
+            } else if url == "https://shared-source.example/style.json" {
+                done(Ok(serde_json::json!({
+                    "version": 8,
+                    "sources": {
+                        "both": {"type": "vector", "tiles": ["https://shared-both.example/{z}/{x}/{y}.pbf"]}
+                    },
+                    "layers": [
+                        {"id": "f", "type": "fill", "source": "both", "source-layer": "l", "paint": {"fill-color": "#f00"}},
+                        {"id": "l", "type": "symbol", "source": "both", "source-layer": "l", "layout": {"text-field": "name"}}
+                    ]
+                })
+                .to_string()
+                .into_bytes()));
+            } else {
+                done(Err("http status: 400".into()));
+            }
+        });
+
+        // View sits strictly inside z=1 tile (1, 0, 0) and narrower than HALF_WORLD so `draw` uses
+        // the two-pass picture (Pass::Shapes) + Pass::Labels path.
+        let half = crate::template::HALF_WORLD;
+        let nw = TileId { z: 1, x: 0, y: 0 }.extent();
+        let m_per_px = 2.0 * half / 1024.0;
+        let frame = Frame { left: nw.min_x + nw.width() * 0.25, top: nw.max_y - nw.height() * 0.25, m_per_px, ppp: 1.0 };
+        let mut pm = Pixmap::new(128, 128).unwrap();
+
+        let split = test_spec(crate::source::Kind::Style, "https://split-sources.example/style.json");
+        draw(&mut pm, &split, 1.0, &frame, true);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw(&mut pm, &split, 1.0, &frame, true);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw(&mut pm, &split, 1.0, &frame, true);
+        assert_eq!(
+            crate::status::fetch_error(&split).as_deref(),
+            Some("every tile in view failed: http status: 400 (2 tiles)"),
+            "distinct fill and label sources must both be counted"
+        );
+
+        let shared = test_spec(crate::source::Kind::Style, "https://shared-source.example/style.json");
+        draw(&mut pm, &shared, 1.0, &frame, true);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw(&mut pm, &shared, 1.0, &frame, true);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw(&mut pm, &shared, 1.0, &frame, true);
+        assert_eq!(
+            crate::status::fetch_error(&shared).as_deref(),
+            Some("every tile in view failed: http status: 400 (1 tile)"),
+            "revisiting the same source in Pass::Labels must not double-count"
+        );
+        cache::clear();
+    }
+
+    #[test]
+    fn draw_without_status_leaves_shared_status_unchanged() {
+        let _turn = cache::turn();
+        cache::clear();
+        let png = tiny_png();
+        cache::set_fetcher(move |url, done| {
+            if url.ends_with("/1/0/0.png") {
+                done(Err("http status: 400".into()));
+            } else {
+                done(Ok(png.clone()));
+            }
+        });
+        let spec = test_spec(crate::source::Kind::Raster, "https://export-no-status.example/{z}/{x}/{y}.png");
+        let half = crate::template::HALF_WORLD;
+        let nw = TileId { z: 1, x: 0, y: 0 }.extent();
+        let ne = TileId { z: 1, x: 1, y: 0 }.extent();
+        let fail_frame =
+            Frame { left: nw.min_x + nw.width() * 0.25, top: nw.max_y - nw.height() * 0.25, m_per_px: 2.0 * half / 512.0, ppp: 1.0 };
+        let ok_frame =
+            Frame { left: ne.min_x + ne.width() * 0.25, top: ne.max_y - ne.height() * 0.25, m_per_px: 2.0 * half / 512.0, ppp: 1.0 };
+        let mut pm = Pixmap::new(64, 64).unwrap();
+
+        // Off-viewport export drawing a failing bbox does not record status.
+        draw_without_status(&mut pm, &spec, 1.0, &fail_frame, false);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw_without_status(&mut pm, &spec, 1.0, &fail_frame, false);
+        assert_eq!(crate::status::fetch_error(&spec), None);
+
+        // Normal map draw records the failing view's status.
+        draw(&mut pm, &spec, 1.0, &fail_frame, false);
+        assert_eq!(crate::status::fetch_error(&spec).as_deref(), Some("every tile in view failed: http status: 400 (1 tile)"));
+
+        // Off-viewport export drawing a succeeding bbox must not clear the map's status.
+        draw_without_status(&mut pm, &spec, 1.0, &ok_frame, false);
+        cache::wait(std::time::Duration::from_secs(5));
+        draw_without_status(&mut pm, &spec, 1.0, &ok_frame, false);
+        assert_eq!(crate::status::fetch_error(&spec).as_deref(), Some("every tile in view failed: http status: 400 (1 tile)"));
+        cache::clear();
     }
 }

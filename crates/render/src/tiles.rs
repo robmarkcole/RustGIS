@@ -188,6 +188,11 @@ pub fn source_layers(t: &TileLayer) -> Option<Vec<String>> {
     rustgis_tiles::source::source_layers(kind, &t.url)
 }
 
+/// Non-blocking fetch error recorded when every recent visible fetch of `t` failed (#4086).
+pub fn fetch_error(t: &TileLayer) -> Option<String> {
+    rustgis_tiles::fetch_error(&spec(t))
+}
+
 /// Whether a tile layer draws pictures (`Some(true)`) rather than vector shapes (`Some(false)`):
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
@@ -343,15 +348,16 @@ fn live_inner(spec: &Spec, opacity: f32, view: &View) -> Option<Live> {
         ppp,
     };
     // Fetched a quarter of the view past each side, so a pan finds its tiles waiting, and held
-    // out to the reach of a moving camera.
+    // out to the reach of a moving camera. Fetch status counts only tiles inside the actual view.
+    let screen = view.camera.extent(view.width, view.height);
     let fetch = crate::cull_extent(view, LIVE_FETCH_MARGIN);
     let reach = crate::cull_extent(view, crate::GPU_CULL_MARGIN);
-    let p = rustgis_tiles::place_raster(spec, opacity, &frame, &fetch, &reach)?;
+    let p = rustgis_tiles::place_raster(spec, opacity, &frame, &fetch, &reach, &screen)?;
     // The view's tiles three levels up (a tile or two) are fetched too: a coarse picture of
     // anywhere the camera goes next stands in until its own tiles arrive, so the map shows no
     // holes while they load (as the root tile is kept in forge3d's tile streaming).
     let coarse = Frame { m_per_px: frame.m_per_px * 8.0, ..frame };
-    let _ = rustgis_tiles::place_raster(spec, opacity, &coarse, &fetch, &fetch);
+    let _ = rustgis_tiles::prefetch_raster(spec, opacity, &coarse, &fetch, &fetch);
     let origin = [view.camera.center.x, view.camera.center.y];
     let said: Vec<String> = p.error.into_iter().chain(p.absent).collect();
     let error = (!said.is_empty()).then(|| said.join("; "));
@@ -385,8 +391,10 @@ pub(crate) fn draw(
             ppp,
         };
         let mut scratch = None;
-        // The tiles fetched (the view and the CPU path's margin), and those held for a moving
-        // camera (the GPU meshes' margin), from the cache only.
+        // The actual screen extent (for fetch status), the tiles fetched (the view and the CPU
+        // path's margin), and those held for a moving camera (the GPU meshes' margin), from the
+        // cache only.
+        let screen = view.camera.extent(view.width, view.height);
         let fetch = crate::cull_extent(view, crate::CULL_MARGIN);
         let reach = crate::cull_extent(view, crate::GPU_CULL_MARGIN);
         let origin = [view.camera.center.x, view.camera.center.y];
@@ -411,8 +419,14 @@ pub(crate) fn draw(
                 && g.meshes
                 && t.blend == Blend::Normal
                 && t.opacity >= 0.999
-                && let Some(v) =
-                    rustgis_tiles::shapes::vector_tiles(&spec(t), &frame, &fetch, Some(&reach), labels.then_some((pm.width(), pm.height())))
+                && let Some(v) = rustgis_tiles::shapes::vector_tiles_in_view(
+                    &spec(t),
+                    &frame,
+                    &fetch,
+                    Some(&reach),
+                    labels.then_some((pm.width(), pm.height())),
+                    &screen,
+                )
                 && crate::flush_acc(pm, g.cmds, g.dirty, g.runs).is_some()
             {
                 let (tiles, waiting) = mesh_tiles(&v, origin);
@@ -437,7 +451,7 @@ pub(crate) fn draw(
                 && g.live
                 && north_up
                 && t.blend == Blend::Normal
-                && let Some(p) = rustgis_tiles::place_raster(&s, t.opacity, &frame, &fetch, &reach)
+                && let Some(p) = rustgis_tiles::place_raster(&s, t.opacity, &frame, &fetch, &reach, &screen)
                 && crate::flush_acc(pm, g.cmds, g.dirty, g.runs).is_some()
             {
                 let archive_revision = if matches!(s.kind, Kind::PmTiles | Kind::MbTiles) {
@@ -459,7 +473,7 @@ pub(crate) fn draw(
             if let Some(g) = gpu.as_mut()
                 && t.blend == Blend::Normal
                 && let Some(p) =
-                    rustgis_tiles::place(&spec(t), t.opacity, &frame, &fetch, &reach, labels.then_some((pm.width(), pm.height())))
+                    rustgis_tiles::place(&spec(t), t.opacity, &frame, &fetch, &reach, labels.then_some((pm.width(), pm.height())), &screen)
             {
                 // What the accumulator holds goes first, under the tiles; with no room for a new
                 // accumulator the layer is drawn into this one instead.
@@ -1028,6 +1042,12 @@ pub(crate) mod tests {
                 done(Err("http status: 404".into()));
             } else if url.starts_with("https://mosaic-detail.test/") {
                 done(Ok(if url.contains("/19/") { color(20, 20, 220) } else { color(220, 20, 20) }));
+            } else if url.starts_with("https://tiles.test/margin-ok/") {
+                if url.ends_with("/1/0/0.png") {
+                    done(Err("http status: 400".into()));
+                } else {
+                    done(Ok(color(220, 20, 20)));
+                }
             } else if url.starts_with("https://tiles.test/red/")
                 || url.starts_with("https://tiles.test/split/11/")
                 || column.is_some()
@@ -2231,5 +2251,34 @@ pub(crate) mod tests {
         assert_eq!(short, Ok(true), "drawn before its tiles landed");
         let whole = crate::layout::render_pending(&page, &mut maps, 72.0, &info).map(|(_, pending)| pending.frames);
         assert_eq!(whole, Ok(false), "drawn once they have");
+    }
+
+    #[test]
+    fn live_records_failure_when_only_margin_tile_is_ready() {
+        serve();
+        let half = rustgis_tiles::template::HALF_WORLD;
+        // View is 128×128 logical points inside tile 1/0/0, placed near its eastern border so the
+        // 25% `LIVE_FETCH_MARGIN` reaches into tile 1/1/0 (which answers 200 OK) while the only
+        // on-screen tile (1/0/0) answers HTTP 400.
+        let res = 2.0 * half / 512.0;
+        let center = Coord::new(-72.0 * res, 128.0 * res);
+        let view = View {
+            width: 128.0,
+            height: 128.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center, res, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let layer = TileLayer::new("Margin", TileKind::Raster, "https://tiles.test/margin-ok/{z}/{x}/{y}.png");
+        let s = super::spec(&layer);
+        let _ = super::live(&s, 1.0, &view);
+        rustgis_tiles::cache::wait(std::time::Duration::from_secs(10));
+        let out = super::live(&s, 1.0, &view).unwrap();
+        assert!(!out.quads.is_empty(), "margin-only Ready tile should still be placed for panning");
+        assert_eq!(
+            super::fetch_error(&layer).as_deref(),
+            Some("every tile in view failed: http status: 400 (1 tile)"),
+            "margin-only Ready tile must not hide all-failed on-screen tiles"
+        );
     }
 }

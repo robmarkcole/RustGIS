@@ -60,7 +60,10 @@ pub use tile_errors::{tile_error_kind, tile_error_notices};
 pub use tiles::{Live, live as live_tiles};
 
 pub use rustgis_tiles;
-pub use tiles::{draws_pictures as tile_draws_pictures, source_layers as tile_source_layers, spec as tile_spec, style_view};
+pub use tiles::{
+    draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error, source_layers as tile_source_layers, spec as tile_spec,
+    style_view,
+};
 
 /// Drops what is kept only to draw again sooner, for a system short of memory: the tile cache
 /// with everything read through it ([`rustgis_tiles::cache::clear`]), and the pictures and meshes

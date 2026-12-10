@@ -248,6 +248,9 @@ mod layout_typed_values;
 #[path = "tests/tile_json_zoom.rs"]
 mod tile_json_zoom;
 
+#[path = "tests/tile_fetch_error.rs"]
+mod tile_fetch_error;
+
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
 

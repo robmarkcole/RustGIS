@@ -1710,6 +1710,8 @@ pub fn context(s: &Session) -> String {
             line.push_str(&format!(", unavailable: {e}"));
         } else if !t.draws() {
             line.push_str(", hidden by the time slider (no date in its window)");
+        } else if let Some(fe) = rustgis_engine::render::tile_fetch_error(t) {
+            line.push_str(&format!(", {}", clip(rustgis_engine::Session::redacted(&fe).as_str(), 200)));
         }
         if t.opacity < 1.0 {
             line.push_str(&format!(", opacity {:.2}", t.opacity));
