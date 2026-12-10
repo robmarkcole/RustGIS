@@ -596,7 +596,13 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
         "layer.addUrl" | "layer.addDownload" => "url",
         _ => return false,
     };
-    let Some(raw) = params.get(key).and_then(Value::as_str) else { return false };
+    // A plain download without an address is read as `layer.addDownload` reads it: named "data",
+    // whose contents are sniffed, so it may be an ASCII grid.
+    let raw = match (id, params.get(key).and_then(Value::as_str)) {
+        (_, Some(raw)) => raw,
+        ("layer.addDownload", None) => "data",
+        _ => return false,
+    };
     // Uploaded names are trimmed to their leaf by the importer; replay must use the same name.
     let name = if matches!(id, "layer.addDataBytes" | "layer.addDataText") { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
     let Some(name) = name else { return false };
@@ -3321,6 +3327,7 @@ mod tests {
             ("layer.addDataText", json!({"fileName": " C:\\uploads\\ grid.ASC ", "text": "", "crs": "EPSG:32630"})),
             ("layer.addDownload", json!({"url": "https://example.org/grid.asc", "crs": "EPSG:32630"})),
             ("layer.addDownload", json!({"url": "https://example.org/coverage?id=1", "crs": "EPSG:2180"})),
+            ("layer.addDownload", json!({"id": 1, "crs": "EPSG:2180"})),
             ("script.run", json!({"script": "layer.addData {\"path\":\"grid.asc\",\"crs\":\"EPSG:32630\"}"})),
         ] {
             assert!(requires("ascii-grid-crs", id, params), "{id}");

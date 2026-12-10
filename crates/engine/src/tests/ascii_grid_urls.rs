@@ -178,3 +178,24 @@ fn ascii_grid_url_with_or_without_extension_uses_supplied_crs_and_reopens() {
         reopen(&s);
     }
 }
+
+#[test]
+fn ascii_grid_explicit_crs_says_when_it_sets_aside_a_differing_prj() {
+    const WGS84: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+    let grid = GRID.replace("500000", "0").replace("4500000", "0");
+    for (crs, said) in [("EPSG:32630", true), ("EPSG:4326", false)] {
+        let dir = std::env::temp_dir().join(format!("rustgis-2285-prj-{}-{}", std::process::id(), said));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grid.asc");
+        std::fs::write(&path, &grid).unwrap();
+        std::fs::write(dir.join("grid.prj"), WGS84).unwrap();
+        let mut s = Session::new(Project::default());
+        let result = s.run("layer.addData", &json!({"path": path, "crs": crs}));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_ok(), "{crs}: {result:?}");
+        let r = s.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!(r.crs, Crs::parse(crs).unwrap());
+        let set_aside = s.notices.iter().filter(|n| n.text.contains("is set aside for the one given")).count();
+        assert_eq!(set_aside, usize::from(said), "{crs}: {:?}", s.notices);
+    }
+}

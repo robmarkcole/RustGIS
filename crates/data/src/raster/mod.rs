@@ -2866,9 +2866,20 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
 
 /// An ASCII grid at `path`, with an explicit CRS in preference to the `.prj` next to it.
 fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
+    let mut set_aside = None;
     let (crs, note) = match given.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(text) => {
-            let (crs, note) = ascii_crs(text)?;
+        Some(system) => {
+            let (crs, note) = ascii_crs(system)?;
+            // A readable `.prj` naming another system is set aside for the one given: said.
+            if let Ok((Some(prj), _)) = sidecar_crs(path)
+                && prj != crs
+            {
+                set_aside = Some(crate::loss::Note::plain(format!(
+                    "the .prj file's coordinate system ({}) is set aside for the one given ({})",
+                    prj.label(),
+                    crs.label()
+                )));
+            }
             (Some(crs), note)
         }
         None => {
@@ -2882,6 +2893,7 @@ fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: O
     if crs.is_some() {
         r.lost.extend(note);
     }
+    r.lost.extend(set_aside);
     Ok(r)
 }
 
