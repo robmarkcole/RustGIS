@@ -71,9 +71,11 @@ const KEPT: usize = 2;
 
 /// The most bytes of meshes the kept GPU checkpoints hold together ([`GpuPart`]), as
 /// [`crate::layer_meshes`] counts them: they share them with the scenes on screen and the meshes
-/// that module keeps, so what they hold beside those is at most this: that module's least budget
-/// ([`crate::layer_meshes::MIN_BYTES`]).
-const MAX_MESH_BYTES: usize = crate::layer_meshes::MIN_BYTES;
+/// that module keeps, so this follows [`crate::layer_meshes::max_bytes`] (128–640 MB on desktop,
+/// 32 MB in the browser) rather than pinning desktop machines to [`crate::layer_meshes::MIN_BYTES`].
+fn max_mesh_bytes() -> usize {
+    crate::layer_meshes::max_bytes()
+}
 
 /// What a frame is drawn from besides its layers.
 #[derive(Clone, Debug)]
@@ -258,15 +260,41 @@ impl Kept {
         own + alone_px + sprites + scene
     }
 
-    /// The bytes of meshes a GPU scene's commands hold, as allocated.
-    fn mesh_bytes(&self) -> usize {
-        let cmds = self.checkpoint.gpu.iter().flat_map(|g| &g.cmds);
-        cmds.map(|c| match c {
-            DrawCmd::Mesh { .. } | DrawCmd::Points { .. } => crate::layer_meshes::bytes_of(std::slice::from_ref(c)),
-            DrawCmd::TileMeshes { tiles } => tiles.iter().map(|t| t.mesh.bytes()).sum(),
-            _ => 0,
-        })
-        .sum()
+    /// The bytes of meshes across `kept`, counting each shared buffer once.
+    fn total_mesh_bytes(kept: &[Kept]) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for k in kept {
+            for c in k.checkpoint.gpu.iter().flat_map(|g| &g.cmds) {
+                match c {
+                    DrawCmd::Mesh { vertices, indices, .. } => {
+                        if seen.insert(std::sync::Arc::as_ptr(vertices) as usize) {
+                            total = total
+                                .saturating_add(vertices.capacity().saturating_mul(std::mem::size_of::<crate::gpu_scene::MeshVertex>()));
+                        }
+                        if seen.insert(std::sync::Arc::as_ptr(indices) as usize) {
+                            total = total.saturating_add(indices.capacity().saturating_mul(std::mem::size_of::<u32>()));
+                        }
+                    }
+                    DrawCmd::Points { instances, .. } => {
+                        if seen.insert(std::sync::Arc::as_ptr(instances) as usize) {
+                            total = total.saturating_add(
+                                instances.capacity().saturating_mul(std::mem::size_of::<crate::gpu_scene::PointInstance>()),
+                            );
+                        }
+                    }
+                    DrawCmd::TileMeshes { tiles } => {
+                        for t in tiles {
+                            if seen.insert(std::sync::Arc::as_ptr(&t.mesh) as usize) {
+                                total = total.saturating_add(t.mesh.bytes());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        total
     }
 }
 
@@ -487,7 +515,8 @@ pub(crate) fn keep(plan: Plan, captured: Option<(usize, Checkpoint)>, alone: Opt
         }
         kept.push(Kept { frame, looks, labels, at, checkpoint, alone });
         // The meshes within theirs: the older views go first, then this one.
-        while kept.iter().map(Kept::mesh_bytes).sum::<usize>() > MAX_MESH_BYTES {
+        let mesh_budget = max_mesh_bytes();
+        while Kept::total_mesh_bytes(kept) > mesh_budget {
             if kept.len() > 1 {
                 kept.remove(0);
             } else {
@@ -1178,5 +1207,48 @@ mod tests {
         }
         draw(&mut map, &view);
         assert_eq!(draw(&mut map, &view), Some(0));
+    }
+
+    #[test]
+    fn gpu_mesh_budget_follows_layer_meshes_and_deduplicates_shared_buffers() {
+        use crate::gpu_scene::MeshVertex;
+        assert_eq!(max_mesh_bytes(), crate::layer_meshes::max_bytes());
+        let (mut map, view, _, _) = map();
+        let _ = crate::render_backend(&mut map, &view, Backend::Gpu);
+        // Two views sharing the same vertex and index buffers count those buffers once.
+        let vertices =
+            std::sync::Arc::new(vec![
+                MeshVertex { position: [0.0, 0.0], normal: [0.0, 0.0], color: [0.0; 4], stroke_px: 0.0, _pad: 0.0 };
+                128
+            ]);
+        let indices = std::sync::Arc::new(vec![0u32; 256]);
+        let expected = vertices.capacity() * std::mem::size_of::<MeshVertex>() + indices.capacity() * std::mem::size_of::<u32>();
+        let make_cmd = || DrawCmd::Mesh {
+            vertices: std::sync::Arc::clone(&vertices),
+            indices: std::sync::Arc::clone(&indices),
+            origin: [0.0, 0.0],
+            square: None,
+        };
+        let make_kept = |frame: Frame| Kept {
+            frame,
+            looks: Vec::new(),
+            labels: Vec::new(),
+            at: 0,
+            checkpoint: Checkpoint {
+                pixels: None,
+                gpu: GpuPart::of(&[make_cmd()], 0, crate::Runs::default(), 128),
+                sprites: Default::default(),
+                bursts: 0.0,
+                taken: web_time::Instant::now(),
+                candidates: Vec::new(),
+                obstacles: Vec::new(),
+                fixed: Vec::new(),
+                tiles: TileOutput::default(),
+            },
+            alone: None,
+        };
+        let frame = PICTURES.with_borrow(|k| k.first().expect("a kept frame").frame.clone());
+        let pair = [make_kept(frame.clone()), make_kept(frame)];
+        assert_eq!(Kept::total_mesh_bytes(&pair), expected);
     }
 }
