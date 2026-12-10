@@ -910,7 +910,7 @@ async fn fetch_reached(
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
             let whole_len = range.filter(|_| whole).and_then(|(a, b)| cache::range_len(a, b)).or(whole_tail);
-            let bytes = body::read(&resp, max, whole_len, abort.as_ref(), err).await.map_err(|error| match error.for_tail(whole_tail) {
+            let bytes = body::read(&resp, max, whole_len, abort.as_ref(), err).await.map_err(|error| match error.for_range(max, whole_len, whole_tail) {
                 body::Error::Range => message_with_address(&url, cache::NO_RANGES),
                 body::Error::TooLarge(limit) => format!("{LARGER_THAN} {limit} bytes"),
                 body::Error::HeaderTooLarge(len) => format!("{len} bytes is too large"),

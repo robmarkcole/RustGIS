@@ -12,6 +12,7 @@ export async function response(kind) {
     globalThis.rangeCancelled = false;
     if (kind === 'empty') return new Response(null);
     if (kind === 'partial') return new Response(new Uint8Array(4), {status: 206});
+    if (kind === 'partial-header') return new Response(new Uint8Array(5), {status: 206, headers: {'Content-Length': '5'}});
     const stream = new ReadableStream({
         pull(c) {
             globalThis.rangeReads++;
@@ -62,21 +63,27 @@ async fn run() -> Result<(), String> {
             return Err(format!("{kind}: did not cancel after the first overflowing chunk"));
         }
     }
-    // Suffix answers retain the signal used by callers to offer whole-file fallback,
-    // even when a known header length exceeds the budget. Other budget errors stay errors.
+    // Whole answers to ranges retain the signal used by callers to offer whole-file fallback.
+    // A prefix must fit the budget; suffix header refusals keep their existing fallback.
     for (kind, max, range, tail, expected) in [
         ("header", 4, Some(4), Some(4), true),
-        ("header", 4, Some(4), None, false),
+        ("header", 4, Some(4), None, true),
         ("header", 4, None, None, false),
         ("unknown", 1024, Some(4), Some(4), true),
         ("header", 1024, Some(4), Some(4), true),
         ("unknown", 4, Some(1024), Some(1024), false),
+        ("header", 4, Some(3), None, true),
+        ("header", 4, Some(5), None, false),
+        ("unknown", 4, Some(4), None, true),
+        ("unknown", 4, Some(5), None, false),
+        ("header", 4, Some(1024), Some(1024), true),
+        ("partial-header", 4, None, None, false),
     ] {
         let resp = response(kind).await.map_err(|e| format!("{e:?}"))?.dyn_into::<web_sys::Response>().map_err(|e| format!("{e:?}"))?;
         let error = body::read(&resp, max, range, None, |e| format!("{e:?}")).await.err().ok_or("expected refusal")?;
-        let error = error.for_tail(tail);
+        let error = error.for_range(max, range, tail);
         if matches!(error, body::Error::Range) != expected {
-            return Err(format!("{kind}: suffix {tail:?}: expected fallback {expected}, got {error:?}"));
+            return Err(format!("{kind}: range {range:?}, suffix {tail:?}, budget {max}: expected fallback {expected}, got {error:?}"));
         }
     }
     Ok(())
@@ -86,7 +93,7 @@ async fn run() -> Result<(), String> {
 fn main() {
     wasm_bindgen_futures::spawn_local(async {
         match run().await {
-            Ok(()) => report("PASSED: 16 browser range-body cases"),
+            Ok(()) => report("PASSED: 22 browser range-body cases"),
             Err(e) => report(&format!("FAILED: {e}")),
         }
     });

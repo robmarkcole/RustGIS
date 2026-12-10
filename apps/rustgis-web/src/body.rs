@@ -11,10 +11,12 @@ pub(crate) enum Error {
 }
 
 impl Error {
-    /// Retain the suffix-request refusal that lets callers offer whole-file fallback.
-    pub(crate) fn for_tail(self, whole_tail: Option<u64>) -> Self {
+    /// A refused header retains whole-file fallback for an ignored prefix that fits the budget,
+    /// or a suffix (its existing behavior). A prefix larger than the budget stays a budget error.
+    /// Streamed bodies still stop at the budget; this only classifies an early header refusal.
+    pub(crate) fn for_range(self, max: u64, whole_len: Option<u64>, whole_tail: Option<u64>) -> Self {
         match self {
-            Self::HeaderTooLarge(_) if whole_tail.is_some() => Self::Range,
+            Self::HeaderTooLarge(_) if whole_tail.is_some() || whole_len.is_some_and(|n| n <= max) => Self::Range,
             other => other,
         }
     }
