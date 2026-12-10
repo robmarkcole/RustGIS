@@ -274,6 +274,9 @@ pub(crate) struct GpuMapRenderer {
     image_layout: wgpu::BindGroupLayout,
     /// A picture's opacity, beside its texture.
     opacity_layout: wgpu::BindGroupLayout,
+    /// Full opacity (1.0) bind group for compositing cached offscreen layer runs.
+    opaque_bind: wgpu::BindGroup,
+    _opaque_buf: Owned<wgpu::Buffer>,
     blit_layout: wgpu::BindGroupLayout,
     templates: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -581,6 +584,19 @@ impl GpuMapRenderer {
         // is 1×, so a separate pipeline; the scene's own pipelines render into the 4× MSAA
         // offscreen target).
         let blit_pipeline = pipeline("mapgpu_blit", "vs_blit", "fs_blit", &[], &[&image_layout, &blit_layout], rs.target_format, 1, None);
+        let opaque_buf = owned_buffer(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("mapgpu_opaque_opacity"),
+                contents: bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        let opaque_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mapgpu_opaque_bind"),
+            layout: &opacity_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 1, resource: opaque_buf.as_entire_binding() }],
+        });
         GpuMapRenderer {
             mesh_pipeline,
             mesh_in_square_pipeline,
@@ -599,6 +615,8 @@ impl GpuMapRenderer {
             backdrop_layout,
             image_layout,
             opacity_layout,
+            opaque_bind,
+            _opaque_buf: opaque_buf,
             blit_layout,
             templates,
             sampler,
@@ -645,7 +663,25 @@ fn tile_vertices(q: &TileQuad) -> [TileVertex; 6] {
 /// its scene (and through it the tile caches' textures and meshes it draws, shared by `Arc`) in
 /// egui's paint list until egui-wgpu has submitted the frame, and the [`SceneTarget`] replaced in
 /// `prepare` was last drawn in an earlier frame (each view has its own).
-pub(crate) struct Owned<T: Destroy>(T);
+pub(crate) struct Owned<T: Destroy> {
+    inner: T,
+    id: u64,
+}
+
+fn next_resource_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl<T: Destroy> Owned<T> {
+    fn new(inner: T) -> Self {
+        Self { inner, id: next_resource_id() }
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
 
 /// What [`Owned`] destroys.
 pub(crate) trait Destroy {
@@ -666,19 +702,19 @@ impl Destroy for wgpu::Texture {
 
 impl<T: Destroy> Drop for Owned<T> {
     fn drop(&mut self) {
-        self.0.destroy();
+        self.inner.destroy();
     }
 }
 
 impl<T: Destroy> std::ops::Deref for Owned<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.0
+        &self.inner
     }
 }
 
 fn owned_buffer(device: &wgpu::Device, desc: &wgpu::util::BufferInitDescriptor<'_>) -> Owned<wgpu::Buffer> {
-    Owned(buffer_init(device, desc))
+    Owned::new(buffer_init(device, desc))
 }
 
 /// A buffer holding `desc`'s contents, as wgpu's `create_buffer_init` makes it, but without its
@@ -705,7 +741,7 @@ pub(crate) fn buffer_init(device: &wgpu::Device, desc: &wgpu::util::BufferInitDe
 }
 
 fn owned_texture(device: &wgpu::Device, desc: &wgpu::TextureDescriptor<'_>) -> Owned<wgpu::Texture> {
-    Owned(device.create_texture(desc))
+    Owned::new(device.create_texture(desc))
 }
 
 /// How many bytes of tile textures are kept besides the latest scene's (a few hundred 256-pixel
@@ -1029,6 +1065,129 @@ pub(crate) struct MeshTileDraw {
     bind: wgpu::BindGroup,
 }
 
+/// Maximum physical pixel count for cached `under`/`over` textures (4K: ~33 MB per RGBA8 texture).
+/// Views larger than this fall back to a full `record_scene` pass instead of allocating extra
+/// offscreen targets.
+const MAX_CACHE_PIXELS: u64 = 3840 * 2160;
+
+/// A cached offscreen 1× texture holding an unchanged prefix (`under`) or suffix (`over`) of a
+/// flat north-up GPU scene, composited around a restyled layer so unchanged layers aren't
+/// re-rasterized on every edit.
+///
+/// Resolving cached runs to 1× premultiplied RGBA before compositing trades per-sample MSAA
+/// correlation across cached layer boundaries for skipping unchanged geometry during interactive
+/// restyles; panning, zooming, and exports still draw in a single MSAA pass.
+struct LayerTex {
+    tex: Owned<wgpu::Texture>,
+    bind: wgpu::BindGroup,
+}
+
+impl LayerTex {
+    fn new(device: &wgpu::Device, r: &GpuMapRenderer, size: [u32; 2], label: &'static str) -> Self {
+        let [w, h] = size;
+        let tex = owned_texture(
+            device,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &r.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex.create_view(&wgpu::TextureViewDescriptor::default())),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&r.sampler) },
+            ],
+        });
+        Self { tex, bind }
+    }
+}
+
+/// Identity of a single [`SceneDraw`] command for offscreen run caching. `Uncacheable` never
+/// matches anything so unsupported commands always fall back to a full draw.
+#[derive(Clone, Copy, Debug)]
+enum DrawKey {
+    Mesh { verts: u64, indices: u64, index_count: u32, origin: [u64; 2], clip: [u32; 4], square: Option<[u32; 4]> },
+    Points { instances: u64, count: u32, origin: [u64; 2], clip: [u32; 4] },
+    Image { texture: u64, opacity: u32 },
+    Uncacheable,
+}
+
+impl PartialEq for DrawKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Mesh { verts: v1, indices: i1, index_count: c1, origin: o1, clip: k1, square: s1 },
+                Self::Mesh { verts: v2, indices: i2, index_count: c2, origin: o2, clip: k2, square: s2 },
+            ) => v1 == v2 && i1 == i2 && c1 == c2 && o1 == o2 && k1 == k2 && s1 == s2,
+            (
+                Self::Points { instances: a1, count: c1, origin: o1, clip: k1 },
+                Self::Points { instances: a2, count: c2, origin: o2, clip: k2 },
+            ) => a1 == a2 && c1 == c2 && o1 == o2 && k1 == k2,
+            (Self::Image { texture: t1, opacity: o1 }, Self::Image { texture: t2, opacity: o2 }) => t1 == t2 && o1 == o2,
+            _ => false,
+        }
+    }
+}
+
+impl DrawKey {
+    fn cacheable(self) -> bool {
+        !matches!(self, Self::Uncacheable)
+    }
+}
+
+fn clip_bits(clip: CmdClip) -> [u32; 4] {
+    [clip.depth[0].to_bits(), clip.depth[1].to_bits(), u32::from(clip.upright), clip.px.to_bits()]
+}
+
+fn draw_key(d: &SceneDraw) -> DrawKey {
+    match d {
+        SceneDraw::Mesh { vertices, indices, index_count, origin, clip, square, .. } => DrawKey::Mesh {
+            verts: vertices.id(),
+            indices: indices.id(),
+            index_count: *index_count,
+            origin: origin.map(f64::to_bits),
+            clip: clip_bits(*clip),
+            square: square.map(|s| s.map(f32::to_bits)),
+        },
+        SceneDraw::Points { instances, count, origin, clip, .. } => {
+            DrawKey::Points { instances: instances.id(), count: *count, origin: origin.map(f64::to_bits), clip: clip_bits(*clip) }
+        }
+        SceneDraw::Image { texture, opacity_value, .. } => {
+            DrawKey::Image { texture: texture._texture.id(), opacity: opacity_value.to_bits() }
+        }
+        _ => DrawKey::Uncacheable,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewSig {
+    clear: [u32; 4],
+    size: [u64; 2],
+    ppp: u32,
+    cam: [u64; 5],
+}
+
+fn view_sig(bufs: &SceneBuffers) -> ViewSig {
+    let cam = *bufs.shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    ViewSig {
+        clear: bufs.clear.map(f32::to_bits),
+        size: bufs.size.map(f64::to_bits),
+        ppp: bufs.ppp.to_bits(),
+        cam: [cam.center.x.to_bits(), cam.center.y.to_bits(), cam.res.to_bits(), cam.bearing.to_bits(), cam.pitch.to_bits()],
+    }
+}
+
 /// The offscreen scene target: a 4× MSAA color attachment plus the plain texture it resolves
 /// to (the blit source in egui's pass). Recreated when the map view's physical size changes.
 pub(crate) struct SceneTarget {
@@ -1043,6 +1202,15 @@ pub(crate) struct SceneTarget {
     blit_uniforms: Owned<wgpu::Buffer>,
     blit_bind: wgpu::BindGroup,
     pub size: [u32; 2],
+    /// The scene already resolved in `resolve_tex`: `(weak, ptr, camera_rev)`. When an idle egui
+    /// repaint presents the same buffers and camera without live tiles, `record_scene` is skipped.
+    rendered: Option<(std::sync::Weak<SceneBuffers>, usize, u64)>,
+    /// Last flat north-up view and command keys rendered into this target, plus cached offscreen
+    /// prefix (`under`) and suffix (`over`) textures for restyles on the same view.
+    prev_view: Option<ViewSig>,
+    prev_keys: Vec<DrawKey>,
+    under: Option<(Vec<DrawKey>, LayerTex)>,
+    over: Option<(Vec<DrawKey>, LayerTex)>,
 }
 
 impl SceneTarget {
@@ -1124,18 +1292,34 @@ impl SceneTarget {
             blit_uniforms,
             blit_bind,
             size,
+            rendered: None,
+            prev_view: None,
+            prev_keys: Vec::new(),
+            under: None,
+            over: None,
         })
     }
 }
 
-/// Records the scene's MSAA render pass into `enc` (resolves into `tgt.resolve_tex`).
-fn record_scene(r: &GpuMapRenderer, draws: &[SceneDraw], clear: [f32; 4], tgt: &SceneTarget, enc: &mut wgpu::CommandEncoder) {
+/// Records an MSAA pass that resolves `draws` (with optional cached `under`/`over` textures) into
+/// `resolve_tex`.
+#[expect(clippy::too_many_arguments, reason = "render pass target, renderer, draws, clear, and optional cached textures")]
+fn record_pass(
+    r: &GpuMapRenderer,
+    draws: &[SceneDraw],
+    clear: [f32; 4],
+    tgt: &SceneTarget,
+    resolve_tex: &wgpu::Texture,
+    under: Option<&wgpu::BindGroup>,
+    over: Option<&wgpu::BindGroup>,
+    enc: &mut wgpu::CommandEncoder,
+) {
     let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("mapgpu_scene"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: &tgt.msaa_view,
             depth_slice: None,
-            resolve_target: Some(&tgt.resolve_tex.create_view(&wgpu::TextureViewDescriptor::default())),
+            resolve_target: Some(&resolve_tex.create_view(&wgpu::TextureViewDescriptor::default())),
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }),
                 store: wgpu::StoreOp::Discard,
@@ -1148,7 +1332,139 @@ fn record_scene(r: &GpuMapRenderer, draws: &[SceneDraw], clear: [f32; 4], tgt: &
         }),
         ..Default::default()
     });
+    if let Some(bind) = under {
+        rp.set_pipeline(&r.image_pipeline);
+        rp.set_bind_group(0, bind, &[]);
+        rp.set_bind_group(1, &r.opaque_bind, &[]);
+        rp.draw(0..6, 0..1);
+    }
     paint_draws(r, draws, &mut rp);
+    if let Some(bind) = over {
+        rp.set_pipeline(&r.image_pipeline);
+        rp.set_bind_group(0, bind, &[]);
+        rp.set_bind_group(1, &r.opaque_bind, &[]);
+        rp.draw(0..6, 0..1);
+    }
+}
+
+/// Records the scene's MSAA render pass into `enc` (resolves into `tgt.resolve_tex`).
+fn record_scene(r: &GpuMapRenderer, draws: &[SceneDraw], clear: [f32; 4], tgt: &SceneTarget, enc: &mut wgpu::CommandEncoder) {
+    record_pass(r, draws, clear, tgt, &tgt.resolve_tex, None, None, enc);
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct PrepareStats {
+    skipped: bool,
+    reused_under: bool,
+    reused_over: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_PREPARE: std::cell::Cell<PrepareStats> = const { std::cell::Cell::new(PrepareStats { skipped: false, reused_under: false, reused_over: false }) };
+}
+
+/// Records `bufs` into `tgt`, reusing offscreen `under`/`over` textures for unchanged command runs
+/// on flat north-up restyles of the same view.
+fn record_scene_cached(
+    device: &wgpu::Device,
+    r: &GpuMapRenderer,
+    bufs: &SceneBuffers,
+    live: bool,
+    tgt: &mut SceneTarget,
+    enc: &mut wgpu::CommandEncoder,
+) {
+    #[cfg(test)]
+    let mut stats = PrepareStats::default();
+    let target_pixels = u64::from(tgt.size[0]).saturating_mul(u64::from(tgt.size[1]));
+    if bufs.tilt.is_some() || live || bufs.draws.len() < 2 || target_pixels > MAX_CACHE_PIXELS {
+        tgt.prev_view = None;
+        tgt.prev_keys.clear();
+        tgt.under = None;
+        tgt.over = None;
+        record_scene(r, &bufs.draws, bufs.clear, tgt, enc);
+        #[cfg(test)]
+        LAST_PREPARE.set(stats);
+        return;
+    }
+    let sig = view_sig(bufs);
+    let keys: Vec<DrawKey> = bufs.draws.iter().map(draw_key).collect();
+    if tgt.prev_view != Some(sig) {
+        tgt.prev_view = Some(sig);
+        tgt.prev_keys = keys;
+        tgt.under = None;
+        tgt.over = None;
+        record_scene(r, &bufs.draws, bufs.clear, tgt, enc);
+        #[cfg(test)]
+        LAST_PREPARE.set(stats);
+        return;
+    }
+    let len = keys.len();
+    let first_diff = tgt.prev_keys.iter().zip(&keys).position(|(a, b)| a != b).unwrap_or(tgt.prev_keys.len().min(len));
+    let over_from = if tgt.prev_keys.len() == len {
+        tgt.prev_keys.iter().zip(&keys).rposition(|(a, b)| a != b).map_or(len, |last| last + 1)
+    } else {
+        len
+    };
+    let under_len = if first_diff > 0 && keys.get(..first_diff).is_some_and(|s| s.iter().all(|k| k.cacheable())) { first_diff } else { 0 };
+    let over_from = if over_from < len && over_from >= under_len && keys.get(over_from..).is_some_and(|s| s.iter().all(|k| k.cacheable())) {
+        over_from
+    } else {
+        len
+    };
+
+    if under_len == 0 && over_from == len {
+        tgt.prev_keys = keys;
+        tgt.under = None;
+        tgt.over = None;
+        record_scene(r, &bufs.draws, bufs.clear, tgt, enc);
+        #[cfg(test)]
+        LAST_PREPARE.set(stats);
+        return;
+    }
+
+    if under_len > 0 {
+        let under_slice = keys.get(..under_len).unwrap_or_default();
+        let hit = tgt.under.as_ref().is_some_and(|(k, _)| k.as_slice() == under_slice);
+        if hit {
+            #[cfg(test)]
+            {
+                stats.reused_under = true;
+            }
+        } else {
+            let tex = tgt.under.take().map_or_else(|| LayerTex::new(device, r, tgt.size, "mapgpu_under"), |(_, t)| t);
+            record_pass(r, bufs.draws.get(..under_len).unwrap_or_default(), bufs.clear, tgt, &tex.tex, None, None, enc);
+            tgt.under = Some((under_slice.to_vec(), tex));
+        }
+    } else {
+        tgt.under = None;
+    }
+
+    if over_from < len {
+        let over_slice = keys.get(over_from..).unwrap_or_default();
+        let hit = tgt.over.as_ref().is_some_and(|(k, _)| k.as_slice() == over_slice);
+        if hit {
+            #[cfg(test)]
+            {
+                stats.reused_over = true;
+            }
+        } else {
+            let tex = tgt.over.take().map_or_else(|| LayerTex::new(device, r, tgt.size, "mapgpu_over"), |(_, t)| t);
+            record_pass(r, bufs.draws.get(over_from..).unwrap_or_default(), [0.0, 0.0, 0.0, 0.0], tgt, &tex.tex, None, None, enc);
+            tgt.over = Some((over_slice.to_vec(), tex));
+        }
+    } else {
+        tgt.over = None;
+    }
+
+    let under_bind = (under_len > 0).then(|| tgt.under.as_ref().map(|(_, t)| &t.bind)).flatten();
+    let over_bind = (over_from < len).then(|| tgt.over.as_ref().map(|(_, t)| &t.bind)).flatten();
+    let clear = if under_bind.is_some() { [0.0, 0.0, 0.0, 0.0] } else { bufs.clear };
+    record_pass(r, bufs.draws.get(under_len..over_from).unwrap_or_default(), clear, tgt, &tgt.resolve_tex, under_bind, over_bind, enc);
+    tgt.prev_keys = keys;
+    #[cfg(test)]
+    LAST_PREPARE.set(stats);
 }
 
 /// One uploaded draw command.
@@ -1191,7 +1507,7 @@ pub(crate) enum SceneDraw {
     /// A tilted view's water, fog and sky, under everything.
     Backdrop { uniforms: Owned<wgpu::Buffer>, bind: wgpu::BindGroup },
     /// A picture drawn on the CPU, shared with the scenes that draw it, and its opacity.
-    Image { texture: Arc<PictureTexture>, opacity: wgpu::BindGroup, _opacity: Owned<wgpu::Buffer> },
+    Image { texture: Arc<PictureTexture>, opacity: wgpu::BindGroup, _opacity: Owned<wgpu::Buffer>, opacity_value: f32 },
     /// The `n`th live raster tile layer of the scene, placed for each frame shown (#635).
     LiveTiles { n: usize },
     /// A raster tile layer: its tiles' corners in one buffer, six per tile, and each tile's
@@ -1223,6 +1539,8 @@ pub(crate) struct SceneBuffers {
     pub tilt: Option<SceneTilt>,
     /// The camera its uniforms are written for (see [`SceneBuffers::set_camera`]).
     pub shown: std::sync::Mutex<Camera>,
+    /// Incremented whenever [`SceneBuffers::set_camera`] updates per-draw uniforms.
+    camera_rev: std::sync::atomic::AtomicU64,
     /// Its live raster tile layers, in order, placed for each frame shown ([`LiveFrame`]).
     pub live: Vec<(String, rustgis_engine::render::rustgis_tiles::Spec, f32)>,
     /// The archive revision of the scene that owns the live layers' attribution.
@@ -1553,7 +1871,7 @@ impl SceneBuffers {
                         layout: &r.opacity_layout,
                         entries: &[wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() }],
                     });
-                    draws.push(SceneDraw::Image { texture, opacity: bind, _opacity: uniform });
+                    draws.push(SceneDraw::Image { texture, opacity: bind, _opacity: uniform, opacity_value: *opacity });
                     has_images = true;
                 }
                 DrawCmd::LiveTiles { name, spec, opacity, archive_revision } => {
@@ -1652,6 +1970,7 @@ impl SceneBuffers {
             has_tiles,
             tilt: scene.tilt,
             shown: std::sync::Mutex::new(camera),
+            camera_rev: std::sync::atomic::AtomicU64::new(0),
             live,
             tiles_live,
             reach,
@@ -1665,6 +1984,7 @@ impl SceneBuffers {
     /// re-project and need a full re-render.
     pub(crate) fn set_camera(&self, queue: &wgpu::Queue, cam: &Camera) {
         *self.shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = *cam;
+        self.camera_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for d in &self.draws {
             let (uniforms, origin, clip, square) = match d {
                 SceneDraw::Mesh { uniforms, origin, clip, square, .. } => (uniforms, origin, clip, *square),
@@ -1826,13 +2146,23 @@ impl CallbackTrait for SceneCallback {
                 ctx.request_repaint();
             }
         }
-        if let Some(tgt) = guard.as_ref() {
+        if let Some(tgt) = guard.as_mut() {
             queue.write_buffer(
                 &tgt.blit_uniforms,
                 0,
                 bytemuck::cast_slice(&[self.uv.min.x, self.uv.min.y, self.uv.width(), self.uv.height()]),
             );
-            record_scene(&self.renderer, &self.buffers.draws, self.buffers.clear, tgt, egui_encoder);
+            let cam_rev = self.buffers.camera_rev.load(std::sync::atomic::Ordering::Relaxed);
+            let buf_ptr = Arc::as_ptr(&self.buffers) as usize;
+            let unchanged = self.live.is_none()
+                && tgt.rendered.as_ref().is_some_and(|(w, ptr, rev)| *ptr == buf_ptr && *rev == cam_rev && w.strong_count() > 0);
+            if unchanged {
+                #[cfg(test)]
+                LAST_PREPARE.set(PrepareStats { skipped: true, reused_under: false, reused_over: false });
+            } else {
+                record_scene_cached(device, &self.renderer, &self.buffers, self.live.is_some(), tgt, egui_encoder);
+                tgt.rendered = self.live.is_none().then(|| (Arc::downgrade(&self.buffers), buf_ptr, cam_rev));
+            }
         }
         Vec::new()
     }
@@ -1969,6 +2299,7 @@ mod tests {
             has_tiles: false,
             tilt: None,
             shown: std::sync::Mutex::new(Camera::world()),
+            camera_rev: std::sync::atomic::AtomicU64::new(0),
             live: vec![(layer.name.clone(), render::tile_spec(&layer), 1.0)],
             tiles_live: true,
             reach: 0.0,
@@ -2147,6 +2478,150 @@ mod tests {
         let now = buffers(&again);
         assert_eq!(now.first(), was.get(3), "the same texture at another opacity");
         assert_ne!(now.get(1), was.get(3), "a new picture uploaded");
+    }
+
+    #[test]
+    fn cached_scene_target_skips_idle_and_reuses_under_and_over_runs() {
+        let _serial = one_at_a_time();
+        let Some(rs) = headless_render_state() else { return };
+        let r = Arc::new(GpuMapRenderer::new(&rs));
+        let (w, h) = (64u32, 64u32);
+        let cam = Camera { center: Coord::new(0.0, 0.0), res: 1.0, bearing: 0.0, pitch: 0.0 };
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| {
+            let v = |x: f32, y: f32| MeshVertex { position: [x, y], normal: [0.0, 0.0], color, stroke_px: 0.0, _pad: 0.0 };
+            DrawCmd::Mesh {
+                origin: [0.0, 0.0],
+                vertices: Arc::new(vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)]),
+                indices: Arc::new(vec![0, 1, 2, 0, 2, 3]),
+                square: None,
+            }
+        };
+        let make_scene = |cmds: Vec<DrawCmd>| GpuScene {
+            clear: [0.1, 0.2, 0.3, 1.0],
+            cmds,
+            labels: vec![],
+            unplaced: vec![],
+            attribution: vec![],
+            tiles_pending: false,
+            data_pending: false,
+            tile_errors: vec![],
+            absent: vec![],
+            partial: vec![],
+            pending_in_place: vec![],
+            tilt: None,
+            clips: vec![],
+        };
+        let read_tex = |tex: &wgpu::Texture| -> Vec<u8> {
+            let bytes_per_row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size: u64::from(bytes_per_row * h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            rs.queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            rs.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            rx.recv().unwrap().unwrap();
+            let raw = slice.get_mapped_range().unwrap();
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                let start = row * bytes_per_row as usize;
+                out.extend_from_slice(&raw[start..start + (w * 4) as usize]);
+            }
+            out
+        };
+        let run_prepare = |tgt: &Arc<std::sync::Mutex<Option<SceneTarget>>>, bufs: &Arc<SceneBuffers>| -> (PrepareStats, Vec<u8>) {
+            let cb = SceneCallback {
+                renderer: Arc::clone(&r),
+                buffers: Arc::clone(bufs),
+                target: Arc::clone(tgt),
+                uv: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                live: None,
+                repaint: None,
+            };
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let mut resources = egui_wgpu::CallbackResources::new();
+            let desc = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: 1.0 };
+            let _ = cb.prepare(&rs.device, &rs.queue, &desc, &mut enc, &mut resources);
+            rs.queue.submit([enc.finish()]);
+            let stats = LAST_PREPARE.get();
+            let pixels = {
+                let guard = tgt.lock().unwrap();
+                read_tex(&guard.as_ref().unwrap().resolve_tex)
+            };
+            (stats, pixels)
+        };
+        let cold_pixels = |bufs: &SceneBuffers| -> Vec<u8> {
+            let fresh = SceneTarget::new(&rs.device, &r, [w, h]).unwrap();
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            record_scene(&r, &bufs.draws, bufs.clear, &fresh, &mut enc);
+            rs.queue.submit([enc.finish()]);
+            read_tex(&fresh.resolve_tex)
+        };
+
+        let bottom_a = quad(-28.0, -28.0, 28.0, 28.0, [0.8, 0.1, 0.1, 1.0]);
+        let mid = quad(-18.0, -18.0, 18.0, 18.0, [0.1, 0.7, 0.2, 0.8]);
+        let top_a = quad(-10.0, -10.0, 10.0, 10.0, [0.1, 0.2, 0.9, 1.0]);
+        let tgt = Arc::new(std::sync::Mutex::new(None));
+
+        // Initial draw.
+        let s0 = make_scene(vec![share(&bottom_a).unwrap(), share(&mid).unwrap(), share(&top_a).unwrap()]);
+        let b0 = Arc::new(SceneBuffers::from_scene(&rs.device, &rs.queue, &r, &s0, cam, [f64::from(w), f64::from(h)], 1.0).unwrap());
+        let (st, px) = run_prepare(&tgt, &b0);
+        assert_eq!(st, PrepareStats { skipped: false, reused_under: false, reused_over: false });
+        assert_eq!(px, cold_pixels(&b0));
+
+        // Idle repaint of the exact same SceneBuffers skips record_scene.
+        let (st, px2) = run_prepare(&tgt, &b0);
+        assert!(st.skipped, "idle repaint must skip record_scene");
+        assert_eq!(px2, px);
+
+        // Restyle bottom layer twice: first builds `over`, second reuses `over`.
+        let mut _held = Some(b0);
+        for color in [[0.2, 0.8, 0.1, 1.0], [0.9, 0.7, 0.1, 1.0]] {
+            let bottom = quad(-28.0, -28.0, 28.0, 28.0, color);
+            let s = make_scene(vec![bottom, share(&mid).unwrap(), share(&top_a).unwrap()]);
+            let b = Arc::new(SceneBuffers::from_scene(&rs.device, &rs.queue, &r, &s, cam, [f64::from(w), f64::from(h)], 1.0).unwrap());
+            let (st, px) = run_prepare(&tgt, &b);
+            let expected = cold_pixels(&b);
+            let max_diff = px.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "bottom restyle differed by {max_diff}");
+            if color[0] > 0.5 {
+                assert!(st.reused_over, "second bottom restyle should reuse cached over texture");
+            }
+            _held = Some(b);
+        }
+
+        // Restyle top layer: keep the previous SceneBuffers alive across upload (as `app.map.gpu_frame`
+        // does) so `LayerBuffers` shares the unchanged layers' buffers.
+        let bottom_keep = quad(-28.0, -28.0, 28.0, 28.0, [0.9, 0.7, 0.1, 1.0]);
+        for (i, color) in [[0.8, 0.2, 0.8, 1.0], [0.2, 0.9, 0.9, 1.0], [0.5, 0.5, 0.2, 1.0]].into_iter().enumerate() {
+            let top = quad(-10.0, -10.0, 10.0, 10.0, color);
+            let s = make_scene(vec![share(&bottom_keep).unwrap(), share(&mid).unwrap(), top]);
+            let b = Arc::new(SceneBuffers::from_scene(&rs.device, &rs.queue, &r, &s, cam, [f64::from(w), f64::from(h)], 1.0).unwrap());
+            let (st, px) = run_prepare(&tgt, &b);
+            let expected = cold_pixels(&b);
+            let max_diff = px.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "top restyle differed by {max_diff}");
+            if i == 2 {
+                assert!(st.reused_under, "subsequent top restyle should reuse cached under texture");
+            }
+            _held = Some(b);
+        }
     }
 
     /// A command sharing `cmd`'s data.
@@ -2759,7 +3234,7 @@ mod tests {
             }
         }
         let n = Arc::new(AtomicU32::new(0));
-        let shared = Arc::new(Owned(Counted(n.clone())));
+        let shared = Arc::new(Owned::new(Counted(n.clone())));
         let held = shared.clone();
         drop(shared);
         assert_eq!(n.load(Ordering::Relaxed), 0, "destroyed while a scene still draws it");
