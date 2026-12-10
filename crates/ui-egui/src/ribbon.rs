@@ -4315,7 +4315,7 @@ fn read_budget_menu(app: &mut RustGisApp, ui: &mut Ui) {
         tl!("Whole-Read Memory"),
         setting.map_or_else(|| tl!("Automatic").to_string(), |n| crate::i18n::fmt("{n} MiB", &[("n", &n.to_string())]),)
     );
-    let tip = "Memory cap for reading all features from a source that can be read in chunks.";
+    let tip = "Memory cap for reading all features from a source that can be read in chunks, given up to three-quarters of the memory less what RustGIS holds.";
     big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
         let draft = ui.scope_id().with("whole-read cap");
         if ui.add(egui::Button::selectable(setting.is_none(), tl!("Automatic"))).clicked() {

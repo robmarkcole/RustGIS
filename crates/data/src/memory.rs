@@ -199,9 +199,28 @@ pub fn planned(floor: usize, ceiling: usize, bytes: u64) -> usize {
 /// memory or less held and enough free, it is the share.
 pub fn share(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
     let memory = memory?;
+    room(Some(memory), held, free).map(|room| room.min(memory / SHARE))
+}
+
+/// The most one job the user sized themselves can plan for on a computer with `memory` bytes
+/// (`None`: not known) while `held` bytes are held and `free` bytes are free (`None`: not known):
+/// [`share`] without its quarter, so what is left of [`usable`] after what is held, and no more than
+/// what is free less [`margin`]. A quarter of the memory stays for drawing and the window.
+pub fn room(memory: Option<u64>, held: u64, free: Option<u64>) -> Option<u64> {
+    let memory = memory?;
     let left = usable(Some(memory)).unwrap_or(0).saturating_sub(held);
     let free = free.map_or(u64::MAX, |free| free.saturating_sub(margin(memory)));
-    Some((memory / SHARE).min(left).min(free))
+    Some(left.min(free))
+}
+
+/// [`room`] for this computer now, for the next job the user sized: less the room other such jobs
+/// have reserved ([`Holding::reserve_room`]), as that job would get.
+pub fn room_now() -> Option<u64> {
+    let memory = physical();
+    let free = available();
+    let total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (held, free) = total.for_next_room(free);
+    room(memory, held, free)
 }
 
 /// What is kept free beside a job or an edit's copy on a computer with `memory` bytes, for what
@@ -254,12 +273,25 @@ fn within(share: Option<u64>, floor: usize, ceiling: usize, bytes: u64) -> usize
 /// session for its layers, tables, rasters and Undo history, and for copies still being made.
 // Keep the sum wider than any one contribution, so clamping what readers see still
 // lets a holder take back its full contribution without losing anyone else's.
-static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0 });
+static HELD: Mutex<Accounting> = Mutex::new(Accounting { held: 0, reserved: 0, rooms: 0 });
+
+impl Accounting {
+    /// What the next [`Holding::reserve_room`] counts as held, and what it counts as free of
+    /// `free`: other jobs' reservations come off both.
+    fn for_next_room(&self, free: Option<u64>) -> (u64, Option<u64>) {
+        let held = u64::try_from(self.held.saturating_add(self.rooms)).unwrap_or(u64::MAX);
+        let reserved = u64::try_from(self.reserved.saturating_add(self.rooms)).unwrap_or(u64::MAX);
+        (held, free.map(|free| free.saturating_sub(reserved)))
+    }
+}
 
 struct Accounting {
     held: u128,
     /// Output reserved by active jobs, which may not yet appear in the system's free-memory reading.
     reserved: u128,
+    /// Room reserved by jobs the user sized ([`Holding::reserve_room`]): seen only by the next
+    /// such job, so the reserving job's own planning (its decoders' share) isn't lowered by it.
+    rooms: u128,
 }
 
 /// The memory the process holds now: what every live [`Holding`] says.
@@ -274,6 +306,8 @@ pub fn held() -> u64 {
 pub struct Holding {
     bytes: u64,
     reserved: bool,
+    /// Counted in [`Accounting::rooms`] instead of [`held`].
+    room: bool,
 }
 
 impl Holding {
@@ -310,7 +344,22 @@ impl Holding {
         let bytes = (units as u64).checked_mul(bytes_per_unit)?;
         replace_held(&mut total.held, 0, bytes);
         replace_held(&mut total.reserved, 0, bytes);
-        Some((Self { bytes, reserved: true }, value))
+        Some((Self { bytes, reserved: true, room: false }, value))
+    }
+
+    /// Reserves what `choose` takes of [`room`] for one job the user sized, deciding and reserving
+    /// under one lock as [`Holding::plan`] does, so two such jobs starting together share the room
+    /// instead of each taking all of it. The reservation lowers only the room of the next such job,
+    /// not [`held`], so what the job itself plans meanwhile isn't lowered by it. `None` when the
+    /// memory isn't known.
+    pub fn reserve_room(choose: impl FnOnce(u64) -> u64) -> Option<(Self, u64)> {
+        let memory = physical()?;
+        let free = available();
+        let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (held, free) = total.for_next_room(free);
+        let bytes = choose(room(Some(memory), held, free)?);
+        replace_held(&mut total.rooms, 0, bytes);
+        Some((Self { bytes, reserved: false, room: true }, bytes))
     }
 
     /// Counts `bytes` in place of what this holding counted before.
@@ -318,6 +367,10 @@ impl Holding {
         if bytes != self.bytes {
             let mut total = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let was = std::mem::replace(&mut self.bytes, bytes);
+            if self.room {
+                replace_held(&mut total.rooms, was, bytes);
+                return;
+            }
             replace_held(&mut total.held, was, bytes);
             if self.reserved {
                 replace_held(&mut total.reserved, was, bytes);
@@ -370,6 +423,42 @@ mod tests {
         assert_eq!(within(share(Some(16 * GIB), 12 * GIB, None), 100, 1 << 40, 8), 100, "never below the floor");
         assert_eq!(within(share(None, 12 * GIB, None), 100, 1 << 40, 8), 100);
         assert_eq!(within(share(Some(1024 * GIB), 0, None), 100, 1_000, 8), 1_000);
+    }
+
+    #[test]
+    fn a_job_the_user_sized_keeps_only_the_quarter_for_drawing() {
+        assert_eq!(room(Some(16 * GIB), 0, None), Some(12 * GIB), "three quarters");
+        assert_eq!(room(Some(16 * GIB), 10 * GIB, None), Some(2 * GIB), "less what is held");
+        assert_eq!(room(Some(16 * GIB), 20 * GIB, None), Some(0));
+        assert_eq!(room(Some(8 * GIB), 0, Some(GIB)), Some(GIB - 8 * GIB / 20), "what is free, less the margin");
+        assert_eq!(room(None, 0, None), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_second_job_reserving_room_gets_what_the_first_left() {
+        // Other tests hold memory meanwhile. Read exact totals in their own process.
+        const CHILD: &str = "RUSTGIS_TEST_MEMORY_ROOM";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "memory::tests::a_second_job_reserving_room_gets_what_the_first_left"])
+                .env(CHILD, "1")
+                .env(OVERRIDE, (16 * GIB).to_string())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+            return;
+        }
+        let base = held();
+        let (first, got) = Holding::reserve_room(|room| room.min(8 * GIB)).unwrap();
+        assert_eq!(got, 8 * GIB);
+        assert_eq!(held(), base, "the job's own planning doesn't see it");
+        assert_eq!(room_now(), Some(12 * GIB - base - 8 * GIB), "the next job's does");
+        let (_second, left) = Holding::reserve_room(|room| room).unwrap();
+        assert_eq!(left, 12 * GIB - base - 8 * GIB, "three quarters, less the first's reservation");
+        drop(first);
+        let (_third, again) = Holding::reserve_room(|room| room).unwrap();
+        assert_eq!(again, 8 * GIB, "the first's room is back, the second's still held");
     }
 
     #[test]

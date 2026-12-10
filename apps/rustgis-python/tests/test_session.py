@@ -598,6 +598,19 @@ def test_read_budget_applies_to_the_process_and_restores_after_failed_start(tmp_
     assert rustgis.Session().run("gp.readBudget")["mib"] is None
 
 
+def test_a_read_budget_the_memory_cannot_give_is_said():
+    lowered = "more than this computer can give now"
+    try:
+        s = rustgis.Session(read_budget_mib=1)
+        assert not any(lowered in text for text, _ in s.notices())
+        # Two pebibytes: more than any computer's memory.
+        s = rustgis.Session(read_budget_mib=1 << 31)
+        assert any(lowered in text for text, _ in s.notices())
+        assert s.run("gp.readBudget")["bytes"] < (1 << 31) << 20
+    finally:
+        rustgis.Session().run("gp.readBudget", mib=None)
+
+
 @pytest.mark.parametrize("inner_succeeds", [True, False])
 def test_failed_start_does_not_undo_another_starts_settings(inner_succeeds):
     s = rustgis.Session(threads=2, read_budget_mib=64)

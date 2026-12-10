@@ -36,3 +36,25 @@ fn the_read_budget_option_reaches_whole_chunked_reads() {
         }
     }
 }
+
+#[test]
+fn a_set_read_budget_is_given_up_to_the_room_and_a_lower_one_is_said() {
+    let dir = TempDir::new("read-budget-room");
+    // On a 2 GiB computer Automatic plans for a quarter, 512 MiB; a set cap gets up to three
+    // quarters, 1,536 MiB, less what RustGIS holds.
+    let run = |cap: &str| {
+        command(&dir, &["run", "--no-plugins", "--worldview", "default", "--read-budget-mib", cap, "--cmd", "gp.readBudget"])
+            .env("RUSTGIS_MEMORY_BYTES", (2u64 << 30).to_string())
+            .output()
+            .unwrap()
+    };
+    let lowered = "more than this computer can give now";
+    let out = run("1024");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!(r#""bytes": {}"#, 1u64 << 30)), "the whole cap, past the quarter");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(lowered));
+    let out = run("4096");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("cap of 4096 MiB") && err.matches(lowered).count() == 1, "said once: {err}");
+}

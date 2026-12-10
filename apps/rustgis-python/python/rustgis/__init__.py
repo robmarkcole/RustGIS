@@ -950,10 +950,12 @@ class Session(_Api):
             leaves it as it is, at first the cores up to 16. The same as
             ``s.run("gp.threads", threads=n)``, which also takes ``threads=None`` to go back to
             the default.
-        read_budget_mib: Cap in MiB for complete chunked feature reads. The memory
-            planner can choose a smaller budget. Applies to every session in the
-            process. ``None`` leaves the setting as it is, initially Automatic.
-            Use ``s.run("gp.readBudget", mib=None)`` to restore Automatic.
+        read_budget_mib: Cap in MiB for complete chunked feature reads, given up to
+            three-quarters of the computer's memory less what RustGIS holds, and no more
+            than is free; a larger cap is lowered to that, and ``notices()`` says so.
+            Applies to every session in the process. ``None`` leaves the setting as it
+            is, initially Automatic. Use ``s.run("gp.readBudget", mib=None)`` to restore
+            Automatic.
 
     Example:
         >>> s = rustgis.Session(data=["parcels.gpkg"])
