@@ -919,6 +919,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   90° up), and **Arrowheads** puts heads at its end, its start, both or neither, so any line can
   be an arrow. From a command:
   `layout.addElement={"kind":"arrow","angle":30,"length":60}`, or
+  `layout.addElement={"kind":"line","x":20,"y":120,"length":200}` for a level line 200 mm long (`length`
+  without `angle` follows `dir`, and is not given with `w` or `h`), or
   `layout.update={"element":7,"angle":-90}` to turn one.
 - **Text clipping**: the layout view and PNG, PDF and SVG exports warn when a text element or
   legend title runs off the page or loses lines to its box, or a text element has more lines than

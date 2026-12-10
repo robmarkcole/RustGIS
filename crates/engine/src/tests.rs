@@ -189,6 +189,8 @@ mod layout_sections;
 
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
+#[path = "tests/layout_line_length.rs"]
+mod layout_line_length;
 #[path = "tests/layout_rotation.rs"]
 mod layout_rotation;
 
