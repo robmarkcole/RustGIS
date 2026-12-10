@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 struct NewLayer {
     name: String,
     template: &'static str,
+    add_class_field: bool,
 }
 
 #[derive(Default)]
@@ -456,7 +457,7 @@ fn target_picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
 fn create_layer_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let Some(draft) = &mut app.annotation.new_layer else {
         if ui.button(tl!("Create layer…")).clicked() {
-            app.annotation.new_layer = Some(NewLayer { name: "Annotations".into(), template: "polygons" });
+            app.annotation.new_layer = Some(NewLayer { name: "Annotations".into(), template: "polygons", add_class_field: true });
         }
         return;
     };
@@ -468,6 +469,7 @@ fn create_layer_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 ui.radio_value(&mut draft.template, "polygons", tl!("Polygon"));
                 ui.radio_value(&mut draft.template, "points", tl!("Point"));
             });
+            ui.checkbox(&mut draft.add_class_field, tl!("Add class field"));
             ui.horizontal_wrapped(|ui| {
                 let create = ui.add_enabled(!draft.name.trim().is_empty(), egui::Button::new(tl!("Create"))).clicked();
                 (create, ui.button(tl!("Cancel")).clicked())
@@ -476,7 +478,12 @@ fn create_layer_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
         })
         .inner;
     if create {
-        let params = json!({"template":draft.template,"name":draft.name.trim()});
+        let template = match (draft.template, draft.add_class_field) {
+            ("points", true) => "annotationPoints",
+            ("polygons", true) => "annotationPolygons",
+            (template, _) => template,
+        };
+        let params = json!({"template":template,"name":draft.name.trim()});
         if let Ok(target) = app.run("layer.template", params) {
             app.annotation.new_layer = None;
             let _ = app.run("ui.annotationLayer", target);
@@ -1363,6 +1370,10 @@ mod tests {
         let polygon = h.state().session.active_layer.unwrap();
         let layer = h.state().session.map().layer(polygon).unwrap();
         assert_eq!((layer.name.as_str(), layer.geometry_type()), ("Annotations", GeometryType::Polygon));
+        let class = layer.dataset.field_index("class").unwrap();
+        assert_eq!(layer.dataset.fields[class].ty, rustgis_engine::data::FieldType::Text);
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Class field").value().as_deref(), Some("class"));
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Active class").value().as_deref(), Some("No class default"));
         assert!(!h.state().session.map().editing.settings.enabled);
         h.get_by_label("Enable editing").click();
         h.run();
@@ -1380,6 +1391,8 @@ mod tests {
         assert_eq!(h.state().session.undo_depth(), depth);
 
         click(&mut h, "Create layer…");
+        h.get_by_label("Add class field").click();
+        h.run();
         h.get_by_role_and_label(Role::RadioButton, "Point").click();
         h.run();
         h.get_by_role_and_label(Role::TextInput, "Layer name").focus();
@@ -1391,6 +1404,8 @@ mod tests {
         let app = h.state();
         let point = app.session.map().layer(app.session.active_layer.unwrap()).unwrap();
         assert_eq!((point.name.as_str(), point.geometry_type()), ("Sightings", GeometryType::Point));
+        assert!(point.dataset.field_index("class").is_none());
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Class field").value().as_deref(), Some("No class field"));
         assert_eq!(app.session.tool, Tool::Select);
         assert!(app.session.map().editing.settings.enabled);
         assert_eq!(app.annotation.image, Some(image));
@@ -1398,6 +1413,22 @@ mod tests {
         assert_eq!(app.session.undo_depth(), depth + 1);
         h.state_mut().run("edit.undo", Value::Null).unwrap();
         assert!(h.state().session.map().layer_by_name("Sightings").is_none());
+
+        // A fresh form defaults back to checked and never carries a class value to the new target.
+        h.state_mut().run("ui.annotationLayer", json!({"layer":polygon})).unwrap();
+        h.state_mut().run("ui.annotationClass", json!({"value":"building"})).unwrap();
+        h.run();
+        let depth = h.state().session.undo_depth();
+        click(&mut h, "Create layer…");
+        h.get_by_role_and_label(Role::RadioButton, "Point").click();
+        h.run();
+        click(&mut h, "Create");
+        let app = h.state();
+        let point = app.session.map().layer(app.session.active_layer.unwrap()).unwrap();
+        assert_eq!(point.geometry_type(), GeometryType::Point);
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Class field").value().as_deref(), Some("class"));
+        assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Active class").value().as_deref(), Some("No class default"));
+        assert_eq!(app.session.undo_depth(), depth + 1);
     }
     #[test]
     fn annotation_grid_refused_gestures_notify_with_shape_details_collapsed() {
