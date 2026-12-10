@@ -1645,6 +1645,59 @@ fn path_mode_file_parameters_hand_process_tools_the_path_unread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn folder_and_save_parameters_hand_process_tools_a_path() {
+    let params = |m: &mut Value, folder: Value, save: Value| m["tools"][2]["params"] = json!([folder, save]);
+    let folder = json!({"name": "models", "label": "Models", "kind": "folder"});
+    let save = json!({"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"});
+    // Only a process plugin with `files` declares them.
+    for (one, said) in [(&folder, "is a folder, which only"), (&save, "mode 'save'")] {
+        let mut wasm: Value = serde_json::from_str(&testing::manifest("save-param", &["files"])).unwrap();
+        wasm["tools"][2]["params"] = json!([one]);
+        assert!(Manifest::parse(&wasm.to_string()).unwrap_err().contains(said), "{one}");
+    }
+    let mut m: Value = serde_json::from_str(&testing::process_manifest("save-param", &["files"], &["prog".into()])).unwrap();
+    params(&mut m, folder.clone(), save.clone());
+    let parsed = Manifest::parse(&m.to_string()).unwrap();
+    let mut bad = m.clone();
+    bad["permissions"] = json!([]);
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("'files' permission"));
+    // A save default is a file name, not a place.
+    for default in [json!("out/result.gpkg"), json!("..\\result.gpkg"), json!(".."), json!(""), json!(7)] {
+        let mut bad = m.clone();
+        bad["tools"][2]["params"][1]["default"] = default.clone();
+        assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("file name"), "{default}");
+    }
+    let decl = parsed.tools.iter().find(|t| t.id == "r").unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-test-save-param-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let there = dir.join("there.gpkg");
+    std::fs::write(&there, b"x").unwrap();
+    let text = |p: &std::path::Path| p.display().to_string();
+    let run = |models: Value, out: Value| crate::tools::request(decl, &json!({"models": models, "out": out}), Default::default());
+    // A new file and an existing one pass as full paths, with nothing read or created.
+    let new = dir.join("new.gpkg");
+    for out in [&new, &there] {
+        let r = run(json!(text(&dir)), json!(text(out))).unwrap();
+        assert_eq!((r["params"]["models"].as_str(), r["params"]["out"].as_str()), (Some(text(&dir).as_str()), Some(text(out).as_str())));
+        assert!(r.get("files").is_none());
+    }
+    assert!(!new.exists());
+    let r = run(json!("src"), json!("new.gpkg")).unwrap();
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(r["params"]["models"], text(&here.join("src")));
+    assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    // A folder that isn't one: missing, a file, not text.
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7)] {
+        assert!(run(models.clone(), Value::Null).unwrap_err().starts_with("Models: "), "{models}");
+    }
+    // A destination that can't be written: a folder, a missing folder, a trailing separator.
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7)] {
+        assert!(run(Value::Null, out.clone()).unwrap_err().starts_with("Out: "), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------
 // process plugins
 

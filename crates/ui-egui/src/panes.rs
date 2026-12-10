@@ -4638,7 +4638,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             None => {
                 let mut v = cur;
+                let plugin_param = plugin_tool.then(|| rustgis_engine::plugins::tools::path_param(spec.id, p.name)).flatten();
+                let saves = matches!(p.kind, ParamKind::SaveFile { .. })
+                    || plugin_param.as_ref().is_some_and(|d| d.mode == rustgis_engine::plugins::manifest::FileMode::Save);
                 let hint = match p.kind {
+                    _ if plugin_param.as_ref().is_some_and(|d| d.kind == "folder") => tl!("folder path"),
                     ParamKind::Number => tl!("number"),
                     ParamKind::Path => tl!("file path"),
                     ParamKind::SaveFile { .. } if cfg!(target_arch = "wasm32") => tl!("File name"),
@@ -4654,8 +4658,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     // One row: the path box takes what the button leaves.
                     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
                     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        browse =
-                            ui.button(if matches!(p.kind, ParamKind::SaveFile { .. }) { tl!("Save As") } else { tl!("Browse") }).clicked();
+                        browse = ui.button(if saves { tl!("Save As") } else { tl!("Browse") }).clicked();
                         ui.add(egui::TextEdit::singleline(&mut v).hint_text(hint).desired_width(f32::INFINITY))
                             .on_hover_text(tl!(p.label))
                             .changed()
@@ -4694,7 +4697,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             #[cfg(target_arch = "wasm32")]
             let _ = ext;
         } else {
-            browse_file(app, spec.id, param);
+            browse_file(app, spec.id, param, tl!(p.label));
         }
     }
     ui.add_space(8.0);
@@ -4854,10 +4857,52 @@ fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// Picks a file for a tool's file parameter: its path on the desktop, and in the browser, which
-/// has no paths, the file itself (it arrives in [`received_file`]).
-fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str) {
-    let exts = rustgis_engine::plugins::tools::file_extensions(tool, param);
+/// The name Save As starts with: what's typed, else the plugin's suggestion.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_name(typed: Option<&String>, default: Option<&str>, exts: &[&str]) -> String {
+    // A pick leaves the whole path in the box; the dialog takes only a name.
+    let typed = typed.and_then(|v| std::path::Path::new(v.trim()).file_name()).and_then(|n| n.to_str());
+    typed.map(str::to_string).unwrap_or_else(|| match default {
+        Some(name) => name.to_string(),
+        None => exts.first().map_or_else(|| "output".to_string(), |e| format!("output.{e}")),
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn save_as_starts_with_a_file_name() {
+    let typed = |t: &str| save_name(Some(&t.to_string()), Some("result.gpkg"), &["gpkg"]);
+    // A box a pick filled holds the whole path; the dialog takes a name.
+    let picked = std::env::temp_dir().join("out.gpkg").display().to_string();
+    assert_eq!(typed(&picked), "out.gpkg");
+    assert_eq!(typed("mine.gpkg"), "mine.gpkg");
+    assert_eq!(typed("  "), "result.gpkg");
+    assert_eq!(save_name(None, None, &["gpkg"]), "output.gpkg");
+    assert_eq!(save_name(None, None, &[]), "output");
+}
+
+/// Picks what a tool's path parameter names: its path on the desktop, and in the browser, which
+/// has no paths, the file itself (it arrives in [`received_file`]). A plugin's folder or file to
+/// write opens the folder or Save As picker; only process plugins have those, so desktop only.
+fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, label: &str) {
+    let decl = rustgis_engine::plugins::tools::path_param(tool, param);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(d) = decl.as_ref().filter(|d| d.kind == "folder" || d.mode == rustgis_engine::plugins::manifest::FileMode::Save) {
+        let picked = if d.kind == "folder" {
+            crate::dialogs::pick_folder()
+        } else {
+            let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
+            let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
+            crate::dialogs::pick_save(&name, &exts, label)
+        };
+        if let Some(path) = picked {
+            app.gp.values.insert(param, path);
+        }
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = label;
+    let exts = decl.map(|d| d.extensions).unwrap_or_default();
     if let Some(open) = &app.services.open_async {
         app.gp.pending_file = Some((tool, param));
         open(&format!("{}{}", crate::TOOL_FILE_PURPOSE, exts.join(",")));
@@ -10500,6 +10545,56 @@ pub(crate) mod tests {
         assert!(slot.is_poisoned());
         assert_eq!(take(&slot), Some(7));
         assert_eq!(take(&slot), None, "taken once");
+    }
+
+    /// A process plugin's folder and Save As parameters open their pickers; a `save` default
+    /// only names the picker's file, and a cancelled picker changes nothing (#3382).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_tool_picks_a_folder_and_a_file_to_write() {
+        use egui_kittest::kittest::Queryable;
+        // The plugin is loaded for the whole process: in its own, so that a test counting the
+        // tools doesn't see it come in between reads.
+        if crate::isolate_account_test("panes::tests::a_plugin_tool_picks_a_folder_and_a_file_to_write") {
+            return;
+        }
+        use rustgis_engine::plugins;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m: Value = serde_json::from_str(&plugins::testing::process_manifest("pick-paths", &["files"], &["prog".into()])).unwrap();
+        m["tools"] = json!([{"id": "c", "name": "Convert", "params": [
+            {"name": "models", "label": "Models", "kind": "folder"},
+            {"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"},
+        ]}]);
+        std::fs::write(dir.path().join("plugin.json"), m.to_string()).unwrap();
+        plugins::load(plugins::Package::from_dir(dir.path()).unwrap(), "test").unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.gp.open", json!({"tool": "plugin:pick-paths/c"})).unwrap();
+        assert_eq!(app.gp.values.get("out"), None, "a save default is not a value");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 800.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let t = Tokens::get(ui.ctx());
+                geoprocessing(app, ui, &t);
+            },
+            app,
+        );
+        h.run_steps(3);
+        // Cancelled, then answered.
+        h.get_by_label("Save As").click();
+        h.run_steps(3);
+        assert_eq!(h.state().gp.values.get("out"), None);
+        for (button, name, path) in [("Browse", "models", "/models"), ("Save As", "out", "/out.gpkg")] {
+            crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.to_string()));
+            h.get_by_label(button).click();
+            h.run_steps(3);
+            assert_eq!(h.state().gp.values.get(name).map(String::as_str), Some(path));
+        }
+        plugins::unload("pick-paths");
     }
 
     /// Run starts a built-in tool on a thread of its own: the pane shows it running, with Cancel,

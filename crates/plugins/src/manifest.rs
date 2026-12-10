@@ -109,6 +109,8 @@ pub enum FileMode {
     /// The file's full path, unread and of any size: process plugins only, which read it
     /// themselves (#1438).
     Path,
+    /// The full path of a file to write, which needn't exist: process plugins only (#3382).
+    Save,
 }
 
 impl FileMode {
@@ -233,11 +235,13 @@ pub struct ParamDecl {
     pub name: String,
     pub label: String,
     /// `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `field`, `numericField`, `number`,
-    /// `text`, `choice`, `bool` or `file` (needs the `files` permission).
+    /// `text`, `choice`, `bool`, `file` or, for a process plugin's tool, `folder` (the last two
+    /// need the `files` permission).
     pub kind: String,
     #[serde(default)]
     pub required: bool,
-    /// The default value (any JSON).
+    /// The default value (any JSON). For `file` in `save` mode, only the file name the Save As
+    /// picker starts with: no run takes it as a value.
     #[serde(default)]
     pub default: Option<serde_json::Value>,
     /// For `choice`: the choices.
@@ -246,7 +250,8 @@ pub struct ParamDecl {
     /// For `file`: the extensions the file picker offers (`nc`, `tif`); empty for any file.
     #[serde(default)]
     pub extensions: Vec<String>,
-    /// For `file`: whether the tool gets the file's contents (the default) or its path.
+    /// For `file`: whether the tool gets the file's contents (the default), the path of a file to
+    /// read, or the path of one to write.
     #[serde(default, skip_serializing_if = "FileMode::is_contents")]
     pub mode: FileMode,
     #[serde(default)]
@@ -320,7 +325,7 @@ pub enum Entry<'a> {
 
 /// The parameter kinds a tool may use.
 pub const PARAM_KINDS: &[&str] =
-    &["layer", "vectorLayer", "polygonLayer", "pointLayer", "field", "numericField", "number", "text", "choice", "bool", "file"];
+    &["layer", "vectorLayer", "polygonLayer", "pointLayer", "field", "numericField", "number", "text", "choice", "bool", "file", "folder"];
 
 /// The field kinds a command's dialog may use: a tool's, raster layers (a command reads layers
 /// itself, by name, so a dialog can offer rasters too) and tables (`table`: a standalone table, or
@@ -846,16 +851,27 @@ impl Manifest {
             for c in &p.choices {
                 check_text("choice", c, true)?;
             }
-            // A file parameter hands the tool a file's contents: only with `files`.
-            if p.kind == "file" && !self.has(Permission::Files) {
-                return Err(format!("plugin.json: {owner}: '{}' is a file, which needs the 'files' permission", p.name));
+            // A file or folder parameter hands the tool what is on disk: only with `files`.
+            if matches!(p.kind.as_str(), "file" | "folder") && !self.has(Permission::Files) {
+                return Err(format!("plugin.json: {owner}: '{}' is a {}, which needs the 'files' permission", p.name, p.kind));
             }
             // A path is only of use to a program that can open it.
-            if p.mode == FileMode::Path && (p.kind != "file" || self.runtime != Runtime::Process) {
+            if p.mode != FileMode::Contents && (p.kind != "file" || self.runtime != Runtime::Process) {
+                let mode = if p.mode == FileMode::Save { "save" } else { "path" };
                 return Err(format!(
-                    "plugin.json: {owner}: '{}' has mode 'path', which only a process plugin's file parameter can have",
+                    "plugin.json: {owner}: '{}' has mode '{mode}', which only a process plugin's file parameter can have",
                     p.name
                 ));
+            }
+            if p.kind == "folder" && self.runtime != Runtime::Process {
+                return Err(format!("plugin.json: {owner}: '{}' is a folder, which only a process plugin's tool can take", p.name));
+            }
+            // The picker's starting name, not a place: a folder in it would be one nobody picked.
+            if p.mode == FileMode::Save
+                && let Some(d) = &p.default
+                && !d.as_str().is_some_and(|n| !matches!(n, "" | "." | "..") && !n.contains(['/', '\\']))
+            {
+                return Err(format!("plugin.json: {owner}: '{}' has a default that isn't a file name", p.name));
             }
             if p.extensions.len() > MAX_EXTENSIONS
                 || p.extensions.iter().any(|e| e.is_empty() || e.len() > 16 || !e.chars().all(|c| c.is_ascii_alphanumeric()))
