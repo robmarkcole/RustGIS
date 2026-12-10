@@ -5,7 +5,7 @@ use super::*;
 /// A map layout with a legend of its own; the legend's element id.
 fn keyed(params: Value) -> (Session, u64) {
     let mut s = world();
-    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    map_layout(&mut s);
     let mut p = params;
     p["kind"] = json!("legend");
     p["title"] = json!("Key");

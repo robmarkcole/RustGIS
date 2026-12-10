@@ -5,7 +5,7 @@ use super::*;
 /// A map layout with a scale bar of its own; the bar's element id.
 fn barred(params: Value) -> (Session, u64) {
     let mut s = world();
-    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    map_layout(&mut s);
     let mut p = params;
     p["kind"] = json!("scaleBar");
     let id = s.run("layout.addElement", &p).unwrap()["element"].as_u64().unwrap();

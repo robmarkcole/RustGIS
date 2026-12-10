@@ -5,7 +5,7 @@ use super::*;
 /// A map layout with a north arrow of its own; the arrow's element id.
 fn arrowed(params: Value) -> (Session, u64) {
     let mut s = world();
-    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    map_layout(&mut s);
     let mut p = params;
     p["kind"] = json!("northArrow");
     let id = s.run("layout.addElement", &p).unwrap()["element"].as_u64().unwrap();
