@@ -4441,9 +4441,11 @@ mod tests {
         ] {
             let params = json!({"url": url, "crs": crs});
             for (command, needs) in ["layer.addUrl", "layer.addDownload"].into_iter().zip(needs) {
-                let expected = needs.then(|| json!([crate::project::LIDAR_CRS_OVERRIDE]));
+                // A sniffed address may be an ASCII grid too (`ascii-grid-crs`): only LiDAR's is checked here.
                 for saved in saved_requires_of_inline(command, &params) {
-                    assert_eq!(saved, expected, "{command} {params}");
+                    let lidar =
+                        saved.as_ref().and_then(Value::as_array).is_some_and(|r| r.contains(&json!(crate::project::LIDAR_CRS_OVERRIDE)));
+                    assert_eq!(lidar, needs, "{command} {params}: {saved:?}");
                 }
             }
         }
