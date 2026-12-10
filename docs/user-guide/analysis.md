@@ -531,6 +531,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
 | Check DEM | `checkDem` | Analysis › Terrain |
+| Flowpath Characteristics | `flowpathCharacteristics` | Analysis › Terrain |
 | Texture Shading | `textureShading` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
@@ -2726,6 +2727,38 @@ counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the ste
 of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
 pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
 no spikes or pits. On the desktop it runs in the background with progress and Cancel.
+
+## Flowpath characteristics
+
+**Flowpath Characteristics** (`flowpathCharacteristics`) measures the 10-85 and centroidal flowpaths of
+a layer of longest flowpaths, as HEC-HMS's Basin Characteristics defines them, from an elevation
+model. In the GeoLibre suite, fill the model's depressions (Fill Depressions), then run Longest
+Flowpath to make the lines. Give this tool that line layer (`flowpath`), the filled model (`input`,
+and its `band`) and, for the centroidal flowpath, the basins as polygons (`basins`).
+
+It writes a line layer with up to three rows for each flowpath, with `source` (the flowpath's row,
+from 1), `kind`, `LENGTH` in metres, `UP_ELEV` and `DN_ELEV` (the heights at the upstream and
+downstream ends of the row) and `AVG_SLOPE`, the fall over the length in percent. The rows are
+`longest` (the whole flowpath), `10-85` (from 10% to 85% of its length, measured from the outlet)
+and, with `basins`, `centroidal` (from the outlet to the point on the flowpath nearest the centroid
+of the basin that holds the flowpath's midpoint). The names and units follow the Python in
+[#3084](https://github.com/opengeos/RustGIS/issues/3084).
+
+Each flowpath is turned to run from its outlet, its end with the lower height, and measured along
+the line on the WGS 84 ellipsoid, so a length in metres doesn't depend on the line's or the model's
+coordinate system (a length measured in a projected plane differs by the projection's scale).
+Heights are those of the cell under each vertex, read as metres and interpolated along the line
+between vertices; the model is not resampled. The basin's centroid is taken in longitude and
+latitude, which is close for a basin well under a few degrees wide, and the nearest point on the
+flowpath is found on the ellipsoid, along each segment's geodesic.
+
+What can't be measured is left out and counted: a feature that isn't one line of two or more
+points, one wider than 180° of longitude, with no length, with fewer than two points on the model,
+or as high at both ends; a segment whose height is off the model or no-data; a flowpath in no
+basin, in a basin wider than 180° of longitude, or whose nearest point to the centroid is the outlet. A basin with no geometry, or with a coordinate that isn't a number, is left out and counted; heights read from an overview of the model, or interpolated at a row's end across no-data cells, are said as approximations. The tool says when a segment doesn't
+fall toward its outlet (a model whose depressions aren't filled), and refuses when nothing could be
+measured. Only the selected features are measured when some are selected. On the desktop it runs in
+the background with progress and Cancel.
 
 ## Texture shading
 

@@ -527,6 +527,7 @@ pub(super) fn long_commands(boundaries: bool) {
         ("kriging", json!({"input": "Cities", "field": "pop_max", "pixelSize": if boundaries { 0.01 } else { 1.0 }})),
         ("tabulateArea", json!({"raster": dem, "zones": "Countries"})),
         ("checkDem", json!({"input": dem})),
+        ("flowpathCharacteristics", json!({"flowpath": "Rivers", "input": dem, "basins": "Countries"})),
         ("textureShading", json!({"input": dem})),
         ("tabulateIntersection", json!({"zones": "Countries", "classes": "Squares", "includeEmptyZones": true})),
         ("serviceArea", json!({"network": "Rivers", "facilities": "Cities", "breaks": "50", "snapDistance": 100000})),

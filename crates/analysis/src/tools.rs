@@ -3,6 +3,7 @@
 mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
+mod flowpath;
 mod geometry;
 mod network_analysis;
 mod repair_geometry;
@@ -1217,6 +1218,41 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output point layer name." },
         ],
         run: check_dem::run,
+    },
+    ToolSpec {
+        id: "flowpathCharacteristics",
+        name: "Flowpath Characteristics",
+        toolbox: "Analysis › Terrain",
+        summary: "Measures the 10-85 segment and, with the basins, the centroidal segment of each longest flowpath: length, upstream and downstream heights and average slope, read from an elevation model.",
+        params: &[
+            P {
+                name: "flowpath",
+                label: "Longest Flowpath",
+                kind: K::VectorLayer,
+                required: true,
+                default: "",
+                help: "The line layer of longest flowpaths, one single-part line per basin (such as the output of GeoLibre's Longest Flowpath). Each is measured on its own, from its lower end, the outlet. Only the selected features when some are selected.",
+            },
+            P {
+                name: "input",
+                label: "Elevation Raster",
+                kind: K::RasterLayer,
+                required: true,
+                default: "",
+                help: "The elevation model the heights are read from. Fill its depressions first (GeoLibre's Fill Depressions), so a flowpath falls all the way to its outlet. Heights are read as metres.",
+            },
+            P { name: "band", label: "Band", kind: K::Number, required: false, default: "1", help: "1-based band of elevations." },
+            P {
+                name: "basins",
+                label: "Basins",
+                kind: K::PolygonLayer,
+                required: false,
+                default: "",
+                help: "Basin polygons, for the centroidal flowpath. Each flowpath goes with the basin holding its midpoint, and its centroidal flowpath runs from the outlet to the point on it nearest that basin's centroid. Left out, only the longest and 10-85 flowpaths are written.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output line layer name." },
+        ],
+        run: flowpath::run,
     },
     ToolSpec {
         id: "textureShading",
@@ -12973,7 +13009,8 @@ mod tests {
             // Check DEM and Texture Shading read only a raster, which `inputs()` doesn't hold, so
             // they stop before they make anything: they are still run, to write nothing, but
             // aren't counted among those expected to run (with them, fewer than half would).
-            tested += usize::from(!matches!(spec.id, "checkDem" | "textureShading"));
+            // Flowpath Characteristics also needs an elevation raster, so it stops there too.
+            tested += usize::from(!matches!(spec.id, "checkDem" | "flowpathCharacteristics" | "textureShading"));
             let mut p = serde_json::Map::new();
             for param in spec.params {
                 let value = match serde_json::from_str::<serde_json::Value>(param.default) {
