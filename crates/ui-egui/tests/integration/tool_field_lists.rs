@@ -109,6 +109,25 @@ fn merge_rules_offer_join_fields_and_text_rules_and_preserve_delimiter() {
 }
 
 #[test]
+fn spatial_join_fields_to_add_offer_join_fields_and_run_with_the_list() {
+    let mut h = harness("spatialJoin", json!({"target":"Target", "join":"Records"}));
+    h.get_by_label("Add field").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Field").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("amount").is_some());
+    assert!(h.query_by_label("target_only").is_none());
+    h.get_by_label("category").click();
+    h.run_steps(2);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&h.state().gp.values["fields"]).unwrap(), json!(["category"]));
+    click_run(&mut h);
+    let history = h.state().session.project.gp_history.last().unwrap();
+    assert_eq!(history.params["fields"], json!(["category"]));
+    let out = &h.state().session.map().layer_by_name("Target_SpatialJoin").unwrap().dataset;
+    assert_eq!(out.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["target_only", "join_count", "join_category"]);
+}
+
+#[test]
 fn pivot_row_fields_can_be_added_reordered_and_removed() {
     let mut h = harness("pivotTable", json!({"input":"Records", "fields":"region"}));
     h.get_by_label("Add field").click();

@@ -998,6 +998,14 @@ pub static TOOLS: &[ToolSpec] = &[
                 help: "Prefix added to join feature fields to avoid collision.",
             },
             P {
+                name: "fields",
+                label: "Fields to Add",
+                kind: K::Fields { input: "join" },
+                required: false,
+                default: "",
+                help: "The join features' fields to add, in this order. Leave empty to add them all. When some are listed, a field with a merge rule must be one of them. Scripts and the AI Assistant can give several fields as a list.",
+            },
+            P {
                 name: "merge",
                 label: "Merge Rules",
                 kind: K::FieldStatistics { input: "join", statistics: crate::StatisticList::Merge },
@@ -9401,6 +9409,13 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     if op_many && !merges.is_empty() {
         return Err("Merge rules apply to Join one to one (one to many keeps each match)".into());
     }
+    // The join fields added, in order: the ones listed, or every one when none are (#4123).
+    let listed = key_fields(join, p.get("fields"), "Join field")?;
+    let chosen: Vec<usize> = if listed.is_empty() { (0..join.fields.len()).collect() } else { listed };
+    if let Some(m) = merges.iter().find(|m| !chosen.contains(&m.field)) {
+        let name = join.fields.get(m.field).map_or("", |f| f.name.as_str());
+        return Err(format!("the merge rule for '{name}' needs '{name}' in Fields to Add (`fields`)"));
+    }
     // For each merge rule, the targets whose sum went past the 64-bit range, the matched numbers it
     // left out, and the targets whose result came out rounded from a whole number past 2^53.
     let mut overflowed = vec![0usize; merges.len()];
@@ -9459,8 +9474,10 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     let count_field_name = unique_field(&out, "join_count");
     out.fields.push(Field::new(count_field_name, FieldType::Integer));
 
-    let mut join_field_indices = Vec::with_capacity(join.fields.len());
-    for (orig_idx, jf) in join.fields.iter().enumerate() {
+    // `chosen` holds the join layer's own fields, so each one gets an output field.
+    let mut join_field_indices = Vec::with_capacity(chosen.len());
+    for orig_idx in chosen {
+        let Some(jf) = join.fields.get(orig_idx) else { continue };
         let raw = if prefix.is_empty() { jf.name.clone() } else { format!("{prefix}{}", jf.name) };
         let name = unique_field(&out, &raw);
         let ty = merges.iter().find(|m| m.field == orig_idx).map_or(jf.ty, |m| m.field_type(jf.ty));
@@ -9473,7 +9490,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     }
 
     let target_fields_len = target.fields.len();
-    let join_fields_len = join.fields.len();
+    let join_fields_len = join_field_indices.len();
 
     let index = ExtentIndex::new(join_geoms.iter().map(|j| j.ext));
     let nearby = Nearby { feats: &join_geoms, index: &index };
@@ -18841,6 +18858,82 @@ mod tests {
             Value::Text(t) => Some(t.clone()),
             _ => None,
         }
+    }
+
+    /// Spatial Join adds only the join fields listed in `fields`, in their order, for one to one,
+    /// one to many and merge rules, and every field when the list is left out or empty (#4123).
+    #[test]
+    fn spatial_join_adds_the_listed_fields() {
+        let mut polys = Dataset::new(
+            "polys",
+            GeometryType::Polygon,
+            vec![Field::new("k", FieldType::Text), Field::new("pop", FieldType::Integer), Field::new("label", FieldType::Text)],
+        );
+        polys.push(Some(sq(0.0, 0.0, 2.0)), vec![Value::Text("a".into()), Value::Int(10), Value::Text("A".into())]);
+        polys.push(Some(sq(1.0, 0.0, 2.0)), vec![Value::Text("b".into()), Value::Int(5), Value::Text("B".into())]);
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text), Field::new("k", FieldType::Text)]);
+        pts.push(Some(Geometry::Point(Coord::new(1.5, 1.0))), vec![Value::Text("both".into()), Value::Text("orig".into())]);
+        pts.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Text("first".into()), Value::Text("orig".into())]);
+        pts.push(Some(Geometry::Point(Coord::new(50.0, 50.0))), vec![Value::Text("outside".into()), Value::Text("orig".into())]);
+        let m = Map(HashMap::from([("polys".to_string(), polys), ("pts".to_string(), pts)]));
+        let run = |extra: serde_json::Value| {
+            let mut p = serde_json::json!({"target": "pts", "join": "polys"});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            crate::run("spatialJoin", &m, &p).map(layer)
+        };
+        let names = |ds: &Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+
+        // Listed fields come in the list's order, and a field left out no longer clashes.
+        let ds = run(serde_json::json!({"fields": ["POP", "k"], "prefix": ""})).unwrap();
+        assert_eq!(names(&ds), ["name", "k", "join_count", "pop", "k_2"]);
+        assert_eq!(ds.features.len(), 3);
+        assert_eq!((ds.value(1, 3), ds.value(1, 4)), (&Value::Int(10), &Value::Text("a".into())));
+        // An unmatched target gets one empty value per listed field.
+        assert_eq!(ds.features.row(2).map(|f| f.values().len()), Some(5));
+        assert_eq!((ds.value(2, 2), ds.value(2, 3), ds.value(2, 4)), (&Value::Int(0), &Value::Null, &Value::Null));
+
+        // One field's name, as text with spaces around it.
+        let ds = run(serde_json::json!({"fields": " label "})).unwrap();
+        assert_eq!(names(&ds), ["name", "k", "join_count", "join_label"]);
+        assert_eq!(ds.value(1, 3), &Value::Text("A".into()));
+
+        // Left out, null, empty text and an empty list all add every field, as before.
+        let all = ["name", "k", "join_count", "join_k", "join_pop", "join_label"];
+        for empty in [
+            serde_json::json!({}),
+            serde_json::json!({"fields": null}),
+            serde_json::json!({"fields": ""}),
+            serde_json::json!({"fields": []}),
+        ] {
+            assert_eq!(names(&run(empty.clone()).unwrap()), all, "{empty}");
+        }
+
+        // One to many: a row for each match, with the listed fields only.
+        let ds = run(serde_json::json!({"fields": ["label"], "operation": "Join one to many"})).unwrap();
+        assert_eq!(names(&ds), ["name", "k", "join_count", "join_label"]);
+        assert_eq!(ds.features.len(), 4);
+        assert_eq!(ds.features.row(3).map(|f| f.values().len()), Some(4));
+
+        // Merge rules on listed fields; a target without matches counts 0.
+        let ds =
+            run(serde_json::json!({"fields": ["pop", "k"], "merge": [{"field": "pop", "rule": "sum"}, {"field": "k", "rule": "count"}]}))
+                .unwrap();
+        assert_eq!(names(&ds), ["name", "k", "join_count", "join_pop", "join_k"]);
+        assert_eq!((ds.value(0, 3), ds.value(0, 4)), (&Value::Int(15), &Value::Int(2)));
+        assert_eq!((ds.value(2, 3), ds.value(2, 4)), (&Value::Null, &Value::Int(0)));
+
+        // A merge rule on a field left out of the list, and bad lists, are refused.
+        let refused = |extra: serde_json::Value| run(extra).err().unwrap_or_default();
+        assert_eq!(
+            refused(serde_json::json!({"fields": ["k"], "merge": [{"field": "Pop", "rule": "sum"}]})),
+            "the merge rule for 'pop' needs 'pop' in Fields to Add (`fields`)"
+        );
+        assert_eq!(refused(serde_json::json!({"fields": ["k", "zzz"]})), "no field named 'zzz'");
+        assert_eq!(refused(serde_json::json!({"fields": ["k", "K"]})), "join field 'K' is listed twice");
+        assert_eq!(refused(serde_json::json!({"fields": false})), "Join field must be a field name or a list of them");
+        assert_eq!(refused(serde_json::json!({"fields": ["k", 3]})), "Join fields must be field names");
     }
 
     #[test]

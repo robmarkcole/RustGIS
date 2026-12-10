@@ -1060,6 +1060,12 @@ that target (one at most for Largest overlap and Closest), and prefix joined fie
 values null; choose **Keep only matching** to drop those targets. Selections in both layers are
 honoured.
 
+`fields` lists the join fields to add, in the order given, such as `["name"]` or `"name"` for
+one; left out or empty, every join field is added. When fields are listed, a field with a merge
+rule must be one of them. With an empty `prefix`, a joined field named like a target field gets a
+suffix (`scalerank_2`), so listing only the fields you need can also avoid those. In the Tools
+pane, use **Add field** under **Fields to Add**.
+
 In a one-to-one join, `merge` combines the values of all the matches instead of taking the
 first: a list such as `[{"field": "units", "rule": "sum"}, {"field": "name", "rule": "join",
 "delimiter": "; "}]` naming join fields. The rules are `first` (the default for fields without a
