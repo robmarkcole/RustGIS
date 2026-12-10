@@ -8167,6 +8167,17 @@ pub(crate) fn finish_window(
 /// and in the wait on their tiles. Making the raster, once the values are in, doesn't look.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::AtomicBool) -> Result<WindowRaster, String> {
+    read_window_raster_admitted(asked, stop, &|_, _| Ok(()))
+}
+
+/// [`read_window_raster`], `admit` asked once the header has placed the window, with its cells and
+/// bands, before any value is read: for a caller that holds several windows at once.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_window_raster_admitted(
+    asked: &WindowAsked,
+    stop: &std::sync::atomic::AtomicBool,
+    admit: &dyn Fn(u64, usize) -> Result<(), String>,
+) -> Result<WindowRaster, String> {
     use crate::render::rustgis_tiles::cog;
     // The address fetched (wrapped when read anonymously, [`window_settled`]) and the one said.
     let fetch = asked.url.as_str();
@@ -8178,6 +8189,8 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
     let info = cog::window_info_until(fetch, stop).map_err(named)?;
     let plan = plan_window(asked, info.clone())?;
     let (count, level, (c0, c1), (r0, r1), step) = (plan.count, plan.level, plan.columns, plan.rows, plan.step);
+    let side = |a: u32, b: u32| u64::from(b.saturating_sub(a).div_ceil(step.max(1)));
+    admit(side(c0, c1).saturating_mul(side(r0, r1)), count)?;
     // One read a batch of bands (their tiles asked for together, so a file of many bands stored
     // apart isn't read one band after another), each waiting up to two minutes a band
     // ([`batch_wait`]); no batch is started once five minutes are up (the header's read counted),

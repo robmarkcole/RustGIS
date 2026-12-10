@@ -149,6 +149,8 @@ mod spectralui;
 mod splitwindow;
 mod sqlbox;
 mod sqlpane;
+#[cfg(not(target_arch = "wasm32"))]
+mod stacformula;
 mod stacui;
 mod table;
 mod textform;
@@ -9091,6 +9093,9 @@ impl RustGisApp {
         // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
+        // The Custom formula dialog of a STAC card: its own window, open while its listing is.
+        #[cfg(not(target_arch = "wasm32"))]
+        stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
