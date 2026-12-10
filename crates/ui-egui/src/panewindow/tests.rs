@@ -24,6 +24,10 @@ struct Windows {
     passes: HashMap<ViewportId, usize>,
     /// What the frames asked of the windows.
     asked: Vec<(ViewportId, ViewportCommand)>,
+    /// The events each window is given on its next pass.
+    events: HashMap<ViewportId, Vec<egui::Event>>,
+    /// The widgets each window showed screen readers in its last pass.
+    access: HashMap<ViewportId, egui::accesskit::TreeUpdate>,
 }
 
 thread_local! {
@@ -42,16 +46,17 @@ fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
 fn system_windows() {
     egui::Context::set_immediate_viewport_renderer(|ctx, mut window| {
         let id = window.ids.this;
-        let close = WINDOWS.with_borrow_mut(|w| {
+        let (close, events) = WINDOWS.with_borrow_mut(|w| {
             let close = w.close.contains(&id);
             w.close.retain(|c| *c != id);
-            close
+            (close, w.events.remove(&id).unwrap_or_default())
         });
         let size = window.builder.inner_size.unwrap_or(egui::vec2(420.0, 640.0));
         let mut input = egui::RawInput {
             viewport_id: id,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             focused: true,
+            events,
             ..Default::default()
         };
         let mut info = egui::ViewportInfo { focused: Some(true), ..Default::default() };
@@ -66,6 +71,9 @@ fn system_windows() {
             let drawn = w.texts.entry(id).or_default();
             drawn.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, drawn));
+            if let Some(tree) = out.platform_output.accesskit_update.take() {
+                w.access.insert(id, tree);
+            }
         });
     });
 }
@@ -501,5 +509,230 @@ fn a_query_counted_in_its_window_lands() {
             h.step();
         }
         assert!(shown(&h), "the count lands, system windows: {system}");
+    }
+}
+
+/// Colour drags in a pane's system window (#4084). A module of its own under `cfg(test)`, so its
+/// helpers can unwrap as tests do.
+#[cfg(test)]
+mod colour_drags {
+    use super::*;
+
+    const SYMBOLOGY: usize = 1;
+    const LABELING: usize = 2;
+
+    type Rgba = rustgis_engine::map::Rgba;
+
+    /// The app as it draws a frame, with system windows, `app` in it.
+    fn app_harness(app: RustGisApp) -> Harness<'static, RustGisApp> {
+        WINDOWS.take();
+        system_windows();
+        let h = Harness::builder().with_size(egui::vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.ctx.set_embed_viewports(false);
+        h
+    }
+
+    /// The widgets window `id` showed screen readers in its last pass that `pick` takes, with their
+    /// middles, in the tree's order.
+    fn widgets_in(id: ViewportId, pick: impl Fn(&egui::accesskit::Node) -> bool) -> Vec<(egui::accesskit::NodeId, Pos2)> {
+        WINDOWS.with_borrow(|w| {
+            let Some(tree) = w.access.get(&id) else { return Vec::new() };
+            let middle = |b: egui::accesskit::Rect| Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+            tree.nodes.iter().filter(|(_, n)| pick(n)).filter_map(|(at, n)| n.bounds().map(|b| (*at, middle(b)))).collect()
+        })
+    }
+
+    fn role(role: egui::accesskit::Role) -> impl Fn(&egui::accesskit::Node) -> bool {
+        move |n| n.role() == role
+    }
+
+    /// A frame of the app, with `events` given to window `id`.
+    fn step_with(h: &mut Harness<'static, RustGisApp>, id: ViewportId, events: Vec<egui::Event>) {
+        WINDOWS.with_borrow_mut(|w| w.events.entry(id).or_default().extend(events));
+        h.step();
+    }
+
+    fn button(at: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// A click at `at` in window `id`.
+    fn click(h: &mut Harness<'static, RustGisApp>, id: ViewportId, at: Pos2) {
+        step_with(h, id, vec![egui::Event::PointerMoved(at), button(at, true)]);
+        step_with(h, id, vec![button(at, false)]);
+        h.step();
+    }
+
+    /// A colour being dragged in a pane's system window, and what the drag changes, read by `colour`.
+    struct Held {
+        h: Harness<'static, RustGisApp>,
+        window: ViewportId,
+        colour: fn(&RustGisApp) -> Rgba,
+        /// The colour before the drag.
+        before: Rgba,
+        /// The undo steps before it.
+        steps: usize,
+        /// Where the pointer is held.
+        at: Pos2,
+    }
+
+    /// Pane [`PANES`]`[I]` (on `layer`, made the active one) in its system window, with tab `tab`
+    /// chosen if given, the picker of its first colour button open, and one of the picker's numbers
+    /// dragged over several frames, still held. Each held frame is checked to be no undo step.
+    fn colour_held<const I: usize>(mut app: RustGisApp, layer: &str, tab: Option<&str>, colour: fn(&RustGisApp) -> Rgba) -> Held {
+        let id = app.session.map().layers.iter().find(|l| l.name == layer).unwrap().id;
+        app.session.active_layer = Some(id);
+        let pane = PANES[I].0;
+        app.run(crate::panes::right_title(pane).1, Value::Null).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(4);
+        h.state_mut().run("ui.pane.window", json!({"pane": crate::panewindow::name(pane).unwrap(), "detached": true})).unwrap();
+        h.run_steps(4);
+        assert!(h.state().ui.pane_out(pane));
+        let window = viewport::<I>();
+        if let Some(tab) = tab {
+            let tabs = widgets_in(window, |n| n.label().is_some_and(|l| l == tab));
+            let Some(&(_, at)) = tabs.first() else { panic!("tab {tab} in the window") };
+            click(&mut h, window, at);
+        }
+        let before = colour(h.state());
+        // A colour button opens its picker, whose numbers are spin buttons.
+        let spins: Vec<_> = widgets_in(window, role(egui::accesskit::Role::SpinButton)).into_iter().map(|(at, _)| at).collect();
+        let wells = widgets_in(window, role(egui::accesskit::Role::ColorWell));
+        let Some(&(_, well)) = wells.first() else { panic!("a colour button in the window") };
+        click(&mut h, window, well);
+        let opened: Vec<_> =
+            widgets_in(window, role(egui::accesskit::Role::SpinButton)).into_iter().filter(|(at, _)| !spins.contains(at)).collect();
+        let Some(&(_, mut at)) = opened.first() else { panic!("the picker opened in the window") };
+        let steps = h.state().session.undo_depth();
+        step_with(&mut h, window, vec![egui::Event::PointerMoved(at), button(at, true)]);
+        for _ in 0..6 {
+            at.x += 8.0;
+            step_with(&mut h, window, vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(h.state().session.undo_depth(), steps, "a frame of a drag still held is no undo step of its own");
+        }
+        assert_ne!(colour(h.state()), before, "the drag previews");
+        Held { h, window, colour, before, steps, at }
+    }
+
+    /// The sample's Countries in one Graduated Colors class, its class colour dragged in Symbology's
+    /// window.
+    fn class_colour_held() -> Held {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 1})).unwrap();
+        colour_held::<SYMBOLOGY>(app, "Countries", None, |app| {
+            let layer = app.session.active_layer.and_then(|id| app.session.map().layer(id)).unwrap();
+            layer.renderer.legend().first().unwrap().symbol.fill
+        })
+    }
+
+    /// Let go: the drag is one undo step, keeping the colour dragged to; one Undo gives back the
+    /// colour from before it.
+    fn let_go(mut held: Held) {
+        let dragged = (held.colour)(held.h.state());
+        // Ended by the window's own pass, on the frame it is let go.
+        step_with(&mut held.h, held.window, vec![button(held.at, false)]);
+        assert_eq!(held.h.state().session.undo_depth(), held.steps + 1, "let go, the drag is one undo step");
+        held.h.run_steps(2);
+        assert_eq!(held.h.state().session.undo_depth(), held.steps + 1, "and only one");
+        assert_eq!((held.colour)(held.h.state()), dragged);
+        held.h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!((held.colour)(held.h.state()), held.before, "one Undo gives back the colour from before the drag");
+    }
+
+    /// A class colour dragged over several frames in Symbology's system window is one undo step,
+    /// made as it is let go, as in the main window (#4084).
+    #[test]
+    fn a_colour_dragged_in_a_panes_window_is_one_undo_step() {
+        let_go(class_colour_held());
+    }
+
+    /// The same for a label colour in Labeling's system window (#4084).
+    #[test]
+    fn a_label_colour_dragged_in_its_panes_window_is_one_undo_step() {
+        let held = colour_held::<LABELING>(RustGisApp::with_sample(), "Cities", Some("Symbol"), |app| {
+            app.session.active_layer.and_then(|id| app.session.map().layer(id)).unwrap().labels.default.color
+        });
+        let_go(held);
+    }
+
+    /// A drag whose window closes before it is let go is still ended, as one undo step (#4084).
+    #[test]
+    fn a_colour_drag_whose_window_closes_still_ends() {
+        let mut held = class_colour_held();
+        let dragged = (held.colour)(held.h.state());
+        // The window is closed in its pass of the first frame; the main window's pass of the next one
+        // ends the drag, as the pane is no longer out (`drawn`). Without that check it would end a
+        // frame later, once egui drops the window, so the frame count here matters.
+        WINDOWS.with_borrow_mut(|w| w.close.push(held.window));
+        held.h.step();
+        held.h.step();
+        assert!(!held.h.state().ui.pane_out(RightPane::Symbology));
+        assert_eq!(held.h.state().session.undo_depth(), held.steps + 1, "the drag ends with its window, as one undo step");
+        assert_eq!((held.colour)(held.h.state()), dragged);
+        held.h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!((held.colour)(held.h.state()), held.before);
+    }
+
+    /// A label colour dragged in the main window's Labeling pane, with Symbology out in its system
+    /// window: that window's pass, which ends the drags begun in it, leaves this one held (#4084).
+    #[test]
+    fn a_colour_dragged_in_the_main_window_is_held_through_a_panes_window() {
+        use egui::accesskit::Role;
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.map().layers.iter().find(|l| l.name == "Cities").unwrap().id;
+        app.session.active_layer = Some(id);
+        app.run("ui.pane.symbology", Value::Null).unwrap();
+        app.run("ui.pane.labeling", Value::Null).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(4);
+        h.state_mut().run("ui.pane.window", json!({"pane": "Symbology", "detached": true})).unwrap();
+        h.run_steps(4);
+        assert!(h.state().ui.pane_out(RightPane::Symbology));
+        assert_eq!(h.state().ui.right, Some(RightPane::Labeling));
+        let colour = |h: &Harness<'static, RustGisApp>| h.state().session.map().layer(id).unwrap().labels.default.color;
+        let pane = h.state().ui.pane_rects[1].expect("the right pane");
+        let in_pane = |h: &Harness<'static, RustGisApp>, role: Role| -> Vec<egui::Rect> {
+            h.query_all_by_role(role).map(|n| n.rect()).filter(|r| pane.contains(r.center())).collect()
+        };
+        let tab = h.query_all_by_label("Symbol").map(|n| n.rect()).find(|r| pane.contains(r.center())).expect("Labeling's Symbol tab");
+        let click_at = |h: &mut Harness<'static, RustGisApp>, at: Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, true));
+            h.step();
+            h.event(button(at, false));
+            h.step();
+            h.step();
+        };
+        click_at(&mut h, tab.center());
+        let before = colour(&h);
+        let spins: Vec<egui::Rect> = h.query_all_by_role(Role::SpinButton).map(|n| n.rect()).collect();
+        let Some(well) = in_pane(&h, Role::ColorWell).first().copied() else { panic!("the label colour's button") };
+        click_at(&mut h, well.center());
+        let opened = h.query_all_by_role(Role::SpinButton).map(|n| n.rect()).find(|r| !spins.contains(r));
+        let Some(mut at) = opened.map(|r| r.center()) else { panic!("the picker opened") };
+        let steps = h.state().session.undo_depth();
+        h.event(egui::Event::PointerMoved(at));
+        h.event(button(at, true));
+        h.step();
+        for _ in 0..6 {
+            at.x += 8.0;
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+            assert_eq!(h.state().session.undo_depth(), steps, "a frame of a drag still held is no undo step of its own");
+        }
+        assert_ne!(colour(&h), before, "the drag previews");
+        h.event(button(at, false));
+        h.run_steps(2);
+        assert_eq!(h.state().session.undo_depth(), steps + 1, "let go, the drag is one undo step");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!(colour(&h), before);
     }
 }

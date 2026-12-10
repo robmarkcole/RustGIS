@@ -112,9 +112,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         });
         app.ui.pane_rects[1] = Some(pane.response.rect);
     }
-    // Here rather than in the Symbology and Labeling panes, so a drag still finishes if the pane
-    // closes meanwhile; and after the panes, so a change the picker reports as the pointer is let
-    // go joins the drag instead of running a command of its own.
+    finish_drags(app, ui);
+}
+
+/// Ends the colour and label-size drags whose pointer is let go. Here rather than in the Symbology
+/// and Labeling panes, so a drag still finishes if the pane closes meanwhile; and after the panes,
+/// so a change the picker reports as the pointer is let go joins the drag instead of running a
+/// command of its own. A pane in a system window of its own calls this after it too (#4084): each
+/// drag is ended with the input of the window it began in.
+pub(crate) fn finish_drags(app: &mut RustGisApp, ui: &Ui) {
     finish_class_color_drag(app, ui);
     crate::labelpane::finish_color_drag(app, ui);
     crate::ribbon::finish_label_size_drag(app, ui);
@@ -6123,6 +6129,8 @@ pub(crate) struct ClassColorDrag {
     preview: rustgis_engine::map::Rgba,
     params: Value,
     before: ClassColorBefore,
+    /// The window the drag is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 impl ClassColorDrag {
@@ -6270,9 +6278,8 @@ pub(crate) fn without_class_color_preview<T>(app: &mut RustGisApp, keep_after_ch
 }
 
 fn finish_class_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    // Still dragging: the pointer is down and the window has focus (a release outside a window
-    // that lost focus may never arrive).
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let Some(viewport) = app.class_color_drag.as_ref().map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
     let Some(drag) = app.class_color_drag.take() else {
@@ -6522,6 +6529,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                                 preview: color,
                                 params,
                                 before,
+                                viewport: ui.ctx().viewport_id(),
                             });
                         } else {
                             run_class_style(app, params);
@@ -9008,6 +9016,7 @@ fn raster_class_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, rl: &rustgis_
                                     preview: color,
                                     params,
                                     before,
+                                    viewport: ui.ctx().viewport_id(),
                                 });
                             } else {
                                 run_class_style(app, params);
@@ -13601,6 +13610,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "12345", "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before_color.clone()),
+            viewport: egui::ViewportId::ROOT,
         });
         // Run an intervening label edit mid-drag: its undo snapshot must record `orig_color`, not
         // `preview_color`, and the drag stays alive for release.
@@ -13662,6 +13672,7 @@ mod install_completion_tests {
             preview: v_preview,
             params: json!({"layer": vid, "value": "a", "color": "#00AA00FF"}),
             before: ClassColorBefore::Vector { renderer: Box::new(v_before_renderer), fill: Some(v_orig_fill) },
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().run("layer.classStyle", json!({"layer": vid, "value": "b", "label": "Mid-drag vector"})).unwrap();
         h.step();
@@ -13715,6 +13726,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "12345", "color": "#0000FFFF"}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().session.project.active_map = 1;
         h.step();
@@ -13789,6 +13801,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "1", "color": committed_color.hex8()}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
 
         let color_of_1 = |app: &RustGisApp| -> Rgba {
@@ -13897,6 +13910,7 @@ mod install_completion_tests {
             preview: preview_color,
             params: json!({"layer": id, "value": "1", "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
         });
 
         let mut h = egui_kittest::Harness::builder().with_size(vec2(200.0, 200.0)).build_ui_state(
@@ -13987,6 +14001,7 @@ mod install_completion_tests {
             preview,
             params: json!({"layer": id, "index": 0, "color": "#FF0000FF"}),
             before: ClassColorBefore::Raster(before),
+            viewport: egui::ViewportId::ROOT,
         });
         h.state_mut().run("layer.classStyle", json!({"layer": id, "index": 1, "label": "Mid"})).unwrap();
         assert!(h.state().class_color_drag.is_some(), "label-only edit on same band keeps Classify colour drag alive");
