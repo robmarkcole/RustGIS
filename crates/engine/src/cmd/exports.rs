@@ -142,6 +142,11 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         "share.webTool",
         "share.webScene",
         "share.linkChart",
+        "project.exportLog",
+        "raster.georeference",
+        "raster.project",
+        "raster.rasterize",
+        "raster.mosaic",
     ];
     let key = match tool {
         Some(spec) if super::gp::writes_files(spec) => "output",
@@ -150,9 +155,10 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         None if AT_PATH.contains(&id) => "path",
         None => return None,
     };
-    // Bound as its writer writes it: `path` as given, `output` and `coverage` trimmed.
+    // Bound as its writer writes it: `path` as given (a mosaic's trimmed), `output` and `coverage`
+    // trimmed.
     let given = params.get(key)?.as_str()?;
-    let path = if key == "path" { given } else { given.trim() };
+    let path = if key == "path" && id != "raster.mosaic" { given } else { given.trim() };
     (!given.trim().is_empty()).then_some((key, path))
 }
 

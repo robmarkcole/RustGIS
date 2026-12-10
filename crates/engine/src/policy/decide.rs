@@ -251,6 +251,8 @@ fn at_level<'n>(s: &Session, access: AssistantAccess, node: &'n Node, context: &
     }
     if (full || folder.is_some()) && node.effects.contains(Files) && !node.effects.contains(Unreviewed) {
         if full_access_asks(node.id()) {
+            // Its files are still checked, so a run the user approves keeps the guard on them (#4005).
+            context.held(node);
             return (Ask, Why::LogOrSql);
         }
         // Only Full access is told which file: below it every file it reads or writes may ask.

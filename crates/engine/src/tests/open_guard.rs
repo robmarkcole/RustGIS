@@ -1641,3 +1641,44 @@ fn open_guard_refuses_a_shared_web_scene_swapped_after_the_users_approval() {
 fn open_guard_refuses_a_shared_link_chart_swapped_after_the_users_approval() {
     saved_item_refused("a_shared_link_chart", "share.linkChart", "chart.html", json!({}));
 }
+
+#[test]
+fn open_guard_refuses_an_exported_session_log_swapped_after_the_users_approval() {
+    saved_item_refused("an_exported_session_log", "project.exportLog", "log.csv", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_session_log_exported_at_full_access_swapped_after_the_users_approval() {
+    let test = "a_session_log_exported_at_full_access";
+    let scope = assistant(AssistantAccess::Full);
+    if let Some((swap, out, landed)) = approved_write(with_items, test, scope, "project.exportLog", "log.csv", |out| json!({"path": out})) {
+        export_refused(&swap, &out, landed, YOURSELF);
+    }
+}
+
+#[test]
+fn open_guard_refuses_a_mosaic_swapped_after_the_users_approval() {
+    saved_item_refused("a_mosaic", "raster.mosaic", "m.tif", json!({"inputs": ["Dem", "Dem"]}));
+}
+
+#[test]
+fn open_guard_refuses_a_mosaic_at_a_padded_path_swapped_after_the_users_approval() {
+    let params = |out: &Path| json!({"inputs": ["Dem", "Dem"], "path": format!(" {} ", out.display())});
+    approved_write_refused(with_items, "a_mosaic_at_a_padded_path", "raster.mosaic", "m.tif", params);
+}
+
+#[test]
+fn open_guard_refuses_a_projected_raster_swapped_after_the_users_approval() {
+    saved_item_refused("a_projected_raster", "raster.project", "p.tif", json!({"layer": "Dem", "crs": "EPSG:3857"}));
+}
+
+#[test]
+fn open_guard_refuses_a_rasterized_layer_swapped_after_the_users_approval() {
+    saved_item_refused("a_rasterized_layer", "raster.rasterize", "r.tif", json!({"layer": "training", "cellSize": 0.01}));
+}
+
+#[test]
+fn open_guard_refuses_a_georeferenced_raster_swapped_after_the_users_approval() {
+    let params = json!({"layer": "Dem", "transform": "similarity", "points": [[0, 0, 0, 1], [1, 1, 1, 0]]});
+    saved_item_refused("a_georeferenced_raster", "raster.georeference", "g.tif", params);
+}
