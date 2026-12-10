@@ -62,6 +62,23 @@ async fn run() -> Result<(), String> {
             return Err(format!("{kind}: did not cancel after the first overflowing chunk"));
         }
     }
+    // Suffix answers retain the signal used by callers to offer whole-file fallback,
+    // even when a known header length exceeds the budget. Other budget errors stay errors.
+    for (kind, max, range, tail, expected) in [
+        ("header", 4, Some(4), Some(4), true),
+        ("header", 4, Some(4), None, false),
+        ("header", 4, None, None, false),
+        ("unknown", 1024, Some(4), Some(4), true),
+        ("header", 1024, Some(4), Some(4), true),
+        ("unknown", 4, Some(1024), Some(1024), false),
+    ] {
+        let resp = response(kind).await.map_err(|e| format!("{e:?}"))?.dyn_into::<web_sys::Response>().map_err(|e| format!("{e:?}"))?;
+        let error = body::read(&resp, max, range, None, |e| format!("{e:?}")).await.err().ok_or("expected refusal")?;
+        let error = error.for_tail(tail);
+        if matches!(error, body::Error::Range) != expected {
+            return Err(format!("{kind}: suffix {tail:?}: expected fallback {expected}, got {error:?}"));
+        }
+    }
     Ok(())
 }
 
@@ -69,7 +86,7 @@ async fn run() -> Result<(), String> {
 fn main() {
     wasm_bindgen_futures::spawn_local(async {
         match run().await {
-            Ok(()) => report("PASSED: 10 browser range-body cases"),
+            Ok(()) => report("PASSED: 16 browser range-body cases"),
             Err(e) => report(&format!("FAILED: {e}")),
         }
     });

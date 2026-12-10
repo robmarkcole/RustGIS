@@ -10,6 +10,16 @@ pub(crate) enum Error {
     Read(String),
 }
 
+impl Error {
+    /// Retain the suffix-request refusal that lets callers offer whole-file fallback.
+    pub(crate) fn for_tail(self, whole_tail: Option<u64>) -> Self {
+        match self {
+            Self::HeaderTooLarge(_) if whole_tail.is_some() => Self::Range,
+            other => other,
+        }
+    }
+}
+
 thread_local! {
     // One handler for every refusal, without a Rust task retained by a never-settling promise.
     static IGNORE_CANCEL: wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)> =

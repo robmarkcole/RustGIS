@@ -92,6 +92,15 @@ pub(super) struct Owner {
     pub id: String,
 }
 impl Kind {
+    /// Whether this caller is an agent (the assistant, an MCP client or the relay), through any
+    /// plugin or item it runs: one whose working folder the user doesn't see (#3390).
+    pub(super) fn is_agent(&self) -> bool {
+        match self {
+            Kind::Assistant(_) | Kind::Agent { .. } => true,
+            Kind::Plugin { within, .. } | Kind::Item { within, .. } => within.is_agent(),
+            Kind::User | Kind::Peer => false,
+        }
+    }
     /// Whether a scope of this kind may exercise reserved connection/account authority in the
     /// operation `node` it is running (an Assistant or an agent below full access only in one it
     /// was approved for it).
@@ -253,6 +262,45 @@ pub(crate) struct Continuation {
     pub(super) time_sources: Option<Vec<(u64, u32, String)>>,
     pub(super) s3: Option<Vec<crate::render::rustgis_tiles::s3::AccountIdentity>>,
 }
+
+/// A deferred local source open belongs to the project installed by its own command.
+/// While evaluating its captured predicate, recognize that command's generation only.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct ReplacementEpoch {
+    pub(super) epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) previous: u64,
+    pub(super) replacement: u64,
+    pub(super) nodes: Vec<Arc<Node>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static REPLACEMENT_EPOCH: std::cell::RefCell<Option<Arc<ReplacementEpoch>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn replacement_still(
+    replacement: ReplacementEpoch,
+    still: rustgis_data::source::remote::Still,
+) -> rustgis_data::source::remote::Still {
+    use std::sync::atomic::Ordering;
+
+    let replacement = Arc::new(replacement);
+    Arc::new(move || {
+        if replacement.epoch.load(Ordering::SeqCst) != replacement.replacement {
+            return false;
+        }
+        struct Restore(Option<Arc<ReplacementEpoch>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REPLACEMENT_EPOCH.with(|epoch| *epoch.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(REPLACEMENT_EPOCH.replace(Some(replacement.clone())));
+        still()
+    })
+}
+
 impl Continuation {
     /// Whether the operation this continues may exercise reserved connection/account authority.
     pub(super) fn allows_reserved(&self) -> bool {
@@ -275,6 +323,11 @@ impl Continuation {
         .iter()
         .any(|held| held.contains(text))
     }
+    /// The open guard its admission fixed (#4005), for work it runs on another thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_guard(&self) -> Option<rustgis_data::open_guard::Guard> {
+        self.node.open_guard.0.clone()
+    }
     /// Distinguishes two invocations of the same command without exposing their raw nodes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn same_run(&self, other: &Self) -> bool {
@@ -282,7 +335,8 @@ impl Continuation {
     }
     /// Checks adapter revocation and every plugin load in the narrowing chain.
     pub(crate) fn check(&self) -> Result<(), String> {
-        if self.epoch.load(std::sync::atomic::Ordering::SeqCst) != self.opened {
+        let current = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        if current != self.opened && !self.in_replacement(current) {
             return Err("this run belongs to a replaced project".into());
         }
         if self.s3.as_ref().is_some_and(|identities| identities.iter().any(|identity| !identity.is_current())) {
@@ -290,6 +344,25 @@ impl Continuation {
         }
         self.scope.check(self.node.effects)?;
         self.node.current()
+    }
+
+    fn in_replacement(&self, current: u64) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            REPLACEMENT_EPOCH.with(|epoch| {
+                epoch.borrow().as_ref().is_some_and(|replacement| {
+                    Arc::ptr_eq(&self.epoch, &replacement.epoch)
+                        && self.opened == replacement.previous
+                        && current == replacement.replacement
+                        && replacement.nodes.iter().any(|node| Arc::ptr_eq(node, &self.node))
+                })
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = current;
+            false
+        }
     }
 }
 /// One-use completion for a native adapter's admitted asynchronous operation.

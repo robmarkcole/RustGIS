@@ -24,11 +24,19 @@ mod drawn_index;
 #[cfg(test)]
 mod own_tests;
 mod render_lod;
+mod render_projection;
+pub use render_projection::{ProjectionFrame, ProjectionPause};
 mod render_view;
 pub use drawn_index::{DrawnBoxes, PACKING_BYTES};
 pub use render_view::KEPT_VIEW_BYTES;
 mod window;
 pub(crate) use window::Query;
+
+/// Drawn boxes and the projection reservation held from allocation through index publication.
+pub struct PendingDrawnBoxes {
+    pub boxes: Vec<(u32, [f32; 4])>,
+    reservation: ProjectionPause,
+}
 
 /// Retained streamed rows and geometry caches per map; excludes scratch and render/export copies.
 pub const VIEW_BYTES: usize = if cfg!(target_arch = "wasm32") { 48 * 1024 * 1024 } else { 128 * 1024 * 1024 };
@@ -133,6 +141,9 @@ pub struct SourceLayer {
     /// A Shapefile's source CRS override, reapplied when its path is reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shapefile_crs: Option<rustgis_data::raster::Crs>,
+    /// A LAS/LAZ CRS override, reapplied when the linked file or embedded upload is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lidar_crs: Option<rustgis_data::raster::Crs>,
     /// A Shapefile's dBASE encoding override, reapplied when its path is reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dbf_encoding: Option<String>,
@@ -198,6 +209,9 @@ pub struct SourceLayer {
     /// The last view's rows and drawn geometry, shared by render snapshots ([`render_view`]).
     #[serde(skip)]
     render_view: Arc<Mutex<render_view::KeptView>>,
+    /// Projected shapes from complete draws of a stable source, without its attributes.
+    #[serde(skip)]
+    render_projection: Arc<Mutex<render_projection::ProjectedChunks>>,
     /// The features indexed by their boxes as drawn, shared by render snapshots ([`drawn_index`]).
     #[serde(skip)]
     render_drawn: Arc<Mutex<drawn_index::DrawnIndex>>,
@@ -936,6 +950,7 @@ impl SourceLayer {
             file_name: _,
             table: _,
             shapefile_crs,
+            lidar_crs,
             dbf_encoding: _,
             embedded: _,
             handle: _,
@@ -956,6 +971,7 @@ impl SourceLayer {
             window: _,
             render_lod: _,
             render_view: _,
+            render_projection: _,
             render_drawn: _,
             pending: _,
             projection: _,
@@ -989,7 +1005,7 @@ impl SourceLayer {
             mysql: _,
             sqlserver: _,
         } = self;
-        shapefile_crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
+        shapefile_crs.is_some_and(rustgis_data::raster::Crs::needs_wkt) || lidar_crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
     }
 
     /// Counts for the installed read, or `None` if its features have since been changed.
@@ -1223,6 +1239,7 @@ impl SourceLayer {
         }
         let mut new = SourceLayer {
             shapefile_crs: self.shapefile_crs,
+            lidar_crs: self.lidar_crs.filter(|_| rustgis_data::lidar::is_lidar_name(path)),
             dbf_encoding: self.dbf_encoding.clone().filter(|_| path.to_ascii_lowercase().ends_with(".shp")),
             limit: self.limit,
             byte_budget: self.byte_budget,
@@ -1473,14 +1490,46 @@ impl SourceLayer {
         self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(handle, key, read, res, chunks);
     }
 
-    /// Lets the drawn-box index, then the kept view, go when they hold more than `room` bytes
+    /// Retained projected geometry and its row IDs, beside a source's view and drawn-box index.
+    pub fn projected_bytes(&self) -> usize {
+        self.render_projection.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes()
+    }
+
+    /// Drops projected geometry when the opened source can no longer vouch for its coordinates.
+    pub fn clear_projected_chunks(&self) {
+        self.render_projection.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// Starts a frame that can reuse projected geometry from a stable linked source.
+    pub fn projection_frame(&self, key: &str, share: usize) -> Option<ProjectionFrame> {
+        let handle = self.handle.as_ref()?;
+        let planned = rustgis_data::memory::planned(0, VIEW_BYTES, 1);
+        // Hold both caches through admission so a publisher cannot release its reservation
+        // between measuring its bytes and starting the frame. A later reservation invalidates the frame.
+        let drawn = self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let view = self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let room = drawn.room(share).saturating_sub(drawn.bytes()).min(KEPT_VIEW_BYTES).saturating_sub(view.bytes());
+        let limit = planned.min(room);
+        render_projection::ProjectedChunks::begin(&self.render_projection, handle, key, limit)
+    }
+
+    /// Makes room for a kept view or drawn-box index before allocating its buffers.
+    pub fn pause_projected_chunks(&self) -> ProjectionPause {
+        render_projection::ProjectedChunks::pause(&self.render_projection)
+    }
+
+    /// Lets the drawn-box index, kept view and chunk projections go when they hold more than `room` bytes
     /// between them.
     pub fn trim_kept_view(&self, room: usize) {
         let mut drawn = self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         drawn.trim(room);
         let left = room.saturating_sub(drawn.bytes());
         drop(drawn);
-        self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).trim(left);
+        let mut view = self.render_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        view.trim(left);
+        let left = left.saturating_sub(view.bytes());
+        drop(view);
+        self.render_projection.lock().unwrap_or_else(std::sync::PoisonError::into_inner).trim(left);
     }
 
     /// The source's features indexed by their boxes as drawn for `key` (the projection and datum
@@ -1497,13 +1546,21 @@ impl SourceLayer {
         self.render_drawn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wanted(handle, key, share)
     }
 
+    /// Reserves the projection share before allocating boxes for a drawn index.
+    pub fn gather_drawn_boxes(&self, count: usize) -> Option<PendingDrawnBoxes> {
+        let reservation = self.pause_projected_chunks();
+        let mut boxes = Vec::new();
+        boxes.try_reserve_exact(count).ok()?;
+        Some(PendingDrawnBoxes { boxes, reservation })
+    }
+
     /// Packs the boxes as drawn (feature id, box) a frame gathered for `key` from a read of every
     /// feature into an index, off that frame: on a worker on the desktop, as the packing takes
     /// seconds for millions of features. It is kept when it fits `share` bytes (the source's share
     /// of the map's view memory beside its interaction rows), the kept view then trimmed to what
     /// is left; otherwise none is gathered again for `key`. Nothing is packed when an index is
     /// kept or being packed for `key`; one whose worker can't start is gathered again.
-    pub fn index_drawn_boxes(&self, key: &str, boxes: Vec<(u32, [f32; 4])>, share: usize) {
+    pub fn index_drawn_boxes(&self, key: &str, pending: PendingDrawnBoxes, share: usize) {
         let Some(handle) = self.handle.as_ref() else { return };
         let lock =
             |m: &Mutex<drawn_index::DrawnIndex>| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin(handle, key, share);
@@ -1511,6 +1568,8 @@ impl SourceLayer {
         let (drawn, view) = (Arc::clone(&self.render_drawn), Arc::clone(&self.render_view));
         let slot = Arc::clone(&drawn);
         let pack = move || {
+            // Keep this reservation until the worker installs or drops the index and trims the view.
+            let PendingDrawnBoxes { boxes, reservation: _reservation } = pending;
             // Given up once this packing is no longer the one the slot waits for.
             let replaced = || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).building_ticket() != Some(ticket);
             let index = DrawnBoxes::new(boxes, replaced);
@@ -1624,6 +1683,31 @@ impl SourceLayer {
 
     /// Opens a linked layer with its saved field order where the file supports name-based reads.
     pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
+        self.open_fields(fields, false)
+    }
+
+    /// Reopens an assigned point cloud off the frame while restoring its project.
+    pub(crate) fn open_saved(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
+        self.open_fields(fields, true)
+    }
+
+    /// Whether opening the saved source starts a native local LAS or LAZ read.
+    pub fn reopens_assigned_point_cloud(&self) -> bool {
+        if self.lidar_crs.is_none()
+            || self.postgis.is_some()
+            || self.mysql.is_some()
+            || self.sqlserver.is_some()
+            || self.path.as_deref().is_some_and(rustgis_data::source::is_remote_name)
+        {
+            return false;
+        }
+        let name = if self.embedded.is_some() { self.file_name.as_deref() } else { self.path.as_deref() };
+        name.is_some_and(rustgis_data::lidar::is_lidar_name)
+    }
+
+    fn open_fields(&mut self, fields: &[rustgis_data::Field], restoring: bool) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = restoring;
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
         if self.reconnect_required {
             self.error = Some(RECONNECT_REQUIRED.into());
@@ -1649,6 +1733,8 @@ impl SourceLayer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mut saved_conversion_note = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let reopen_point_cloud = restoring && self.reopens_assigned_point_cloud();
         let src = if let Some(pg) = &self.postgis {
             open_postgis(pg)
         } else if let Some(my) = &self.mysql {
@@ -1663,10 +1749,19 @@ impl SourceLayer {
                 let prepared = rustgis_data::source::fgb::FgbSource::prepare_shared(rustgis_data::source::Shared(bytes.clone()), name);
                 return self.open_fgb(prepared);
             }
-            rustgis_data::source::open_shared(name, bytes.clone(), self.table.as_deref())
+            #[cfg(not(target_arch = "wasm32"))]
+            if reopen_point_cloud {
+                let (name, bytes, crs) = (name.to_owned(), bytes.clone(), self.lidar_crs);
+                return self.open_local(move || rustgis_data::source::open_shared_with_lidar_crs(&name, bytes, None, crs));
+            }
+            rustgis_data::source::open_shared_with_lidar_crs(name, bytes.clone(), self.table.as_deref(), self.lidar_crs)
         } else if let Some(p) = &self.path {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                if reopen_point_cloud {
+                    let (path, crs) = (std::path::PathBuf::from(p), self.lidar_crs);
+                    return self.open_local(move || rustgis_data::source::open_path_with_lidar_crs(&path, None, &[], crs));
+                }
                 let path = std::path::Path::new(p);
                 if let Some(g) = &self.gdal
                     && (!path.exists() || !persistent_conversion(path, rustgis_data::source::gdal::cache_dir()))
@@ -1730,10 +1825,10 @@ impl SourceLayer {
                     )
                     .map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else {
-                    rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
+                    rustgis_data::source::open_path_with_lidar_crs(std::path::Path::new(p), self.table.as_deref(), fields, self.lidar_crs)
                 }
                 #[cfg(target_arch = "wasm32")]
-                rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
+                rustgis_data::source::open_path_with_lidar_crs(std::path::Path::new(p), self.table.as_deref(), fields, self.lidar_crs)
             };
             match (opened, &self.duckdb) {
                 // Queries and server origins retain their existing restoration restrictions.
@@ -1803,7 +1898,7 @@ impl SourceLayer {
         }
     }
 
-    /// Opens a local FlatGeobuf off the frame: date classification scans the complete file.
+    /// Opens a local source whose initial read scans or samples data off the frame.
     /// Copies share its result and Cancel; the initiating authority is checked during the scan.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_local(&mut self, work: impl FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>> + Send + 'static) -> Result<(), String> {
@@ -1852,7 +1947,7 @@ impl SourceLayer {
         Ok(())
     }
 
-    /// A local date-classification scan still running: rows read, known total and Cancel state.
+    /// A local source still opening: items read, known total and Cancel state.
     /// Completed hidden layers need no polling or status row until they are displayed.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn opening_progress(&self) -> Option<(u64, u64, bool)> {
@@ -1864,7 +1959,7 @@ impl SourceLayer {
         Some((progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed), progress.cancelled.load(Ordering::Relaxed)))
     }
 
-    /// Cancels a local source's schema scan, including source copies sharing that open.
+    /// Cancels a local source open, including source copies sharing it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn cancel_opening(&self) {
         if let Some(progress) = self.opening.as_ref().and_then(|slot| slot.progress.as_ref()) {
@@ -1980,19 +2075,34 @@ impl SourceLayer {
         }
     }
 
-    /// Waits (up to `timeout`) for an asynchronous source open: exports, which draw
-    /// what is there. Native only (in the browser nothing may wait).
-    pub fn wait_open(&mut self, timeout: std::time::Duration) {
+    /// Waits up to `timeout` for an asynchronous source open, returning any opening error.
+    /// The source can still be pending after a timeout or in the browser, where nothing may wait.
+    pub fn wait_open(&mut self, timeout: std::time::Duration) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let start = web_time::Instant::now();
             while self.opening.is_some() && !self.is_open() && self.error.is_none() && start.elapsed() < timeout {
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let _ = self.open();
+                self.open()?;
             }
         }
         #[cfg(target_arch = "wasm32")]
         let _ = timeout;
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
+    /// Finishes a headless in-place open, marking the layer failed if its deadline expires.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_open_in_place(&mut self, timeout: std::time::Duration) -> Result<(), String> {
+        self.wait_open(timeout)?;
+        if !self.is_open() && self.opening.is_some() {
+            // Take a result already available, including when earlier layers used the deadline.
+            self.open()?;
+            if self.opening.take().is_some() {
+                return self.opened(Err("opening the layer timed out".into()));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_open(&self) -> bool {
@@ -2116,6 +2226,7 @@ impl SourceLayer {
         self.pending = None;
         self.render_lod = Default::default();
         self.render_view = Default::default();
+        self.render_projection = Default::default();
         self.render_drawn = Default::default();
     }
 
@@ -2255,6 +2366,7 @@ impl SourceLayer {
         self.noted_window = None;
         self.render_lod = Default::default();
         self.render_view = Default::default();
+        self.render_projection = Default::default();
         self.render_drawn = Default::default();
         self.reset_window();
     }
@@ -2649,12 +2761,14 @@ impl SourceLayer {
             file_name: _,
             table: _,
             shapefile_crs: _,
+            lidar_crs: _,
             dbf_encoding: _,
             embedded,
             handle: _,
             window: _,
             render_lod: _,
             render_view: _,
+            render_projection: _,
             render_drawn: _,
             pending: _,
             projection: _,
@@ -3077,15 +3191,15 @@ mod tests {
             source.open().unwrap();
             assert!(!source.is_open() && source.is_pending());
             let mut copy = source.clone();
-            source.wait_open(std::time::Duration::from_secs(5));
-            copy.wait_open(std::time::Duration::from_secs(5));
+            source.wait_open(std::time::Duration::from_secs(5)).unwrap();
+            copy.wait_open(std::time::Duration::from_secs(5)).unwrap();
             assert!(source.is_open(), "{:?}", source.error);
             assert_eq!(source.info().unwrap().fields[0].ty, FieldType::Date);
             assert!(source.same_opening(&copy));
             // A direct reopen also discards the previous handle while its new scan runs.
             source.open().unwrap();
             assert!(!source.is_open() && source.is_pending());
-            source.wait_open(std::time::Duration::from_secs(5));
+            source.wait_open(std::time::Duration::from_secs(5)).unwrap();
             assert!(source.is_open(), "{:?}", source.error);
             assert!(!source.same_opening(&copy));
         }
@@ -3110,7 +3224,7 @@ mod tests {
             let mut source =
                 super::SourceLayer { file_name: Some("dates.fgb".into()), embedded: Some(bytes.clone()), ..Default::default() };
             source.open().unwrap();
-            source.wait_open(std::time::Duration::from_secs(5));
+            source.wait_open(std::time::Duration::from_secs(5)).unwrap();
             assert!(source.is_open(), "{:?}", source.error);
             let (first, second): (&[usize], &[usize]) = if unread_first { (&[1], &[]) } else { (&[], &[1]) };
             let window = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
@@ -3286,12 +3400,31 @@ mod tests {
         assert_eq!(source.opening_progress(), Some((1, 2, false)));
         copy.cancel_opening();
         release.send(()).unwrap();
-        source.wait_open(std::time::Duration::from_secs(5));
-        copy.wait_open(std::time::Duration::from_secs(5));
+        assert!(source.wait_open(std::time::Duration::from_secs(5)).is_err());
+        assert!(copy.wait_open(std::time::Duration::from_secs(5)).is_err());
         for source in [&source, &copy] {
             assert!(!source.is_open() && !source.is_pending());
             assert!(source.error.as_deref().unwrap().contains("cancelled"));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn timed_out_in_place_open_records_failure_and_detaches() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut source = super::SourceLayer::default();
+        source
+            .open_local(move || {
+                wait.recv().map_err(|_| rustgis_data::DataError::Cancelled)?;
+                Err(rustgis_data::DataError::Format("late open result".into()))
+            })
+            .unwrap();
+        let error = source.wait_open_in_place(std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(error, "opening the layer timed out");
+        assert_eq!(source.error.as_deref(), Some(error.as_str()));
+        assert!(!source.is_open());
+        assert!(!source.is_pending());
+        drop(release);
     }
 
     #[test]

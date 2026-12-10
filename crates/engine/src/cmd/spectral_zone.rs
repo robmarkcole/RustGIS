@@ -58,12 +58,18 @@ pub(super) struct Plan {
     raster: Arc<Raster>,
     crs: Crs,
     rings: Vec<Vec<Vec<Coord>>>,
+    /// The open guard the layer kept, which its file is read under (#4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    open_guard: rustgis_data::open_guard::Kept,
 }
 pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let name = spectral_zone(s.map(), p)?.ok_or("no spectral zone")?;
     let (crs, rings) = zone_rings(s, name)?;
     let layer = s.map().layer_by_name(raster_name(s.map(), p)?).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
+    if raster.overview_reading() {
+        return Err(format!("{}: {}", layer.name, crate::cmd::raster::OVERVIEW_PENDING));
+    }
     Ok(Plan {
         source: Source::capture(s, layer.id)?,
         identity: Identity::capture(s, name)?,
@@ -75,6 +81,8 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
         raster: raster.data.clone().ok_or("raster pixels are not loaded")?,
         crs,
         rings,
+        #[cfg(not(target_arch = "wasm32"))]
+        open_guard: raster.open_guard.clone(),
     })
 }
 // Two heaps hold at most one row span per part: the seed and the active merge.
@@ -215,6 +223,8 @@ struct Scan {
     count: u64,
     rounded: u64,
     checks: u8,
+    /// In the units of the layer's overview, as identify gives them.
+    units: crate::cmd::raster::InUnits,
 }
 impl Scan {
     fn start(plan: Plan, info: Arc<cog::Info>) -> Result<Self, String> {
@@ -225,7 +235,9 @@ impl Scan {
         let reader = cog::area::Reader::new(info.clone(), plan.path.clone())?;
         let planning = Some(Planning::new(&plan)?);
         let setup = rasterops::ZonalSetup::new(&plan.raster, plan.crs)?;
+        let units = crate::cmd::raster::InUnits::of(Some(&plan.raster));
         Ok(Self {
+            units,
             sums: vec![0.; plan.raster.band_count()],
             plan,
             info,
@@ -284,7 +296,8 @@ impl Scan {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn answer(&mut self, tile: cog::area::Tile) -> Result<(), String> {
+    fn answer(&mut self, mut tile: cog::area::Tile) -> Result<(), String> {
+        self.units.raster(&mut tile.raster, &self.info.layout);
         let (sums, n, rounded) =
             self.setup
                 .sums_in(&tile.raster, &self.plan.rings, (&self.info.layout.transform, tile.origin), &|b, i| tile.rounded_at(b, i))?;
@@ -310,22 +323,24 @@ impl Scan {
             value["wavelengths"] = json!(self.plan.raster.bands.iter().map(|b| b.wavelength).collect::<Vec<_>>());
             value["wavelengthUnit"] = json!("nm");
         }
-        Ok(spectral_point::Prepared::zone(self.plan.source, self.plan.identity, self.plan.name, value, self.rounded))
+        Ok(spectral_point::Prepared::zone(self.plan.source, self.plan.identity, self.plan.name, value, self.rounded, self.units.counts()))
     }
 }
 impl Plan {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read(self) -> Result<spectral_point::Prepared, String> {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let info = cog::area::info_for_display_blocking(&self.path, &self.raster)?;
-        let mut scan = Scan::new(self, info)?;
-        while let Some(index) = scan.next()? {
+        self.open_guard.clone().with(|| {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let tile = scan.reader.tile_blocking(index)?;
-            rustgis_data::progress::without_counting(|| scan.answer(tile))?;
-            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-        }
-        scan.finish()
+            let info = cog::area::info_for_display_blocking(&self.path, &self.raster)?;
+            let mut scan = Scan::new(self, info)?;
+            while let Some(index) = scan.next()? {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                let tile = scan.reader.tile_blocking(index)?;
+                rustgis_data::progress::without_counting(|| scan.answer(tile))?;
+                rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            }
+            scan.finish()
+        })
     }
     #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn read_async(self, done: Box<dyn FnOnce(Result<spectral_point::Prepared, String>) + Send>) {
@@ -543,7 +558,13 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
                 let scheduler = {
                     let mut state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match cache::check_still(&state.still).and(answer) {
-                        Ok(tile) => state.reducing = Some(Reducing::new(tile)),
+                        Ok(mut tile) => {
+                            // In the units of the layer's overview, as identify gives them.
+                            if let Some(scan) = state.scan.as_mut() {
+                                scan.units.raster(&mut tile.raster, &scan.info.layout);
+                            }
+                            state.reducing = Some(Reducing::new(tile));
+                        }
                         Err(error) => state.error = Some(error),
                     }
                     state.waiting = false;

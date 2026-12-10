@@ -24,6 +24,11 @@ pub(super) struct Plan {
     rounded: u64,
     outside: usize,
     zone: Option<Box<spectral_zone::Plan>>,
+    /// In the units of the layer's overview, as identify gives them.
+    units: crate::cmd::raster::InUnits,
+    /// The open guard the layer kept, which its file is read under (#4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    open_guard: rustgis_data::open_guard::Kept,
 }
 #[derive(Clone)]
 pub(crate) struct Prepared {
@@ -31,6 +36,8 @@ pub(crate) struct Prepared {
     layer: String,
     value: Value,
     rounded: u64,
+    /// What putting the values read in physical units took away.
+    scaled: rustgis_data::raster::ScaleCounts,
     outside: usize,
     count: usize,
     zone: Option<spectral_zone::Identity>,
@@ -93,6 +100,9 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let name = raster_name(s.map(), p)?;
     let layer = s.map().layer_by_name(name).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
+    if raster.overview_reading() {
+        return Err(format!("{}: {}", layer.name, crate::cmd::raster::OVERVIEW_PENDING));
+    }
     if spectral_zone(s.map(), p)?.is_some() {
         return Ok(Plan {
             source: Source::capture(s, layer.id)?,
@@ -105,6 +115,9 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
             rounded: 0,
             outside: 0,
             zone: Some(Box::new(spectral_zone::prepare(s, p)?)),
+            units: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            open_guard: Default::default(),
         });
     }
     let multiple = p.get("points").is_some_and(|v| !v.is_null());
@@ -142,6 +155,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     if points.len() > limit {
         return Err(format!("not enough memory for these spectral profiles; read at most {limit} points at a time"));
     }
+    let units = crate::cmd::raster::InUnits::of(Some(&held));
     Ok(Plan {
         source: Source::capture(s, layer.id)?,
         layer: layer.name.clone(),
@@ -156,10 +170,14 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
         rounded: 0,
         outside: 0,
         zone: None,
+        units,
+        #[cfg(not(target_arch = "wasm32"))]
+        open_guard: raster.open_guard.clone(),
     })
 }
 impl Plan {
     fn answer(&mut self, at: Coord, point: Option<cog::Point>) -> Result<(), String> {
+        let point = point.map(|p| self.units.point(p));
         let (pixel, values) = match point {
             Some(point) => {
                 if point.values.len() != self.raster.band_count() {
@@ -189,7 +207,7 @@ impl Plan {
         for i in 0..self.points.len() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let at = *self.points.get(i).ok_or("no spectral point")?;
-            let point = cog::point_from_displayed_blocking(self.path.clone(), at, &self.raster)?;
+            let point = self.open_guard.with(|| cog::point_from_displayed_blocking(self.path.clone(), at, &self.raster))?;
             self.answer(at, point)?;
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
@@ -299,6 +317,7 @@ impl Plan {
             layer: self.layer,
             value,
             rounded: self.rounded,
+            scaled: self.units.counts(),
             outside: self.outside,
             count: self.points.len(),
             zone: None,
@@ -306,8 +325,15 @@ impl Plan {
     }
 }
 impl Prepared {
-    pub(super) fn zone(source: Source, zone: spectral_zone::Identity, layer: String, value: Value, rounded: u64) -> Self {
-        Self { source, zone: Some(zone), layer, value, rounded, outside: 0, count: 1 }
+    pub(super) fn zone(
+        source: Source,
+        zone: spectral_zone::Identity,
+        layer: String,
+        value: Value,
+        rounded: u64,
+        scaled: rustgis_data::raster::ScaleCounts,
+    ) -> Self {
+        Self { source, zone: Some(zone), layer, value, rounded, scaled, outside: 0, count: 1 }
     }
     pub(super) fn land(self, s: &mut Session) -> CmdResult {
         if !self.source.current(s) || self.zone.as_ref().is_some_and(|z| !z.current(s)) {
@@ -334,6 +360,7 @@ impl Prepared {
                 false,
             );
         }
+        crate::cmd::raster::say_scaled(s, &self.layer, self.scaled, self.zone.is_some());
         if self.rounded > 0 {
             s.notify_loss(
                 rustgis_data::loss::LossCode::ChangedRounded,

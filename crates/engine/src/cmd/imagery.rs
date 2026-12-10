@@ -123,7 +123,7 @@ pub fn commands() -> Vec<C> {
             let note = set_grid(p, &mut w)?;
             let v = serde_json::to_value(&w).map_err(|e| e.to_string())?;
             if let Some(note) = note {
-                s.notify(format!("{}: its coordinate system: {note}", w.name), false);
+                s.say(note.prefixed(&format!("{}: its coordinate system", w.name)));
             }
             if let Some(slot) = s.project.workspaces.get_mut(at) {
                 *slot = w;
@@ -143,7 +143,8 @@ pub fn commands() -> Vec<C> {
 fn raster_named(input: &impl super::InputSource, n: &str) -> Result<Arc<Raster>, String> {
     let context = input.input_context();
     let s = &context;
-    s.map().layer_by_name(n).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{n}'"))
+    let layer = s.map().layer_by_name(n).and_then(|l| l.raster.as_ref());
+    super::raster::pixels_of(layer, n, || format!("no raster layer '{n}'"))
 }
 
 pub(crate) fn raster(s: &Session, p: &Value) -> Result<Arc<Raster>, String> {
@@ -255,8 +256,7 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, bands: Vec<Vec<f32>>) 
     let mut out = Raster::new(r.name.clone(), r.width, r.height, bands, transform, crs, r.nodata, r.color.clone(), r.data_type.clone())
         .map_err(|e| e.to_string())?;
     for (o, i) in out.bands.iter_mut().zip(&r.bands) {
-        o.name = i.name.clone();
-        o.wavelength = i.wavelength;
+        o.copy_identity_from(i);
     }
     out.white_is_zero = r.white_is_zero;
     out.sample_bits = r.sample_bits;
@@ -422,20 +422,20 @@ fn view_in_map_system(s: &Session) -> Result<(rustgis_geom::Extent, Crs), String
 pub(crate) fn crs_param(s: &mut Session, p: &Value, key: &str) -> Result<Option<Crs>, String> {
     let (crs, warning) = crs_param_read(p, key)?;
     if let Some(w) = warning {
-        s.warn(w);
+        s.say_warning(w);
     }
     Ok(crs)
 }
 
 /// [`crs_param`] without the session: the system, and the warning to give of a typed one
 /// ([`super::parse_crs`]'s).
-fn crs_param_read(p: &Value, key: &str) -> Result<(Option<Crs>, Option<String>), String> {
+fn crs_param_read(p: &Value, key: &str) -> Result<(Option<Crs>, Option<rustgis_data::loss::Note>), String> {
     let bad = || format!("{key} is an EPSG code such as 32613 or \"EPSG:32613\"");
     match p.get(key) {
         None | Some(Value::Null) => Ok((None, None)),
         Some(Value::String(t)) => {
             let crs = Crs::parse(t)?;
-            let warning = rustgis_data::raster::wkt::typed_crs_note(t, crs).map(|note| format!("crs: {note}"));
+            let warning = rustgis_data::raster::wkt::typed_crs_note(t, crs).map(|note| note.prefixed("crs"));
             Ok((Some(crs), warning))
         }
         Some(v) => {
@@ -774,11 +774,14 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             })?;
             if unsized_by > 0 && !extent_given {
                 notes.push((
-                    format!(
+                    rustgis_data::loss::Note::loss(
+                        rustgis_data::loss::LossCode::DroppedGeometry,
+                        format!(
                         "{ln}: {unsized_by} {} that can't be placed in longitude/latitude {} left out of the grid's extent: check {} coordinates and the layer's coordinate system",
                         if unsized_by == 1 { "vertex" } else { "vertices" },
                         if unsized_by == 1 { "was" } else { "were" },
                         if unsized_by == 1 { "its" } else { "their" }
+                    ),
                     ),
                     false,
                 ));
@@ -807,7 +810,13 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 "cellSize": [grid.cell_x, grid.cell_y], "corner": [grid.min_x, grid.max_y], "features": burned.burned, "cells": burned.cells,
             });
             if rounded > 0 {
-                notes.push((format!("{ln}: {rounded} value(s) of {what} rounded to the raster's 32-bit pixels"), false));
+                notes.push((
+                    rustgis_data::loss::Note::loss(
+                        rustgis_data::loss::LossCode::ChangedRounded,
+                        format!("{ln}: {rounded} value(s) of {what} rounded to the raster's 32-bit pixels"),
+                    ),
+                    false,
+                ));
             }
             let skipped =
                 [("noValue", no_value), ("noPolygon", no_polygon), ("unplaced", burned.unplaced.len()), ("noCell", burned.missed)];
@@ -825,16 +834,33 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                 if no_polygon > 0 {
                     why.push(format!("{no_polygon} with no valid polygon"));
                 }
-                if !burned.unplaced.is_empty() {
-                    why.push(format!(
-                        "{} with a part that can't be placed on the grid (any other parts were burned)",
-                        burned.unplaced.len()
-                    ));
+                // A feature with a part that can't be placed lost that part when its other parts
+                // were burned, and the whole feature when none was.
+                let part_only = burned.unplaced.len().saturating_sub(burned.unplaced_whole);
+                if burned.unplaced_whole > 0 {
+                    why.push(format!("{} with a part that can't be placed on the grid and no other part burned", burned.unplaced_whole));
                 }
                 if burned.missed > 0 {
                     why.push(format!("{} that hold no cell centre (narrower than a cell, or off the grid)", burned.missed));
                 }
-                notes.push((format!("{ln}: features skipped: {}", why.join(", ")), false));
+                if !why.is_empty() {
+                    notes.push((
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedFeature,
+                            format!("{ln}: features skipped: {}", why.join(", ")),
+                        ),
+                        false,
+                    ));
+                }
+                if part_only > 0 {
+                    notes.push((
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedGeometry,
+                            format!("{ln}: {part_only} feature(s) with a part that can't be placed on the grid, left out; their other parts were burned"),
+                        ),
+                        false,
+                    ));
+                }
             }
             // Whole numbers few enough to list are classes, drawn with unique values.
             let distinct = out.bands.first().is_some_and(|b| b.stats.categories.is_some());
@@ -881,7 +907,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             let class_count = classes.len();
             let notes = std::mem::take(&mut notes);
             // Said with the error should its file not go in place.
-            let said: Vec<String> = notes.iter().map(|(n, _)| n.clone()).chain(written.texts().map(str::to_string)).collect();
+            let said: Vec<String> = notes.iter().map(|(n, _)| n.text.clone()).chain(written.texts().map(str::to_string)).collect();
             let then: super::workflows::Then = Box::new(move |s: &mut Session, v: &mut Value| {
                 say(s, notes);
                 for note in written {
@@ -998,7 +1024,7 @@ fn grid_param(
 }
 
 /// What to say: a notice, or a warning (`true`).
-type Notes = Vec<(String, bool)>;
+type Notes = Vec<(rustgis_data::loss::Note, bool)>;
 
 /// `error`, with what a run had to say before it failed (`notes`).
 fn with_notes(error: String, notes: &Notes) -> String {
@@ -1013,9 +1039,9 @@ fn with_notes(error: String, notes: &Notes) -> String {
 fn say(s: &mut Session, notes: Notes) {
     for (note, warning) in notes {
         if warning {
-            s.warn(note);
+            s.say_warning(note);
         } else {
-            s.notify(note, false);
+            s.say(note);
         }
     }
 }
@@ -1094,11 +1120,14 @@ impl Bounds {
                 }
                 if unplaced > 0 {
                     notes.push((
-                        format!(
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::DroppedGeometry,
+                            format!(
                             "{name}: {unplaced} {} that can't be placed in longitude/latitude {} left out of the grid's extent: check {} coordinates and the layer's coordinate system",
                             if unplaced == 1 { "vertex" } else { "vertices" },
                             if unplaced == 1 { "was" } else { "were" },
                             if unplaced == 1 { "its" } else { "their" }
+                        ),
                         ),
                         false,
                     ));
@@ -1164,8 +1193,10 @@ fn grid_spec_noting(s: &Session, p: &Value, crs: Crs, notes: &mut Notes) -> Resu
             let t = raster_named(s, template)?;
             t.require_coordinates()?;
             if let Some((fw, fh)) = t.overview {
-                notes
-                    .push((format!("{template}: the grid is its {} × {} overview's, of the {fw} × {fh} raster", t.width, t.height), false));
+                notes.push((
+                    format!("{template}: the grid is its {} × {} overview's, of the {fw} × {fh} raster", t.width, t.height).into(),
+                    false,
+                ));
             }
             GridSpec::Fixed(warp::Grid::of(&t))
         }
@@ -2143,10 +2174,9 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     let mut out = Raster::new(out, w, h, bands, gt, r.crs, nodata, color, r.data_type.clone()).map_err(|e| e.to_string())?;
     out.white_is_zero = r.white_is_zero;
     out.sample_bits = r.sample_bits;
-    // A block's mean is of the same band: its name and wavelength are the input's.
+    // A block's mean is of the same band, so it keeps the input's band identity.
     out.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
-        o.name = i.name.clone();
-        o.wavelength = i.wavelength;
+        o.copy_identity_from(i);
     });
     // The blocks average values rounded when the file was read, some or all of them.
     out.keep_rounded_mark(&r);
@@ -2238,8 +2268,7 @@ fn resample_in_blocks(
         res.white_is_zero = t.white_is_zero;
         res.sample_bits = t.sample_bits;
         res.bands.iter_mut().zip(&t.bands).for_each(|(o, i)| {
-            o.name.clone_from(&i.name);
-            o.wavelength = i.wavelength;
+            o.copy_identity_from(i);
         });
         // The blocks average values rounded when the file was read, some or all of them.
         res.rounded = Vec::new();
@@ -2403,8 +2432,7 @@ fn resampled_as(read: &rustgis_data::raster::PartRead, k: u32, out: &str) -> Res
     let mut t = Raster::new(out.to_string(), 1, 1, vec![vec![0.0]; r.band_count()], gt, r.crs, nodata, color, r.data_type.clone())
         .map_err(|e| e.to_string())?;
     t.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
-        o.name.clone_from(&i.name);
-        o.wavelength = i.wavelength;
+        o.copy_identity_from(i);
     });
     t.white_is_zero = r.white_is_zero;
     t.sample_bits = r.sample_bits;
@@ -2582,7 +2610,7 @@ impl Tiles {
     /// The mosaic, named `given` or after its first input; what it has to say goes to `notes`. Its
     /// inputs' rows are counted, each band's, and Cancel is looked at about every [`MOSAIC_PIECE`]
     /// cells copied; measuring the result ([`Raster::new`]'s statistics) doesn't look.
-    fn join(self, given: String, notes: &mut Notes, losses: &mut Vec<rustgis_data::loss::Note>) -> Result<Raster, String> {
+    fn join(self, given: String, notes: &mut Notes, losses: &mut Vec<rustgis_data::loss::Note>) -> Result<(Raster, usize), String> {
         let Tiles { rs, places, from: (c0, r0), to: (c1, r1), .. } = self;
         let first = rs.first().ok_or("a mosaic needs two or more rasters")?;
         let (w, h) = (c1 - c0, r1 - r0);
@@ -2637,12 +2665,11 @@ impl Tiles {
             first.data_type.clone(),
         )
         .map_err(|e| e.to_string())?;
-        // Band and class names and wavelengths are the first input's, as its cells are where they
-        // overlap; an input giving its bands other ones is said.
+        // Band metadata is the first input's, as its cells are where they overlap.
+        // A later input's differing metadata is reported below.
         out.bands.iter_mut().zip(&first.bands).for_each(|(o, i)| {
-            o.name = i.name.clone();
-            o.classes = i.classes.clone();
-            o.wavelength = i.wavelength;
+            o.copy_identity_from(i);
+            o.classes.clone_from(&i.classes);
         });
         out.copyright = first.copyright.clone();
         out.white_is_zero = first.white_is_zero;
@@ -2664,6 +2691,10 @@ impl Tiles {
             })
             .collect();
         losses.extend(super::raster::loss_lines(credits));
+        let (channels, dropped_colours) = mosaic_rgb_channels(&rs, out.band_count());
+        for (band, channel) in out.bands.iter_mut().zip(channels) {
+            band.rgb_channel = channel;
+        }
         // Cells rounded when an input was read may be among those the mosaic keeps.
         out.keep_rounded_marks(rs.iter().map(|r| &**r));
         let other: Vec<&str> =
@@ -2679,9 +2710,9 @@ impl Tiles {
         if !other.is_empty() {
             let note =
                 format!("{}: band names, classes or wavelengths other than {}'s, which the mosaic keeps", other.join(", "), first.name);
-            notes.push((note, false));
+            notes.push((note.into(), false));
         }
-        Ok(out)
+        Ok((out, dropped_colours))
     }
 }
 
@@ -2745,12 +2776,14 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
         // What reading the inputs lost keeps its code: said as a loss; the rest with the mosaic's
         // other notes.
         let (mut coded, plain): (Vec<_>, Vec<_>) = super::raster::loss_lines(lost).into_iter().partition(|n| n.loss.is_some());
-        let mut notes: Notes = plain.into_iter().map(|n| (n.text, false)).collect();
+        let mut notes: Notes = plain.into_iter().map(|n| (n, false)).collect();
         let mut coded_said: Vec<String> = coded.iter().map(|n| n.text.clone()).collect();
         let made = (|| -> Result<super::workflows::Made, String> {
             // The inputs are let go of once joined, before the file is written.
-            let out = tiles.join(given, &mut notes, &mut coded)?;
-            coded_said = coded.iter().map(|n| n.text.clone()).collect();
+            let (out, dropped_colours) = tiles.join(given, &mut notes, &mut coded)?;
+            let colour_loss = (dropped_colours > 0).then(|| named_mosaic_colour_loss(&out.name, mosaic_colour_loss(dropped_colours)));
+            coded_said =
+                coded.iter().map(|n| n.text.clone()).chain(colour_loss.iter().map(crate::notice_text::NoticeText::english)).collect();
             let name = out.name.clone();
             // Written beside it, the file is put in its place as the layer is added: a run cancelled
             // before then leaves the file there as it was.
@@ -2759,11 +2792,14 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             let (written, staged) = wrote.map(|(wrote, file)| (wrote.notes, file)).unzip();
             let written = written.unwrap_or_default();
             // Said with the error should its file not go in place; what the file holds then isn't.
-            let said: Vec<String> = coded_said.iter().cloned().chain(notes.iter().map(|(n, _)| n.clone())).collect();
+            let said: Vec<String> = coded_said.iter().cloned().chain(notes.iter().map(|(n, _)| n.text.clone())).collect();
             let notes = std::mem::take(&mut notes);
             let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
                 for note in coded {
                     s.say(note);
+                }
+                if let Some(message) = colour_loss {
+                    s.notify_loss(rustgis_data::loss::LossCode::DroppedValue, message);
                 }
                 say(s, notes);
                 for note in written {
@@ -2777,7 +2813,7 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
             })
         })();
         made.map_err(|e| {
-            let mut all: Notes = coded_said.iter().map(|n| (n.clone(), false)).collect();
+            let mut all: Notes = coded_said.iter().map(|n| (n.as_str().into(), false)).collect();
             all.extend(notes);
             with_notes(e, &all)
         })
@@ -2884,8 +2920,11 @@ fn clip_window(
     let color = if add_alpha { ColorHint::Rgb { alpha: true } } else { r.color.clone() };
     let mut out = Raster::new(name, w, h, bands, gt, r.crs, nodata, color, r.data_type.clone()).map_err(|e| e.to_string())?;
     for (i, band) in out.bands.iter_mut().enumerate() {
-        band.name = r.bands.get(i).map_or_else(|| "Alpha".to_string(), |b| b.name.clone());
-        band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
+        if let Some(source) = r.bands.get(i) {
+            band.copy_identity_from(source);
+        } else {
+            band.name = "Alpha".into();
+        }
     }
     out.white_is_zero = r.white_is_zero;
     out.sample_bits = r.sample_bits;
@@ -3060,8 +3099,7 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
     let mut out = Raster::new(r.name.clone(), r.width, r.height, bands, r.transform, r.crs, nodata, r.color.clone(), r.data_type.clone())
         .map_err(|e| e.to_string())?;
     out.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
-        o.name = i.name.clone();
-        o.wavelength = i.wavelength;
+        o.copy_identity_from(i);
     });
     out.white_is_zero = r.white_is_zero;
     out.sample_bits = r.sample_bits;
@@ -3246,7 +3284,7 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
 /// so a bad one changes nothing. A cell size is in the units of the system the workspace then
 /// has: a projected one's, else degrees. Another system starts without a projected cell size.
 /// Returns the note on a coordinate system read with a compatibility caveat.
-fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<String>, String> {
+fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<rustgis_data::loss::Note>, String> {
     let mut note = None;
     let crs = match p.get("crs") {
         None => w.crs,
@@ -3262,6 +3300,8 @@ fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<String>, String> {
                 _ => v.as_str().unwrap_or_default().trim().to_string(),
             };
             if Crs::parse(&text).is_ok_and(|c| c == Crs::LonLat) {
+                // With what its definition says (a grid it names that isn't applied).
+                note = rustgis_data::raster::wkt::typed_crs_note(&text, Crs::LonLat);
                 Some(Crs::LonLat)
             } else {
                 let (crs, compatibility) = rustgis_analysis::projected_crs(&text).map_err(|e| match Crs::parse(&text) {
@@ -3333,7 +3373,7 @@ fn new_workspace(s: &mut Session, p: &Value) -> CmdResult {
     let method = method(p, if kind == "reality" { "mean" } else { "first" })?;
     let mut w = Workspace { name: nm.clone(), kind: kind.into(), images, cell_size: None, crs: None, projected_cell_size: None, method };
     if let Some(note) = set_grid(p, &mut w)? {
-        s.notify(format!("{nm}: its coordinate system: {note}"), false);
+        s.say(note.prefixed(&format!("{nm}: its coordinate system")));
     }
     s.project.workspaces.push(w);
     Ok(json!({"workspace": nm}))
@@ -3342,6 +3382,36 @@ fn new_workspace(s: &mut Session, p: &Value) -> CmdResult {
 /// Mosaics a workspace's images onto one grid, in the coordinate system [`mosaic_crs`] gives.
 fn mosaic(s: &mut Session, p: &Value) -> CmdResult {
     super::workflows::made_or_ran(s, p, "imagery.mosaic")
+}
+
+/// A mosaic keeps a band's RGB interpretation only when all its inputs agree, since any of
+/// them can supply the pixels. Count bands whose interpretations had to be omitted.
+fn mosaic_rgb_channels(inputs: &[Arc<Raster>], bands: usize) -> (Vec<Option<raster::RgbChannel>>, usize) {
+    let mut dropped = 0;
+    let channels = (0..bands)
+        .map(|index| {
+            let mut channels = inputs.iter().map(|r| r.bands.get(index).and_then(|b| b.rgb_channel));
+            let first = channels.next().flatten();
+            if channels.any(|channel| channel != first) {
+                dropped += 1;
+                None
+            } else {
+                first
+            }
+        })
+        .collect();
+    (channels, dropped)
+}
+
+fn mosaic_colour_loss(count: usize) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format(
+        "{count} band(s) have no RGB interpretation in the mosaic because the inputs differ",
+        [("count", count.to_string().into())],
+    )
+}
+
+fn named_mosaic_colour_loss(name: &str, message: crate::notice_text::NoticeText) -> crate::notice_text::NoticeText {
+    crate::notice_text::NoticeText::format("{name}: {message}", [("name", name.to_string().into()), ("message", message)])
 }
 
 /// What a workspace's mosaic reads of the session (its images and options), and the work that
@@ -3441,9 +3511,12 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         messages
             .push(format!("{differ} band(s) have no wavelength in the mosaic: the images don't all give the same one (or some give none)"));
     }
+    let (rgb_channels, dropped_colours) = mosaic_rgb_channels(&imgs, nb);
+    let colour_loss = (dropped_colours > 0).then(|| mosaic_colour_loss(dropped_colours));
     let mut extra = json!({ "crs": crs.label() });
-    if !messages.is_empty() {
-        extra["messages"] = json!(messages);
+    if !messages.is_empty() || colour_loss.is_some() {
+        extra["messages"] =
+            json!(messages.iter().cloned().chain(colour_loss.iter().map(crate::notice_text::NoticeText::english)).collect::<Vec<_>>());
     }
     Ok(Box::new(move || {
         if let Some(first) = imgs.first()
@@ -3472,13 +3545,19 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         let suffix = if w.kind == "reality" { "DSM" } else { "Orthomosaic" };
         let mut out = Raster::new(format!("{} {suffix}", w.name), cols as u32, rows as u32, bands, gt, crs, Some(NODATA as f64), color, dt)
             .map_err(|e| e.to_string())?;
-        out.bands.iter_mut().zip(&wavelengths).for_each(|(band, w)| band.wavelength = *w);
+        for ((band, wavelength), rgb_channel) in out.bands.iter_mut().zip(wavelengths).zip(rgb_channels) {
+            band.wavelength = wavelength;
+            band.rgb_channel = rgb_channel;
+        }
         out.white_is_zero = imgs.iter().all(|r| r.white_is_zero);
         out.sample_bits = imgs.first().and_then(|first| first.sample_bits).filter(|bits| imgs.iter().all(|r| r.sample_bits == Some(*bits)));
         // What the result says is said in the app too.
         let name = w.name.clone();
-        let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {
+        let then: Option<super::workflows::Then> = (!messages.is_empty() || colour_loss.is_some()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
+                if let Some(message) = colour_loss {
+                    s.notify_loss(rustgis_data::loss::LossCode::DroppedValue, named_mosaic_colour_loss(&name, message));
+                }
                 for message in messages {
                     s.notify(format!("{name}: {message}"), false);
                 }

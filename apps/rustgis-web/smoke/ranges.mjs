@@ -28,7 +28,8 @@ const server = createServer((req, res) => {
   } catch { res.writeHead(404).end(); }
 });
 await new Promise(ok => server.listen(0, '127.0.0.1', ok));
-const browser = spawn(opt('chrome', process.env.CHROME || 'google-chrome'), [
+const chrome = opt('chrome', process.env.CHROME || 'google-chrome');
+const browser = spawn(chrome, [
   '--headless', '--remote-debugging-pipe', '--no-sandbox', '--no-first-run',
   `--user-data-dir=${work}`, 'about:blank',
 ], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
@@ -51,12 +52,16 @@ const close = (why) => {
   closed = true;
   for (const id of [...calls.keys()]) settle(id, new Error(why));
 };
-const exited = new Promise((ok) =>
+const exited = new Promise((ok) => {
+  browser.on("error", (e) => {
+    close(`could not start ${chrome}: ${e.message}`);
+    ok();
+  });
   browser.on("exit", (code, signal) => {
     close(`Chrome stopped (${signal ?? code}) before answering`);
     ok();
-  }),
-);
+  });
+});
 for (const pipe of [browser.stdio[3], browser.stdio[4]]) pipe.on("error", (e) => close(`the pipe to Chrome failed: ${e.message}`));
 // Decoded across reads: a read can end inside a character.
 browser.stdio[4].setEncoding("utf8");
@@ -114,6 +119,9 @@ try {
   const text = result.result.value;
   if (!text?.startsWith('PASSED:') || exceptions.length) throw new Error(JSON.stringify({text, exceptions}));
   console.log(text);
+} catch (e) {
+  console.error(`ranges: FAILED: ${e.message}`);
+  process.exitCode = 1;
 } finally {
   browser.kill();
   await exited;

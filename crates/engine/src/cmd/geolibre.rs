@@ -186,7 +186,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Its GeoTIFFs read in place, read together rather than one after another.
     crate::project::read_in_place(s.map_mut());
-    s.wait_in_place_reads();
+    s.wait_in_place_reads()?;
     order.reverse();
     s.map_mut().layers.sort_by_key(|l| order.iter().position(|id| *id == l.id).unwrap_or(usize::MAX));
     // Its own direct `request_import_url` calls (a remote layer left for the app) set the flag, but
@@ -445,7 +445,9 @@ fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report,
             s.run_part(if remote { "layer.addUrl" } else { "layer.addData" }, &q)?
         }
     };
-    if result.get("pending").and_then(Value::as_bool) == Some(true) {
+    // Remote `layer.addUrl` returns `"pending": true` without a layer until its download finishes;
+    // desktop local GeoTIFF previews return `"pending": true` with the added `"layer"` id.
+    if result.get("pending").and_then(Value::as_bool) == Some(true) && result.get("layer").is_none() {
         return Err("source is pending and has not been imported".into());
     }
     if let Some(index) = result.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()) {
@@ -755,5 +757,38 @@ mod admission_tests {
         assert!(ensure_download_capacity(&s, &layers[..6], true).is_ok());
         assert_eq!(s.project.maps.len(), before);
         assert!(s.url_requests.is_empty());
+    }
+
+    /// On the desktop (`in_place_wait` false), a large local tiled GeoTIFF returns `"pending": true`
+    /// with the added `"layer"` id while its overview reads; GeoLibre import must keep that layer
+    /// instead of refusing it as an unimported remote download.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn geolibre_import_accepts_a_desktop_preview_geotiff() {
+        let dir = std::env::temp_dir().join(format!("rustgis-geolibre-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.tif");
+        std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        let mut s = Session::new(crate::project::Project::default());
+        s.in_place_wait = false;
+        let record = json!({"id":"r","name":"Scene","type":"cog","sourcePath":"scene.tif"});
+        let text = json!({"version":"0.2.0","name":"Preview","mapView":{},"basemapStyleUrl":"","layers":[record]}).to_string();
+        let out = crate::cmd::raster::HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            let res = s.run("project.importGeolibre", &json!({"text": text, "dir": dir.display().to_string()}));
+            limit.set(before);
+            res
+        });
+        let out = out.unwrap();
+        assert_eq!(out["layers"], json!(["Scene"]));
+        let id = s.map().layer_by_name("Scene").unwrap().id;
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        let rl = layer.raster.as_mut().unwrap();
+        assert!(rl.tiled && rl.drawing_grid().is_some());
+        let held = rl.wait_for_overview().unwrap();
+        assert_eq!((held.width, held.height), (32, 32));
+        crate::render::rustgis_tiles::cog::forget_local_file(&path.display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

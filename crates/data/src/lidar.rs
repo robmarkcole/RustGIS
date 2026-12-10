@@ -144,7 +144,7 @@ fn read_vlrs<R: Read + Seek>(r: &mut R, at: u64, n: u32, extended: bool, end: Op
 
 /// The coordinate system the records say, with what its WKT's reading says
 /// ([`crate::raster::wkt::read_wkt`]): WKT, else GeoTIFF keys' EPSG code.
-fn crs_of(vlrs: &[Vlr]) -> Option<std::result::Result<(Crs, Option<String>), String>> {
+fn crs_of(vlrs: &[Vlr]) -> Option<std::result::Result<(Crs, Option<crate::loss::Note>), String>> {
     if let Some(v) = vlrs.iter().find(|v| v.record == 2112) {
         let wkt = String::from_utf8_lossy(&v.data).trim_end_matches('\0').trim().to_string();
         if !wkt.is_empty() {
@@ -259,8 +259,8 @@ pub(crate) struct Cloud {
 }
 
 /// Reads a display sample, retaining the header's original point count for whole-read checks.
-pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str) -> Result<Cloud> {
-    read_points(r, name, None, true)
+pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<Cloud> {
+    read_points(r, name, crs, true)
 }
 
 /// Shared decoder; only a display read may sample an oversized cloud.
@@ -285,12 +285,13 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         vlrs.extend(read_vlrs(&mut r, at, n, true, None).unwrap_or_default());
     }
     let mut said = false;
+    let override_given = crs.is_some();
     let crs = match crs {
         Some(c) => Some(c),
         None => match crs_of(&vlrs) {
             Some(Ok((c, note))) => {
                 if let Some(note) = note {
-                    report.messages.push(format!("{name}: the coordinate system: {note}"));
+                    report.messages.push(note.prefixed(&format!("{name}: the coordinate system")));
                 }
                 Some(c)
             }
@@ -313,6 +314,7 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         Some(Crs::LonLat) | None => None,
         Some(c) => match c.transformer() {
             Ok(t) => Some(t),
+            Err(e) if override_given => return Err(DataError::Format(format!("{name}: the coordinate system: {e}"))),
             Err(e) => {
                 report.messages.push(crate::loss::Note::loss(
                     crate::loss::LossCode::AssumedCrs,
@@ -343,6 +345,10 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
     }
     let mut ds = Dataset::new(name, GeometryType::Point, fields);
     let total = h.count;
+    if override_given || total > 0 && transform.is_some() {
+        ds.crs = crs;
+        ds.held_in = crs.unwrap_or(Crs::LonLat);
+    }
     if total == 0 {
         return Ok(Cloud { ds, report, count: total, places: None });
     }
@@ -353,6 +359,8 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
     let mut points: Vec<Point> = Vec::new();
     // The brightest colour value read (over every point decompressed, not only the sample).
     let mut brightest = 0u16;
+    crate::progress::begin(if h.compressed { readable } else { readable.div_ceil(stride) } as usize);
+    crate::progress::check()?;
     let rec_len = usize::from(h.record_len);
     if h.compressed {
         let vlr = vlrs
@@ -385,6 +393,9 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         // buffered reader).
         let mut pos = None;
         while i < total && points.len() < MAX_POINTS {
+            if (i / stride).is_multiple_of(4096) {
+                crate::progress::step(if i == 0 { 0 } else { 4096 })?;
+            }
             let at = u64::from(h.point_offset).saturating_add(i.saturating_mul(rec_len as u64));
             if pos != Some(at) {
                 r.seek(SeekFrom::Start(at))?;
@@ -419,14 +430,19 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
     // kept too and counted, and a sample keeps the places for its reads to test.
     let (mut not_numbers, mut unplaced, mut beyond) = (0usize, 0usize, 0usize);
     let mut places = (sample && transform.is_some()).then(|| Vec::with_capacity(points.len()));
+    crate::progress::begin(points.len());
     for (id, p) in points.into_iter().enumerate() {
+        if id.is_multiple_of(4096) {
+            crate::progress::step(if id == 0 { 0 } else { 4096 })?;
+        }
         let c = Coord::new(p.x, p.y);
         if !c.is_finite() {
             not_numbers += 1;
             continue;
         }
         if let Some(t) = &transform {
-            let place = t.to_lonlat(c).filter(|l| l.is_finite());
+            // Counted, not kept: not a missing grid's loss.
+            let place = t.to_lonlat_unnoted(c).filter(|l| l.is_finite());
             match place {
                 None => unplaced += 1,
                 Some(l) if Extent::new(l.x, l.y, l.x, l.y).beyond_lonlat() => beyond += 1,
@@ -456,8 +472,6 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{name}: {n}")));
     }
     if let (Some(c), Some(_)) = (crs, &transform) {
-        ds.crs = Some(c);
-        ds.held_in = c;
         let kept = ds.features.len();
         // A sample counts the points it shows, which the notice above says are a sample.
         let what = if stride > 1 { "points shown" } else { "points" };
@@ -495,6 +509,9 @@ fn laz_points<R: Read + Seek + Send + Sync>(
     let mut rec = vec![0u8; usize::from(h.record_len)];
     let mut read = 0u64;
     for i in 0..count {
+        if i.is_multiple_of(4096) {
+            crate::progress::step(if i == 0 { 0 } else { 4096 })?;
+        }
         if dec.decompress_one(&mut rec).is_err() {
             // A cut-off file: the points read so far.
             break;
@@ -662,7 +679,7 @@ pub(crate) mod tests {
         let lonlat = ds.geometry_to_lonlat(ds.features[0].geometry.as_ref().unwrap()).unwrap().into_owned();
         assert!(matches!(lonlat, Geometry::Point(c) if (c.x + 81.0).abs() < 1e-3), "{lonlat:?}");
         let said = "t: the coordinate system: the file's NTv2 transformation to WGS 84 (conus) isn't applied, so positions may be off by as much as that shift";
-        assert_eq!(report.messages, [said]);
+        assert_eq!(report.messages, [crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)]);
         let utm32 = r#"PROJCS["WGS 84 / UTM zone 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32632"]]"#;
         let (_, report) = read_bytes(&las(2, 0, &[(500000.0, 5_000_000.0, 1.0, 1)], Some(utm32)), "t", None).unwrap();
         assert!(report.messages.is_empty(), "{:?}", report.messages);

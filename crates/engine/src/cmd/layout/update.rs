@@ -197,7 +197,22 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
     }
 }
 
+/// `layout.update`. A change that leaves the layout as it was (no key given, nulls, a value it
+/// already has) is no step to undo and leaves the project as saved: the layout is compared before
+/// and after, as only it changes. The copy is of one layout, never of a layer's rows. Not while a
+/// raster waits to give the project its system: the next command that changes the project takes
+/// it, inside that command's step, so this one keeps its step to hold it
+/// ([`crate::cmd::project::first_layer_watch`]).
 pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
+    let before = index(s, p).ok().and_then(|li| s.project.layouts.get(li).map(|l| (li, l.clone())));
+    let res = update_element(s, p);
+    if res.is_ok() && s.project.first_layer.pending.is_empty() && before.is_some_and(|(li, l)| s.project.layouts.get(li) == Some(&l)) {
+        s.request_only = true;
+    }
+    res
+}
+
+fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let id = element_id(p)?;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if let Ok(li) = index(s, p)
@@ -589,6 +604,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And the classes it leaves out (#3735), each layer's list in place of its own.
+    let new_hidden_classes = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, hidden_classes, .. }) => match legend_hidden_classes(s, (l, *frame), hidden_classes, p)? {
+                Some(given) => Some(with_hidden_classes(hidden_classes, given)?),
+                None => None,
+            },
+            _ if p.get("hiddenClasses").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_HIDDEN_CLASSES.into()),
+            _ => None,
+        }
+    };
     // Its background (#2257): the keys given over those it has, or none with null.
     let new_background = {
         let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
@@ -851,6 +878,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             fit,
             show_layer_names,
             class_labels,
+            hidden_classes,
             show_counts,
             subtitle,
             sizes,
@@ -894,6 +922,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(given) = new_class_labels {
                 *class_labels = given;
+            }
+            if let Some(given) = new_hidden_classes {
+                *hidden_classes = given;
             }
             if let Some(names) = new_exclude {
                 *exclude = names;
@@ -1226,15 +1257,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         let before = profiles_before.iter().find(|(p, _)| *p == pid).and_then(|(_, o)| o.as_ref());
         say_off_page_changed(s, li, pid, before);
     }
-    for ((eid, before), (_, now)) in anchored_before.iter().zip(anchored_off_pages(s, li, &anchored_ids)) {
+    for ((_, before), (_, now)) in anchored_before.iter().zip(anchored_off_pages(s, li, &anchored_ids)) {
         let same = |o: &rustgis_render::layout::OffPage, b: &rustgis_render::layout::OffPage| {
             (o.past, o.whole, o.frame) == (b.past, b.whole, b.frame)
         };
         if let Some(off) = now.filter(|o| !before.as_ref().is_some_and(|b| same(o, b))) {
             s.warn(rustgis_render::layout::element_off_page_notice(&off));
         }
-        say_text_fit(s, li, *eid, false);
     }
+    say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));

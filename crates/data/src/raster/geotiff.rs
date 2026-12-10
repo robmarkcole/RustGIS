@@ -738,7 +738,7 @@ fn to_f32(buf: DecodingResult, (w, h): (usize, usize)) -> Result<(Vec<f32>, &'st
 }
 
 /// How many samples were decoded.
-fn sample_count(buf: &DecodingResult) -> usize {
+pub(super) fn sample_count(buf: &DecodingResult) -> usize {
     match buf {
         DecodingResult::U8(v) => v.len(),
         DecodingResult::I8(v) => v.len(),
@@ -756,7 +756,7 @@ fn sample_count(buf: &DecodingResult) -> usize {
 
 /// Whether some values of this pixel type can't be held exactly as `f32`: 32- and 64-bit whole
 /// numbers and 64-bit floats.
-fn can_round(buf: &DecodingResult) -> bool {
+pub(super) fn can_round(buf: &DecodingResult) -> bool {
     matches!(
         buf,
         DecodingResult::U32(_) | DecodingResult::I32(_) | DecodingResult::U64(_) | DecodingResult::I64(_) | DecodingResult::F64(_)
@@ -784,7 +784,7 @@ pub(crate) fn rounded_bits(buf: &DecodingResult, nodata: Uncounted) -> Option<Ve
 /// Whether `f32` holds sample `j` of `buf` exactly, as [`to_f32`] converts it: whole numbers past
 /// ±16,777,216 and 64-bit floats with more precision than `f32` are rounded. NaN, a missing sample
 /// and no-data samples (by [`Uncounted`]'s rule) count as held.
-fn held_exactly(buf: &DecodingResult, j: usize, nodata: Uncounted) -> bool {
+pub(super) fn held_exactly(buf: &DecodingResult, j: usize, nodata: Uncounted) -> bool {
     let held = |nan: bool, f: f32, exact: bool, value: Exact| nan || nodata.decides(f, || Some(value)).unwrap_or(exact);
     // Whole numbers are compared in i128, which holds every u64 and i64 and the f32 just past them.
     let whole = |f: f32, i: i128| held(false, f, f as i128 == i, Exact::Whole(i));
@@ -932,21 +932,36 @@ fn fill_order_2<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
 pub(super) fn ycbcr_to_rgb(bands: &mut [Vec<f32>]) {
     let [y, cb, cr] = bands else { return };
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
-        let (luma, blue, red) = (*y, *cb - 128.0, *cr - 128.0);
-        if blue == 0.0 && red == 0.0 {
-            (*cb, *cr) = (luma, luma);
-            continue;
-        }
-        *y = (luma + 1.402 * red).round().clamp(0.0, 255.0);
-        *cb = (luma - 0.344_136 * blue - 0.714_136 * red).round().clamp(0.0, 255.0);
-        *cr = (luma + 1.772 * blue).round().clamp(0.0, 255.0);
+        [*y, *cb, *cr] = rgb_from_ycbcr(*y, *cb, *cr);
     }
+}
+
+pub(super) fn rgb_from_ycbcr(luma: f32, cb: f32, cr: f32) -> [f32; 3] {
+    let (blue, red) = (cb - 128.0, cr - 128.0);
+    if blue == 0.0 && red == 0.0 {
+        return [luma; 3];
+    }
+    [
+        (luma + 1.402 * red).round().clamp(0.0, 255.0),
+        (luma - 0.344_136 * blue - 0.714_136 * red).round().clamp(0.0, 255.0),
+        (luma + 1.772 * blue).round().clamp(0.0, 255.0),
+    ]
 }
 
 /// Whether the current image is JPEG-compressed YCbCr, which the decoder leaves as it is: its bands
 /// are turned into colours with [`ycbcr_to_rgb`] (#692).
 pub(super) fn is_ycbcr_jpeg<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
     matches!(dec.colortype(), Ok(ColorType::YCbCr(_))) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(7)
+}
+
+/// Bits per sample of the GeoTIFF at `path`'s first image (the most of any sample): the width its
+/// samples are decoded at, whatever type they are held as once read. `None` when it can't be read.
+pub(crate) fn sample_bits(path: &std::path::Path) -> Option<u16> {
+    // Opened by path: checked under the thread's open guard first (#4005).
+    crate::open_guard::check(path).ok()?;
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut dec = Decoder::new(reader(file).ok()?).ok()?.with_limits(Limits::default());
+    Some(bits(&mut dec))
 }
 
 /// Bits per sample of the current image (the most of any sample).
@@ -1314,6 +1329,8 @@ impl Span {
 /// the GeoTIFF at `path`, as its tags give them; `None` when it can't be read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn chunk_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    // Opened by path: checked under the thread's open guard first (#4005).
+    crate::open_guard::check(path).ok()?;
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let mut dec = Decoder::new(reader(file).ok()?).ok()?.with_limits(Limits::default());
     let (w, h) = dec.dimensions().ok()?;
@@ -2766,7 +2783,8 @@ fn put_cells<T: Sync, const N: usize>(
 
 /// [`write`] (or with `every`, [`write_all`]). Whether a single 8-bit band's cells are all bytes
 /// is one look over the band, on several threads, with no look at Cancel inside it: Cancel is
-/// looked at after it, and between strips as they are written.
+/// checked after it. The writing thread checks Cancel at each strip, including when workers
+/// prepare the strips in parallel.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
     use super::cogwrite::{Sample, Strips, few_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
@@ -2852,12 +2870,8 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // the second, so a colour hint on too few bands for colour marks none.
         let alpha = if rgb { matches!(r.color, ColorHint::Rgb { alpha: true }) } else { matches!(r.color, ColorHint::GrayAlpha) };
         let extras: Vec<u16> = (0..all.len() - if rgb { 3 } else { 1 }).map(|i| if i == 0 && alpha { 2 } else { 0 }).collect();
-        // The samples interleaved, as large as the raster: reserved first, so a raster this
-        // machine can't hold twice is an error, and a cancel is heard while they are copied.
-        // Bytes when every band is whole bytes (and an empty cell can be written as no-data),
-        // so an 8-bit image reads back as one; otherwise 32-bit floats.
-        let n = (w as usize) * (h as usize);
-        let samples = n.checked_mul(all.len()).ok_or_else(|| err("the raster is too large to write"))?;
+        // Interleave one strip at a time. Bytes keep an 8-bit image's type when every value
+        // fits and no-data can be written; otherwise use 32-bit floats.
         // Decided from the values, not the statistics (a raster read in part has none): every
         // valid value a whole number in 0–255, and an empty cell only where no-data can mark it.
         // An 8-bit raster can hold fractions after resampling; those stay floats.
@@ -2869,15 +2883,16 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)));
         macro_rules! wide {
             ($sample:expr, $kind:expr, $le:expr) => {{
-                let mut data = super::room(samples, w as usize, h as usize)?;
-                for i in 0..n {
-                    if i % (1 << 20) == 0 {
-                        crate::progress::check()?;
+                super::cogwrite::write_strips(image(&all, $kind, extras)?, out, |rows, buf| {
+                    let width = w as usize;
+                    for i in rows.start * width..rows.end * width {
+                        for (bi, band) in r.bands.iter().enumerate() {
+                            let value = $sample(bi, band.data.get(i).copied().unwrap_or(f32::NAN));
+                            buf.extend_from_slice(&$le(value));
+                        }
                     }
-                    // Every band holds `n` values (checked above), so none is filled in.
-                    data.extend(r.bands.iter().enumerate().map(|(bi, b)| $sample(bi, b.data.get(i).copied().unwrap_or(f32::NAN))));
-                }
-                put(image(&all[..], $kind, extras)?, &data, $le, out)?;
+                    Ok(())
+                })?;
             }};
         }
         if as_bytes {
@@ -3885,7 +3900,10 @@ mod tests {
             raster(6, ColorHint::Rgb { alpha: true }),
         ] {
             assert!(written_bands(&r, 0).len() < r.band_count());
-            let back = read(std::io::Cursor::new(write_all(&r).unwrap()), "r").unwrap();
+            let bytes = write_all(&r).unwrap();
+            let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(decoder.find_tag_unsigned::<u16>(tiff::tags::Tag::Compression).unwrap(), Some(8), "all-band fallback is Deflate");
+            let back = read(std::io::Cursor::new(bytes), "r").unwrap();
             assert_eq!((back.band_count(), &back.color), (r.band_count(), &r.color));
             assert!((0..r.band_count()).all(|b| back.bands[b].data == r.bands[b].data), "{:?}", r.color);
         }

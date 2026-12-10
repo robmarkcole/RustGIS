@@ -435,6 +435,9 @@ pub fn commands() -> Vec<C> {
                 for (_, text) in crate::project::label_losses::hidden(m.layers.iter()) {
                     s.notify(text, false);
                 }
+                for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
+                    s.notify_loss(code, text);
+                }
                 s.project.maps.push(m);
                 s.project.active_map = s.project.maps.len() - 1;
                 // Nor their generalisations out of range (#3145), which are set and said here.
@@ -574,7 +577,7 @@ fn points(p: &Value) -> Result<Vec<Coord>, String> {
 
 fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Raster>, String> {
     let l = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
-    l.raster.as_ref().and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{}'", l.name))
+    super::raster::pixels_of(l.raster.as_ref(), &l.name, || format!("no raster layer '{}'", l.name))
 }
 
 /// An elevation profile with its summary.

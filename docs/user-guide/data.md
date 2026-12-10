@@ -28,6 +28,7 @@ Formats](data-formats.md).
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
 | GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (desktop, command line and Python, by path) | No |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -360,7 +361,7 @@ fields, calculates field [expressions](expressions.md) and opens **Calculate Geo
 The geometry calculator fills a new double field or an existing numeric field with area,
 perimeter, length or point X/Y, for all or selected features. Point coordinates can be WGS 84
 degrees or a supported projected EPSG system's units. Areas, perimeters and lengths measure on
-the WGS 84 ellipsoid; how full-turn rings (globe-wide bands) and rings split at the antimeridian
+the WGS 84 ellipsoid, or planar in a projected system given as `epsg` (see [Editing](editing.md)); how full-turn rings (globe-wide bands) and rings split at the antimeridian
 are measured, and the exception for polar rings, are under
 [Geoprocessing](analysis.md#geoprocessing-tools).
 See [Editing](editing.md) for field
@@ -972,6 +973,22 @@ rustgis-cli run --cmd 'layer.addData={"path":"stores.csv"}' --cmd 'layer.geocode
 The addresses are sent to the geocoder's server, so the [AI Assistant](assistant.md) asks before
 it geocodes, and plugins need the network permission.
 
+## Read an area from a web file
+
+In **Home › Add › Add Data › From URL…**, enter the address of an indexed FlatGeobuf or a
+GeoParquet with a bbox covering. To load an ordinary vector layer for analysis or editing,
+fill in **Area** with four comma-separated coordinates in the file's coordinate system.
+RustGIS fetches byte ranges from the server and keeps whole features whose bounds touch the box.
+Use a smaller box if the read exceeds its feature or memory limit. If the server cannot serve
+byte ranges or the file lacks a spatial index or covering, RustGIS tries a bounded whole
+download and then reads the box. The notice tells you when it downloaded the whole file.
+
+The CLI, Python and command tools take the same coordinates in `layer.addUrl` as
+`"bbox": [minX, minY, maxX, maxY]`. With a vector box, `"where": "kind = 2"` uses the
+same expression language as Definition Query and filters rows before the feature limit.
+Leave out the box to open the file for drawing by view. In the desktop app, a task, notebook or script
+step can't wait for an area read: add the area on its own first, then run the steps.
+
 ## S3 buckets
 
 An `s3://bucket/key` address works wherever data is added by its address: **Home › Add › Add Data ›
@@ -1090,11 +1107,12 @@ Data Sources** also opens it) gathers the places data comes from:
   service layer or a STAC collection, **Add With Options…** opens the database, service or STAC
   add dialog on it; on a connection, it opens the kind's add dialog. Right-click a connection to
   edit, test, duplicate, copy its address or remove it.
-- **Library**: well-known public sources: OpenStreetMap tiles, EOX Sentinel-2 cloudless and
-  NASA GIBS (WMTS), USGS imagery, topographic and hydrography maps (ArcGIS), GEBCO bathymetry
-  (WMS), swisstopo's maps and imagery (geo.admin.ch) as WMTS tiles and as a WMS (most of its
-  layers answer Identify), Earth Search and Planetary Computer (STAC), and the Natural Earth
-  sample layers.
+- **Library**: well-known public sources: OpenStreetMap tiles, EOX Sentinel-2 cloudless
+  mosaics (2016 as ready tiles under CC BY 4.0; the latest year for non-commercial use only,
+  and the WMTS service), NASA GIBS (WMTS), USGS imagery, topographic and hydrography maps
+  (ArcGIS), GEBCO bathymetry (WMS), swisstopo's maps and imagery (geo.admin.ch) as WMTS tiles
+  and as a WMS (most of its layers answer Identify), Earth Search and Planetary Computer (STAC),
+  and the Natural Earth sample layers.
 
 A click on a file, a web address, a tile layer or a sample adds it at once. The lists are kept
 with the app's preferences, never in a project. They hold no secrets: a web address loses its
@@ -1713,9 +1731,24 @@ evapotranspiration, stored in tenths of a millimetre, reads as millimetres), and
 range of 32-bit floats, has no value and is said. A band whose values are classes or a colour
 table's indexes, every band of a raster with an alpha band, and a scale of 0 or one that isn't a
 number keep their stored values, and that is said. `"scaled": false` on Add Data and
-`layer.addUrl` keeps the stored values. A cloud-optimised GeoTIFF read in place keeps them too (its
-tiles are drawn as stored), and says so; a window of one (`"bbox"`) is scaled. A raster in a project
-saved before RustGIS applied scales opens as it was, with its stored values. A Zarr store's CF
+`layer.addUrl` keeps the stored values. A raster read in place (a cloud-optimised GeoTIFF by its
+address, a large tiled GeoTIFF on this computer) is scaled too: its overview, the map, identify,
+spectral profiles and the tools that read its file all give the values in physical units, and a
+window of one (`"bbox"`) is scaled as well. A raster from a web service (Add Service Layer: a
+GeoTIFF answer or a WCS coverage) and a raster a geoprocessing tool, a GeoLibre tool or a plugin
+makes are scaled in the same way; `"scaled": false` on `service.add` keeps a service's stored values.
+A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
+unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
+their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
+have no identify. The `map.setTiles` command switches one with `"scaled"`, putting its
+fixed range in the new units. Without a `range` given, that is refused, saying why, when its bands
+shown are scaled differently, its scale is negative, its dates are files of their own (each may
+have its own scale) or its file's header isn't read yet; a `range` given with `"scaled"` is taken
+as is. A layer on the stretch read from its file switches always. A project saved with one drawn
+in physical units requires `raster-scaled`. Embeddings keep their stored values, since they are
+dequantised from them. A raster in a project saved before RustGIS
+applied scales (to a raster read in place, before it applied them to those) opens as it was, with
+its stored values. A Zarr store's CF
 `scale_factor` and `add_offset` are applied as it is read, as before, whatever `"scaled"` says.
 Exporting a raster opened from an overview writes that overview; the results of adding and of
 exporting it (`layer.addData`, `share.exportRaster`) give the full size as `overviewOf`, so scripts
@@ -1780,10 +1813,25 @@ In the browser, ETag is visible only if the server exposes it with
 `Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
 immutable object address when the server cannot expose a validator.
 
-On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
-place too: the map draws the part in view at the level it needs. Commands that make a raster from
-it read the file again as they run. **Clip** by an extent reads only the part under the extent,
-at the file's full resolution when that part fits. **Indices**, **Raster Functions** (band math,
+On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
+from the part in view while the overview loads in the background. Cancel in the status bar stops
+the overview read. The map can still draw source tiles within its cache budget.
+
+In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
+`"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
+Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
+Python and standalone MCP wait and return the completed size. Identify reports a pending
+overview when it can locate the point in the raster. Run Identify again once the overview is
+ready to get the full-resolution values. After Cancel or an overview read failure, use
+**Reload Data** on a linked local raster—or add the remote address again for a remote COG—before
+running Identify or a spectral query on that layer. Reloading a linked local raster waits for its
+overview to finish before drawing the layer again.
+
+Commands that make a raster from a GeoTIFF read in place require the layer's overview to be ready
+before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
+an overview read failure reload a linked local raster (or add a remote COG address again) first.
+**Clip** by an extent reads only the part under the extent, at the file's full resolution
+when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as
@@ -1813,6 +1861,15 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
+position on the stretch without rounding that position to a 256-step grid. Continuous ramps
+interpolate between their stops, so closely spaced stops remain distinct even over wide custom bounds.
+Qualitative ramps still choose a single swatch without blending, but Stretch and Shaded Relief
+may choose a different swatch near a boundary than older versions that rounded the position.
+Classify keeps its explicit class breaks and swatch assignments.
+The output colour channels are still 8-bit; brightness, contrast, gamma and the tone curve apply
+after the ramp.
 
 **Curve** (`raster.curve`) gives a raster layer a tone curve: points that map the tones it draws
 (0 to 255) to new ones, so you can lift the darkest shadows without greying the lit slopes, or
@@ -2163,8 +2220,10 @@ your own way, style one with the Stretch symbology, then click **Save as Default
 alike, take its color scheme, inversion, stretch type and
 resampling (a Custom Min/Max stretch is in one raster's own units, so it can't be saved). **Reset
 Default** goes back to the grey stretch. The app keeps the setting with its preferences, for every
-project; colour images, rasters with their own color table and rasters of a few categories keep
-their own look. Scripts use `raster.setDefaultStyle`, e.g.
+project. New file layers that use default RGB take the stretch and resampling settings. With the
+built-in stretch preference, an RGB-photometric UInt8 raster using bands 1, 2 and 3 displays its
+stored values without percent clipping.
+Palette and classified layers keep their default styles. Scripts use `raster.setDefaultStyle`, e.g.
 `{"ramp": "Viridis", "invert": false, "stretch": "standardDeviation", "n": 2, "resampling": "bilinear"}`,
 `{"fromLayer": true}` or `{"reset": true}`; with no parameters it returns the current setting.
 

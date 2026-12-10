@@ -60,7 +60,7 @@ pub const MIN_ELEMENT_MM: f64 = 0.05;
 /// The largest element id a layout keeps (imported ones above it are renumbered).
 const MAX_ID: u32 = 1_000_000;
 
-/// Page sizes: (id, label, width mm, height mm), portrait.
+/// Page sizes: (id, label, width mm, height mm). Paper is portrait; slides are landscape.
 pub const PAGES: &[(&str, &str, f64, f64)] = &[
     ("letter", "Letter", 215.9, 279.4),
     ("legal", "Legal", 215.9, 355.6),
@@ -71,7 +71,15 @@ pub const PAGES: &[(&str, &str, f64, f64)] = &[
     ("a2", "A2", 420.0, 594.0),
     ("a1", "A1", 594.0, 841.0),
     ("a0", "A0", 841.0, 1189.0),
+    ("slide-16x9", "Slide 16:9", 190.5 * 16.0 / 9.0, 190.5),
+    ("slide-4x3", "Slide 4:3", 254.0, 190.5),
 ];
+
+/// Slide presets keep their landscape aspect; other page presets can turn either way.
+/// Layouts still save only their dimensions, not a preset identity.
+pub fn is_slide_page(id: &str) -> bool {
+    matches!(id, "slide-16x9" | "slide-4x3")
+}
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -345,8 +353,10 @@ impl Element {
         }
     }
 
-    /// Gives its box a new size (mm), its top left corner staying where it is drawn, turned or not.
+    /// Gives its box a new size (mm), within what an element's side can be, its top left corner
+    /// staying where it is drawn, turned or not.
     pub fn resize_from_corner(&mut self, w: f64, h: f64) {
+        let (w, h) = (element_side(w), element_side(h));
         let (sin, cos) = self.rotation().to_radians().sin_cos();
         let (dw, dh) = ((w - self.w) / 2.0, (h - self.h) / 2.0);
         self.x += dw * cos - dh * sin - dw;
@@ -392,6 +402,11 @@ impl Element {
         let (w, h) = (self.w * cos.abs() + self.h * sin.abs(), self.w * sin.abs() + self.h * cos.abs());
         (self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)
     }
+}
+
+/// A side of an element's box (mm) held within what one can be.
+fn element_side(mm: f64) -> f64 {
+    finite_or(mm, 1.0).clamp(MIN_ELEMENT_MM, 5000.0)
 }
 
 /// An angle in degrees as a text's `rotation` keeps it: within -180..=180 (450 is 90, 270 is -90),
@@ -589,7 +604,7 @@ impl Layout {
         let id = self.next_id.max(self.elements.iter().map(|e| e.id).max().unwrap_or(0).saturating_add(1));
         self.next_id = id.saturating_add(1);
         // Templates on tiny pages can compute sizes near zero.
-        let (w, h) = (finite_or(w, 1.0).clamp(MIN_ELEMENT_MM, 5000.0), finite_or(h, 1.0).clamp(MIN_ELEMENT_MM, 5000.0));
+        let (w, h) = (element_side(w), element_side(h));
         self.elements.push(Element {
             id,
             name: name.into(),
@@ -838,6 +853,11 @@ impl Layout {
                             GridKind::Measured if step <= 0.0 => 0.0,
                             GridKind::Measured => step.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
                         };
+                        // The step across too; one that isn't a positive number is the first's again.
+                        g.step_y = g.step_y.filter(|y| y.is_finite() && *y > 0.0).map(|y| match g.kind {
+                            GridKind::Graticule => y.clamp(0.0, MAX_GRATICULE_STEP),
+                            GridKind::Measured => y.clamp(MIN_MEASURED_STEP, MAX_MEASURED_STEP),
+                        });
                         g.tick_length = finite_or(g.tick_length, tick_length()).clamp(0.0, MAX_TICK_MM);
                         if g.label_position == LabelPosition::Unread {
                             g.label_position = LabelPosition::Inside;
@@ -876,6 +896,7 @@ impl Layout {
                     fit,
                     show_layer_names,
                     class_labels,
+                    hidden_classes,
                     show_counts,
                     subtitle,
                     sizes,
@@ -902,6 +923,7 @@ impl Layout {
                         .filter(|w| w.is_finite() && *w > 0.0)
                         .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
                     cut |= class_labels.clamp();
+                    cut |= hidden_classes.clamp();
                     *text_size = layout_text_in_range(*text_size, LEGEND_TEXT_PT);
                     // A file's unknown name or wrong kind of value is read as a marker: back to the
                     // default.
