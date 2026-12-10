@@ -194,7 +194,7 @@ loss_codes! {
     DroppedGeometry => (
         "dropped.geometry",
         Dropped,
-        "A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.",
+        "A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.",
         "Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in."
     ),
     DroppedMask => (

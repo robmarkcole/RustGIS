@@ -39,6 +39,11 @@ fn says(out: &[(Dataset, ReadReport)], text: &str) -> bool {
     messages_of(out).iter().any(|m| m.contains(text))
 }
 
+/// How many `dropped.geometry` notices the read gave.
+fn dropped_geometry(out: &[(Dataset, ReadReport)]) -> usize {
+    out.iter().flat_map(|(_, r)| r.messages.iter()).filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count()
+}
+
 fn value(ds: &Dataset, row: usize, field: &str) -> crate::Value {
     let at = ds.field_index(field).unwrap();
     ds.features.get(row).unwrap().attrs[at].clone()
@@ -644,15 +649,18 @@ fn objects_that_cant_be_converted_are_kept_and_said() {
         "{:?}",
         messages_of(&out)
     );
+    assert_eq!(dropped_geometry(&out), 1, "{:?}", messages_of(&out));
     let bytes = doc(json!(vertices), json!({"a": triangle(0)}));
     let out = read("m.city.json", &bytes, Some(Crs::Epsg(32631))).unwrap();
     assert!(!out[0].0.crs_incomplete);
+    assert_eq!(dropped_geometry(&out), 0, "every object places: {:?}", messages_of(&out));
     // Only that the system given goes over the one the file names (`doc`'s EPSG:4326).
     assert_eq!(messages_of(&out), vec!["the file names EPSG:4326, and is read in EPSG:32631, the coordinate system given".to_string()]);
     let bytes = doc(json!(vertices), json!({"b": triangle(3)}));
     let out = read("m.city.json", &bytes, Some(Crs::Epsg(32631))).unwrap();
     assert!(out[0].0.features.rows().all(|r| r.geometry().is_some()));
     assert!(says(&out, "none of the city objects has a place in longitude/latitude from EPSG:32631"), "{:?}", messages_of(&out));
+    assert_eq!(dropped_geometry(&out), 1, "{:?}", messages_of(&out));
 }
 
 /// An object its system converts to beyond longitude/latitude (Web Mercator a trillion metres

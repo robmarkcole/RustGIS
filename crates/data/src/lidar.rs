@@ -476,7 +476,9 @@ fn read_points<R: Read + Seek + Send + Sync>(mut r: R, name: &str, crs: Option<C
         // A sample counts the points it shows, which the notice above says are a sample.
         let what = if stride > 1 { "points shown" } else { "points" };
         let notes = crate::io::kept_unplaced_note(what, unplaced, unplaced == kept, c).into_iter();
-        report.messages.extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c)).map(|m| format!("{name}: {m}")));
+        report
+            .messages
+            .extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c).map(crate::loss::Note::from)).map(|m| m.prefixed(name)));
     }
     Ok(Cloud { ds, report, count: total, places })
 }
@@ -759,8 +761,9 @@ pub(crate) mod tests {
     }
 
     /// A point with no place in longitude/latitude is kept as the file holds it and said once,
-    /// read whole or through the source (#2032 C2f-4b); nothing is lost, so Define Projection
-    /// may give the cloud another system.
+    /// read whole or through the source (#2032 C2f-4b), as a `dropped.geometry` loss: the point is
+    /// unchanged, so Define Projection may give the cloud another system. A cloud whose points
+    /// all place says nothing of it.
     #[test]
     fn a_point_with_no_place_is_kept_and_said() {
         let bytes = las(2, 0, &[(500_000.0, 5_000_000.0, 3.0, 2), (20_000_000.0, 0.0, 4.0, 2)], Some("EPSG:32632"));
@@ -774,7 +777,17 @@ pub(crate) mod tests {
             assert_eq!(report.skipped, 0);
             assert!(!ds.crs_incomplete);
             assert_eq!(report.messages.iter().filter(|m| m.ends_with(said)).count(), 1, "{:?}", report.messages);
+            let coded =
+                |r: &crate::ReadReport| r.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count();
+            assert_eq!(coded(&report), 1, "{:?}", report.messages);
             assert!(crate::io::define_projection(&ds, Crs::WebMercator).is_ok());
+        }
+        // Both points place: no such notice, read either way.
+        let clean = las(2, 0, &[(500_000.0, 5_000_000.0, 3.0, 2), (500_100.0, 5_000_100.0, 4.0, 2)], Some("EPSG:32632"));
+        let direct = crate::io::read_bytes("near.las", &clean).unwrap();
+        let src = crate::source::open_bytes("near.las", clean, None).unwrap();
+        for (_, report) in [direct, crate::source::materialize(src.as_ref()).unwrap()] {
+            assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", report.messages);
         }
     }
 

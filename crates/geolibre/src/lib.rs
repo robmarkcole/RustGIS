@@ -1233,7 +1233,11 @@ fn load(
                                 // In the words every reader uses, with Define Projection's
                                 // advice when none of them has a place.
                                 if let Some(note) = rustgis_data::io::kept_unplaced_note("features", lost, placed == 0, job.crs) {
-                                    messages.push(format!("{layer_name}: {note}"));
+                                    let note = note.prefixed(layer_name);
+                                    match note.loss {
+                                        Some(code) => losses.push(LossMessage { code, text: note.text }),
+                                        None => messages.push(note.text),
+                                    }
                                 }
                             }
                             // Not held in a system it can't be converted from: kept as read, and said.

@@ -213,9 +213,12 @@ impl Losses {
             ));
         }
         if self.unprojected > 0 {
-            out.push(format!(
-                "{} features have a place that can't be given in longitude/latitude (coordinates outside their coordinate system): they are kept as the answer gives them, but don't draw",
-                self.unprojected
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!(
+                    "{} features have a place that can't be given in longitude/latitude (coordinates outside their coordinate system): they are kept as the answer gives them, but don't draw",
+                    self.unprojected
+                ),
             ));
         }
         if self.beyond > 0 {

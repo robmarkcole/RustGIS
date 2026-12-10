@@ -1204,6 +1204,32 @@ fn a_reprojected_vector_output_is_held_in_the_system_asked_for() {
     assert_eq!((ds.coord_crs(), ds.crs, losses.len()), (Crs::LonLat, None, 0));
 }
 
+/// A tool's output left in the working system (UTM) has a feature whose place that system can't give
+/// in longitude/latitude: kept as read, and a `dropped.geometry` loss, so `--strict` stops on it
+/// (#4200). An output whose features all place says nothing of it.
+#[test]
+fn a_reprojected_vector_output_with_an_unplaceable_feature_is_a_coded_loss() {
+    let job = reproject_job(json!(3035));
+    let output = |second: &str| {
+        format!(
+            r#"{{"type":"FeatureCollection","features":[
+            {{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":[500000,4649776]}}}},
+            {{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":{second}}}}}]}}"#
+        )
+    };
+    let (ds, messages, losses) = reprojected(&job, output("[1e12,1e12]").as_bytes());
+    assert_eq!(ds.features.len(), 2, "kept");
+    assert_eq!(losses.len(), 1, "{losses:?} {messages:?}");
+    assert_eq!(losses[0].code, LossCode::DroppedGeometry);
+    assert!(
+        losses[0].text.starts_with("points_3035: one of the features has a place in EPSG:32630 that can't be given in longitude/latitude"),
+        "{}",
+        losses[0].text
+    );
+    let (_, messages, losses) = reprojected(&job, output("[500100,4649776]").as_bytes());
+    assert!(losses.iter().all(|l| l.code != LossCode::DroppedGeometry), "{losses:?} {messages:?}");
+}
+
 /// Where Reproject Vector's output can't be held in the system asked for (a code RustGIS doesn't
 /// know, a place Web Mercator can't hold), it stays in longitude/latitude, and that is a loss with
 /// its code, so `--strict` stops on it (#4164).

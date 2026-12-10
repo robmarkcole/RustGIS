@@ -1455,7 +1455,7 @@ fn materialize_batch(src: &dyn FeatureSource, batch: Batch, held: Option<crate::
     // file read whole says them; a source that said them when it was opened isn't counted again.
     if !src.says_unplaced_at_open() {
         let notes = ds.kept_unplaced_notes().map_err(DataError::of_conversion)?;
-        report.messages.extend(notes.into_iter().map(|n| format!("{}: {n}", info.name)));
+        report.messages.extend(notes.into_iter().map(|n| n.prefixed(&info.name)));
     }
     Ok((ds, report))
 }

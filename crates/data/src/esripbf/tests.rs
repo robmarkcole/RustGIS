@@ -269,8 +269,8 @@ fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
     let (ds, report) = read(&bytes, "t").unwrap();
     assert!(ds.features[0].geometry.is_some());
     // Kept as the answer gives it (#2032 C2f-4b), and said: it converts beyond
-    // longitude/latitude, so it draws out of place. Nothing was lost, so a projection can still be
-    // defined.
+    // longitude/latitude, so it draws out of place. The data is unchanged, so a projection can still
+    // be defined; this note is plain, unlike one for a place that doesn't draw (`dropped.geometry`).
     assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e9, 0.0))));
     assert!(!ds.crs_incomplete);
     assert_eq!(
@@ -279,6 +279,28 @@ fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
             "one feature has coordinates that come out beyond longitude/latitude once converted from the answer's coordinate system: it may not be their coordinate system, and it may draw out of place"
         ]
     );
+}
+
+/// A place its coordinate system can't give in longitude/latitude (UTM a trillion metres east) is
+/// kept as the answer gives it and said as a `dropped.geometry` loss; an answer whose places all
+/// convert says nothing of it (#4200).
+#[test]
+fn places_the_system_cant_give_are_kept_and_a_coded_loss() {
+    let answer_of = |x: i64| {
+        answer(&[
+            message(8, &number(1, 32631)),
+            transform(false, 1.0, 0.0, 0.0),
+            feature(&[geometry(&[], &[500_000, 4_649_776])]),
+            feature(&[geometry(&[], &[x, 0])]),
+        ])
+    };
+    let (ds, report) = read(&answer_of(1_000_000_000_000), "t").unwrap();
+    assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e12, 0.0))), "kept as the answer gives it");
+    let coded: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).collect();
+    assert_eq!(coded.len(), 1, "{:?}", report.messages);
+    assert!(coded[0].contains("1 features have a place that can't be given in longitude/latitude"), "{:?}", coded[0]);
+    let (_, report) = read(&answer_of(500_100), "t").unwrap();
+    assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", report.messages);
 }
 
 #[test]

@@ -773,19 +773,23 @@ fn coordinates_that_cant_be_converted_are_said() {
         report
             .messages
             .iter()
-            .any(|m| m.starts_with("T: one of the features has a place in EPSG:3035 that can't be given in longitude/latitude")),
+            .any(|m| m.starts_with("T: one of the features has a place in EPSG:3035 that can't be given in longitude/latitude")
+                && m.loss == Some(crate::loss::LossCode::DroppedGeometry)),
         "{report:?}"
     );
+    // Clean input: every feature places, so there is no such notice.
+    let placed = vec![vec![V::Blob(polygon(&square(4_321_000.0, 3_210_000.0, 10.0))), V::Text(Some("in"))]];
+    let files = geodatabase(vec![("T", table(4, &fields, &placed))]);
+    let layers = read_files(&files).unwrap();
+    assert!(layers[0].1.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", layers[0].1);
     // None of them placed: the system doesn't seem to be theirs, which Define Projection can set.
     let all_out = vec![vec![V::Blob(polygon(&square(9e8, 9e8, 10.0))), V::Text(Some("out"))]];
     let files = geodatabase(vec![("T", table(4, &fields, &all_out))]);
     let layers = read_files(&files).unwrap();
     assert!(
-        layers[0]
-            .1
-            .messages
-            .iter()
-            .any(|m| m.starts_with("T: none of the features has a place") && m.contains("Define Projection can set the right one")),
+        layers[0].1.messages.iter().any(|m| m.starts_with("T: none of the features has a place")
+            && m.contains("Define Projection can set the right one")
+            && m.loss == Some(crate::loss::LossCode::DroppedGeometry)),
         "{:?}",
         layers[0].1
     );

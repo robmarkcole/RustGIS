@@ -150,8 +150,9 @@ fn an_infinite_coordinate_stays_as_it_is_and_isnt_placed() {
 }
 
 /// A Shapefile whose `.prj` gives a shape no place in longitude/latitude keeps it as the file holds
-/// it, says so, and leaves the layer whole (#2032 C2f-4b): nothing is lost, so Define Projection
-/// stays open. When no shape has one, its system is said not to fit.
+/// it, says so, and leaves the layer whole (#2032 C2f-4b): the data is unchanged, so Define
+/// Projection stays open, but it doesn't draw, so it is reported as `dropped.geometry`. When no
+/// shape has one, its system is said not to fit.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_shapefile_keeps_a_shape_with_no_longitude_latitude_place() {
