@@ -456,7 +456,7 @@ fn target_picker(app: &mut RustGisApp, ui: &mut egui::Ui) {
 fn create_layer_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let Some(draft) = &mut app.annotation.new_layer else {
         if ui.button(tl!("Create layer…")).clicked() {
-            app.annotation.new_layer = Some(NewLayer { name: tl!("Annotations").to_string(), template: "polygons" });
+            app.annotation.new_layer = Some(NewLayer { name: "Annotations".into(), template: "polygons" });
         }
         return;
     };
