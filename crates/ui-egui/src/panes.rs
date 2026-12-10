@@ -9740,6 +9740,8 @@ pub(crate) mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
         let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
         let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        // The pane's controls send the active layer's light (#3919).
+        app.session.active_layer = Some(id);
         let original = Rgba::rgb(120, 130, 140);
         app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "rock": {"color": original.hex()}})).unwrap();
         let rock = move |app: &RustGisApp| match app.session.map().layer(id).unwrap().raster.as_ref().unwrap().style.renderer {
@@ -9748,7 +9750,7 @@ pub(crate) mod tests {
         };
         let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 500.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
-                rock_on_slopes(app, ui, id, Some(rock(app)), json!({"layer": id, "type": "shadedRelief"}));
+                rock_on_slopes(app, ui, id, Some(rock(app)));
             },
             app,
         );
