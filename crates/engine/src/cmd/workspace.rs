@@ -253,44 +253,54 @@ pub fn commands() -> Vec<C> {
         C::new("info.infographic", "Infographics", "Home › Inspect", infographic).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"layer"?: name|id (every visible feature layer when omitted)}"#),
+        C::new("info.chart", "Chart a Layer", "Home › Inspect", super::info_chart::run)
+            .read_ahead("Chart a Layer", false, |s, p, _| Ok(super::info_chart::chart_ahead(s, p).into()))
+            .roles(&[]).effects(crate::policy::Effects::NONE)
+            .view()
+            .params(r#"{"layer"?: name|id (default: the active layer), "group": the field with a bar per value, "statistic"?: "count"|"sum"|"mean"|"min"|"max" (default: count), "field"?: the numeric field the statistic is of (needed unless it counts; of fields of one name, the first, as "group"), "scope"?: "layer" (the whole layer, the default) | "view" (only the features in view), "bars"?: the most bars, 1 to 100 (default 20)} → {layer, layerId, group, field (null for a count), statistic, scope, extent ([minLon, minLat, maxLon, maxLat] of the view read, null for the whole layer), features (those read: the ones the layer's definition query keeps, in the scope; every one in the scope when the query doesn't read, said in a notice), bars: [{label, value}] (the largest first; with more values than "bars", the first "bars" - 1 and then an "Other" bar for the rest, last even when it is larger; "(blank)" for no value), noNumber (features with no number in the field, left out and said in a notice), outOfRange (bars whose statistic is past a number's range, left out and said in a notice)}"#),
         C::new("info.diagnostics", "Diagnostic Monitor", "Help › Performance", |s, _| Ok(diagnostics(s))).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // Offline areas.
         C::new("offline.download", "Download Map", "Data › Offline", offline_download).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"name"?: string, "extent"?: [minLon, minLat, maxLon, maxLat] (the map view when omitted)}"#),
-        C::new("offline.package", "Package for the Field", "Data › Offline", |s, p| {
-            let written = s.notice_mark();
-            let path = super::ps(p, "path").ok_or("path is required")?.to_string();
-            // Refused before the package, and its offline area, are made.
-            if s.downloads_files() {
-                return Err(format!(
-                    "{path}: the web app can't write a field package to a path, from a script or the Assistant either; use Package for the Field on the ribbon, which downloads it"
-                ));
-            }
-            super::field::not_the_project(s, std::path::Path::new(&path))?;
-            let had = s.project.offline_areas.len();
-            let (area, bytes, notes) = super::field::package_output(s, p)?;
-            if let Err(e) = rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes) {
-                super::field::forget_new_areas(s, had);
-                return Err(format!("{path}: {e}"));
-            }
-            for note in notes { s.say(note); }
-            // A return written spends its package (only a field project's own identity).
+        {
+            let command = C::new("offline.package", "Package for the Field", "Data › Offline", |s, p| {
+                let written = s.notice_mark();
+                let path = super::ps(p, "path").ok_or("path is required")?.to_string();
+                // Refused before the package, and its offline area, are made.
+                if s.downloads_files() {
+                    return Err(format!(
+                        "{path}: the web app can't write a field package to a path, from a script or the Assistant either; use Package for the Field on the ribbon, which downloads it"
+                    ));
+                }
+                super::field::not_the_project(s, std::path::Path::new(&path))?;
+                let had = s.project.offline_areas.len();
+                let (area, bytes, notes) = super::field::package_output(s, p)?;
+                if let Err(e) = rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes) {
+                    super::field::forget_new_areas(s, had);
+                    return Err(format!("{path}: {e}"));
+                }
+                for note in notes { s.say(note); }
+                // A return written spends its package (only a field project's own identity).
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let spent = super::field::spent_package(s);
+                    super::field::spend(s, spent);
+                }
+                s.retain_written_notices(written);
+                Ok(super::field::packaged(&path, &area, bytes.len()))
+            })
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files));
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let spent = super::field::spent_package(s);
-                super::field::spend(s, spent);
-            }
-            s.retain_written_notices(written);
-            Ok(super::field::packaged(&path, &area, bytes.len()))
-        })
-        .roles(&[])
-        .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-        .params(r#"{"path": "*.rgisfield", "name"?: offline area name, "extent"?: [minLon, minLat, maxLon, maxLat], "legacyReturn"?: "native User only: send an old ID-less field project saved as a plain project; its return requires explicit legacyArea confirmation at home"}"#),
+            let command = command.export("Package for the Field", super::field::export_work);
+            command.params(r#"{"path": "*.rgisfield", "name"?: offline area name, "extent"?: [minLon, minLat, maxLon, maxLat], "legacyReturn"?: "native User only: send an old ID-less field project saved as a plain project; its return requires explicit legacyArea confirmation at home"}"#)
+        },
         C::new("offline.bringBack", "Bring Back Edits", "Data › Offline", super::field::bring_back)
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#),
         C::new("offline.keepRows", "Keep Field Package Rows", "Data › Offline", super::field_changes::keep_rows)
+            .read_ahead("Keep Field Package Rows", false, |s, _, _| Ok(super::field_changes::keep_ahead(s).into()))
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view(),
@@ -429,6 +439,9 @@ pub fn commands() -> Vec<C> {
                 // As a project's maps say when opened (#1596).
                 for (_, text) in crate::project::label_losses::hidden(m.layers.iter()) {
                     s.notify(text, false);
+                }
+                for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
+                    s.notify_loss(code, text);
                 }
                 s.project.maps.push(m);
                 s.project.active_map = s.project.maps.len() - 1;
@@ -569,7 +582,7 @@ fn points(p: &Value) -> Result<Vec<Coord>, String> {
 
 fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Raster>, String> {
     let l = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
-    l.raster.as_ref().and_then(|r| r.data.clone()).ok_or_else(|| format!("no raster layer '{}'", l.name))
+    super::raster::pixels_of(l.raster.as_ref(), &l.name, || format!("no raster layer '{}'", l.name))
 }
 
 /// An elevation profile with its summary.
@@ -778,7 +791,7 @@ pub fn infographic_of(s: &Session, only: Option<&str>) -> Value {
                 v.into_iter().take(5).map(|(k, n)| json!({"value": k, "count": n})).collect()
             })
             .unwrap_or_default();
-        cards.push(json!({"layer": l.name, "count": rows.len(), "numbers": numbers, "category": category.map(|(_, f)| f.name.clone()), "top": top}));
+        cards.push(json!({"layer": l.name, "layerId": l.id, "count": rows.len(), "numbers": numbers, "category": category.map(|(_, f)| f.name.clone()), "top": top}));
     }
     json!({"extent": [e.min_x, e.min_y, e.max_x, e.max_y], "layers": cards})
 }

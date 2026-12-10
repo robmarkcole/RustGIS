@@ -1,8 +1,8 @@
 //! Zip archives (Deflate or stored): packages bundle a project or map with its data files.
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufRead, Seek, SeekFrom, Write};
 
-use crate::capped::{Limit, PIECE, write_pieces};
+use crate::capped::{Limit, PIECE};
 
 /// Most entries read from an archive (plain zip holds at most 65,535; ZIP64 isn't read).
 const MAX_ENTRIES: usize = 65_535;
@@ -29,11 +29,14 @@ const CRC_TABLE: [u32; 256] = {
 };
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
+    !crc32_update(u32::MAX, data)
+}
+
+fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
     for b in data {
         c = CRC_TABLE.get(((c ^ *b as u32) & 0xFF) as usize).copied().unwrap_or(0) ^ (c >> 8);
     }
-    c ^ 0xFFFF_FFFF
+    c
 }
 
 /// Writes a zip archive of (name, bytes) entries, Deflate-compressed. Plain zip (no Zip64)
@@ -52,7 +55,8 @@ pub fn write_within(entries: &[(String, Vec<u8>)], limit: &Limit) -> crate::Resu
     let parts: usize = entries.iter().map(|(_, bytes)| bytes.capacity()).sum();
     let _parts = limit.hold(parts)?;
     let mut out = limit.buffer();
-    let made = write_to(entries, &mut out).map_err(crate::DataError::Format);
+    let entries = entries.iter().map(|(name, data)| (name.as_str(), std::io::Cursor::new(data.as_slice()), data.len() as u64));
+    let made = write_readers(entries, &mut out).map_err(crate::DataError::from);
     limit.whole(made.map(|()| out.into_inner()))
 }
 
@@ -60,52 +64,78 @@ pub fn write_within(entries: &[(String, Vec<u8>)], limit: &Limit) -> crate::Resu
 /// limit stops it there), the central directory too. Each entry is deflated into `out` a piece at
 /// a time, so besides `out` it holds a few numbers for each entry, a piece and the compressor.
 pub(crate) fn write_to(entries: &[(String, Vec<u8>)], out: &mut (impl Write + Seek)) -> Result<(), String> {
-    let too_big = || "the archive is too large for a zip file".to_string();
-    let failed = |e: std::io::Error| e.to_string();
-    let count = u16::try_from(entries.len()).map_err(|_| too_big())?;
-    // How much of the archive is written: where the next entry starts.
-    let mut written: usize = 0;
+    let entries = entries.iter().map(|(name, data)| (name.as_str(), std::io::Cursor::new(data.as_slice()), data.len() as u64));
+    write_readers(entries, out).map_err(|e| e.to_string())
+}
+
+/// Writes one staged entry without holding it in memory. The input starts at offset zero.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file(name: &str, file: std::fs::File, out: &mut (impl Write + Seek)) -> crate::Result<()> {
+    let len = file.metadata()?.len();
+    write_readers(std::iter::once((name, std::io::BufReader::new(file), len)), out)?;
+    Ok(())
+}
+
+fn write_readers<'a, R: BufRead + Seek>(
+    entries: impl ExactSizeIterator<Item = (&'a str, R, u64)>,
+    out: &mut (impl Write + Seek),
+) -> std::io::Result<()> {
+    let too_big = |_| std::io::Error::other("the archive is too large for a zip file");
+    let count = u16::try_from(entries.len()).map_err(too_big)?;
     // What each entry's central record repeats of it.
     let mut records = Vec::with_capacity(entries.len());
-    for (name, data) in entries {
+    let mut written = 0u64;
+    for (name, mut input, len) in entries {
         let n = name.as_bytes();
-        let name_len = u16::try_from(n.len()).map_err(|_| too_big())?;
-        let data_len = u32::try_from(data.len()).map_err(|_| too_big())?;
-        let crc = crc32(data);
-        let offset = u32::try_from(written).map_err(|_| too_big())?;
-        // The header goes before the body, whose method and length are known only after it: its
-        // place is taken, then it is written again.
-        let mut record = Record { method: 0, crc, body_len: 0, data_len, name_len, offset };
+        let name_len = u16::try_from(n.len()).map_err(too_big)?;
+        let data_len = u32::try_from(len).map_err(too_big)?;
+        let offset = u32::try_from(written).map_err(too_big)?;
+        // Reserve the local header, whose method, CRC and length are known after compression.
+        let mut record = Record { method: 0, crc: 0, body_len: 0, data_len, name_len, offset };
         let local = record.header(n, false);
-        out.write_all(&local).map_err(failed)?;
-        let body_at = written.saturating_add(local.len()) as u64;
-        let (method, body_len) = match deflate_to(data, out).map_err(failed)? {
-            Some(len) => (8, len),
-            None => {
-                // Over what was deflated, which is shorter.
-                out.seek(SeekFrom::Start(body_at)).map_err(failed)?;
-                write_pieces(out, data).map_err(failed)?;
-                (0, data.len())
+        out.write_all(&local)?;
+        let body_at = written + local.len() as u64;
+        match deflate_to(&mut input, len, out)? {
+            Some((compressed, crc)) => {
+                record.method = 8;
+                record.body_len = u32::try_from(compressed).map_err(too_big)?;
+                record.crc = crc;
             }
-        };
-        record.method = method;
-        record.body_len = u32::try_from(body_len).map_err(|_| too_big())?;
-        let end = body_at.saturating_add(body_len as u64);
-        out.seek(SeekFrom::Start(written as u64)).map_err(failed)?;
-        out.write_all(&record.header(n, false)).map_err(failed)?;
-        out.seek(SeekFrom::Start(end)).map_err(failed)?;
-        written = written.saturating_add(local.len()).saturating_add(body_len);
-        records.push(record);
+            None => {
+                // Compression would take as much space. Replace the compressed bytes with the input.
+                out.seek(SeekFrom::Start(body_at))?;
+                input.rewind()?;
+                record.body_len = data_len;
+                let mut crc = u32::MAX;
+                let mut remaining = len;
+                let mut piece = [0; PIECE];
+                while remaining > 0 {
+                    check_cancel()?;
+                    let n = remaining.min(PIECE as u64) as usize;
+                    let bytes = piece.get_mut(..n).unwrap_or_default();
+                    input.read_exact(bytes)?;
+                    out.write_all(bytes)?;
+                    crc = crc32_update(crc, bytes);
+                    remaining -= n as u64;
+                }
+                record.crc = !crc;
+            }
+        }
+        out.seek(SeekFrom::Start(written))?;
+        out.write_all(&record.header(n, false))?;
+        written = body_at + u64::from(record.body_len);
+        out.seek(SeekFrom::Start(written))?;
+        records.push((n, record));
     }
-    let cd_offset = u32::try_from(written).map_err(|_| too_big())?;
+    let cd_offset = u32::try_from(written).map_err(too_big)?;
     // A record at a time: a directory of many entries is never held apart from `out`.
     let mut cd_size: usize = 0;
-    for ((name, _), record) in entries.iter().zip(&records) {
-        let central = record.header(name.as_bytes(), true);
-        out.write_all(&central).map_err(failed)?;
+    for (name, record) in records {
+        let central = record.header(name, true);
+        out.write_all(&central)?;
         cd_size = cd_size.saturating_add(central.len());
     }
-    let cd_len = u32::try_from(cd_size).map_err(|_| too_big())?;
+    let cd_len = u32::try_from(cd_size).map_err(too_big)?;
     let mut end = Vec::new();
     end.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
     end.extend_from_slice(&[0, 0, 0, 0]);
@@ -114,7 +144,7 @@ pub(crate) fn write_to(entries: &[(String, Vec<u8>)], out: &mut (impl Write + Se
     end.extend_from_slice(&cd_len.to_le_bytes());
     end.extend_from_slice(&cd_offset.to_le_bytes());
     end.extend_from_slice(&0u16.to_le_bytes());
-    out.write_all(&end).map_err(failed)
+    out.write_all(&end)
 }
 
 /// An entry as its local header and its central record describe it.
@@ -157,23 +187,38 @@ impl Record {
     }
 }
 
-/// `data` deflated into `out` at level 6, the bytes `compress_to_vec` makes: its length when that
-/// is less than `data`'s, else `None` once it would come to as much, with less than that written.
-fn deflate_to(data: &[u8], out: &mut impl Write) -> std::io::Result<Option<usize>> {
+fn check_cancel() -> std::io::Result<()> {
+    crate::progress::check().map_err(std::io::Error::other)
+}
+
+/// Deflates the entry in pieces. `None` means the compressed form already takes as much
+/// space as the input, leaving room for the caller to overwrite it with the stored form.
+fn deflate_to(input: &mut impl BufRead, len: u64, out: &mut impl Write) -> std::io::Result<Option<(u64, u32)>> {
     use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params};
     let mut compressor = CompressorOxide::new(create_comp_flags_from_zip_params(6, 0, 0));
     let mut piece = [0; PIECE];
-    let (mut input, mut len) = (data, 0usize);
+    let (mut left, mut written, mut crc) = (len, 0u64, u32::MAX);
     loop {
-        let (status, taken, made) = compress(&mut compressor, input, &mut piece, TDEFLFlush::Finish);
-        len = len.saturating_add(made);
-        if len >= data.len() {
+        check_cancel()?;
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() && left != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short zip entry"));
+        }
+        let final_input = bytes.len() as u64 >= left;
+        let bytes = if final_input { bytes.get(..left as usize).unwrap_or_default() } else { bytes };
+        let flush = if final_input { TDEFLFlush::Finish } else { TDEFLFlush::None };
+        let (status, taken, made) = compress(&mut compressor, bytes, &mut piece, flush);
+        written += made as u64;
+        if written >= len {
             return Ok(None);
         }
         out.write_all(piece.get(..made).unwrap_or_default())?;
+        crc = crc32_update(crc, bytes.get(..taken).unwrap_or_default());
+        input.consume(taken);
+        left -= taken as u64;
         match status {
-            TDEFLStatus::Done => return Ok(Some(len)),
-            TDEFLStatus::Okay if taken > 0 || made > 0 => input = input.get(taken..).unwrap_or_default(),
+            TDEFLStatus::Done => return Ok(Some((written, !crc))),
+            TDEFLStatus::Okay if taken > 0 || made > 0 => {}
             _ => return Err(std::io::Error::other("the entry couldn't be compressed")),
         }
     }
@@ -226,7 +271,18 @@ pub fn read_matching(bytes: &[u8], want: impl Fn(&str) -> bool) -> Result<Vec<(S
 
 /// [`read_matching`] within `budget` inflated bytes in all (at most [`MAX_TOTAL`]).
 pub fn read_matching_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
-    read_within(bytes, |name| !name.ends_with('/') && want(name), budget, false).map_err(Failure::message)
+    read_matching_each_within(bytes, want, budget, MAX_ENTRY)
+}
+
+/// [`read_matching_within`] with each entry at most `each` inflated bytes: one past it is refused
+/// before it is inflated.
+pub fn read_matching_each_within(
+    bytes: &[u8],
+    want: impl Fn(&str) -> bool,
+    budget: usize,
+    each: usize,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    read_within(bytes, |name| !name.ends_with('/') && want(name), budget, each, false).map_err(Failure::message)
 }
 
 /// Why a read failed.
@@ -308,11 +364,18 @@ fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
 /// within `budget` inflated bytes in all. Cancel is looked at between members; inflating one
 /// member, up to [`MAX_ENTRY`], isn't interrupted.
 pub(crate) fn read_all_within(bytes: &[u8], budget: usize) -> Result<Vec<(String, Vec<u8>)>, Failure> {
-    read_within(bytes, |_| true, budget, true)
+    read_within(bytes, |_| true, budget, MAX_ENTRY, true)
 }
 
-fn read_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize, spreadsheet: bool) -> Result<Vec<(String, Vec<u8>)>, Failure> {
+fn read_within(
+    bytes: &[u8],
+    want: impl Fn(&str) -> bool,
+    budget: usize,
+    each: usize,
+    spreadsheet: bool,
+) -> Result<Vec<(String, Vec<u8>)>, Failure> {
     let mut budget = budget.min(MAX_TOTAL);
+    let each = each.min(MAX_ENTRY);
     let bad = || Failure::Layout("not a zip archive (or a damaged one)".to_string());
     let eocd = if spreadsheet {
         spreadsheet_end(bytes)?
@@ -393,15 +456,15 @@ fn read_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize, spreads
         let lxl = u16_at(bytes, add(&[local, 28]).ok_or_else(bad)?).ok_or_else(bad)?;
         let data_at = add(&[local, 30, lnl, lxl]).ok_or_else(bad)?;
         let body = bytes.get(data_at..add(&[data_at, csize]).ok_or_else(bad)?).ok_or_else(bad)?;
-        if usize_ > MAX_ENTRY || usize_ > budget {
+        if usize_ > each || usize_ > budget {
             // Its expanded size, and the bound it passed: the archive's budget left (which follows
             // the computer's memory where the caller's does) or the most one member may hold.
-            let bound = MAX_ENTRY.min(budget);
+            let bound = each.min(budget);
             return Err(Failure::Member(format!(
                 "{name} is too large: it expands to {}, past the {} {}",
                 crate::io::size_said(usize_ as u64, true),
                 crate::io::size_said(bound as u64, false),
-                if budget < MAX_ENTRY { "left to expand from this archive" } else { "a member may expand to" }
+                if budget < each { "left to expand from this archive" } else { "a member may expand to" }
             )));
         }
         // Inflate no more than the entry says it holds (and the archive's budget allows).

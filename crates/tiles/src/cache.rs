@@ -1839,15 +1839,26 @@ impl<'a> RequestDiagnostics<'a> {
     }
 }
 
+/// Whether a read-queue worker's read of `url` is a file's first (#3938): a range from byte 0 (a
+/// cloud-optimized GeoTIFF's or a PMTiles archive's header) or a connection's test tile. A refusal
+/// of one says what the server answered.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn first_read(url: &str) -> bool {
+    url.starts_with(TILE_SAMPLE) || split_range(split_download_limit(url).0).1.is_some_and(|(a, _)| a == 0)
+}
+
+pub use rustgis_data::source::remote::own_words;
+
 /// The HTTP status a fetch's error is, if it is one: the whole message, as the native fetcher
 /// (`http status: 404`) and the browser's (`HTTP 404`) give it — never a number found inside
 /// another message (an address can hold "404").
 pub fn http_status(error: &str) -> Option<u16> {
     let e = error.trim();
     let rest = e.strip_prefix("http status: ").or_else(|| e.strip_prefix("HTTP "))?;
-    // The status, and nothing after it but how long to wait (see [`retry_after`]).
+    // The status, and nothing after it but what the server answered (`: …`, see
+    // [`crate::failure::Failure::text`]) or how long to wait (see [`retry_after`]).
     let (code, after) = rest.split_at_checked(3)?;
-    let known = after.is_empty() || (after.starts_with(" (retry after ") && retry_after(after).is_some());
+    let known = after.is_empty() || after.starts_with(": ") || (after.starts_with(" (retry after ") && retry_after(after).is_some());
     (known && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.parse().ok()).flatten()
 }
 
@@ -1866,13 +1877,13 @@ pub fn download_limited(url: &str, max: usize, done: Done) {
 /// Like [`download_limited`], but a status in `omit` is an expected answer: its failure isn't
 /// recorded, only noted once per server (a file that may not be there, which the caller handles).
 pub fn download_limited_omitting(url: &str, max: usize, omit: &'static [u16], done: Done) {
-    download_detailed_within(url, max, DOWNLOAD_TIMEOUT, omit, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_detailed_within(url, max, DOWNLOAD_TIMEOUT, omit, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download_limited`], giving up after `timeout` natively (the browser's fetch keeps its
 /// own): a small answer that mustn't hold a thread for long (an ArcGIS layer's description).
 pub fn download_within(url: &str, max: usize, timeout: std::time::Duration, done: Done) {
-    download_detailed_within(url, max, timeout, &[], Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_detailed_within(url, max, timeout, &[], Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// How long a download off the frame may take natively.
@@ -1895,7 +1906,7 @@ pub fn download_detailed_with_origin(url: &str, max: usize, done: DoneFetchedDet
 /// Like [`download_within`], preserving the final post-redirect [`crate::address::Origin`] and
 /// observed network reach alongside the bytes.
 pub fn download_within_with_origin(url: &str, max: usize, timeout: std::time::Duration, done: FetchedDone) {
-    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_fetched_reaching(url, max, timeout, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download_limited`], connecting no wider than `ceiling` and giving up after `timeout`
@@ -1912,26 +1923,19 @@ pub fn download_limited_reaching_with_origin(
 ) {
     let reaching = if ceiling == crate::address::Reach::Public { Reaching::Public } else { Reaching::Any };
     let timeout = timeout.unwrap_or(DOWNLOAD_TIMEOUT);
-    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_fetched_reaching(url, max, timeout, &[], reaching, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download`], preserving the final post-redirect [`crate::address::Origin`] and observed
 /// network reach alongside the downloaded bytes.
 pub fn download_with_origin(url: &str, done: FetchedDone) {
-    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Any, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download_public`], preserving the final post-redirect [`crate::address::Origin`] and
 /// observed network reach alongside the downloaded bytes.
 pub fn download_public_with_origin(url: &str, done: FetchedDone) {
-    download_fetched_reaching(
-        url,
-        MAX_DOWNLOAD,
-        DOWNLOAD_TIMEOUT,
-        &[],
-        Reaching::Public,
-        Box::new(move |r| done(r.map_err(|f| f.message))),
-    );
+    download_fetched_reaching(url, MAX_DOWNLOAD, DOWNLOAD_TIMEOUT, &[], Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Like [`download`], connecting only to public internet addresses: for data or catalog documents
@@ -1951,7 +1955,7 @@ pub fn download_public_limited(url: &str, max: usize, done: Done) {
 
 /// Like [`download_public_limited`], with expected HTTP statuses omitted from failure diagnostics.
 pub fn download_public_limited_omitting(url: &str, max: usize, omit: &'static [u16], done: Done) {
-    download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.message))));
+    download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.text()))));
 }
 
 /// Which addresses a native download may connect to.
@@ -2060,7 +2064,8 @@ pub fn download_blocking_omitting_at(url: &str, omit: &'static [u16], ceiling: c
 /// A waited-for download's error, with where a large file goes instead when it timed out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn large_file_hint(e: String) -> String {
-    if e.contains("timeout") || e.contains("timed out") {
+    // A refusal isn't a timeout, whatever the server's answer says.
+    if http_status(&e).is_none() && (e.contains("timeout") || e.contains("timed out")) {
         format!("{e} (a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)")
     } else {
         e
@@ -2104,7 +2109,7 @@ pub fn download_blocking_with_origin_within(
     let ceiling = ceiling.min(ceiling_for(url));
     crate::address::check_reach(url, ceiling)?;
     let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
-    native::fetch_answer(&agent, &download_address(url, max), ceiling, false, omit).map_err(|f| f.message)
+    native::fetch_answer(&agent, &download_address(url, max), ceiling, true, omit).map_err(|f| f.text())
 }
 
 /// Like [`download_blocking`], keeping the final post-redirect [`crate::address::Origin`] and
@@ -2144,26 +2149,52 @@ pub fn probe_blocking(url: &str) -> Result<(), Failure> {
         .map(|_| ())
 }
 
-/// How a JSON document is POSTed and its answer read (the browser's `fetch`): the address, its
-/// network reach ceiling, the body and what to call once, as [`set_poster`] installs it.
-pub type Poster = Box<dyn Fn(String, crate::address::Reach, String, FetchedDone) + Send + Sync>;
+/// The content types a POST may send (#3885): what web APIs take a request body as, and what a
+/// browser sends with no more than CORS already allows for these.
+pub const POST_TYPES: [&str; 4] = ["application/json", "application/xml", "text/xml", "application/x-www-form-urlencoded"];
+
+/// What a POST sends and how much of its answer is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Post {
+    pub body: String,
+    /// One of [`POST_TYPES`].
+    pub content_type: &'static str,
+    /// The most of the answer read: a larger one is refused.
+    pub max: usize,
+}
+
+impl Post {
+    /// A JSON document, its answer read within [`MAX_BYTES`].
+    pub fn json(body: String) -> Post {
+        Post { body, content_type: POST_TYPES[0], max: MAX_BYTES }
+    }
+
+    /// The `Accept` header: JSON for a JSON request, as before, any type for the others.
+    pub fn accept(&self) -> &'static str {
+        if self.content_type == POST_TYPES[0] { POST_TYPES[0] } else { "*/*" }
+    }
+}
+
+/// How a request body is POSTed and its answer read (the browser's `fetch`): the address, its
+/// network reach ceiling, what to send and what to call once, as [`set_poster`] installs it.
+pub type Poster = Box<dyn Fn(String, crate::address::Reach, Post, FetchedDone) + Send + Sync>;
 
 fn poster() -> &'static Mutex<Option<Arc<Poster>>> {
     static P: OnceLock<Mutex<Option<Arc<Poster>>>> = OnceLock::new();
     P.get_or_init(Mutex::default)
 }
 
-/// Replaces how JSON documents are POSTed (the browser's `fetch`). `done` must be called once,
-/// with at most [`MAX_BYTES`] of the answer, and an error status as `HTTP <status>`.
-pub fn set_poster(f: impl Fn(String, crate::address::Reach, String, Done) + Send + Sync + 'static) {
-    set_poster_with_origin(move |url, ceiling, body, done| {
+/// Replaces how request bodies are POSTed (the browser's `fetch`). `done` must be called once,
+/// with at most the [`Post::max`] bytes of the answer, and an error status as `HTTP <status>`.
+pub fn set_poster(f: impl Fn(String, crate::address::Reach, Post, Done) + Send + Sync + 'static) {
+    set_poster_with_origin(move |url, ceiling, post, done| {
         let origin = crate::address::Origin::named(&url).narrow_reach(ceiling);
-        f(url, ceiling, body, Box::new(move |r| done(r.map(|bytes| Fetched { validators: Default::default(), bytes, origin }))));
+        f(url, ceiling, post, Box::new(move |r| done(r.map(|bytes| Fetched { validators: Default::default(), bytes, origin }))));
     });
 }
 
 /// Installs a POST transport that reports its effective origin and observed reach.
-pub fn set_poster_with_origin(f: impl Fn(String, crate::address::Reach, String, FetchedDone) + Send + Sync + 'static) {
+pub fn set_poster_with_origin(f: impl Fn(String, crate::address::Reach, Post, FetchedDone) + Send + Sync + 'static) {
     *poster().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Box::new(f)));
 }
 
@@ -2181,6 +2212,11 @@ pub fn post_json_named(url: &str, body: String, done: Done) {
 
 /// POSTs with transport provenance; document-supplied addresses retain public-only reach.
 pub fn post_json_with_origin(url: &str, body: String, public: bool, done: FetchedDone) {
+    post_with_origin(url, Post::json(body), public, done);
+}
+
+/// Like [`post_json_with_origin`], sending `post`'s body as its content type.
+pub fn post_with_origin(url: &str, post: Post, public: bool, done: FetchedDone) {
     let ceiling = if public { crate::address::Reach::Public } else { ceiling_for(url) };
     if let Err(e) = crate::address::check_reach(url, ceiling) {
         done(Err(e));
@@ -2200,9 +2236,19 @@ pub fn post_json_with_origin(url: &str, body: String, public: bool, done: Fetche
     });
     let p = poster().lock().unwrap_or_else(|e| e.into_inner()).clone();
     match p {
-        Some(p) => p(url.to_string(), ceiling, body, done),
-        None => native::post_fetched(url.to_string(), body, ceiling, done),
+        Some(p) => p(url.to_string(), ceiling, post, done),
+        None => native::post_fetched(url.to_string(), post, ceiling, done),
     }
+}
+
+/// Like [`post_with_origin`], waiting for the answer at most `timeout`, to the internet only
+/// unless not `public` (an address the user named, or a test's server on this computer).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn post_blocking_within(url: &str, post: &Post, timeout: std::time::Duration, public: bool) -> Result<Vec<u8>, String> {
+    let ceiling = if public { crate::address::Reach::Public } else { ceiling_for(url) };
+    crate::address::check_reach(url, ceiling)?;
+    let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
+    native::post_fetched_with(&agent, url, post, ceiling).map(|f| f.bytes)
 }
 
 /// Like [`post_json`], waiting for the answer (at most [`BLOCKING_TIMEOUT`]).
@@ -2224,7 +2270,42 @@ pub fn post_json_named_blocking_with_origin(url: &str, body: &str) -> Result<Fet
     } else {
         native::download_agent(BLOCKING_TIMEOUT)
     };
-    native::post_fetched_with(&agent, url, body, ceiling)
+    native::post_fetched_with(&agent, url, &Post::json(body.to_string()), ceiling)
+}
+
+/// What [`post_named_blocking`] sends.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum Body<'a> {
+    /// A JSON document.
+    Json(&'a str),
+    /// The file at `path` as the multipart form field `field`, under the file name `name`.
+    File { field: &'a str, name: &'a str, path: &'a std::path::Path },
+}
+
+/// What [`post_named_blocking`] got back: the answer (at most [`MAX_BYTES`]), and for a file the
+/// SHA-256 of the bytes sent.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct Posted {
+    pub bytes: Vec<u8>,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// POSTs `body` to `url`, an address the user named (it may be on their own network, as with
+/// [`post_json_named_blocking_with_origin`]), waiting at most `timeout`. A file goes a piece at a
+/// time with its `Content-Length` set up front, so it is never held whole: its SHA-256 is computed
+/// as it goes, each piece counts towards the run's progress, and the run's Cancel
+/// ([`rustgis_data::progress`]) stops it between pieces; a write the server takes nothing of for a
+/// minute ends it, and so does an answer whose body takes more than a minute after its head. A
+/// login bound to `url` is sent only to its connection's origin, and a redirect isn't followed. An
+/// error status keeps the start of the server's answer (`http status: 422: …`), unless the answer
+/// repeats what the request carried.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn post_named_blocking(url: &str, body: Body<'_>, timeout: std::time::Duration) -> Result<Posted, String> {
+    let ceiling = ceiling_for(url);
+    crate::address::check_reach(url, ceiling)?;
+    let agent = if ceiling == crate::address::Reach::Public { native::public_agent(timeout) } else { native::download_agent(timeout) };
+    native::post_body_with(&agent, url, body, ceiling)
 }
 
 /// What a `HEAD` request says of a file before any of it is read: the length of its TIFF header
@@ -2744,10 +2825,12 @@ mod native {
     /// Requests waiting beyond this many are dropped, oldest first: the view moved on.
     const QUEUE: usize = 512;
 
+    use rustgis_data::open_guard::{Guard, with_guard};
+
     struct Jobs {
-        /// Waiting, oldest first: the address, its server, callback, initiating owner, and the statuses
-        /// whose failures the caller expects.
-        waiting: Vec<(String, String, FetchedDone, Capture, &'static [u16], Option<super::Still>, Reach)>,
+        /// Waiting, oldest first: the address, its server, callback, initiating owner, the statuses
+        /// whose failures the caller expects, and the open guard of the run that asked (#4005).
+        waiting: Vec<(String, String, FetchedDone, Capture, &'static [u16], Option<super::Still>, Reach, Option<Guard>)>,
         /// Fetches under way, by server.
         active: HashMap<String, usize>,
     }
@@ -2816,13 +2899,13 @@ mod native {
         let dropped = {
             let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let host = host(&url);
-            jobs.waiting.push((url, host, done, capture, omit, super::current_still(), ceiling));
+            jobs.waiting.push((url, host, done, capture, omit, super::current_still(), ceiling, rustgis_data::open_guard::current()));
             (jobs.waiting.len() > QUEUE).then(|| jobs.waiting.remove(0))
         };
         // Every worker may be waiting for a server at its cap, and only some can take this one.
         q.ready.notify_all();
         // Answered once the queue is unlocked: `done` takes the cache's lock and wakes the app.
-        if let Some((_, _, done, _, _, _, _)) = dropped {
+        if let Some((_, _, done, _, _, _, _, _)) = dropped {
             done(Err(DROPPED.into()));
         }
     }
@@ -3353,8 +3436,8 @@ mod native {
             .map_err(|failure| if carried_login { crate::logins::scrub_error(&failure.message) } else { failure.message })
     }
 
-    /// POSTs a JSON document on a thread of its own.
-    pub(super) fn post_fetched(url: String, body: String, ceiling: Reach, done: FetchedDone) {
+    /// POSTs a request body on a thread of its own.
+    pub(super) fn post_fetched(url: String, post: super::Post, ceiling: Reach, done: FetchedDone) {
         let capture = Capture::current();
         let still = super::current_still();
         answer_on_own_thread(done, Err, move |done| {
@@ -3362,7 +3445,7 @@ mod native {
                 let _scope = capture.enter();
                 let timeout = std::time::Duration::from_secs(60);
                 let agent = if ceiling == Reach::Public { public_agent(timeout) } else { download_agent(timeout) };
-                done(super::check_current().and_then(|_| post_fetched_with(&agent, &url, &body, ceiling)));
+                done(super::check_current().and_then(|_| post_fetched_with(&agent, &url, &post, ceiling)));
             });
         });
     }
@@ -3375,10 +3458,11 @@ mod native {
     }
 
     pub(super) fn post_reached_with(agent: &ureq::Agent, url: &str, body: &str, ceiling: Reach) -> Result<Vec<u8>, String> {
-        post_fetched_with(agent, url, body, ceiling).map(|f| f.bytes)
+        post_fetched_with(agent, url, &super::Post::json(body.to_string()), ceiling).map(|f| f.bytes)
     }
 
-    pub(super) fn post_fetched_with(agent: &ureq::Agent, url: &str, body: &str, ceiling: Reach) -> Result<Fetched, String> {
+    /// POSTs `post`'s body as its content type and reads the answer (at most [`super::Post::max`]).
+    pub(super) fn post_fetched_with(agent: &ureq::Agent, url: &str, post: &super::Post, ceiling: Reach) -> Result<Fetched, String> {
         use std::io::Read;
         let mut diagnostics = super::RequestDiagnostics::new(url, "POST");
         let mut carried_login = false;
@@ -3394,13 +3478,13 @@ mod native {
             carried_login = login.is_some();
             let target = login.as_ref().map_or(prepared.url.as_str(), |a| a.url.as_str());
             crate::address::check_reach(target, ceiling)?;
-            let mut req = agent.post(target).header("Content-Type", "application/json").header("Accept", "application/json");
+            let mut req = agent.post(target).header("Content-Type", post.content_type).header("Accept", post.accept());
             if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
                 req = req.header(name.as_str(), value.as_str());
             }
             super::check_current()?;
             crate::logins::check(url).map_err(str::to_string)?;
-            let (mut resp, reached) = connected(|| req.send(body)).map_err(unanswered)?;
+            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(unanswered)?;
             let status = resp.status().as_u16();
             diagnostics.answered(status);
             if !(200..300).contains(&status) {
@@ -3413,13 +3497,13 @@ mod native {
             let mut buf = Vec::new();
             resp.body_mut()
                 .with_config()
-                .limit(MAX_BYTES as u64 + 2)
+                .limit(post.max as u64 + 2)
                 .reader()
-                .take(MAX_BYTES as u64 + 1)
+                .take(post.max as u64 + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| e.to_string())?;
-            if buf.len() > MAX_BYTES {
-                return Err(format!("larger than {MAX_BYTES} bytes").into());
+            if buf.len() > post.max {
+                return Err(format!("larger than {} bytes", post.max).into());
             }
             crate::logins::check(url).map_err(str::to_string)?;
             let origin = Origin { url: bound, reach: reached.min(ceiling) };
@@ -3429,6 +3513,205 @@ mod native {
             .record(answer)
             .map_err(|failure| if carried_login { crate::logins::scrub_error(&failure.message) } else { failure.message })
     }
+
+    /// [`super::post_named_blocking`] with `agent`.
+    pub(super) fn post_body_with(agent: &ureq::Agent, url: &str, body: super::Body<'_>, ceiling: Reach) -> Result<super::Posted, String> {
+        use std::io::Read;
+        let mut diagnostics = super::RequestDiagnostics::new(url, "POST");
+        let mut carried_login = false;
+        let answer = (|| -> Result<super::Posted, Failure> {
+            crate::logins::check(url).map_err(str::to_string)?;
+            let prepared = crate::s3::prepare(crate::logins::inner(url))?;
+            crate::address::check_reach(&prepared.url, ceiling)?;
+            if prepared.signed {
+                return Err("S3 signed POST requests are not supported.".into());
+            }
+            let bound = crate::logins::inherit(url, &prepared.url);
+            let login = if prepared.anonymous { None } else { crate::logins::apply(&bound)? };
+            carried_login = login.is_some();
+            let mut secrets = Vec::new();
+            remember(&mut secrets, address_secrets(&prepared.url));
+            if let Some(applied) = &login {
+                remember(&mut secrets, applied_secrets(applied));
+                if let Some((_, value)) = &applied.header {
+                    remember(&mut secrets, header_secrets(value));
+                }
+            }
+            let target = login.as_ref().map_or(prepared.url.as_str(), |a| a.url.as_str());
+            crate::address::check_reach(target, ceiling)?;
+            let mut req = agent.post(target).header("Accept", "application/json");
+            if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
+                req = req.header(name.as_str(), value.as_str());
+            }
+            super::check_current()?;
+            crate::logins::check(url).map_err(str::to_string)?;
+            let (mut resp, sha256) = match body {
+                super::Body::Json(text) => {
+                    let (resp, _) = connected(|| req.header("Content-Type", "application/json").send(text)).map_err(unanswered)?;
+                    (resp, None)
+                }
+                super::Body::File { field, name, path } => {
+                    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let size = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+                    let boundary = multipart_boundary()?;
+                    let (head, tail) = multipart_frame(&boundary, field, name);
+                    let length = (head.len() as u64).saturating_add(size).saturating_add(tail.len() as u64);
+                    let mut upload = Upload::new(head, file, size, tail);
+                    rustgis_data::progress::begin(usize::try_from(length).unwrap_or(usize::MAX));
+                    let req = req
+                        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                        .header("Content-Length", length.to_string())
+                        .config()
+                        .timeout_per_write(Some(UPLOAD_STALL))
+                        .timeout_recv_response(Some(UPLOAD_ANSWER))
+                        .timeout_recv_body(Some(UPLOAD_STALL))
+                        .build();
+                    let sent = connected(|| req.send(ureq::SendBody::from_reader(&mut upload)));
+                    // Stopped by the upload itself (Cancel, a file that changed): said as it was.
+                    if let Some(why) = upload.stopped.take() {
+                        return Err(why.into());
+                    }
+                    // A write the server stopped taking, or an answer it held, given up after Cancel:
+                    // said as Cancel.
+                    if sent.is_err()
+                        && let Err(e) = rustgis_data::progress::check()
+                    {
+                        return Err(e.to_string().into());
+                    }
+                    let (resp, _) = sent.map_err(unanswered)?;
+                    (resp, Some(upload.digest()))
+                }
+            };
+            let status = resp.status().as_u16();
+            diagnostics.answered(status);
+            if (300..400).contains(&status) {
+                return Err(Failure::without_answer(
+                    "",
+                    format!("http status: {status}: a redirect, which isn't followed"),
+                    Reason::Status(status),
+                ));
+            }
+            if !(200..300).contains(&status) {
+                return Err(refused(&mut resp, &secrets));
+            }
+            let mut buf = Vec::new();
+            let read = resp.body_mut().with_config().limit(MAX_BYTES as u64 + 2).reader().take(MAX_BYTES as u64 + 1).read_to_end(&mut buf);
+            if let Err(e) = read {
+                // An answer given up on after Cancel: said as Cancel.
+                return Err(rustgis_data::progress::check().map_or_else(|c| c.to_string(), |()| e.to_string()).into());
+            }
+            if buf.len() > MAX_BYTES {
+                return Err(format!("larger than {MAX_BYTES} bytes").into());
+            }
+            crate::logins::check(url).map_err(str::to_string)?;
+            Ok(super::Posted { bytes: buf, sha256 })
+        })();
+        diagnostics.record(answer).map_err(|failure| {
+            let text = failure.text();
+            if carried_login { crate::logins::scrub_error(&text) } else { text }
+        })
+    }
+
+    /// A multipart boundary no file is likely to hold: 32 random hexadecimal digits.
+    fn multipart_boundary() -> Result<String, String> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| format!("no random numbers for the upload: {e}"))?;
+        Ok(format!("rustgis-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+    }
+
+    /// What goes before and after a file sent as the multipart form field `field` under `name`.
+    /// A quote, backslash or control character can't be in a header's quoted value: each becomes `_`.
+    pub(super) fn multipart_frame(boundary: &str, field: &str, name: &str) -> (Vec<u8>, Vec<u8>) {
+        let quoted = |s: &str| s.chars().map(|c| if c == '"' || c == '\\' || c.is_control() { '_' } else { c }).collect::<String>();
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+            quoted(field),
+            quoted(name)
+        );
+        (head.into_bytes(), format!("\r\n--{boundary}--\r\n").into_bytes())
+    }
+
+    /// A file framed as a multipart form, read a piece at a time: what has been sent of it is hashed
+    /// and counted, and Cancel is looked at before each piece.
+    struct Upload {
+        head: std::io::Cursor<Vec<u8>>,
+        file: std::fs::File,
+        /// What is left of the file to send: the size `Content-Length` was given for.
+        left: u64,
+        tail: std::io::Cursor<Vec<u8>>,
+        hash: sha2::Sha256,
+        /// Why it stopped, when it stopped itself rather than the connection failing.
+        stopped: Option<String>,
+    }
+
+    impl Upload {
+        fn new(head: Vec<u8>, file: std::fs::File, size: u64, tail: Vec<u8>) -> Self {
+            use sha2::Digest;
+            Upload {
+                head: std::io::Cursor::new(head),
+                file,
+                left: size,
+                tail: std::io::Cursor::new(tail),
+                hash: sha2::Sha256::new(),
+                stopped: None,
+            }
+        }
+
+        fn digest(self) -> [u8; 32] {
+            use sha2::Digest;
+            self.hash.finalize().into()
+        }
+
+        fn stop(&mut self, why: String) -> std::io::Error {
+            let error = std::io::Error::other(why.clone());
+            self.stopped = Some(why);
+            error
+        }
+    }
+
+    impl std::io::Read for Upload {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use sha2::Digest;
+            if (self.head.position() as usize) < self.head.get_ref().len() {
+                return self.head.read(buf);
+            }
+            if self.left > 0 {
+                if let Err(e) = rustgis_data::progress::check().map_err(|e| e.to_string()).and_then(|()| super::check_current()) {
+                    return Err(self.stop(e));
+                }
+                let most = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX)).min(UPLOAD_PIECE);
+                let Some(piece) = buf.get_mut(..most) else { return Ok(0) };
+                let n = self.file.read(piece)?;
+                if n == 0 {
+                    return Err(self.stop("the file got shorter while it was sent".into()));
+                }
+                self.hash.update(piece.get(..n).unwrap_or_default());
+                self.left -= n as u64;
+                if let Err(e) = rustgis_data::progress::step(n) {
+                    return Err(self.stop(e.to_string()));
+                }
+                return Ok(n);
+            }
+            self.tail.read(buf)
+        }
+    }
+
+    /// The most of a file read and sent at once.
+    const UPLOAD_PIECE: usize = 64 << 10;
+    /// How long one write of an upload may wait for the server to take more, and how long the body
+    /// of the server's answer, a short JSON document, may take once its head has come. Cancel is
+    /// looked at between pieces and when a wait ends, so a server that stops reading or answering
+    /// holds it this long, not the whole upload's time.
+    #[cfg(not(test))]
+    const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+    #[cfg(test)]
+    const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+    /// How long the server may take to answer once it has the whole file: it stores and checks the
+    /// file first. Cancel is looked at when the wait ends.
+    #[cfg(not(test))]
+    const UPLOAD_ANSWER: std::time::Duration = std::time::Duration::from_secs(600);
+    #[cfg(test)]
+    const UPLOAD_ANSWER: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// Downloads on a thread of its own, so a large file doesn't hold up the tiles.
     #[cfg(test)]
@@ -3506,22 +3789,30 @@ mod native {
     fn work() {
         let q = queue();
         loop {
-            let (url, done, host, capture, omit, still, ceiling) = {
+            let (url, done, host, capture, omit, still, ceiling, guard) = {
                 let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let hosts: Vec<&str> = jobs.waiting.iter().map(|(_, h, _, _, _, _, _)| h.as_str()).collect();
+                    let hosts: Vec<&str> = jobs.waiting.iter().map(|(_, h, _, _, _, _, _, _)| h.as_str()).collect();
                     if let Some(i) = pick(&hosts, &jobs.active) {
-                        let (url, host, done, capture, omit, still, ceiling) = jobs.waiting.remove(i);
+                        let (url, host, done, capture, omit, still, ceiling, guard) = jobs.waiting.remove(i);
                         *jobs.active.entry(host.clone()).or_insert(0) += 1;
-                        break (url, done, host, capture, omit, still, ceiling);
+                        break (url, done, host, capture, omit, still, ceiling, guard);
                     }
                     jobs = q.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                 }
             };
             let _scope = capture.enter();
-            let result = super::with_optional_still(still.clone(), || {
-                super::check_current()?;
-                fetch_answer(worker_agent(&url, ceiling), &url, ceiling, false, omit).map_err(|f| f.message)
+            // A local file is opened, and its answer read, under the guard of the run that asked:
+            // an agent's admitted read reaches the file it was admitted for only here (#4005).
+            let result = with_guard(guard.clone(), || {
+                super::with_optional_still(still.clone(), || {
+                    super::check_current()?;
+                    // A file's first read says what a refusing server answered (#3938); later reads and
+                    // map tiles keep the status alone, so a server refusing many costs nothing more.
+                    let detail = super::first_read(&url);
+                    fetch_answer(worker_agent(&url, ceiling), &url, ceiling, detail, omit)
+                        .map_err(|f| if detail { f.text() } else { f.message })
+                })
             });
             {
                 let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3534,7 +3825,7 @@ mod native {
             }
             // A job waiting for this server may go now.
             q.ready.notify_all();
-            super::with_optional_still(still, || done(result));
+            with_guard(guard, || super::with_optional_still(still, || done(result)));
         }
     }
 
@@ -3653,8 +3944,12 @@ mod native {
         resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
     }
 
-    /// An answer with an error status (#509): its kept headers and the start of its body.
-    fn refused(resp: &mut ureq::http::Response<ureq::Body>) -> Failure {
+    /// An answer with an error status (#509): its kept headers and the start of its body. One that
+    /// repeats a secret the request carried (`secrets`, or any active login's) is dropped whole, not
+    /// masked: a server that echoes a credential may echo it in a form no pattern matches. The body
+    /// is checked as read (not as cut to the excerpt, which may end inside a token), and without
+    /// its backslashes (a JSON string escapes `/` as `\/`).
+    fn refused(resp: &mut ureq::http::Response<ureq::Body>, secrets: &[String]) -> Failure {
         use std::io::Read;
         let headers: Vec<(String, String)> = resp
             .headers()
@@ -3662,9 +3957,182 @@ mod native {
             .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
+        let status = resp.status().as_u16();
+        // Read as the request's other bodies are: a Cancel ends it at the next bytes, and the
+        // agent's timeout bounds it. What came is checked for secrets either way; an answer not
+        // read whole (cut short, or no longer wanted once read) then loses its excerpt, not shown
+        // as if it were all the server said (#3938), and keeps its kept headers (a firewall's
+        // name, a request id).
         let mut body = Vec::new();
-        let _ = resp.body_mut().as_reader().take(crate::failure::MAX_BODY).read_to_end(&mut body);
-        Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT)
+        let read = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
+        let whole = read.is_ok() && super::check_current().is_ok();
+        let text = String::from_utf8_lossy(&body);
+        let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
+        let answered = Failure::answered("", status, &headers, &body).sent_as(USER_AGENT);
+        // Each text is also read the ways a server may spell a value: with its `%XX` escapes (any case of hex
+        // digit) and its JSON string escapes read. The excerpt and its text are checked as they would be
+        // shown too: a page's character references (`&amp;`) are decoded for it, its markup flattened and its
+        // spaces collapsed, and the shown text, which drops `( )`, is read again.
+        let spelled = |t: &str| {
+            let decoded = rustgis_data::address::percent_decode(t);
+            echoed(t) || echoed(&decoded) || echoed(&json_unescaped(t)) || echoed(&json_unescaped(&decoded))
+        };
+        // A kept header as the diagnostics write it, `name: value`, so a secret that is that whole line counts too.
+        let kept = crate::failure::KEPT_HEADERS.iter().filter_map(|k| answered.header(k).map(|v| format!("{k}: {v}")));
+        if spelled(&text)
+            || spelled(&text.replace('\\', ""))
+            || headers.iter().any(|(_, v)| spelled(v))
+            || kept.into_iter().any(|line| spelled(&line))
+            || spelled(answered.excerpt().unwrap_or(""))
+            || spelled(&answered.text())
+        {
+            let message = crate::failure::with_retry_after(format!("http status: {status}"), status, retry_after_header(resp));
+            return Failure::without_answer("", message, Reason::Status(status));
+        }
+        if !whole {
+            return Failure::answered("", status, &headers, &[]).sent_as(USER_AGENT);
+        }
+        answered
+    }
+
+    /// Adds `found` to `secrets`, each once and none empty.
+    fn remember(secrets: &mut Vec<String>, found: impl IntoIterator<Item = String>) {
+        for secret in found {
+            if !secret.is_empty() && !secrets.contains(&secret) {
+                secrets.push(secret);
+            }
+        }
+    }
+
+    /// Whether `text` repeats `secret`. One of [`WORD_SECRET`] characters or more is looked for anywhere. A
+    /// shorter one (a 3-character key, a 2-character password) is in too many words to look for so: it
+    /// counts only as a word of its own, with no letter or digit beside it, so `key abc` repeats `abc`
+    /// and `abcdef` doesn't. Over-dropping is the safe direction. (An active login's own value is also
+    /// matched by [`crate::logins::scrub`] whatever its length; an address's isn't, so it is looked for here.)
+    fn repeats(text: &str, secret: &str) -> bool {
+        if secret.chars().count() >= WORD_SECRET {
+            return text.contains(secret);
+        }
+        text.match_indices(secret).any(|(at, _)| {
+            let before = text.get(..at).and_then(|t| t.chars().next_back());
+            let after = text.get(at + secret.len()..).and_then(|t| t.chars().next());
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    }
+
+    /// The fewest characters of a secret that is looked for anywhere in an answer ([`repeats`]).
+    const WORD_SECRET: usize = 4;
+
+    /// What a request to `address` carries that a refusal may repeat: its user and password (and the
+    /// Basic header they make), and the values of its secret-named query parameters, decoded and as
+    /// written.
+    fn address_secrets(address: &str) -> Vec<String> {
+        let rest = address.split_once("://").map_or(address, |(_, r)| r);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let mut found: Vec<String> = Vec::new();
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+            let decoded = [user, password].map(rustgis_data::address::percent_decode);
+            // Sent as a Basic `Authorization` header, which a server may echo as the base64 of the pair.
+            for (user, password) in [(decoded[0].as_str(), decoded[1].as_str()), (user, password)] {
+                found.extend(header_secrets(&crate::logins::basic(user, password)));
+            }
+            found.extend(decoded);
+            found.extend([user, password].map(str::to_string));
+        }
+        let query = address.split('#').next().and_then(|a| a.split_once('?')).map_or("", |(_, q)| q);
+        for pair in query.split(['&', ';']) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if rustgis_data::address::secret_key(name) {
+                found.push(rustgis_data::address::form_decode(value));
+                found.push(value.to_string());
+            }
+        }
+        found.retain(|s| !s.is_empty());
+        found
+    }
+
+    /// The value a query login puts in a request's address (`applied`, the address as sent), decoded and
+    /// as written, whatever the pair's name: the last pair, where the login sets it, even when the address
+    /// asked for already had the same one. A query login's key is not in the address asked for, and is no
+    /// longer registered once the login is revoked. A header login leaves the address as it was.
+    fn applied_secrets(applied: &crate::logins::Applied) -> Vec<String> {
+        if applied.header.is_some() {
+            return Vec::new();
+        }
+        let query = applied.url.split('#').next().and_then(|a| a.split_once('?')).map_or("", |(_, q)| q);
+        let value = query.rsplit('&').next().and_then(|pair| pair.split_once('=')).map_or("", |(_, v)| v);
+        vec![rustgis_data::address::form_decode(value), value.to_string()]
+    }
+
+    /// A header value a request carries as the secrets in it: itself, and what follows a scheme
+    /// word (`Bearer abc` carries `abc`).
+    pub(super) fn header_secrets(value: &str) -> impl Iterator<Item = String> {
+        let token = value.split_once(' ').map(|(_, t)| t.to_string());
+        // A Basic credential is `user:password` in base64: the pair and both parts are carried too,
+        // as a login revoked while its request waits has no redaction patterns left for them.
+        let basic = value
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+            .and_then(|(_, payload)| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload.trim()).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .into_iter()
+            .flat_map(|pair| {
+                let parts = pair.split_once(':').map(|(user, password)| [user.to_string(), password.to_string()]);
+                std::iter::once(pair).chain(parts.into_iter().flatten())
+            });
+        std::iter::once(value.to_string()).chain(token).chain(basic).filter(|s| !s.is_empty())
+    }
+
+    /// `text` with its JSON string escapes read (`\u0053` is `S`, `\/` is `/`): an answer may spell a
+    /// secret that way. A pair of `\u` surrogates is one character, a lone one is left out, and an escape
+    /// that doesn't read leaves its characters as they are, less the backslash.
+    pub(super) fn json_unescaped(text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let hex4 = |at: usize| -> Option<u32> {
+            let digits = chars.get(at..at.checked_add(4)?)?;
+            if !digits.iter().all(char::is_ascii_hexdigit) {
+                return None;
+            }
+            u32::from_str_radix(&digits.iter().collect::<String>(), 16).ok()
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while let Some(&c) = chars.get(i) {
+            i += 1;
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let Some(&next) = chars.get(i) else { break };
+            i += 1;
+            match next {
+                'u' => match hex4(i) {
+                    Some(unit) => {
+                        i += 4;
+                        let low = (chars.get(i) == Some(&'\\') && chars.get(i + 1) == Some(&'u'))
+                            .then(|| hex4(i + 2))
+                            .flatten()
+                            .filter(|low| (0xdc00..0xe000).contains(low));
+                        match (unit, low) {
+                            (0xd800..0xdc00, Some(low)) => {
+                                i += 6;
+                                out.extend(char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)));
+                            }
+                            (0xd800..0xe000, _) => {}
+                            _ => out.extend(char::from_u32(unit)),
+                        }
+                    }
+                    None => out.push('u'),
+                },
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' | 'f' => {}
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     /// [`get`], telling what is known of a failure.
@@ -3748,7 +4216,9 @@ mod native {
     }
 
     /// The answer to `url`; a refusal keeps the server's answer only when `detail` asks for it,
-    /// as tiles a server doesn't have are routine and only their status is read. A status in
+    /// as tiles a server doesn't have are routine and only their status is read, and then only
+    /// when it is no signed or Copernicus request's, no expected status (`omit`), and the answer
+    /// repeats no secret the request carried ([`refused`]). A status in
     /// `omit` is an expected answer: its failure isn't recorded, only noted once per server. A
     /// request carrying a login is recorded by its plain address and scrubbed text only
     /// ([`RequestDiagnostics::failed`]). `agent` must already enforce `initial` in its resolver;
@@ -3778,6 +4248,10 @@ mod native {
         // Kept over the tries of a dropped range: once any try carried a login, what comes back is
         // scrubbed, as after a single try that did.
         let mut carried_login = false;
+        // Whether a hop carried a token whose refusal stays status-only (Copernicus's, which a server may echo).
+        let mut status_only = false;
+        // What the hops carried that an answer may repeat: its excerpt is left out when it does (#3892).
+        let mut secrets: Vec<String> = Vec::new();
         // Local file failures are not network traffic.
         let local = crate::mbtiles::is_tile(url) || url.starts_with(LOCAL);
         let mut diagnostics = super::RequestDiagnostics::new(url, "GET");
@@ -3828,9 +4302,14 @@ mod native {
                 let bound = crate::logins::inherit(url, &at);
                 let login = if !bare && same_origin { crate::logins::apply(&bound)? } else { None };
                 carried_login |= login.is_some();
+                remember(&mut secrets, address_secrets(&at));
+                if let Some(applied) = &login {
+                    remember(&mut secrets, applied_secrets(applied));
+                }
                 let sending = if ceiling == Reach::Public && initial != Reach::Public { public } else { agent };
                 let mut req = sending.get(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
+                    remember(&mut secrets, header_secrets(value));
                     req = req.header(name.as_str(), value.as_str());
                 }
                 if let Some((a, b)) = range {
@@ -3851,6 +4330,8 @@ mod native {
                 // `echo`: the token may come back in a refusal, which is then status-only.
                 for (name, auth, echo) in sign_ins(bare, login.as_ref(), &at) {
                     carried_login |= echo;
+                    status_only |= echo;
+                    remember(&mut secrets, header_secrets(&auth));
                     req = req.header(name, &auth);
                 }
                 diagnostics.sending();
@@ -3903,10 +4384,12 @@ mod native {
                     }
                 }
                 if status >= 400 {
-                    // A signed request or any hop carrying a login makes the refusal status-only:
-                    // a server may echo credentials even after a cross-origin redirect or revocation.
-                    return Err(if detail && !prepared.signed && !carried_login {
-                        refused(&mut resp)
+                    // A signed request or a hop carrying a token a server may echo (`status_only`)
+                    // makes the refusal status-only, as does a status the caller expects. After a
+                    // login, even a cross-origin redirect or a revocation, the answer is kept only
+                    // when it repeats nothing the request carried ([`refused`]).
+                    return Err(if detail && !prepared.signed && !status_only && !omit.contains(&status) {
+                        refused(&mut resp, &secrets)
                     } else {
                         Failure::without_answer(
                             "",
@@ -4011,9 +4494,16 @@ mod native {
                 return Ok(Fetched { validators, bytes: buf, origin });
             }
             // ureq limits the wire bytes; `take` also caps the decoded bytes when gzip expands them.
+            // A range from the start answered whole is read one byte past the range, no further
+            // (#3936): a longer file is a server without ranges, however large. Only the decoded
+            // bytes follow the range: a gzipped answer can take more wire bytes than it decodes to.
+            let cap = match range.filter(|_| whole) {
+                Some((a, b)) => super::range_len(a, b).map_or(max as u64, |len| len.min(max as u64)),
+                None => max as u64,
+            };
             let total = body_length(&resp);
             Wanted::new(resp.body_mut().with_config().limit(max as u64 + 2).reader(), total)
-                .take(max as u64 + 1)
+                .take(cap.saturating_add(1))
                 .read_to_end(&mut buf)
                 .map_err(cut)?;
             if buf.len() > max {
@@ -4087,7 +4577,7 @@ mod native {
         download_fetched_within(url, timeout, omit, done);
     }
 
-    pub(super) fn post_fetched(url: String, _body: String, _ceiling: crate::address::Reach, done: FetchedDone) {
+    pub(super) fn post_fetched(url: String, _post: super::Post, _ceiling: crate::address::Reach, done: FetchedDone) {
         done(Err(format!("no browser POST transport for {url}")));
     }
 
@@ -4100,6 +4590,10 @@ mod native {
         done(Err(format!("{path}: the web app reads PMTiles archives from web addresses only")));
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[expect(clippy::unwrap_used, clippy::disallowed_methods, reason = "a failure in a test's own server fails the test, as it should")]
+mod upload_tests;
 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
@@ -5442,6 +5936,145 @@ mod tests {
         assert!(r.as_ref().is_err_and(|e| e.contains(super::CANCELLED_READ)), "{r:?}");
     }
 
+    /// A read-queue worker's error for `url`, as the file's reader gets it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn worker_error(url: String) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::fetch_bytes(url, Box::new(move |r| tx.send(r).unwrap_or_default()), &[]);
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker answered").unwrap_err()
+    }
+
+    /// A refused first read of a file (a range from byte 0: a COG's or PMTiles archive's header)
+    /// or of a connection's test tile says what the server answered (#3938); a later range keeps
+    /// the status alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_files_first_read_says_what_the_server_answered() {
+        let _turn = crate::cache::turn();
+        let said = "Coverage refused: bbox outside the collection";
+        let base = serve_bytes(vec![refusal("400 Bad Request", "Content-Type: text/plain\r\n", said.as_bytes())]);
+        let e = worker_error(format!("{base}/a.tif{RANGE}0-65535"));
+        assert!(e.ends_with(&format!("http status: 400: {said}")), "{e}");
+        let base = serve_bytes(vec![refusal("400 Bad Request", "Content-Type: text/plain\r\n", said.as_bytes())]);
+        let e = worker_error(format!("{base}/a.tif{RANGE}65536-131071"));
+        assert!(e.ends_with("http status: 400"), "{e}");
+        let base = serve_bytes(vec![refusal("400 Bad Request", "", b"Key expired")]);
+        let e = worker_error(format!("{TILE_SAMPLE}{base}/1/2/3.png"));
+        assert!(e.ends_with("http status: 400: Key expired"), "{e}");
+        // A map tile keeps its status alone.
+        let base = serve_bytes(vec![refusal("400 Bad Request", "", b"Key expired")]);
+        let e = worker_error(format!("{base}/1/2/3.png"));
+        assert!(e.ends_with("http status: 400"), "{e}");
+    }
+
+    /// A first read's refusal that repeats the login it carried keeps the status alone (#3938),
+    /// as a blocking download's does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_first_reads_refusal_repeating_its_login_keeps_the_status() {
+        use crate::logins::{self, Method};
+        let _turn = crate::cache::turn();
+        let key = "first-read-key-55102";
+        let base = serve_bytes(vec![refusal("400 Bad Request", "", format!("Invalid key {key}").as_bytes())]);
+        let binding = logins::activate(&base, "first-read/echo", Method::Query("api_key".into()), key, true).unwrap();
+        let bound = logins::bind(&binding, &format!("{base}/a.tif")).unwrap();
+        let e = worker_error(format!("{bound}{RANGE}0-65535"));
+        assert!(logins::deactivate(&binding));
+        assert!(e.ends_with("http status: 400") && !e.contains(key), "{e}");
+    }
+
+    /// A Cancel while a first read's refusal is being read ends the read (#3938): the error keeps
+    /// the status alone, without the part of the answer that came.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancel_ends_a_first_reads_refusal() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _turn = crate::cache::turn();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = read_request(&mut stream);
+            let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 100000\r\nConnection: close\r\n\r\nCoverage refused");
+            // A byte every 50 ms: over an hour for the whole answer.
+            for _ in 0..100_000 {
+                if stream.write_all(b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50)); // test-wait: simulate an answer that trickles in
+            }
+        });
+        let wanted = std::sync::Arc::new(AtomicBool::new(true));
+        let still_wanted = wanted.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::with_still(std::sync::Arc::new(move || still_wanted.load(Ordering::Relaxed)), || {
+            super::fetch_bytes(format!("http://{addr}/a.tif{RANGE}0-65535"), Box::new(move |r| tx.send(r).unwrap_or_default()), &[])
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300)); // test-wait: let the worker start reading the answer
+        let asked = std::time::Instant::now();
+        wanted.store(false, Ordering::Relaxed);
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the read went on after its Cancel");
+        assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+        assert!(r.as_ref().is_err_and(|e| !e.contains("Coverage")), "{r:?}");
+    }
+
+    /// A refusal whose answer ends before its length (#3938): what came is not shown as all the server
+    /// said. Its error keeps the status, and its details keep its kept headers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_cut_short_keeps_its_headers_not_its_answer() {
+        let _turn = crate::cache::turn();
+        let cut =
+            b"HTTP/1.1 400 Bad Request\r\nX-Request-Id: req-3938\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nCoverage refused"
+                .to_vec();
+        let base = serve_bytes(vec![cut]);
+        let f = native::fetch_answer(&native::agent(), &format!("{base}/a.tif{RANGE}0-65535"), crate::address::Reach::Local, true, &[])
+            .expect_err("a refusal");
+        assert_eq!(f.text(), "http status: 400");
+        assert!(f.excerpt().is_none(), "{:?}", f.excerpt());
+        assert_eq!(f.header("x-request-id"), Some("req-3938"));
+    }
+
+    /// A refusal cut short that repeats the request's login is dropped whole, as one read whole is
+    /// (#3938): what came is checked before the excerpt is left out, and no header is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_cut_short_repeating_its_login_keeps_only_the_status() {
+        use crate::logins::{self, Method};
+        let _turn = crate::cache::turn();
+        let key = "cut-short-key-80417";
+        let cut = format!(
+            "HTTP/1.1 400 Bad Request\r\nX-Request-Id: req-3938\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nInvalid key {key}"
+        );
+        let base = serve_bytes(vec![cut.into_bytes()]);
+        let binding = logins::activate(&base, "cut-short/echo", Method::Query("api_key".into()), key, true).unwrap();
+        let bound = logins::bind(&binding, &format!("{base}/a.tif")).unwrap();
+        let got = native::fetch_answer(&native::agent(), &format!("{bound}{RANGE}0-65535"), crate::address::Reach::Local, true, &[]);
+        assert!(logins::deactivate(&binding));
+        let f = got.expect_err("a refusal");
+        assert_eq!(f.text(), "http status: 400");
+        assert!(f.excerpt().is_none() && f.header("x-request-id").is_none(), "{f:?}");
+    }
+
+    /// What tells errors apart reads them without a refusing server's words (#3938).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn own_words_leave_out_the_answer() {
+        assert_eq!(own_words("https://x.org/a: http status: 400: larger than 3 bytes"), "https://x.org/a: http status: 400");
+        for kept in ["http status: 400", "http status: 503 (retry after 3 s)", "larger than 3 bytes", "http status: 5x0: a"] {
+            assert_eq!(own_words(kept), kept);
+        }
+        // A server's words that read like the fallback to a download aren't taken for it.
+        let read_whole = rustgis_data::source::remote::READ_WHOLE;
+        assert!(!own_words(&format!("https://x.org/a.fgb: http status: 400: this file {read_whole}")).contains(read_whole));
+        assert!(first_read(&format!("https://x.org/a.tif{RANGE}0-16383")));
+        assert!(first_read(&format!("{DOWNLOAD}https://x.org/a.fgb{RANGE}0-7")));
+        assert!(first_read(&format!("{TILE_SAMPLE}https://x.org/1/2/3.png")));
+        assert!(!first_read(&format!("https://x.org/a.tif{RANGE}16384-32767")));
+        assert!(!first_read("https://x.org/1/2/3.png"));
+    }
+
     /// A later part of a download (a Shapefile's) whose answer doesn't say its size leaves the
     /// total unknown, so the bar shows megabytes, not 100 % while its bytes still come.
     #[cfg(not(target_arch = "wasm32"))]
@@ -6640,6 +7273,55 @@ Connection: close
         for unknown in ["bytes 0-0/*", "bytes 0-0/0", "bytes 0-0", "bytes 0-0/-5", ""] {
             assert_eq!(native::content_range_total(unknown), None, "{unknown}");
         }
+    }
+
+    /// A range from the start answered whole (200) is read one byte past the range, no further
+    /// (#3936): a longer file is refused as a server without ranges before it all comes, and one
+    /// that fits in the range is the answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_range_answered_whole_reads_no_further_than_the_range() {
+        use std::io::Write;
+        const BODY: usize = 64 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\nConnection: close\r\n\r\n");
+            let chunk = [0u8; 64 << 10];
+            let mut sent = 0;
+            while sent < BODY && stream.write_all(&chunk).is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        let agent = native::agent();
+        let e = native::get(&agent, &format!("{DOWNLOAD}http://{addr}/a.tif{RANGE}0-65535"), &[]).unwrap_err();
+        assert!(e.contains(super::NO_RANGES), "{e}");
+        // What the socket buffers hold, at most: far less than the body the server offered.
+        let sent = server.join().unwrap();
+        assert!(sent < BODY / 4, "{sent} of {BODY} bytes sent");
+        // A file no longer than the range is the answer.
+        for body in ["abc", "rust"] {
+            let base = serve(vec![format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())]);
+            assert_eq!(native::get(&agent, &format!("{base}/a.tif{RANGE}0-3"), &[]).unwrap(), body.as_bytes());
+        }
+        let base = serve(vec!["HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nrusty".into()]);
+        assert!(native::get(&agent, &format!("{base}/a.tif{RANGE}0-3"), &[]).unwrap_err().contains(super::NO_RANGES));
+        // Gzipped and stored (level 0), the file takes more wire bytes than the range: still the answer.
+        let data: Vec<u8> = (0..95u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let zip = rustgis_data::zip::write(&[("body".into(), data.clone())]).unwrap();
+        let mut gzip = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        gzip.extend(miniz_oxide::deflate::compress_to_vec(&data, 0));
+        gzip.extend_from_slice(&zip[14..18]);
+        gzip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        assert!(gzip.len() > 102, "{} wire bytes", gzip.len());
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", gzip.len())
+                .into_bytes();
+        response.extend_from_slice(&gzip);
+        assert_eq!(native::get(&agent, &format!("{}/a.tif{RANGE}0-99", serve_bytes(vec![response])), &[]).unwrap(), data);
     }
 
     /// A refused request keeps who refused it (#509); the plain error reads as it always has.
@@ -8370,7 +9052,9 @@ Connection: close
         let (base, _) = serve_recorded(vec![answer]);
         let listener = base.trim_start_matches("http://").parse().unwrap();
         let agent = native::fixture_agent(listener, listener, false);
-        let fetched = native::post_fetched_with(&agent, "http://internal.example/search", "{}", crate::address::Reach::Local).unwrap();
+        let fetched =
+            native::post_fetched_with(&agent, "http://internal.example/search", &Post::json("{}".into()), crate::address::Reach::Local)
+                .unwrap();
         assert_eq!(fetched.origin.reach(), crate::address::Reach::Local);
     }
     #[test]
@@ -8407,5 +9091,390 @@ Connection: close
             let err = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap_err();
             assert!(err.contains("overflows"), "{err}");
         }
+    }
+    /// A refusal as the bytes a test server sends.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refusal(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A command's download says what the server answered (#3892): the start of its answer after the
+    /// status, flattened so no `{` or `[` is left for the redaction every error goes through to omit,
+    /// with the wait it asked for last, where it is read back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_download_says_what_the_server_answered() {
+        let _turn = crate::cache::turn();
+        let json = br#"{"code":"harmony.RequestValidationError","description":"subset lat is outside"}"#;
+        let base = serve_bytes(vec![
+            refusal("400 Bad Request", "Content-Type: application/json\r\n", json),
+            refusal("503 Service Unavailable", "Retry-After: 30\r\n", b"Service busy"),
+            refusal("404 Not Found", "", b""),
+            refusal("500 Oops", "", b"  \n "),
+            refusal("502 Bad Gateway", "Content-Type: text/html\r\n", b"<html><head><title>Bad gateway here</title></head></html>"),
+            refusal("500 Oops", "", b"nothing (retry after 99 s)"),
+            refusal("429 Slow", "Retry-After: 7\r\n", b"wait (retry after 99 s)"),
+        ]);
+        let ask = |path: &str| download_blocking_within(&format!("{base}/{path}"), 1024, std::time::Duration::from_secs(5)).unwrap_err();
+        let e = ask("a");
+        assert_eq!(e, r#"http status: 400: "code":"harmony.RequestValidationError","description":"subset lat is outside""#);
+        assert_eq!(http_status(&e), Some(400));
+        let e = ask("b");
+        assert_eq!(e, "http status: 503: Service busy (retry after 30 s)");
+        assert_eq!((http_status(&e), retry_after(&e)), (Some(503), Some(Duration::from_secs(30))));
+        // Nothing to say: the bare status, as before.
+        assert_eq!(ask("c"), "http status: 404");
+        assert_eq!(ask("d"), "http status: 500");
+        assert_eq!(ask("e"), "http status: 502: Bad gateway here");
+        // A body that holds the text of a wait is not one: its words stay, without parentheses, the wait
+        // is read by, and the header's wait is the one read.
+        let e = ask("f");
+        assert_eq!((e.as_str(), http_status(&e)), ("http status: 500: nothing retry after 99 s", Some(500)));
+        let e = ask("g");
+        assert_eq!(e, "http status: 429: wait retry after 99 s (retry after 7 s)");
+        assert_eq!((http_status(&e), retry_after(&e)), (Some(429), Some(Duration::from_secs(7))));
+    }
+
+    /// The asked-for status and wait are read from a text that holds an excerpt.
+    #[test]
+    fn http_status_reads_a_text_with_an_excerpt() {
+        assert_eq!(http_status("http status: 404: Not here"), Some(404));
+        assert_eq!(http_status("HTTP 403: no"), Some(403));
+        assert_eq!(http_status("http status: 429: slow down (retry after 30 s)"), Some(429));
+        assert_eq!(retry_after("http status: 429: slow down (retry after 30 s)"), Some(Duration::from_secs(30)));
+        assert_eq!(http_status("http status: 4040: x"), None);
+        assert_eq!(http_status("http status: 40x: x"), None);
+        assert_eq!(http_status("http status: 404:x"), None);
+        assert_eq!(http_status("https://x.org/404: timed out"), None);
+        // A refusal is not a timeout, whatever the server said.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let e = "http status: 504: Gateway Timeout".to_string();
+            assert_eq!(large_file_hint(e.clone()), e);
+            assert!(large_file_hint("timed out".into()).contains("a large file"));
+        }
+    }
+
+    /// A refusal to a request that carried a login keeps the server's answer when it repeats nothing the
+    /// request carried, and the status alone when it does: the token itself, in a form a pattern may miss
+    /// (JSON escapes, a bearer's token part, a percent-encoded copy, cut at the excerpt's end), a header.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_to_a_login_keeps_its_answer_unless_it_repeats_a_secret() {
+        let _turn = crate::cache::turn();
+        use crate::logins::{self, Method};
+        let token = "tok/en-abc123/xyz";
+        let cut = format!("{} {token}", "x".repeat(190));
+        let answers: Vec<(&str, Vec<u8>, bool)> = vec![
+            ("clean", refusal("400 Bad Request", "", b"bad subset"), true),
+            ("body", refusal("400 Bad Request", "", format!("you sent {token}").as_bytes()), false),
+            ("escaped", refusal("400 Bad Request", "", format!(r#"{{"error":"bad {}"}}"#, token.replace('/', "\\/")).as_bytes()), false),
+            ("header", refusal("400 Bad Request", &format!("X-Request-Id: {token}\r\n"), b"bad subset"), false),
+            ("cut", refusal("400 Bad Request", "", cut.as_bytes()), false),
+            ("bearer part", refusal("400 Bad Request", "", b"Bearer tok/en-abc123/xyz was refused"), false),
+        ];
+        let (base, _asked) = serve_recorded(answers.iter().map(|(_, a, _)| a.clone()).collect());
+        let binding = logins::activate(&base, "refusal-echo", Method::Header("X-Key".into()), token, true).unwrap();
+        let url = logins::bind(&binding, &format!("{base}/data")).unwrap();
+        for (name, _, kept) in &answers {
+            let failure = native::get_detailed(&native::agent(), &url).unwrap_err();
+            assert_eq!(failure.reason, crate::failure::Reason::Status(400), "{name}");
+            assert_eq!(failure.answer.is_some(), *kept, "{name}: {failure:?}");
+            let shown = format!("{failure:?} {}", failure.text());
+            assert!(!shown.contains("abc123"), "{name}: {shown}");
+            assert_eq!(failure.text(), if *kept { "http status: 400: bad subset" } else { "http status: 400" }, "{name}");
+        }
+        assert!(logins::deactivate(&binding));
+    }
+
+    /// A query login, its value echoed percent-encoded, and a bearer login, its token echoed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_to_a_query_or_bearer_login_drops_an_echoed_copy() {
+        let _turn = crate::cache::turn();
+        use crate::logins::{self, Method};
+        let (base, _asked) = serve_recorded(vec![
+            refusal("403 Forbidden", "", b"key a%20b%26c is not allowed"),
+            refusal("403 Forbidden", "", b"key a%20b%26c is not allowed"),
+            refusal("403 Forbidden", "", b"unknown key"),
+        ]);
+        let binding = logins::activate(&base, "refusal-query", Method::Query("api_key".into()), "a b&c", true).unwrap();
+        let url = logins::bind(&binding, &format!("{base}/data")).unwrap();
+        let failure = native::get_detailed(&native::agent(), &url).unwrap_err();
+        assert!(failure.answer.is_none() && failure.text() == "http status: 403", "{failure:?}");
+        let failure = native::get_detailed(&native::agent(), &url).unwrap_err();
+        assert!(failure.answer.is_none(), "{failure:?}");
+        let failure = native::get_detailed(&native::agent(), &url).unwrap_err();
+        assert_eq!(failure.text(), "http status: 403: unknown key");
+        assert!(logins::deactivate(&binding));
+        // A bearer token's own part, without its scheme word.
+        let (base, _asked) = serve_recorded(vec![
+            refusal("403 Forbidden", "", b"token zz-bearer-77 has expired"),
+            refusal("403 Forbidden", "", b"the token has expired"),
+        ]);
+        let binding =
+            logins::activate(&base, "refusal-bearer", Method::Header("Authorization".into()), "Bearer zz-bearer-77", true).unwrap();
+        let url = logins::bind(&binding, &format!("{base}/data")).unwrap();
+        assert_eq!(native::get_detailed(&native::agent(), &url).unwrap_err().text(), "http status: 403");
+        assert_eq!(native::get_detailed(&native::agent(), &url).unwrap_err().text(), "http status: 403: the token has expired");
+        assert!(logins::deactivate(&binding));
+    }
+
+    /// An address's own user, password and secret query values count as carried: a server repeating
+    /// one has its answer left out, one that doesn't has it kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_repeats_the_address_secrets_is_status_only() {
+        let _turn = crate::cache::turn();
+        let (base, _asked) = serve_recorded(vec![
+            refusal("401 Unauthorized", "", b"bad api key SEKRET-1"),
+            refusal("401 Unauthorized", "", b"bad api key SEKRET%2D1"),
+            refusal("401 Unauthorized", "", b"bad api key"),
+            refusal("401 Unauthorized", "", b"user robert has no access"),
+            refusal("401 Unauthorized", "", b"password pw-9 is wrong"),
+            refusal("401 Unauthorized", "", b"bad api key"),
+        ]);
+        let agent = native::agent();
+        let get = |url: &str| native::get_detailed(&agent, url).unwrap_err().text();
+        assert_eq!(get(&format!("{base}/x?api_key=SEKRET-1")), "http status: 401");
+        assert_eq!(get(&format!("{base}/x?api_key=SEKRET%2D1")), "http status: 401");
+        assert_eq!(get(&format!("{base}/x?api_key=SEKRET-1")), "http status: 401: bad api key");
+        let with_user = base.replacen("http://", "http://robert:pw-9@", 1);
+        assert_eq!(get(&format!("{with_user}/x")), "http status: 401");
+        assert_eq!(get(&format!("{with_user}/x")), "http status: 401");
+        // A parameter that is no secret is not one.
+        assert_eq!(get(&format!("{base}/x?layer=SEKRET-1")), "http status: 401: bad api key");
+    }
+
+    /// A secret echoed with its characters written as percent escapes, in either case of hex digit, is an
+    /// echo; an escape that isn't a secret's is just text, and the answer keeps its excerpt.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_echoes_a_secret_with_percent_escapes_is_status_only() {
+        let _turn = crate::cache::turn();
+        let (base, _asked) = serve_recorded(vec![
+            refusal("401 Unauthorized", "", b"bad key ab%2Fcd-7788"),
+            refusal("401 Unauthorized", "", b"bad key ab%2fcd-7788"),
+            refusal("401 Unauthorized", "", b"{\"key\":\"ab%2fcd\\u002d7788\"}"),
+            refusal("401 Unauthorized", "", b"bad key %41 and %zz"),
+            // An escape the shown text makes: its `( )` are dropped, so `%2(f)` is shown as `%2f`.
+            refusal("401 Unauthorized", "", b"bad key ab%2(f)cd-7788"),
+        ]);
+        let agent = native::agent();
+        let get = |url: &str| native::get_detailed(&agent, url).unwrap_err().text();
+        let url = format!("{base}/x?api_key=ab/cd-7788");
+        assert_eq!(get(&url), "http status: 401");
+        assert_eq!(get(&url), "http status: 401");
+        assert_eq!(get(&url), "http status: 401");
+        assert_eq!(get(&url), "http status: 401: bad key %41 and %zz");
+        assert_eq!(get(&url), "http status: 401");
+    }
+
+    /// The excerpt is checked as it is shown: an HTML page's character references are decoded for it, so a
+    /// password with an `&` echoed as `&amp;` is still an echo.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_echoes_a_secret_through_an_entity_is_status_only() {
+        let _turn = crate::cache::turn();
+        use crate::logins::{self, Method};
+        let page = |t: &str| refusal("403 Forbidden", "Content-Type: text/html\r\n", format!("<html><title>{t}</title></html>").as_bytes());
+        let (base, _asked) =
+            serve_recorded(vec![page("key p&amp;ss-77 is wrong"), page("key p&#39;ss-77 is wrong"), page("the key is wrong")]);
+        // No login: the address's own key, which nothing else would catch.
+        let (plain, _asked) = serve_recorded(vec![page("key p&amp;ss-77 is wrong")]);
+        let keyed = native::get_detailed(&native::agent(), &format!("{plain}/x?api_key=p%26ss-77")).unwrap_err();
+        assert_eq!(keyed.text(), "http status: 403", "{keyed:?}");
+        let binding = logins::activate(&base, "refusal-entity", Method::Header("X-Key".into()), "p&ss-77", true).unwrap();
+        let url = logins::bind(&binding, &format!("{base}/data")).unwrap();
+        assert_eq!(native::get_detailed(&native::agent(), &url).unwrap_err().text(), "http status: 403");
+        assert!(logins::deactivate(&binding));
+        let binding = logins::activate(&base, "refusal-entity-2", Method::Header("X-Key".into()), "p'ss-77", true).unwrap();
+        let url = logins::bind(&binding, &format!("{base}/data")).unwrap();
+        let failure = native::get_detailed(&native::agent(), &url).unwrap_err();
+        assert!(failure.answer.is_none() && failure.text() == "http status: 403", "{failure:?}");
+        assert_eq!(native::get_detailed(&native::agent(), &url).unwrap_err().text(), "http status: 403: the key is wrong");
+        assert!(logins::deactivate(&binding));
+    }
+
+    /// An address's user and password go out as a Basic `Authorization` header, which a server may echo
+    /// back as the base64 of `user:password`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_echoes_the_basic_header_of_an_address_is_status_only() {
+        let _turn = crate::cache::turn();
+        let sent = crate::logins::basic("robert", "pw-9");
+        let (base, _asked) = serve_recorded(vec![
+            refusal("401 Unauthorized", "", format!("you sent {sent}").as_bytes()),
+            refusal("401 Unauthorized", "", format!("you sent {}", sent.trim_start_matches("Basic ")).as_bytes()),
+            refusal("401 Unauthorized", "", b"you sent nothing"),
+        ]);
+        let with_user = base.replacen("http://", "http://robert:pw-9@", 1);
+        let agent = native::agent();
+        let get = || native::get_detailed(&agent, &format!("{with_user}/x")).unwrap_err().text();
+        assert_eq!(get(), "http status: 401");
+        assert_eq!(get(), "http status: 401");
+        assert_eq!(get(), "http status: 401: you sent nothing");
+    }
+
+    /// A JSON string may spell any character `\uXXXX`, so an answer can repeat a key without its text ever
+    /// holding the key: the answer is checked as the strings read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_that_escapes_a_secret_in_json_is_status_only() {
+        let _turn = crate::cache::turn();
+        let (base, _asked) = serve_recorded(vec![
+            refusal("400 Bad Request", "", br#"{"error":"bad \u0053ec-ret-77x"}"#),
+            refusal("400 Bad Request", "", br#"{"error":"bad \ud83d\ude00 \u0053ec\u002dret\u002d77x"}"#),
+            refusal("400 Bad Request", "", br#"{"error":"bad \u0053ec-ret-78y \ud83d"}"#),
+        ]);
+        let agent = native::agent();
+        let get = || native::get_detailed(&agent, &format!("{base}/x?api_key=Sec-ret-77x")).unwrap_err().text();
+        assert_eq!(get(), "http status: 400");
+        assert_eq!(get(), "http status: 400");
+        assert_eq!(get(), r#"http status: 400: "error":"bad \u0053ec-ret-78y \ud83d""#);
+        assert_eq!(native::json_unescaped(r#"a\u0041\/\"\\\n\ud83d\ude00\ud83d\u00e9\uZZ\u00"#), "aA/\"\\\n\u{1f600}\u{e9}uZZu00");
+    }
+
+    /// What the secrets a request sends are, as a refusal may repeat them: a Basic header's user and
+    /// password too, not only its base64.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_basic_header_carries_its_user_and_password() {
+        let basic = crate::logins::basic("alice", "hunter-22");
+        let carried: Vec<String> = native::header_secrets(&basic).collect();
+        for part in [basic.as_str(), basic.trim_start_matches("Basic "), "alice:hunter-22", "alice", "hunter-22"] {
+            assert!(carried.iter().any(|c| c == part), "{part} in {carried:?}");
+        }
+        let carried: Vec<String> = native::header_secrets("Bearer tok-1").collect();
+        assert_eq!(carried, ["Bearer tok-1", "tok-1"]);
+    }
+
+    /// A login revoked while its request waits no longer has redaction patterns: what the request carried
+    /// is still kept from the refusal and from the diagnostics, for a query login (whose key is in the
+    /// request's address, not the one asked for) and a Basic one (its password is inside its header).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_login_revoked_while_its_request_waits_is_not_echoed() {
+        let _turn = crate::cache::turn();
+        use crate::logins::{self, Method};
+        use rustgis_data::diagnostics::{Capture, Filter, History};
+        use std::io::Write;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        // (method, value, the start's query, what the refusal's `x-request-id` says, a part of it that must not reach the failure)
+        let cases = [
+            (Method::Query("kk".into()), "query-secret-77".to_string(), "", "query-secret-77", "query-secret-77"),
+            // The address already holds the pair the login sets: the key is the same, so not "added".
+            (Method::Query("kk".into()), "needle-8642".to_string(), "?kk=needle-8642", "needle-8642", "needle-8642"),
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "hunter-2299", "hunter-2299"),
+            // A password with a character a form writes as `%2F`.
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter/2299"), "", "hunter%2F2299", "2F2299"),
+            // The same with its hex digits in lower case, and a Bearer token with a `/`.
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter/2299"), "", "hunter%2f2299", "2f2299"),
+            (Method::Header("Authorization".into()), "Bearer ab/cd-7788".to_string(), "", "ab%2Fcd-7788", "2Fcd-7788"),
+            (Method::Header("Authorization".into()), "Bearer ab/cd-7788".to_string(), "", "ab%2fcd-7788", "2fcd-7788"),
+            // Spelled as a JSON string reads: `\u0068` is `h`.
+            (Method::Header("Authorization".into()), logins::basic("alice", "hunter-2299"), "", "@u0068unter-2299", "unter-2299"),
+            // A password with spaces, echoed with more: a kept header is stored with its spaces collapsed.
+            (
+                Method::Header("Authorization".into()),
+                logins::basic("alice", "alpha beta gamma"),
+                "",
+                "alpha  beta  gamma",
+                "alpha beta gamma",
+            ),
+            // A password that is a kept header's whole line, as the diagnostics write it.
+            (
+                Method::Header("Authorization".into()),
+                logins::basic("alice", "x-request-id: request-1155"),
+                "",
+                "request-1155",
+                "x-request-id: request-1155",
+            ),
+        ];
+        for (method, value, start, echoed, needle) in cases {
+            let echoed = echoed.replace("@u", &format!("{}u", char::from(92)));
+            let said = echoed.clone();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (received_tx, received_rx) = channel();
+            let (release_tx, release_rx) = channel();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_request(&mut stream);
+                received_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                write!(stream, "HTTP/1.1 403 Forbidden\r\nx-request-id: {echoed}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            });
+            let binding = logins::activate(&base, "revoked-in-flight", method, &value, true).unwrap();
+            let url = logins::bind(&binding, &format!("{base}/start{start}")).unwrap();
+            let history = History::default();
+            let _scope = history.enter();
+            let capture = Capture::current();
+            let worker = std::thread::spawn(move || {
+                let _scope = capture.enter();
+                native::get_detailed(&native::agent(), &url)
+            });
+            received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(logins::deactivate(&binding));
+            release_tx.send(()).unwrap();
+            let failure = worker.join().unwrap().unwrap_err();
+            server.join().unwrap();
+            let records = history.records();
+            let text = format!("{failure:?} {} {records:?}", history.report(Filter::All));
+            assert!(!text.contains(needle), "{said} reached the failure or diagnostics: {text}");
+        }
+    }
+
+    /// A short secret (a key of 3 characters, a 2-character password) is looked for as a word, a longer one
+    /// anywhere: an answer that says `key abc` repeats a key `abc`, one that says `abcdef` or `pwned`
+    /// doesn't repeat `abc` or `pw`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_short_secret_is_an_echo_only_as_a_word() {
+        let _turn = crate::cache::turn();
+        let (base, _asked) = serve_recorded(vec![
+            refusal("401 Unauthorized", "", b"key abc is wrong"),
+            refusal("401 Unauthorized", "", b"key abcdef is wrong"),
+            refusal("401 Unauthorized", "", b"password pw"),
+            refusal("401 Unauthorized", "", b"pwned"),
+            refusal("401 Unauthorized", "", b"(pw)"),
+        ]);
+        let agent = native::agent();
+        let get = |url: &str| native::get_detailed(&agent, url).unwrap_err().text();
+        assert_eq!(get(&format!("{base}/x?key=abc")), "http status: 401");
+        assert_eq!(get(&format!("{base}/x?key=abc")), "http status: 401: key abcdef is wrong");
+        let with_user = base.replacen("http://", "http://bob:pw@", 1);
+        assert_eq!(get(&format!("{with_user}/x")), "http status: 401");
+        assert_eq!(get(&format!("{with_user}/x")), "http status: 401: pwned");
+        assert_eq!(get(&format!("{with_user}/x")), "http status: 401");
+    }
+
+    /// What a refusal's answer is allowed to be: a body past what is read, bytes that aren't UTF-8 and
+    /// a status the caller expects.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refusal_excerpt_is_bounded_and_an_expected_status_reads_none() {
+        let _turn = crate::cache::turn();
+        let long = "y".repeat(100_000);
+        let base = serve_bytes(vec![
+            refusal("400 Bad Request", "", long.as_bytes()),
+            refusal("400 Bad Request", "", b"ok \xff\xfe end"),
+            refusal("404 Not Found", "", b"gone"),
+            refusal("404 Not Found", "", b"gone"),
+        ]);
+        let within = std::time::Duration::from_secs(5);
+        let e = download_blocking_within(&format!("{base}/a"), 1024, within).unwrap_err();
+        assert_eq!(e.chars().count(), "http status: 400: ".len() + 200, "{e}");
+        let e = download_blocking_within(&format!("{base}/b"), 1024, within).unwrap_err();
+        assert_eq!(e, "http status: 400: ok \u{fffd}\u{fffd} end");
+        // An expected status (a store's absent chunk) is routine: its answer isn't read.
+        let e = download_blocking_omitting_within(&format!("{base}/c"), 1024, within, &[404]).unwrap_err();
+        assert_eq!(e, "http status: 404");
+        let e = download_blocking_omitting_within(&format!("{base}/d"), 1024, within, &[403]).unwrap_err();
+        assert_eq!(e, "http status: 404: gone");
     }
 }

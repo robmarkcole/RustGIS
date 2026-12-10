@@ -14,6 +14,8 @@ use rustgis_data::ogc::{Coverage, Offer, Service, SliderSteps};
 use serde_json::{Value, json};
 
 use super::ps;
+#[cfg(target_arch = "wasm32")]
+use super::reads::{no_read as prepare_listing, no_read as prepare_add};
 use crate::render::rustgis_tiles::{address::Reach, cache};
 use crate::{CmdResult, CommandSpec as C, Session};
 
@@ -29,13 +31,27 @@ const DOCUMENT_ROLES: &[crate::ParamRole] = &[
     crate::ParamRole { key: "describe", role: crate::Role::Opaque },
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_listing(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    listing_ahead(s, p).map(Into::into)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_add(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    adding_ahead(s, p).map(Into::into)
+}
+
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
-        C::new("service.layers", "Service Layers", "Home › Add", layers).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
+        C::new("service.layers", "Service Layers", "Home › Add", layers).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view()
+            .read_ahead("List Service Layers", true, prepare_listing)
+            .params(
             r#"{"url": "a WMS, WMTS or WFS address (GetCapabilities is added), an OGC API collections address or landing page (its dataset tiles, supported styles and linked collections), or an ArcGIS FeatureServer, MapServer, ImageServer or VectorTileServer, or an ArcGIS services directory or folder (its folders and services, each listed by its own url)", "type"?: "wms"|"wmts"|"wfs"|"ogcapi"|"arcgis" (guessed from the address), "text"?: "the capabilities document, when already fetched", "documents"?: [{"url": "a discovered document address", "text": "its fetched JSON"}], "connection"?: "the saved web-service connection id whose login the requests use", "filter"?: "words a layer's title or name must all contain, in any case: every layer read is searched, not only those a listing shows, and the first 2000 that match are listed; what a listing says in a notice, a search says only in its notes", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)} → layers with source_url (with filter, total: the layers read, and matched: how many match), and next when supplied documents need another fetch"#,
         ),
-        C::new("service.add", "Add Service Layer", "Home › Add", add).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "as service.layers", "type"?, "layer": "the layer's name (service.layers lists them)", "name"?: text, "time"?: "a time-enabled WMS or WMTS layer: by default (or \"slider\", true) it follows the time slider, turned on with the layer's times when it is off; or one of its dates (2024-06-01), or \"default\" (false): its service's default", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed layer's source_url", "describe"?: "a WCS coverage's DescribeCoverage document, when already fetched", "tiles"?: "an OGC API layer's tile template, when already read from its tileset (the app's)", "bbox"?: [west, south, east, north] | "view" | "full": a WCS coverage's area (the view by default); for a WFS, OGC API or ArcGIS feature layer, only the features that cross it (the whole layer, "full", by default), "where"?: "an ArcGIS feature layer's SQL where clause (1=1 when absent); combined with bbox and kept by every page; rejected clauses give an error", "connection"?: "the id of the saved web-service connection it comes from (connection.browse gives it): the layer records it, and is read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials)}"#,
+        C::new("service.add", "Add Service Layer", "Home › Add", add).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
+            .read_ahead("Add Service Layer", true, prepare_add)
+            .params(
+            r#"{"url": "as service.layers", "type"?, "layer": "the layer's name (service.layers lists them)", "name"?: text, "time"?: "a time-enabled WMS or WMTS layer: by default (or \"slider\", true) it follows the time slider, turned on with the layer's times when it is off; or one of its dates (2024-06-01), or \"default\" (false): its service's default", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed layer's source_url", "describe"?: "a WCS coverage's DescribeCoverage document, when already fetched", "tiles"?: "an OGC API layer's tile template, when already read from its tileset (the app's)", "bbox"?: [west, south, east, north] | "view" | "full": a WCS coverage's area (the view by default); for a WFS, OGC API or ArcGIS feature layer, only the features that cross it (the whole layer, "full", by default), "where"?: "an ArcGIS feature layer's SQL where clause (1=1 when absent); combined with bbox and kept by every page; rejected clauses give an error", "connection"?: "the id of the saved web-service connection it comes from (connection.browse gives it): the layer records it, and is read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials), "scaled"?: bool (a raster answer, a GeoTIFF or a WCS coverage: its bands' scale and offset applied, so its values are in the units the file says they mean, true by default; false keeps the values as stored)}"#,
         ),
         C::new("service.coverage", "WCS Coverage Request", "Home › Add", coverage).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
             r#"{"url": "a WCS address", "type"?: "wcs", "layer": "the coverage's name", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed coverage's source_url", "describe"?: "its DescribeCoverage answer, when already fetched", "bbox"?: [west, south, east, north] | "view" (the default) | "full", "connection"?: "the saved web-service connection id whose login the request uses", "anonymous"?: boolean (never use a saved login for the coverage or its description)} → the GetCoverage address of a GeoTIFF (layer.addUrl adds it), its area in longitude/latitude, and "coverageCrs": the coverage's own system when it is asked in it (as layer.addUrl takes it, for an answer that doesn't say its system)"#,
@@ -831,7 +847,7 @@ fn download_layer_with(
 ) -> Result<(Downloaded, Drawing), String> {
     use crate::render::rustgis_tiles::address;
     use rustgis_data::ogc::{DESCRIPTION_MAX, DESCRIPTION_TIMEOUT, Step, begin, begin_with_pbf, max_paged_features};
-    let mut until = std::time::Instant::now() + cache::BLOCKING_TIMEOUT;
+    let mut until = std::time::Instant::now() + command_wait();
     let mut left = max;
     let mut step = if pbf { begin_with_pbf(url, max_paged_features()) } else { begin(url, max_paged_features()) };
     // A query asking for a window of its own says so before anything is fetched: it has no
@@ -841,6 +857,9 @@ fn download_layer_with(
         _ => None,
     };
     let mut previous: Option<address::Origin> = None;
+    // The features read when a fetch made after the layer's description ran out of the command's
+    // wait (#4169): a read that ends there was cut short by it.
+    let mut timed_out = None;
     let (downloaded, note) = loop {
         let pages = match step {
             Step::Done(bytes, note) => break (Downloaded::Bytes(bytes), note),
@@ -852,12 +871,21 @@ fn download_layer_with(
         let describing = pages.describing();
         let before_features = describing && pages.read() == 0;
         let allowed = previous.as_ref().map_or_else(|| address::check(pages.next_url(), None), |origin| origin.check(pages.next_url()));
+        // Whether this fetch has all the wait the command has left (not a page's or a description's
+        // shorter one): its timeout is then the command's. Not set for an address refused before
+        // any fetch, whatever its text says.
+        let mut whole_wait = false;
         let answer = allowed.and_then(|()| {
-            let wait = until.saturating_duration_since(std::time::Instant::now());
-            // A description gets a short wait. On timeout WFS keeps the rows already read;
-            // other services proceed without the schema.
-            let wait =
-                if describing { wait.min(DESCRIPTION_TIMEOUT) } else { pages.page_timeout().map_or(wait, |timeout| wait.min(timeout)) };
+            let left_to_wait = until.saturating_duration_since(std::time::Instant::now());
+            // A description gets a short wait. When that wait ends first, WFS keeps the rows
+            // already read and other services proceed without the schema; when the command's
+            // does, the read is refused below.
+            let wait = if describing {
+                left_to_wait.min(DESCRIPTION_TIMEOUT)
+            } else {
+                pages.page_timeout().map_or(left_to_wait, |timeout| left_to_wait.min(timeout))
+            };
+            whole_wait = wait == left_to_wait;
             // Said as a timeout, so its error says how to add the layer instead.
             if wait.is_zero() {
                 return Err(rustgis_data::diagnostics::fetch_reason::PAGES_TIMED_OUT.into());
@@ -877,21 +905,69 @@ fn download_layer_with(
             }
             Ok(page)
         });
+        // A WFS's request for its total (`RESULTTYPE=hits`) included: it is what tells a read the
+        // server capped from a whole one.
+        if !before_features {
+            timed_out = answer.as_ref().err().filter(|e| whole_wait && timed_out_error(e)).map(|_| pages.read());
+        }
         step = (*pages).land(answer);
         // A description before the features leaves their full budget. A WFS description
         // fetched after a rejected offset shares the existing deadline.
         if before_features {
-            until = std::time::Instant::now() + cache::BLOCKING_TIMEOUT;
+            until = std::time::Instant::now() + command_wait();
             if let Step::Fetch(pages) = &mut step {
                 drawing = pages.take_drawing_info();
             }
         }
     };
     cache::check_still(&cache::current_still())?;
+    // Ended by a fetch the wait ran out on: its features aren't used as if they were whole (#4169).
+    if let Some(read) = timed_out {
+        return Err(crate::sources::message_with_address(url, &cut_by_wait(read)));
+    }
     if let Some(note) = note {
         s.notify(format!("{name}: {note}"), false);
     }
     Ok((downloaded, drawing))
+}
+
+/// How long a command waits for a service's features ([`cache::BLOCKING_TIMEOUT`]); a test may
+/// set a shorter wait on its own thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn command_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = TEST_WAIT.with(std::cell::Cell::get) {
+        return wait;
+    }
+    cache::BLOCKING_TIMEOUT
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// A shorter [`command_wait`] for the tests on this thread.
+    static TEST_WAIT: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a fetch's error `e` is a timeout: the wait run out before it was asked for
+/// ([`PAGES_TIMED_OUT`](rustgis_data::diagnostics::fetch_reason::PAGES_TIMED_OUT), "the pages
+/// timed out"), or its answer not in time (the transport's "timeout: global", an I/O "timed
+/// out"). A refusal (an HTTP status, the address it may be prefixed with set aside, or an address
+/// refused for where it reaches) isn't one, whatever its text says, nor is another failure whose
+/// address has "timeout" in it.
+#[cfg(not(target_arch = "wasm32"))]
+fn timed_out_error(e: &str) -> bool {
+    refusal_status(e).is_none()
+        && !crate::render::rustgis_tiles::address::is_refusal(e)
+        && (e.contains("timeout: ") || e.contains("timed out"))
+}
+
+/// Why the features of a layer whose reading the wait cut short, after `read` features, aren't
+/// used (#4169).
+#[cfg(not(target_arch = "wasm32"))]
+fn cut_by_wait(read: usize) -> String {
+    let wait = command_wait().as_secs();
+    let when = if read > 0 { format!("after {read} were read") } else { "before they were all read".into() };
+    format!("its features timed out {when}, within the {wait} seconds a command waits for them, so none are used")
 }
 
 /// A tile template given for a service's layer: a web address with `{z}`, `{x}` and `{y}`, that
@@ -1703,12 +1779,20 @@ fn add_discovered(s: &mut Session, p: &Value, url: &str, want: &str, found: &Dis
                         if let Some(code) = &asked_code {
                             q["coverageCrs"] = json!(code);
                         }
+                        // In the units asked for: its bands' scales applied unless `"scaled": false`.
+                        if let Some(scaled) = p.get("scaled").filter(|v| !v.is_null()) {
+                            q["scaled"] = scaled.clone();
+                        }
                         return super::layer::add_url(s, &q);
                     }
                     let fetch_get = crate::service_logins::fetch_url(anonymous, &get);
                     let bytes = crate::render::rustgis_tiles::cache::download_blocking(&fetch_get).map_err(|e| format!("{name}: {e}"))?;
                     coverage_check(&name, &bytes)?;
-                    let r = super::raster::add_coverage_bytes(s, &json!({"name": name}), format!("{name}.tif"), bytes, asked)?;
+                    let mut named = json!({"name": name});
+                    if let Some(scaled) = p.get("scaled").filter(|v| !v.is_null()) {
+                        named["scaled"] = scaled.clone();
+                    }
+                    let r = super::raster::add_coverage_bytes(s, &named, format!("{name}.tif"), bytes, asked)?;
                     mark_service_source(s, &r, &get);
                     Ok(r)
                 })
@@ -1719,12 +1803,14 @@ fn add_discovered(s: &mut Session, p: &Value, url: &str, want: &str, found: &Dis
             let filtered = where_clause
                 .map(|clause| rustgis_data::ogc::features_where(items, clause).ok_or("where is only supported for ArcGIS feature layers"))
                 .transpose()?;
+            // An ArcGIS layer read whole and too slow is pointed to `"where"` too.
+            let where_hint = where_clause.is_none() && rustgis_data::ogc::features_where(items, "1=1").is_some();
             let items = filtered.as_deref().unwrap_or(items);
             let area = features_area(s, p)?;
             let asked = area.and_then(|a| rustgis_data::ogc::features_in_area(items, a));
             #[cfg(target_arch = "wasm32")]
             {
-                let _ = (items, asked);
+                let _ = (items, asked, where_hint);
                 Err(crate::sources::message_with_address(
                     &url,
                     "in the web app, Home › Add › Add Data › From Service downloads the features",
@@ -1760,7 +1846,7 @@ fn add_discovered(s: &mut Session, p: &Value, url: &str, want: &str, found: &Dis
                         s.notify(format!("{name}: {why}, so the whole layer is asked for"), false);
                     }
                     let mut r = if let Some(q) = left {
-                        let r = super::layer::add_url(s, &q).map_err(|e| slow_whole_layer(e, given))?;
+                        let r = super::layer::add_url(s, &q).map_err(|e| slow_whole_layer(e, given, where_hint))?;
                         if r.get("pending").is_some() {
                             return Ok(r);
                         }
@@ -1768,7 +1854,7 @@ fn add_discovered(s: &mut Session, p: &Value, url: &str, want: &str, found: &Dis
                     } else {
                         let file = |_: &[u8]| Ok(format!("{name}.geojson"));
                         add_service_layer(s, &json!({"name": name}), &name, from, layer.bbox, public, keep_view, file)
-                            .map_err(|e| slow_whole_layer(e, given))?
+                            .map_err(|e| slow_whole_layer(e, given, where_hint))?
                     };
                     // Over an area, the features crossing it: the view stays, or goes to a box given
                     // (the whole layer's bounds would show a country to fill one state).
@@ -1802,13 +1888,20 @@ fn features_area(s: &Session, p: &Value) -> Result<Option<[f64; 4]>, String> {
 }
 
 /// A whole layer too slow to download while a command waits: the error says an area can be asked
-/// for instead, unless one was (`area_given`).
+/// for instead, unless one was (`area_given`), and, for an ArcGIS layer read without one
+/// (`where_hint`), a `"where"` clause.
 #[cfg(not(target_arch = "wasm32"))]
-fn slow_whole_layer(e: String, area_given: bool) -> String {
-    if !area_given && (e.contains("timeout") || e.contains("timed out")) {
-        format!("{e}; or ask for the features in an area only, with \"bbox\": [west, south, east, north] or \"view\"")
-    } else {
-        e
+fn slow_whole_layer(e: String, area_given: bool, where_hint: bool) -> String {
+    const AREA: &str = "in an area only, with \"bbox\": [west, south, east, north] or \"view\"";
+    const CLAUSE: &str = "a \"where\" clause matches (SQL in the layer's field names)";
+    if !timed_out_error(&e) {
+        return e;
+    }
+    match (!area_given, where_hint) {
+        (true, false) => format!("{e}; or ask for the features {AREA}"),
+        (true, true) => format!("{e}; or ask for the features {AREA}, or for only those {CLAUSE}"),
+        (false, true) => format!("{e}; or ask for only the features {CLAUSE}"),
+        (false, false) => e,
     }
 }
 
@@ -1938,7 +2031,7 @@ fn coverage(s: &mut Session, p: &Value) -> CmdResult {
     let anonymous = source.crossed_origin
         || crosses_origin(&source.address, &c.endpoint)
         || s.web_logins.is_anonymous()
-        || p.get("anonymous").and_then(Value::as_bool) == Some(true);
+        || crate::cmd::asks_anonymous(p);
     let (get, area, describe, asked) = coverage_request(s, p, c, anonymous, source.public)?;
     let mut out = json!({"url": get, "name": layer.title, "bbox": area, "describe": describe});
     // The system the request asks the coverage in, when its own: given to the add as
@@ -2437,13 +2530,214 @@ mod tests {
     }
 
     /// A whole layer past the wait is pointed to `bbox`, unless a `bbox` was given (one the request
-    /// couldn't carry, a WFS 1.0's or across the antimeridian); other errors are left as they are.
+    /// couldn't carry, a WFS 1.0's or across the antimeridian), and an ArcGIS layer read without a
+    /// `where` to one (#4169); other errors are left as they are.
     #[test]
     fn a_slow_whole_layer_suggests_bbox_only_when_none_was_given() {
         let slow = "https://x.org/wfs: timed out reading the answer".to_string();
-        assert!(super::slow_whole_layer(slow.clone(), false).ends_with("with \"bbox\": [west, south, east, north] or \"view\""));
-        assert_eq!(super::slow_whole_layer(slow.clone(), true), slow);
-        assert_eq!(super::slow_whole_layer("404 Not Found".into(), false), "404 Not Found");
+        let bbox = "or ask for the features in an area only, with \"bbox\": [west, south, east, north] or \"view\"";
+        let clause = "a \"where\" clause matches (SQL in the layer's field names)";
+        assert_eq!(super::slow_whole_layer(slow.clone(), false, false), format!("{slow}; {bbox}"));
+        assert_eq!(super::slow_whole_layer(slow.clone(), true, false), slow);
+        assert_eq!(super::slow_whole_layer(slow.clone(), false, true), format!("{slow}; {bbox}, or for only those {clause}"));
+        assert_eq!(super::slow_whole_layer(slow.clone(), true, true), format!("{slow}; or ask for only the features {clause}"));
+        assert_eq!(super::slow_whole_layer("404 Not Found".into(), false, true), "404 Not Found");
+        // A refusal whose answer says "timeout" is not one, whether or not the address leads it.
+        for refused in ["http status: 504: Gateway timeout", "https://x.org/wfs: http status: 504: Gateway timeout"] {
+            assert_eq!(super::slow_whole_layer(refused.into(), false, true), refused);
+        }
+        // Nor is another failure whose address says "timeout".
+        let unreachable = "https://timeout.example.org/wfs: connection refused";
+        assert_eq!(super::slow_whole_layer(unreachable.into(), false, true), unreachable);
+    }
+
+    /// An ArcGIS feature layer of 6 squares, 2 a page, whose pages after the first answer `slow`
+    /// later (the issue's `slow_server.py`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::unwrap_used,
+        reason = "a test server: a socket or thread the system refuses fails the test, as it should"
+    )]
+    fn serve_slow_squares(slow: std::time::Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+                    let value = |key: &str| {
+                        query.split('&').find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('='))).map(str::to_string)
+                    };
+                    let body = if path.ends_with("/query") {
+                        let offset = value("resultOffset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                        let count = value("resultRecordCount").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).min(2);
+                        if offset > 0 {
+                            std::thread::sleep(slow); // test-wait: a server slower than the command's wait is the case under test
+                        }
+                        let features: Vec<Value> = (offset..(offset + count).min(6))
+                            .map(|i| {
+                                let x = i as f64;
+                                json!({"type": "Feature", "id": i + 1, "properties": {"OBJECTID": i + 1, "code": format!("C{}", i + 1)},
+                                    "geometry": {"type": "Polygon", "coordinates": [[[x, 0.0], [x + 1.0, 0.0], [x + 1.0, 1.0], [x, 1.0], [x, 0.0]]]}})
+                            })
+                            .collect();
+                        json!({"type": "FeatureCollection", "features": features, "exceededTransferLimit": offset + count < 6})
+                    } else {
+                        json!({"id": 0, "name": "squares", "type": "Feature Layer", "geometryType": "esriGeometryPolygon",
+                            "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+                            "extent": {"xmin": 0, "ymin": 0, "xmax": 6, "ymax": 1, "spatialReference": {"wkid": 4326}},
+                            "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}, {"name": "code", "type": "esriFieldTypeString", "length": 8}]})
+                    }
+                    .to_string();
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                });
+            }
+        });
+        format!("http://{addr}/arcgis/rest/services/Squares/FeatureServer")
+    }
+
+    /// An ArcGIS feature layer whose reading the wait cuts short after its first page isn't added
+    /// as if it were whole: `service.add` fails, saying how many features were read and pointing
+    /// to `"bbox"` and `"where"` (#4169). Answered in time, the same layer is added whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layer_the_wait_cuts_short_is_refused_with_its_count_and_hints() {
+        /// Puts the command's wait back however the test ends.
+        struct Shorter;
+        impl Drop for Shorter {
+            fn drop(&mut self) {
+                super::TEST_WAIT.with(|w| w.set(None));
+            }
+        }
+        let wait = std::time::Duration::from_secs(2);
+        let shorter = Shorter;
+        super::TEST_WAIT.with(|w| w.set(Some(wait)));
+        let doc = json!({"layers": [{"id": 0, "name": "squares", "type": "Feature Layer", "geometryType": "esriGeometryPolygon"}],
+            "spatialReference": {"wkid": 4326}, "maxRecordCount": 2})
+        .to_string();
+        let mut s = Session::new(crate::Project::default());
+        let url = serve_slow_squares(wait * 4);
+        let e = s.run("service.add", &json!({"url": url, "layer": "squares", "text": doc})).unwrap_err();
+        let said = concat!(
+            "its features timed out after 2 were read, within the 2 seconds a command waits for them, so none are used; ",
+            "or ask for the features in an area only, ",
+            "with \"bbox\": [west, south, east, north] or \"view\", or for only those a \"where\" clause matches (SQL in the layer's field names)"
+        );
+        assert!(e.ends_with(said), "{e}");
+        assert!(s.map().layers.is_empty(), "nothing added");
+        // In time (the command's own wait), the same pages make the whole layer.
+        drop(shorter);
+        let url = serve_slow_squares(std::time::Duration::ZERO);
+        let r = s.run("service.add", &json!({"url": url, "layer": "squares", "text": doc})).unwrap();
+        assert_eq!(r["features"], 6, "{r}");
+    }
+
+    /// An OGC API Features layer whose next page runs out of the command's wait isn't used, the
+    /// features read counted (#4169); one whose next page is refused keeps them, with its notice,
+    /// as before. (A `next` page has no shorter wait of its own: its fetch has all that's left.)
+    /// A next address refused, before its fetch or by it, isn't a timeout, though its text says
+    /// "timeout", nor is a fetch that fails otherwise with "timeout" in its address.
+    #[test]
+    fn a_next_page_the_wait_ends_is_refused_and_a_refused_one_keeps_the_read() {
+        use crate::render::rustgis_tiles::{address::Origin, cache::Fetched};
+        let root = "https://ogc.example.invalid/collections/a/items?limit=1";
+        let next = "https://ogc.example.invalid/collections/a/items?offset=1";
+        let local = "http://127.0.0.1/timeout/collections/a/items?offset=1";
+        let resolved = "https://ogc.example.invalid/timeout/items?offset=1";
+        let resolved_refusal =
+            "https://ogc.example.invalid/timeout/items?offset=1: the name resolves to this computer or the local network";
+        for (link, second, refused) in [
+            (next, "timeout: global", true),
+            (next, "http status: 500", false),
+            (local, "fetched", false),
+            (resolved, resolved_refusal, false),
+            (resolved, "https://ogc.example.invalid/timeout/items?offset=1: connection refused", false),
+        ] {
+            let mut s = Session::new(crate::Project::default());
+            let mut asked = Vec::new();
+            let result = download_layer_with(&mut s, "a", root, 65536, false, |url, _, _, ceiling| {
+                if url != root {
+                    asked.push(url.to_string());
+                    return Err(second.to_string());
+                }
+                let body = json!({"type": "FeatureCollection", "links": [{"rel": "next", "href": link}],
+                    "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": {}}]});
+                Ok(Fetched {
+                    validators: Default::default(),
+                    bytes: body.to_string().into_bytes(),
+                    origin: Origin::named(url).narrow_reach(ceiling),
+                })
+            });
+            if refused {
+                let Err(e) = result else { panic!("a read the wait ended is refused") };
+                assert!(e.ends_with(&super::cut_by_wait(1)), "{e}");
+            } else {
+                let Ok((Downloaded::Bytes(bytes), _)) = result else { panic!("a refused page keeps the read") };
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(doc["features"].as_array().map(Vec::len), Some(1));
+                assert!(s.notices_since(0).iter().any(|n| n.text.starts_with("a: ")), "{:?}", s.notices_since(0));
+            }
+            // The local address is refused before it is fetched.
+            if link == local {
+                assert!(asked.is_empty(), "{asked:?}");
+            }
+        }
+    }
+
+    /// A WFS whose request for its total, the check that no server cap cut its features, is the one
+    /// the command's wait ends isn't used either (#4169); one whose total matches is read whole.
+    #[test]
+    fn a_wfs_total_the_wait_ends_is_refused_and_a_matching_one_is_read() {
+        use crate::render::rustgis_tiles::{address::Origin, cache::Fetched};
+        let root = "https://gis.example.invalid/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        let first = br#"{"features":[{"id":"r.1"},{"id":"r.2"},{"id":"r.3"}]}"#;
+        for (total, refused) in [(Err("timeout: global"), true), (Ok(br#"<FeatureCollection numberMatched="3"/>"#), false)] {
+            let mut s = Session::new(crate::Project::default());
+            let result = download_layer_with(&mut s, "roads", root, 65536, false, |url, _, _, ceiling| {
+                let bytes = if url.contains("RESULTTYPE=hits") {
+                    total.map_err(str::to_string)?.to_vec()
+                } else {
+                    assert_eq!(url, root);
+                    first.to_vec()
+                };
+                Ok(Fetched { validators: Default::default(), bytes, origin: Origin::named(url).narrow_reach(ceiling) })
+            });
+            if refused {
+                let Err(e) = result else { panic!("a WFS whose total the wait ended is refused") };
+                assert!(e.ends_with(&super::cut_by_wait(3)), "{e}");
+            } else {
+                let Ok((Downloaded::Bytes(bytes), _)) = result else { panic!("a WFS whose total matches is read") };
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(doc["features"].as_array().map(Vec::len), Some(3));
+                assert!(s.notices_since(0).is_empty(), "{:?}", s.notices_since(0));
+            }
+        }
+    }
+
+    /// Why a cut-short read isn't used names how many features were read, and says so without a
+    /// count when none were joined yet (a first page kept whole, its paged re-read cut short).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_cut_short_names_its_count_when_there_is_one() {
+        let tail = "within the 60 seconds a command waits for them, so none are used";
+        assert_eq!(super::cut_by_wait(3), format!("its features timed out after 3 were read, {tail}"));
+        assert_eq!(super::cut_by_wait(0), format!("its features timed out before they were all read, {tail}"));
     }
 
     /// What a command is told it waits for has no keys in it: a saved login's may be in the address.

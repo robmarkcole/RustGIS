@@ -20,6 +20,7 @@ pub use file_revision::FileRevision;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gdal;
 pub mod geotiff;
+pub mod grads;
 pub mod grib;
 pub mod hgt;
 mod image_grid;
@@ -159,9 +160,10 @@ fn void_note(voids: u64, total: u64, value: i16) -> Option<String> {
 pub const MAX_ASCII_BYTES: u64 = 1 << 30;
 /// File extensions read as rasters. SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) are
 /// read natively ([`hgt`], [`dted`]), on the desktop and in the browser: the last four are
-/// [`ELEVATION_EXTENSIONS`] (a test holds them to it).
+/// [`ELEVATION_EXTENSIONS`] (a test holds them to it). A GrADS descriptor (`.ctl`, [`grads`]) is
+/// read by its path only, as it names a data file beside it.
 pub const READ_EXTENSIONS: &[&str] =
-    &["tif", "tiff", "asc", "png", "jpg", "jpeg", "grb", "grib", "grb2", "grib2", "hgt", "dt0", "dt1", "dt2"];
+    &["tif", "tiff", "asc", "png", "jpg", "jpeg", "grb", "grib", "grb2", "grib2", "ctl", "hgt", "dt0", "dt1", "dt2"];
 /// The extensions of the elevation files read natively: SRTM height tiles and DTED levels 0–2.
 pub const ELEVATION_EXTENSIONS: [&str; 4] = ["hgt", "dt0", "dt1", "dt2"];
 
@@ -574,6 +576,172 @@ fn higher(max: f64, x: f64) -> f64 {
     if x > max { x } else { max }
 }
 
+/// What scaling a band changed beyond its values ([`scale_values`], [`scale_part`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScaleCounts {
+    /// Values `f32` didn't hold once scaled ([`pam::Scaling::apply`]).
+    pub rounded: u64,
+    /// Values that landed on the no-data value, which they then hold, as no-data.
+    pub landed: u64,
+    /// Finite values scaled past `f32`'s range, which then hold no value (NaN).
+    pub overflowed: u64,
+    /// Nonzero values scaled below `f32`'s smallest, which then hold 0 (not counted in `rounded`).
+    pub underflowed: u64,
+}
+
+impl ScaleCounts {
+    /// Values that hold no value once scaled.
+    pub fn removed(&self) -> u64 {
+        self.landed + self.overflowed
+    }
+
+    /// What scaling took away, one note of each kind, as [`Raster::to_physical`] says it:
+    /// values that landed on the no-data value or past `f32`'s range, and nonzero values scaled
+    /// to 0. Values rounded aren't among them: a reader says those with its own count.
+    pub fn notes(&self) -> Vec<crate::loss::Note> {
+        use crate::loss::{LossCode, Note};
+        let mut notes = Vec::new();
+        if self.landed > 0 {
+            notes.push(Note::loss(
+                LossCode::DroppedValue,
+                format!("{} value(s) scaled onto the no-data value: those cells have no value", self.landed),
+            ));
+        }
+        if self.overflowed > 0 {
+            notes.push(Note::loss(
+                LossCode::DroppedValue,
+                format!("{} value(s) scaled past the range of 32-bit floats: those cells have no value", self.overflowed),
+            ));
+        }
+        if self.underflowed > 0 {
+            notes.push(Note::loss(
+                LossCode::ChangedRounded,
+                format!("{} nonzero value(s) scaled to 0, below the smallest 32-bit float", self.underflowed),
+            ));
+        }
+        notes
+    }
+}
+
+impl std::ops::Add for ScaleCounts {
+    type Output = ScaleCounts;
+
+    fn add(self, o: ScaleCounts) -> ScaleCounts {
+        ScaleCounts {
+            rounded: self.rounded + o.rounded,
+            landed: self.landed + o.landed,
+            overflowed: self.overflowed + o.overflowed,
+            underflowed: self.underflowed + o.underflowed,
+        }
+    }
+}
+
+/// Scales `data` in place by `s` ([`Raster::to_physical`]), leaving NaN, infinities and cells
+/// holding the no-data value `nd` as they are, on as many threads as its size calls for.
+fn scale_values(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>) -> ScaleCounts {
+    let run = |part: &mut [f32]| {
+        let mut c = ScaleCounts::default();
+        for v in part.iter_mut().filter(|v| v.is_finite() && nd.is_none_or(|d| **v != d)) {
+            let (f, held) = s.apply(*v, whole);
+            if f.is_infinite() {
+                // Past f32's range: no value, rather than an infinity no file declared.
+                c.overflowed += 1;
+                *v = f32::NAN;
+                continue;
+            }
+            if f == 0.0 && f64::from(*v) * s.scale + s.offset != 0.0 {
+                c.underflowed += 1;
+            } else {
+                c.rounded += u64::from(!held);
+            }
+            c.landed += u64::from(nd == Some(f));
+            *v = f;
+        }
+        c
+    };
+    let threads = threads_for(data.len());
+    if threads <= 1 {
+        return run(data);
+    }
+    // Each part behind its own lock, so a part whose thread the OS refuses is made on this one.
+    let parts: Vec<std::sync::Mutex<&mut [f32]>> = data.chunks_mut(data.len().div_ceil(threads)).map(std::sync::Mutex::new).collect();
+    let made = |part: &std::sync::Mutex<&mut [f32]>| run(&mut part.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let made = &made;
+    std::thread::scope(|scope| {
+        let started: Vec<_> = parts.iter().skip(1).map(|p| (p, std::thread::Builder::new().spawn_scoped(scope, move || made(p)))).collect();
+        let mut total = parts.first().map_or_else(ScaleCounts::default, made);
+        for (part, h) in started {
+            total = total
+                + match h {
+                    Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    Err(_) => made(part),
+                };
+        }
+        total
+    })
+}
+
+/// Scales the values of a part of a band read in place (a window drawn, a pixel identified) by
+/// `s`, as [`Raster::to_physical`] scales the band read whole ([`Raster::applied_scales`]): NaN,
+/// infinities and the no-data value `nd` stay, a value past `f32`'s range has none (NaN), and
+/// one landing on `nd` becomes it. The values are the same whether the file stores whole numbers
+/// (`whole` only decides what is counted as rounded, which a part read in place doesn't count).
+/// Its work grows with `data`, which a reader keeps to the part it needs (a view, a point). What
+/// scaling changed beyond the values is counted, for the reader to say ([`ScaleCounts::notes`]).
+pub fn scale_part(data: &mut [f32], s: pam::Scaling, whole: bool, nd: Option<f32>) -> ScaleCounts {
+    scale_values(data, s, whole, nd)
+}
+
+/// Why a band's scale and offset aren't applied, if they aren't: its values are indexes (of a
+/// colour table, or classes that are named), the raster has an alpha band (whose range follows the
+/// stored type), or the scale can't be ([`pam::Scaling::refused`]).
+pub(crate) fn unscaled_because(palette: bool, classes: bool, alpha: bool, s: &pam::Scaling) -> Option<&'static str> {
+    if palette {
+        Some("its values are indexes of a colour table")
+    } else if classes {
+        Some("its values are classes, which are named")
+    } else if alpha {
+        Some("the raster has an alpha band, whose range follows the stored type")
+    } else {
+        s.refused()
+    }
+}
+
+/// What says band `i` (from 0) is left as stored, `from` giving it scale `s`, and why.
+pub(crate) fn scale_refused(from: &str, i: usize, s: pam::Scaling, why: &str) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedScale,
+        format!("{from}: band {} isn't scaled ({}), as {why}: its values are as stored", i + 1, s.describe()),
+    )
+}
+
+/// The part of the applied note that says band `i` (from 0) is scaled by `s`, as `from` gives it.
+pub(crate) fn scale_applied(from: &str, i: usize, s: pam::Scaling) -> String {
+    format!("band {} {} ({})", i + 1, s.describe(), from.trim_start_matches("its "))
+}
+
+/// `stats` of a band scaled by `s`, as whole-band statistics for [`BandStats::of_band`] (a
+/// reduced overview's stand-ins): `None` when it counted no value, or when scaling can take a
+/// value in its range off the band (past `f32`'s range, or onto the no-data value `nd`), as the
+/// whole band's population is then no longer the one they describe.
+fn scaled_stats(stats: &BandStats, s: pam::Scaling, nd: Option<f32>) -> Option<pam::Stats> {
+    if stats.count == 0 {
+        return None;
+    }
+    let (a, b) = (stats.min * s.scale + s.offset, stats.max * s.scale + s.offset);
+    let (lo, hi) = (a.min(b), a.max(b));
+    let past = |x: f64| (x as f32).is_infinite();
+    if past(lo) || past(hi) || nd.is_some_and(|d| (lo..=hi).contains(&f64::from(d))) {
+        return None;
+    }
+    Some(pam::Stats {
+        min: a.min(b),
+        max: a.max(b),
+        mean: Some(stats.mean * s.scale + s.offset),
+        std_dev: Some(stats.std_dev * s.scale.abs()),
+    })
+}
+
 /// The threads to count a band of `len` values on: at most [`crate::threads::max`], one per
 /// 256 Ki values, and one below [`PARALLEL_VALUES`], in the browser, or in a fuzzing build (whose
 /// coverage counters are shared across threads).
@@ -804,6 +972,8 @@ pub(crate) const NODATA_WHOLE_CASES: &[(&str, [i64; 4], u64, u64)] = &[
 #[derive(Clone)]
 pub struct Band {
     pub name: String,
+    /// An explicit RGB channel from GDAL band metadata, separate from its description.
+    pub rgb_channel: Option<RgbChannel>,
     pub data: Vec<f32>,
     pub stats: BandStats,
     /// The names of the band's classes, by value, from GDAL's `.aux.xml` sidecar (see
@@ -814,7 +984,41 @@ pub struct Band {
     pub wavelength: Option<f64>,
 }
 
+/// A colour interpretation or literal band name identifying one visible channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbChannel {
+    Red,
+    Green,
+    Blue,
+}
+
+impl RgbChannel {
+    /// Recognizes whole colour names, independent of case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("red") {
+            Some(Self::Red)
+        } else if name.eq_ignore_ascii_case("green") {
+            Some(Self::Green)
+        } else if name.eq_ignore_ascii_case("blue") {
+            Some(Self::Blue)
+        } else {
+            None
+        }
+    }
+}
+
 impl Band {
+    /// Copies the band's description, colour interpretation and wavelength to its counterpart.
+    /// The result has its own pixels and statistics. Callers keep class names separately
+    /// when their operation preserves the classes.
+    pub fn copy_identity_from(&mut self, source: &Self) {
+        let Self { name, rgb_channel, wavelength, data: _, stats: _, classes: _ } = source;
+        self.name.clone_from(name);
+        self.rgb_channel = *rgb_channel;
+        self.wavelength = *wavelength;
+    }
+
     /// The name of the class of value `v`: `None` when `v` isn't a whole number or has no name.
     pub fn class_name(&self, v: f64) -> Option<&str> {
         if v < 0.0 || v.fract() != 0.0 {
@@ -896,6 +1100,9 @@ pub struct Raster {
     /// The original local GeoTIFF's revision or capture failure, retained with these pixels and never serialized.
     #[cfg(not(target_arch = "wasm32"))]
     source_file: Option<std::result::Result<file_revision::FileRevision, String>>,
+    /// The adjacent PAM revision and selection retained for paired reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    source_pam: Option<pam::Snapshot>,
     /// Whether the pixels come from a reduced-resolution overview: the size, in the file's pixels,
     /// of what was read (the file's, or a part's, [`read_path_part`]).
     pub overview: Option<(u32, u32)>,
@@ -943,6 +1150,19 @@ pub struct Raster {
     /// clipping and imagery commands that keep its grey keep this too. Exporting to GeoTIFF
     /// writes byte or float samples, not sub-byte samples, so that copy reopens without this mark.
     pub sample_bits: Option<u8>,
+    /// Whether [`Raster::to_physical`] applied a band's scale or offset: its values are in the units
+    /// the file says they mean, not as stored.
+    pub in_physical_units: bool,
+    /// By band, the scale and offset [`Raster::to_physical`] applied (`None` for a band left as
+    /// stored): what a reader of the same file's values in place applies to them to agree with
+    /// this raster (its tiles drawn, a pixel identified). Empty when none was applied.
+    pub applied_scales: Vec<Option<pam::Scaling>>,
+    /// By band, the scale and offset the file gives it ([`Raster::apply_pam`]) and where from,
+    /// not yet applied: [`Raster::to_physical`] applies them. Empty when none is given.
+    scales: Vec<Option<(pam::Scaling, String)>>,
+    /// The notices [`Raster::apply_pam`] left in `lost` that they aren't applied, which
+    /// [`Raster::to_physical`] takes back.
+    unscaled_said: Vec<String>,
     transformer: Transformer,
     extent: Extent,
 }
@@ -964,13 +1184,14 @@ pub(crate) fn band_name_of(r: &Raster, band: usize) -> Option<&str> {
 }
 
 /// GDAL's metadata tag (42112) for the bands `bands` of `r`, written as samples in that order:
-/// their names and wavelengths, and the first one's class names. Both GeoTIFF writers take it
-/// from here.
+/// their names, RGB interpretations and wavelengths, and the first band's class names.
+/// Both GeoTIFF writers take it from here.
 pub(crate) fn gdal_metadata_of(r: &Raster, bands: &[usize]) -> Option<String> {
     let names: Vec<Option<&str>> = bands.iter().map(|b| band_name_of(r, *b)).collect();
     let wavelengths: Vec<Option<f64>> = bands.iter().map(|b| r.bands.get(*b).and_then(|b| b.wavelength)).collect();
     let first = bands.first().and_then(|b| r.bands.get(*b)).map_or(&[][..], |b| &b.classes[..]);
-    pam::gdal_metadata(&names, first, &wavelengths)
+    let colours: Vec<_> = bands.iter().map(|b| r.bands.get(*b).and_then(|b| b.rgb_channel)).collect();
+    pam::gdal_metadata(&names, first, &wavelengths, &colours)
 }
 
 /// Text for a TIFF ASCII tag, which holds 7-bit ASCII only: control characters (a NUL would end
@@ -1108,7 +1329,14 @@ impl Raster {
             .into_iter()
             .zip(stats)
             .enumerate()
-            .map(|(i, (data, stats))| Band { name: format!("Band {}", i + 1), stats, data, classes: Vec::new(), wavelength: None })
+            .map(|(i, (data, stats))| Band {
+                name: format!("Band {}", i + 1),
+                stats,
+                data,
+                classes: Vec::new(),
+                wavelength: None,
+                rgb_channel: None,
+            })
             .collect();
         let mut r = Raster {
             name: name.into(),
@@ -1123,6 +1351,8 @@ impl Raster {
             source: None,
             #[cfg(not(target_arch = "wasm32"))]
             source_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            source_pam: None,
             overview: None,
             step: 1,
             posts: false,
@@ -1134,6 +1364,10 @@ impl Raster {
             copyright: None,
             white_is_zero: false,
             sample_bits: None,
+            in_physical_units: false,
+            applied_scales: Vec::new(),
+            scales: Vec::new(),
+            unscaled_said: Vec::new(),
             transformer,
             extent: Extent::EMPTY,
         };
@@ -1150,28 +1384,58 @@ impl Raster {
     /// overview's only approximate them). What it left out is said as `from`'s ("its GDAL
     /// metadata", "its .aux.xml sidecar").
     pub fn apply_pam(&mut self, pam: &pam::Pam, from: &str) {
+        self.apply_pam_bands(pam, from, false);
+    }
+
+    fn apply_tiff_pam(&mut self, pam: &pam::Pam) {
+        self.apply_pam_bands(pam, pam::SIDECAR, true);
+    }
+
+    fn apply_pam_bands(&mut self, pam: &pam::Pam, from: &str, tiff: bool) {
+        use crate::loss::{LossCode, Note};
         // Each with its code, named by where it came from.
         self.lost.extend(pam.lost.iter().map(|l| l.clone().prefixed(from)));
-        // Names and wavelengths for bands the raster doesn't have have nowhere to go.
-        let beyond = pam
-            .bands
-            .iter()
-            .filter(|b| {
-                (b.band == 0 || b.band > self.bands.len())
-                    && (b.description.is_some() || !b.categories.is_empty() || b.wavelength.is_some())
-            })
+        self.lost.extend(pam.unapplied_colours(&self.color, matches!(self.color, ColorHint::Palette(_)), self.bands.len(), from));
+        // Band metadata for bands the raster doesn't have has nowhere to go.
+        let outside_bands = || pam.bands.iter().filter(|b| b.band == 0 || b.band > self.bands.len());
+        let beyond = outside_bands()
+            .filter(|b| b.description.is_some() || b.rgb_channel().is_some() || !b.categories.is_empty() || b.wavelength.is_some())
             .count();
         if beyond > 0 {
-            self.lost
-                .push(format!("{from}: names or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out", self.bands.len()));
+            self.lost.push(Note::loss(
+                LossCode::DroppedValue,
+                format!(
+                    "{from}: names, RGB channels or wavelengths for {beyond} band(s) it doesn't have (it has {}) left out",
+                    self.bands.len()
+                ),
+            ));
+        }
+        let scales_beyond = outside_bands().filter(|b| b.scaling().is_some()).count();
+        if scales_beyond > 0 {
+            self.lost.push(Note::loss(
+                LossCode::DroppedScale,
+                format!("{from}: a scale or offset for {scales_beyond} band(s) it doesn't have (it has {}) left out", self.bands.len()),
+            ));
         }
         // So is a no-data value: it isn't the raster's.
         let outside = pam.bands.iter().filter(|b| (b.band == 0 || b.band > self.bands.len()) && b.nodata.is_some()).count();
         if outside > 0 {
-            self.lost.push(format!("{from}: a no-data value for {outside} band(s) it doesn't have (it has {}) left out", self.bands.len()));
+            self.lost.push(Note::loss(
+                LossCode::DroppedValue,
+                format!("{from}: a no-data value for {outside} band(s) it doesn't have (it has {}) left out", self.bands.len()),
+            ));
         }
         let mut recompute = false;
-        if self.nodata.is_none() {
+        let given_bands = pam.nodata_bands_within(self.bands.len());
+        if tiff && given_bands > 0 && given_bands < self.bands.len() && !self.nodata.is_some_and(f64::is_finite) {
+            self.lost.push(Note::loss(
+                LossCode::DroppedValue,
+                format!(
+                    "{from}: only {given_bands} of its {} bands give a no-data value: none is applied, so those pixels are read as values",
+                    self.bands.len(),
+                ),
+            ));
+        } else if self.nodata.is_none() {
             self.nodata = pam.nodata_within(self.bands.len());
             recompute = self.nodata.is_some();
             // Bands that disagree give none: their no-data pixels are read as values, and said.
@@ -1179,12 +1443,19 @@ impl Raster {
                 pam.bands.iter().filter(|b| (1..=self.bands.len()).contains(&b.band)).filter_map(|b| b.nodata).collect();
             given.sort_by(f64::total_cmp);
             given.dedup();
-            if self.nodata.is_none() && given.len() > 1 {
-                let values: Vec<String> = given.iter().take(4).map(|v| v.to_string()).collect();
-                let more = if given.len() > 4 { ", …" } else { "" };
-                self.lost.push(format!(
-                    "{from}: its bands give different no-data values ({}{more}): none is applied, so those pixels are read as values",
-                    values.join(", ")
+            if self.nodata.is_none() && !given.is_empty() {
+                let description = if let [rounded] = given.as_slice() {
+                    format!(" that round to {rounded} as 64-bit floats")
+                } else {
+                    let values: Vec<String> = given.iter().take(4).map(|v| v.to_string()).collect();
+                    let more = if given.len() > 4 { ", …" } else { "" };
+                    format!(" ({}{more})", values.join(", "))
+                };
+                self.lost.push(Note::loss(
+                    LossCode::DroppedValue,
+                    format!(
+                        "{from}: its bands give different no-data values{description}: none is applied, so those pixels are read as values"
+                    ),
                 ));
             }
         } else if let Some(own) = self.nodata {
@@ -1201,8 +1472,10 @@ impl Raster {
             if !other.is_empty() {
                 let values: Vec<String> = other.iter().take(4).map(|v| v.to_string()).collect();
                 let more = if other.len() > 4 { ", …" } else { "" };
-                self.lost
-                    .push(format!("{from}: its no-data value ({}{more}) isn't the file's own ({own}), which is kept", values.join(", ")));
+                self.lost.push(Note::loss(
+                    LossCode::DroppedValue,
+                    format!("{from}: its no-data value ({}{more}) isn't the file's own ({own}), which is kept", values.join(", ")),
+                ));
             }
         }
         let nd = self.nodata.map(|v| v as f32);
@@ -1212,6 +1485,8 @@ impl Raster {
         let mut unused_tables = 0usize;
         // Worked out before the bands change, as a colour band's take its alpha band's values.
         let (alpha, opaque) = (self.color.alpha(self.bands.len()), alpha_max(&self.data_type));
+        let alpha_band = alpha.as_ref().map(|(index, _)| index + 1);
+        let palette = matches!(self.color, ColorHint::Palette(_));
         let mut measured: Vec<Option<BandStats>> = (0..self.bands.len())
             .map(|i| {
                 let stored = pam.band(i + 1).and_then(|p| p.stats).filter(|_| overview);
@@ -1224,6 +1499,9 @@ impl Raster {
             let p = pam.band(i + 1);
             if let Some(d) = p.and_then(|p| p.description.as_ref()) {
                 band.name = d.clone();
+            }
+            if let Some(p) = p.filter(|p| p.accepts_colour(&self.color, palette, alpha_band)) {
+                band.rgb_channel = p.rgb_channel();
             }
             // A table's names don't replace those the file's own metadata gave.
             if let Some(p) = p.filter(|p| !p.categories.is_empty()) {
@@ -1245,6 +1523,154 @@ impl Raster {
                 "{from}: {unused_tables} attribute table(s) of class names not read: the file's own metadata names those bands' classes"
             ));
         }
+        // The bands' scales and offsets, kept for [`Raster::to_physical`]: a later document's (a
+        // sidecar after the file's own tag) replaces an earlier one's for its band, as GDAL's
+        // sidecar overrides the file, a scale of 1 with an offset of 0 included (the values are
+        // then as stored).
+        let given: Vec<(usize, Option<pam::Scaling>)> =
+            (0..self.bands.len()).filter_map(|i| pam.band(i + 1).filter(|b| b.gives_scale()).map(|b| (i, b.scaling()))).collect();
+        if !given.is_empty() {
+            self.scales.resize(self.bands.len(), None);
+            for (i, s) in given {
+                if let Some(slot) = self.scales.get_mut(i) {
+                    *slot = s.map(|s| (s, from.to_string()));
+                }
+            }
+            if self.scales.iter().all(Option::is_none) {
+                self.scales.clear();
+            }
+        }
+        self.say_unscaled();
+    }
+
+    /// Says, in `lost`, the scales and offsets kept and not applied, each document's with its
+    /// count (a scale and an offset that change the values are one each), in place of what was
+    /// said before.
+    fn say_unscaled(&mut self) {
+        let said = std::mem::take(&mut self.unscaled_said);
+        self.lost.retain(|l| !said.contains(&l.text));
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for (s, from) in self.scales.iter().flatten() {
+            let items = usize::from(s.scale != 1.0) + usize::from(s.offset != 0.0);
+            match counts.iter_mut().find(|(f, _)| f == from) {
+                Some((_, n)) => *n += items,
+                None => counts.push((from.clone(), items)),
+            }
+        }
+        for (from, items) in counts {
+            let note = pam::not_applied_note(&from, items);
+            self.unscaled_said.push(note.text.clone());
+            self.lost.push(note);
+        }
+    }
+
+    /// The bands' scales and offsets [`Raster::apply_pam`] found and [`Raster::to_physical`]
+    /// hasn't applied, by band, with where each came from; empty when none is given.
+    pub fn pending_scales(&self) -> &[Option<(pam::Scaling, String)>] {
+        &self.scales
+    }
+
+    /// Applies the scales and offsets [`Raster::apply_pam`] found, in place: each valid value `v`
+    /// of such a band becomes `v × scale + offset`, so the values are in the units the file says
+    /// they mean, and the raster is `Float32`. No-data is compared before scaling, as GDAL defines
+    /// it: those cells keep the no-data value. Returns one line saying what was applied, for the
+    /// caller to say as a plain notice (it isn't a loss); empty when nothing was. A second call
+    /// changes nothing.
+    ///
+    /// Left as stored, and said in `lost` with the band, why, and
+    /// [`crate::loss::LossCode::DroppedScale`]: a band whose values are indexes (a colour
+    /// table's, or one whose classes are named), every band of a raster with an alpha band (whose
+    /// range follows the stored type), and a scale of 0 or a scale or offset that isn't finite.
+    /// A value `f32` doesn't hold once scaled is counted in `rounded` (the Zarr reader's rule,
+    /// [`pam::Scaling::apply`]); a band that already had values rounded as it was read is marked
+    /// in `rounded_some` instead, as the two can be the same cells. A value that lands on the
+    /// no-data value becomes no-data, counted and said with
+    /// [`crate::loss::LossCode::DroppedValue`].
+    ///
+    /// The bands are changed where they are, with no second copy; a large band is split across
+    /// [`crate::threads`], each value worked out alone, so the result is the same on any count.
+    /// Its statistics are worked out again (a reduced overview's from its whole band's, scaled,
+    /// unless scaling left some of its values without one). Its work grows with the bands' size
+    /// and it doesn't look at Cancel: a caller on the desktop runs it off the UI thread, with the
+    /// read it follows.
+    pub fn to_physical(&mut self) -> Vec<String> {
+        self.to_physical_counted().0
+    }
+
+    /// [`Raster::to_physical`], with what scaling took away counted: values that landed on the
+    /// no-data value or past `f32`'s range, and nonzero values scaled to 0 (values rounded are
+    /// in [`Raster::rounded`]), for a reader that says them itself ([`ScaleCounts::notes`]).
+    pub fn to_physical_counted(&mut self) -> (Vec<String>, ScaleCounts) {
+        let pending = std::mem::take(&mut self.scales);
+        let said = std::mem::take(&mut self.unscaled_said);
+        self.lost.retain(|l| !said.contains(&l.text));
+        if pending.iter().all(Option::is_none) {
+            return (Vec::new(), ScaleCounts::default());
+        }
+        let n = self.bands.len();
+        let alpha = self.color.alpha(n);
+        let palette = matches!(self.color, ColorHint::Palette(_));
+        let whole = !self.data_type.starts_with("Float");
+        let nd = self.nodata.map(|v| v as f32);
+        let (mut applied, mut refused) = (Vec::new(), Vec::new());
+        let mut applied_scales = vec![None; n];
+        let (mut landed, mut overflowed, mut underflowed) = (0u64, 0u64, 0u64);
+        let opaque = alpha_max(&self.data_type);
+        for (i, given) in pending.into_iter().enumerate().take(n) {
+            let Some((scaling, from)) = given else { continue };
+            let Some(band) = self.bands.get_mut(i) else { continue };
+            if let Some(why) = unscaled_because(palette, !band.classes.is_empty(), alpha.is_some(), &scaling) {
+                refused.push(scale_refused(&from, i, scaling, why));
+                continue;
+            }
+            let counts = scale_values(&mut band.data, scaling, whole, nd);
+            if let Some(slot) = applied_scales.get_mut(i) {
+                *slot = Some(scaling);
+            }
+            if counts.rounded > 0 {
+                let before = self.rounded.get(i).copied().unwrap_or(0);
+                self.rounded.resize(n, 0);
+                if before > 0 {
+                    // The cells rounded as they were read may be among those scaling rounds: the
+                    // band holds some, how many isn't known.
+                    self.rounded_some.resize(n, false);
+                    if let Some(mark) = self.rounded_some.get_mut(i) {
+                        *mark = true;
+                    }
+                }
+                if let Some(c) = self.rounded.get_mut(i) {
+                    *c = if before > 0 { 0 } else { counts.rounded };
+                }
+                if self.rounded.iter().all(|c| *c == 0) {
+                    self.rounded.clear();
+                }
+            }
+            landed += counts.landed;
+            overflowed += counts.overflowed;
+            underflowed += counts.underflowed;
+            applied.push(scale_applied(&from, i, scaling));
+            // Its statistics, again: an overview's range, mean and spread from its whole band's,
+            // unless scaling took some of its values away.
+            let stored = (self.overview.is_some() && counts.removed() == 0).then(|| scaled_stats(&band.stats, scaling, nd)).flatten();
+            let valid = move |v: f32| v.is_finite() && nd.is_none_or(|d| v != d);
+            let stats = self.bands.get(i).map(|b| BandStats::of_band(&b.data, valid, None, opaque, stored));
+            if let (Some(stats), Some(band)) = (stats, self.bands.get_mut(i)) {
+                band.stats = stats;
+            }
+        }
+        self.lost.extend(refused);
+        let counts = ScaleCounts { rounded: 0, landed, overflowed, underflowed };
+        self.lost.extend(counts.notes());
+        if applied.is_empty() {
+            return (Vec::new(), counts);
+        }
+        self.data_type = "Float32".to_string();
+        self.in_physical_units = true;
+        self.applied_scales = applied_scales;
+        // Its values are no longer a few bits a sample (a 1-bit band isn't black and white now).
+        self.sample_bits = None;
+        applied.push("values in physical units, Float32".to_string());
+        (vec![applied.join(", ")], counts)
     }
 
     /// Longitude/latitude bounds, from points along the grid's edges.
@@ -1410,8 +1836,11 @@ impl Raster {
             r.step = if exact { self.step } else { 1 };
             (r.source, r.lost, r.copyright) = (self.source, self.lost, self.copyright);
             r.white_is_zero = self.white_is_zero;
-            r.sample_bits = self.sample_bits;
+            (r.sample_bits, r.in_physical_units) = (self.sample_bits, self.in_physical_units);
+            r.applied_scales = self.applied_scales;
             (r.rounded, r.rounded_some) = (self.rounded, self.rounded_some);
+            // Its bands are the file's, turned: the scales they keep, and that they aren't applied.
+            (r.scales, r.unscaled_said) = (self.scales, self.unscaled_said);
             r
         };
         r.georeferenced = true;
@@ -1579,7 +2008,7 @@ impl Raster {
 
 /// Reads a raster file by path: a picture with a world file beside it placed by it (#2075).
 pub fn read_path(path: &Path) -> Result<Raster> {
-    read_path_placing(path, true)
+    read_path_placing(path, true, None)
 }
 
 /// [`read_path_with`] without the world file beside a picture, or a PDF page's own coordinates:
@@ -1591,8 +2020,20 @@ pub fn read_path_unplaced(path: &Path, subdataset: Option<&str>, crs: Option<&st
     read_path_with_placing(path, subdataset, crs, false)
 }
 
+/// A GeoTIFF's `bytes` (named `file_name`) read as [`read_path`] reads a file with its `.aux.xml`
+/// sidecar `pam` beside it: the sidecar's no-data keeps those pixels out of the rounded count, and
+/// its band names and statistics are applied. For a GeoTIFF taken out of an archive.
+pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::Pam>) -> Result<Raster> {
+    let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+    let mut r = geotiff::read_with_pam(std::io::Cursor::new(bytes), name, pam)?;
+    if let Some(p) = pam {
+        r.apply_tiff_pam(p);
+    }
+    Ok(r)
+}
+
 /// [`read_path`], applying a picture's world file when `world` is true.
-fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
+fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
     // A Zarr store is a folder: its first variable.
     #[cfg(not(target_arch = "wasm32"))]
     if zarr::is_store(path) {
@@ -1613,14 +2054,23 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     }
     // The `.aux.xml` sidecar, read first: a no-data value it gives (for a file that has none) keeps
     // those pixels out of the rounded count as they are read.
-    let pam = pam::read(path);
-    let sidecar_nodata = pam.as_ref().and_then(pam::Pam::nodata);
+    #[cfg(not(target_arch = "wasm32"))]
+    let snapshot = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let other_pam = snapshot.is_none().then(|| pam::read(path)).flatten();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pam = snapshot.as_ref().and_then(pam::Snapshot::metadata).or(other_pam.as_ref());
+    #[cfg(target_arch = "wasm32")]
+    let sidecar = pam::read(path);
+    #[cfg(target_arch = "wasm32")]
+    let pam = sidecar.as_ref();
+    let sidecar_nodata = pam.and_then(pam::Pam::nodata);
     let mut r = match ext.as_str() {
         "tif" | "tiff" => {
             #[cfg(not(target_arch = "wasm32"))]
-            let r = geotiff::read_file_with_nodata(path, &name, sidecar_nodata)?;
+            let r = geotiff::read_file_with_pam(path, &name, pam, None)?;
             #[cfg(target_arch = "wasm32")]
-            let r = geotiff::read_with_nodata(std::io::BufReader::new(crate::provenance::open(path)?), &name, sidecar_nodata)?;
+            let r = geotiff::read_with_pam(std::io::BufReader::new(crate::provenance::open(path)?), &name, pam)?;
             r
         }
         "png" | "jpg" | "jpeg" => read_scan(&name, std::io::BufReader::new(crate::provenance::open(path)?))?,
@@ -1629,7 +2079,7 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
                 return Err(DataError::Format("the ASCII grid is too large to open".into()));
             }
             let text = crate::provenance::read_to_string(path)?;
-            read_ascii(path, &text, &name, sidecar_nodata)?
+            read_ascii(path, &text, &name, sidecar_nodata, crs)?
         }
         // Read message by message, never whole.
         "grb" | "grib" | "grb2" | "grib2" => {
@@ -1648,6 +2098,8 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
                 dted::read_file(file_name, meta.len(), source)?
             }
         }
+        // A GrADS descriptor and the data file it names beside it, read a row at a time.
+        "ctl" => grads::read_file(path)?,
         #[cfg(not(target_arch = "wasm32"))]
         _ if gdal::is_gdal_raster_name(&path.to_string_lossy()) => {
             // Converted once to a GeoTIFF in the cache; the layer still names this file.
@@ -1660,29 +2112,36 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     // differ (a record for a band the raster lacks, or one only some bands give), the file is read
     // again with the one applied (none, when the bands it has give none), so the rounded count
     // leaves out just its pixels, and a sparse GeoTIFF's missing chunks hold it (#2761). Only an
-    // ASCII grid, a GRIB file or a GeoTIFF is read again.
-    let applied = pam.as_ref().map(|p| p.nodata_within(r.bands.len()));
+    // ASCII grid or a GRIB file is read again. GeoTIFF resolves the value once its band count is known.
+    let applied = pam.map(|p| p.nodata_within(r.bands.len()));
     if let Some(nd) = applied
         && nd != sidecar_nodata
         && r.nodata.is_none()
-        && matches!(ext.as_str(), "asc" | "grb" | "grib" | "grb2" | "grib2" | "tif" | "tiff")
+        && (ext == "asc" || grib::EXTENSIONS.contains(&ext.as_str()))
     {
         // The second read gives all the first did: the first goes before it, so two aren't held.
         drop(r);
         r = if ext == "asc" {
-            read_ascii(path, &crate::provenance::read_to_string(path)?, &name, nd)?
-        } else if grib::EXTENSIONS.contains(&ext.as_str()) {
-            grib::read_with_nodata(std::io::BufReader::new(crate::provenance::open(path)?), &name, nd)?
+            read_ascii(path, &crate::provenance::read_to_string(path)?, &name, nd, crs)?
         } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            let again = geotiff::read_file_with_nodata(path, &name, nd)?;
-            #[cfg(target_arch = "wasm32")]
-            let again = geotiff::read_with_nodata(std::io::BufReader::new(crate::provenance::open(path)?), &name, nd)?;
-            again
+            grib::read_with_nodata(std::io::BufReader::new(crate::provenance::open(path)?), &name, nd)?
         };
     }
-    if let Some(p) = &pam {
-        r.apply_pam(p, pam::SIDECAR);
+    if let Some(p) = pam {
+        if matches!(ext.as_str(), "tif" | "tiff") {
+            r.apply_tiff_pam(p);
+        } else {
+            r.apply_pam(p, pam::SIDECAR);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(snapshot) = snapshot {
+        match snapshot.revision() {
+            Ok(_) => snapshot.check(path).map_err(DataError::Format)?,
+            // The pixels can still be displayed. The PAM reader reports any metadata loss separately.
+            Err(error) => r.lost.push(format!("{error}. Use Reload Data before reading parts of the TIFF")),
+        }
+        r.set_pam_snapshot(snapshot);
     }
     if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
         r = apply_world_file(path, r);
@@ -1693,6 +2152,23 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     }
     r.source = Some(path.display().to_string());
     Ok(r)
+}
+
+/// Reads a displayed local TIFF at the finest level that fits, using its admitted metadata.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_displayed_tiff(path: &Path, displayed: &Raster) -> Result<Raster> {
+    displayed.check_original_file(path).map_err(DataError::Format)?;
+    let snapshot = displayed.original_pam_snapshot().map_err(DataError::Format)?;
+    snapshot.record_inputs(path);
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+    let mut raster = geotiff::read_file_with_pam(path, name, snapshot.metadata(), Some(displayed))?;
+    snapshot.check(path).map_err(DataError::Format)?;
+    if let Some(pam) = snapshot.metadata() {
+        raster.apply_tiff_pam(pam);
+    }
+    raster.set_pam_snapshot(snapshot.clone());
+    raster.source = Some(path.display().to_string());
+    Ok(apply_world_file(path, raster))
 }
 
 /// Part of a raster file's image: its left, top, right and bottom edges as fractions of the
@@ -1781,14 +2257,22 @@ pub fn chunk_size(path: &Path) -> Option<(u32, u32)> {
     geotiff::chunk_size(path)
 }
 
+/// Bits per sample the GeoTIFF at `path` stores (the most of any sample), which a part of it is
+/// decoded at before it is held as floats, whatever type a raster read from it says once its
+/// values are put in physical units ([`Raster::to_physical`]); `None` when it can't be read.
+pub fn stored_sample_bits(path: &Path) -> Option<u16> {
+    geotiff::sample_bits(path)
+}
+
 /// `part` of the GeoTIFF at `path`, as [`read_path`] reads the file but holding only that part,
 /// at the finest level whose part fits `max` samples: the full image when it does, read from the
 /// strips or tiles that hold it alone. The `.aux.xml` beside it is applied as it is to the whole
 /// file. `Ok(None)` when the file isn't read so: not a GeoTIFF, one with a world file beside it,
 /// one [`geotiff`] can't read by part (rotated, skewed or without coordinates), or, with
 /// `same_as`, no longer the revision of the file that raster was read from, which the part was
-/// found on. Read the whole file then. A part read at a coarser level says it with `overview`,
-/// the part's size in the file's pixels.
+/// found on. A whole-file fallback must still verify the displayed snapshot. A part read at a
+/// coarser level says it with `overview`, the part's size in the file's pixels. Failure to
+/// capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -1803,23 +2287,27 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
         return Ok(None);
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-    let pam = pam::read(path);
-    let sidecar_nodata = pam.as_ref().and_then(pam::Pam::nodata);
-    let Some(mut read) = geotiff::read_file_part(path, &name, sidecar_nodata, part, max, same_as)? else { return Ok(None) };
-    let r = &mut read.raster;
-    // As [`read_path_placing`]: read again with the no-data the bands it has give, so the
-    // rounded count leaves out just its pixels and missing chunks hold it.
-    let applied = pam.as_ref().map(|p| p.nodata_within(r.bands.len()));
-    if let Some(nd) = applied
-        && nd != sidecar_nodata
-        && r.nodata.is_none()
-    {
-        drop(read);
-        let Some(again) = geotiff::read_file_part(path, &name, nd, part, max, same_as)? else { return Ok(None) };
-        read = again;
-    }
-    if let Some(p) = &pam {
-        read.raster.apply_pam(p, pam::SIDECAR);
+    let snapshot = if let Some(original) = same_as {
+        let revision = pam::Revision::of(path).map_err(|error| {
+            DataError::Format(format!(
+                "the .aux.xml sidecar revision could not be verified ({error}). Check sidecar access, then use Reload Data and retry"
+            ))
+        })?;
+        let Ok(snapshot) = original.original_pam_snapshot() else { return Ok(None) };
+        if snapshot.revision() != Ok(&revision) {
+            return Ok(None);
+        }
+        snapshot.clone()
+    } else {
+        let snapshot = pam::Snapshot::capture(path).map_err(DataError::Format)?;
+        snapshot.revision().map_err(|error| DataError::Format(error.into()))?;
+        snapshot
+    };
+    snapshot.record_inputs(path);
+    let Some(mut read) = geotiff::read_file_part(path, &name, snapshot.metadata(), part, max, same_as)? else { return Ok(None) };
+    snapshot.check(path).map_err(DataError::Format)?;
+    if let Some(p) = snapshot.metadata() {
+        read.raster.apply_tiff_pam(p);
     }
     read.raster.source = Some(path.display().to_string());
     Ok(Some(read))
@@ -1856,7 +2344,7 @@ pub fn apply_world_file(path: &Path, mut r: Raster) -> Raster {
         }
     };
     let Some(crs) = crs else {
-        let why = note.map_or_else(String::new, |n| format!(" (the .prj file: {n})"));
+        let why = note.map_or_else(String::new, |n| format!(" (the .prj file: {})", n.as_str()));
         r.lost.push(format!(
             "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; put a .prj next to it and add it again"
         ));
@@ -1864,7 +2352,7 @@ pub fn apply_world_file(path: &Path, mut r: Raster) -> Raster {
     };
     match r.placed_by_world_file(&wf, crs) {
         Ok(mut r) => {
-            r.lost.extend(note.map(|n| wkt::approximated_note(format!("the .prj file: {n}"))));
+            r.lost.extend(note.map(|n| n.prefixed("the .prj file")));
             r
         }
         Err((r, why)) => {
@@ -1892,8 +2380,8 @@ fn world_file_agrees(r: &Raster, wf: &world::WorldFile) -> bool {
 }
 
 /// Reads a raster file, with the GDAL choices a raster GDAL reads may have been added with: its
-/// subdataset (a NetCDF variable) and the coordinate system it doesn't say. Other files ignore
-/// them.
+/// subdataset (a NetCDF variable) and the coordinate system it doesn't say. For an ASCII grid,
+/// `crs` takes precedence over its `.prj`. Other files ignore these choices.
 pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<Raster> {
     read_path_with_placing(path, subdataset, crs, true)
 }
@@ -1916,7 +2404,7 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
     let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing(path, world)?;
+    let mut r = read_path_placing(path, world, crs)?;
     r.lost.extend(ignored);
     Ok(r)
 }
@@ -1937,14 +2425,26 @@ fn unused_gps(exif: &[u8]) -> Option<crate::loss::Note> {
 /// system (`"crs"`) says: they hold one band and give their own coordinates, so neither applies,
 /// and the file is read without them. A command may give them, and so may a project saved when
 /// these files went through GDAL. `None` for other files, or when neither is given.
+///
+/// A GrADS descriptor says the same of them: its first variable is read, as WGS 84.
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    if grads::is_descriptor_name(name) {
+        const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
+        const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
+        return match (given(subdataset), given(crs)) {
+            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
+            (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
+            (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
+            (false, false) => None,
+        };
+    }
     if !is_elevation_name(name) {
         return None;
     }
     // A DTED file naming a datum other than WGS 84 says so as it is read (`dted::read`).
     const PLACE: &str = "give their own coordinates, read as WGS 84 longitude/latitude (a DTED file naming another datum says so)";
     const BAND: &str = "hold one band of heights, with no layers to choose from";
-    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
     Some(match (given(subdataset), given(crs)) {
         (true, true) => format!("the \"layer\" and \"crs\" given are ignored: SRTM and DTED files {BAND}, and {PLACE}"),
         (true, false) => format!("the \"layer\" given is ignored: SRTM and DTED files {BAND}"),
@@ -2286,6 +2786,59 @@ pub fn read_shared_page(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, page: O
     read_bytes_page(file_name, &bytes, page, place)
 }
 
+/// An ASCII grid's file name, without opening it; accepted by both file and byte readers.
+pub fn is_ascii_name(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("asc"))
+}
+
+/// [`read_shared_page`], using the caller's coordinate system for an ASCII grid. The original
+/// bytes stay shared, including when an embedded grid is reopened with its saved CRS.
+pub fn read_shared_page_with_crs(
+    file_name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    page: Option<&str>,
+    place: bool,
+    crs: Option<&str>,
+) -> Result<Raster> {
+    if is_ascii_name(file_name) {
+        return read_ascii_bytes(file_name, &bytes, crs);
+    }
+    read_shared_page(file_name, bytes, page, place)
+}
+
+/// Reads ASCII-grid bytes without a sidecar, using the caller's CRS when supplied.
+pub fn read_ascii_bytes(file_name: &str, bytes: &[u8], crs: Option<&str>) -> Result<Raster> {
+    if bytes.len() as u64 > MAX_ASCII_BYTES {
+        return Err(DataError::Format("the ASCII grid is too large to open".into()));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format("not a text file".into()))?;
+    let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+    let given = crs.map(str::trim).filter(|c| !c.is_empty()).map(ascii_crs).transpose()?;
+    let mut r = ascii::read(text, name, given.as_ref().map(|(crs, _)| *crs))?;
+    if let Some((_, note)) = given {
+        r.lost.extend(note);
+    }
+    Ok(r)
+}
+
+/// An ASCII grid's explicit coordinate system (EPSG code, PROJ text or WKT) and what reading it
+/// approximated, said as the `crs` parameter's.
+fn ascii_crs(text: &str) -> Result<(Crs, Option<crate::loss::Note>)> {
+    let (crs, note) = if text.contains('[') {
+        let (crs, note) = wkt::read_wkt(text).map_err(DataError::Format)?;
+        let note = if crs.is_planetary() { wkt::file_crs_note(text, crs) } else { note };
+        (crs, note)
+    } else {
+        let crs = Crs::parse(text).map_err(DataError::Format)?;
+        // A PROJ definition naming an ellipsoid and no shift to WGS 84 is said, as a WKT's datum is.
+        let note = wkt::typed_crs_note(text, crs).or_else(|| {
+            crs.lacks_datum_shift().then(|| crate::loss::Note::loss(crate::loss::LossCode::ApproximatedDatum, zarr::NO_DATUM_SHIFT))
+        });
+        (crs, note)
+    };
+    Ok((crs, note.map(|n| n.prefixed("crs"))))
+}
+
 /// Reads a raster from a file's name and bytes (a browser upload); a PDF's first page.
 pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
     if is_pdf_name(file_name) {
@@ -2305,28 +2858,48 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         }
         "tif" | "tiff" => geotiff::read(std::io::Cursor::new(bytes), &name),
         "png" | "jpg" | "jpeg" => read_scan(&name, std::io::Cursor::new(bytes)),
-        "asc" => {
-            let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format("not a text file".into()))?;
-            ascii::read(text, &name, None)
-        }
+        "asc" => read_ascii_bytes(file_name, bytes, None),
         "grb" | "grib" | "grb2" | "grib2" => grib::read_bytes(bytes, &name),
         // An upload keeps its file name, which places an SRTM tile.
         "hgt" => hgt::read(file_name, bytes),
         e if ELEVATION_EXTENSIONS.contains(&e) => dted::read(file_name, bytes),
+        "ctl" => Err(DataError::Format(grads::NEEDS_ITS_DATA.into())),
         other => Err(DataError::Unsupported(format!(".{other}"))),
     }
 }
 
-/// An ASCII grid at `path` (its `text`), in the coordinate system of the `.prj` next to it.
-fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>) -> Result<Raster> {
-    let (crs, note) = sidecar_crs(path)?;
-    let note = note.map(|message| format!("the .prj file: {message}"));
+/// An ASCII grid at `path`, with an explicit CRS in preference to the `.prj` next to it.
+fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
+    let mut set_aside = None;
+    let (crs, note) = match given.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(system) => {
+            let (crs, note) = ascii_crs(system)?;
+            // A readable `.prj` naming another system is set aside for the one given: said.
+            set_aside = match sidecar_crs(path) {
+                Ok((Some(prj), _)) if prj != crs => {
+                    Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), crs.label()))
+                }
+                // A `.prj` there that can't be read, or names a system RustGIS doesn't know.
+                Ok((None, Some(_))) | Err(_) => {
+                    Some(format!("the .prj file isn't read: the coordinate system given ({}) is used", crs.label()))
+                }
+                _ => None,
+            }
+            .map(crate::loss::Note::plain);
+            (Some(crs), note)
+        }
+        None => {
+            let (crs, note) = sidecar_crs(path)?;
+            (crs, note.map(|n| n.prefixed("the .prj file")))
+        }
+    };
     // An unreadable definition explains the assumption itself; a missing definition says it is
     // missing. A readable system keeps its other notes, without repeating the planetary body.
-    let mut r = ascii::read_with_nodata(text, name, crs, nodata, note.as_deref().filter(|_| crs.is_none()))?;
+    let mut r = ascii::read_with_nodata(text, name, crs, nodata, note.as_ref().map(crate::loss::Note::as_str).filter(|_| crs.is_none()))?;
     if crs.is_some() {
-        r.lost.extend(note.map(wkt::approximated_note));
+        r.lost.extend(note);
     }
+    r.lost.extend(set_aside);
     Ok(r)
 }
 
@@ -2334,11 +2907,11 @@ fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>) -> Resul
 /// definition returns no system and explains why, so the grid says it assumes longitude/latitude. Another body's system RustGIS
 /// doesn't understand is an error instead, because the grid would land in the wrong place as
 /// longitude/latitude.
-fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Option<String>)> {
+fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Option<crate::loss::Note>)> {
     let found = prj_path(path);
     let Some(prj) = found.as_deref().and_then(read_prj_file) else {
         // One that is there but can't be read as text (not UTF-8, too large to be one) is said too.
-        return Ok((None, found.is_some().then(|| "it can't be read as text".to_string())));
+        return Ok((None, found.is_some().then(|| crate::loss::Note::plain("it can't be read as text"))));
     };
     match wkt::read_wkt(&prj) {
         Ok((crs, note)) => {
@@ -2350,7 +2923,7 @@ fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Option<String>)> {
         }
         Err(e) => match planetary::refused_wkt(&prj, &e) {
             Some(refused) => Err(DataError::Format(format!("the .prj file: {refused}"))),
-            None => Ok((None, Some(e))),
+            None => Ok((None, Some(crate::loss::Note::plain(e)))),
         },
     }
 }
@@ -2874,6 +3447,90 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pam_nodata_for_a_subset_of_tiff_bands_is_never_applied_to_every_band() {
+        use crate::loss::LossCode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rgb.tif");
+        let xml = dir.path().join("rgb.tif.aux.xml");
+        let bytes = cog::example_with(&cog::Example { size: 32, tile: 16, bands: 3, photometric: 2, ..cog::Example::default() });
+        std::fs::write(&path, &bytes).unwrap();
+        let sparse = cog::Sparse::default().with(0, bytes.clone());
+        let partial = r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(&xml, partial).unwrap();
+        let pam = pam::read(&path).unwrap();
+        let error = cog::layout_with_pam(&sparse, Some(&pam)).err().unwrap().to_string();
+        assert!(error.contains("different no-data settings across bands"), "{error}");
+        let held = read_path(&path).unwrap();
+        assert_eq!(held.band_count(), 3);
+        assert_eq!(held.nodata, None);
+        assert_eq!(held.value(0, 0, 0), Some(0.));
+        assert!(held.lost.iter().any(|note| note.loss == Some(LossCode::DroppedValue) && note.text.contains("1 of its 3 bands")));
+
+        let both = r#"<PAMDataset><GeoTransform>10, 0.1, 0, 45, 0, -0.1</GeoTransform>
+                       <PAMRasterBand band="1"><NoDataValue>0</NoDataValue></PAMRasterBand>
+                       <PAMRasterBand band="2"><NoDataValue>0</NoDataValue></PAMRasterBand>
+                       <PAMRasterBand band="3"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(&xml, both).unwrap();
+        let pam = pam::read(&path).unwrap();
+        let Ok(cog::Parse::Done(layout)) = cog::layout_with_pam(&sparse, Some(&pam)) else { panic!("shared no-data must be admitted") };
+        let held = read_path(&path).unwrap();
+        assert_eq!(held.nodata, Some(0.));
+        assert_eq!(layout.nodata, held.nodata);
+        assert_eq!(held.value(0, 0, 0), None);
+        assert_eq!(held.transform, layout.transform);
+        assert_eq!(
+            held.lost,
+            [crate::loss::Note::loss(
+                LossCode::DroppedGeoreference,
+                "its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform"
+            )]
+        );
+        let reader = geotiff::reader(std::io::Cursor::new(bytes)).unwrap();
+        let overview = geotiff::read_limited_with_pam(reader, "rgb", 16 * 16 * 3, None, Some(&pam), None).unwrap();
+        assert_eq!(overview.width, 16);
+        assert_eq!(overview.transform, layout.transform_of(&layout.levels[1]));
+        assert_eq!((overview.transform.pixel_width, overview.transform.pixel_height), (0.2, -0.2));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unverified_pam_snapshot_cannot_be_paired_with_a_partial_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.tif");
+        std::fs::write(&path, cog::example(32, 16)).unwrap();
+        let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+        let verified = read_path(&path).unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&verified)).unwrap().is_some());
+        let mut unverified = verified.clone();
+        unverified.source_pam = None;
+        std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>")
+            .unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&unverified)).unwrap().is_none());
+        let revised = read_path(&path).unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&revised)).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pam_revision_errors_are_not_an_invitation_to_read_the_whole_tiff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.tif");
+        std::fs::write(&path, cog::example(32, 16)).unwrap();
+        let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+        let original = read_path(&path).unwrap();
+        assert!(read_path_part(&path, part, 1024, Some(&original)).unwrap().is_some());
+
+        let sidecar = path.with_extension("tif.aux.xml");
+        std::os::unix::fs::symlink(&sidecar, &sidecar).unwrap();
+        let error = read_path_part(&path, part, 1024, Some(&original)).err().expect("an I/O failure must stop the partial read");
+        assert!(error.to_string().contains(".aux.xml") && error.to_string().contains("Reload Data"), "{error}");
+
+        let whole = read_path(&path).unwrap();
+        assert!(whole.lost.iter().any(|note| note.loss.is_none() && note.text.contains("revision could not be verified")));
+        assert!(whole.lost.iter().any(|note| note.loss == Some(crate::loss::LossCode::DroppedValue) && note.text.contains("are left out")));
+    }
+
+    #[test]
     fn gdal_sidecars_name_classes_from_an_attribute_table() {
         let dir = std::env::temp_dir().join(format!("rustgis-pam-rat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2931,11 +3588,16 @@ pub(crate) mod tests {
             &pam::Pam {
                 bands: vec![pam::PamBand { band: 2, description: Some("NIR".into()), ..Default::default() }],
                 lost: vec!["1 band record(s) for no band from 1 to 65536 left out"].into(),
+                ..Default::default()
             },
             pam::SIDECAR,
         );
         assert!(
-            one.lost.iter().any(|l| l == "its .aux.xml sidecar: names or wavelengths for 1 band(s) it doesn't have (it has 1) left out"),
+            one.lost.iter().any(|note| {
+                note.loss == Some(crate::loss::LossCode::DroppedValue)
+                    && note.text
+                        == "its .aux.xml sidecar: names, RGB channels or wavelengths for 1 band(s) it doesn't have (it has 1) left out"
+            }),
             "{:?}",
             one.lost
         );
@@ -2943,7 +3605,7 @@ pub(crate) mod tests {
         let mut zero = small();
         zero.nodata = None;
         zero.apply_pam(
-            &pam::Pam { bands: vec![pam::PamBand { band: 2, nodata: Some(0.0), ..Default::default() }], lost: Default::default() },
+            &pam::Pam { bands: vec![pam::PamBand { band: 2, nodata: Some(0.0), ..Default::default() }], ..Default::default() },
             pam::SIDECAR,
         );
         assert_eq!(zero.nodata, None);
@@ -2955,14 +3617,15 @@ pub(crate) mod tests {
                 pam::PamBand { band: 1, nodata: Some(a), ..Default::default() },
                 pam::PamBand { band: 1, nodata: Some(b), ..Default::default() },
             ],
-            lost: Default::default(),
+            ..Default::default()
         };
         two.apply_pam(&both(0.0, 255.0), pam::SIDECAR);
         assert_eq!(two.nodata, None);
         assert_eq!(
-            two.lost,
+            two.lost.texts().collect::<Vec<_>>(),
             ["its .aux.xml sidecar: its bands give different no-data values (0, 255): none is applied, so those pixels are read as values"]
         );
+        assert_eq!(two.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         let mut same = small();
         same.nodata = None;
         same.apply_pam(&both(0.0, 0.0), pam::SIDECAR);
@@ -2973,12 +3636,20 @@ pub(crate) mod tests {
         own.nodata = Some(-9999.0);
         own.apply_pam(&both(0.0, -9999.0), pam::SIDECAR);
         assert_eq!(own.nodata, Some(-9999.0));
-        assert_eq!(own.lost, ["its .aux.xml sidecar: its no-data value (0) isn't the file's own (-9999), which is kept"]);
+        assert_eq!(
+            own.lost.texts().collect::<Vec<_>>(),
+            ["its .aux.xml sidecar: its no-data value (0) isn't the file's own (-9999), which is kept"]
+        );
+        assert_eq!(own.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         let mut agreed = small();
         agreed.nodata = Some(-9999.0);
         agreed.apply_pam(&both(-9999.0, -9999.0), pam::SIDECAR);
         assert!(agreed.lost.is_empty(), "{:?}", agreed.lost);
-        assert_eq!(zero.lost, ["its .aux.xml sidecar: a no-data value for 1 band(s) it doesn't have (it has 1) left out"]);
+        assert_eq!(
+            zero.lost.texts().collect::<Vec<_>>(),
+            ["its .aux.xml sidecar: a no-data value for 1 band(s) it doesn't have (it has 1) left out"]
+        );
+        assert_eq!(zero.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         // What the document left out is said as the sidecar's, not the GDAL tag's.
         assert!(
             one.lost.iter().any(|l| l == "its .aux.xml sidecar: 1 band record(s) for no band from 1 to 65536 left out"),
@@ -3310,6 +3981,27 @@ pub(crate) mod tests {
         assert!(error.contains("no verified original file revision"), "{error}");
         assert!(!error.contains("file changed"), "{error}");
     }
+
+    #[test]
+    fn sidecar_colour_overrides_an_embedded_rgb_role() {
+        let transform = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let embedded =
+            pam::parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Red</Item></GDALMetadata>"#)
+                .unwrap();
+        for (record, expected, loss) in [
+            ("<ColorInterp>Gray</ColorInterp>", None, false),
+            ("<Description>NIR</Description>", Some(RgbChannel::Red), false),
+            ("<ColorInterp>Alpha</ColorInterp>", Some(RgbChannel::Red), true),
+        ] {
+            let mut raster =
+                Raster::new("sidecar", 2, 2, vec![vec![40.0; 4]; 3], transform, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+            raster.apply_pam(&embedded, pam::GDAL_METADATA);
+            let sidecar = pam::parse(&format!(r#"<PAMDataset><PAMRasterBand band="1">{record}</PAMRasterBand></PAMDataset>"#)).unwrap();
+            raster.apply_tiff_pam(&sidecar);
+            assert_eq!(raster.bands[0].rgb_channel, expected, "the accepted sidecar Gray clears an embedded RGB interpretation");
+            assert_eq!(raster.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedValue)), loss);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3571,6 +4263,24 @@ mod scan_tests {
         }
         let message = read_bytes("huge.png", &png).unwrap_err().to_string();
         assert!(message.contains("save it as a TIFF"), "{message}");
+    }
+
+    /// A band large enough to scale on several threads comes out as on one, to the bit, with the
+    /// same counts.
+    #[test]
+    fn scaling_on_threads_is_scaling_on_one() {
+        let s = pam::Scaling { scale: 0.01, offset: -273.15 };
+        let data: Vec<f32> = (0..PARALLEL_VALUES * 3).map(|i| (i % 70_000) as f32 - 35_000.0).collect();
+        let mut threaded = data.clone();
+        let counts = scale_values(&mut threaded, s, true, Some(-35_000.0));
+        let (mut rounded, mut one) = (0u64, data.clone());
+        for v in one.iter_mut().filter(|v| **v != -35_000.0) {
+            let (f, held) = s.apply(*v, true);
+            rounded += u64::from(!held);
+            *v = f;
+        }
+        assert_eq!(counts, ScaleCounts { rounded, ..ScaleCounts::default() });
+        assert!(threaded.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
 

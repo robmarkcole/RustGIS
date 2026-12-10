@@ -212,6 +212,13 @@ s.undo()
 s.redo()
 ```
 
+A command's `path` of `~`, `~/…` (or `~\…` on Windows) is in your home folder; `~x.png` and
+`~user/file` are used as given. A relative one is read from the saved project's folder, or, before
+the project is saved, from Python's working folder. On Windows, `C:out.png` stays relative to drive
+C's working folder: give a full path. Not paths to resolve, and used as given: `sourcecoop.list`'s
+`path` (a prefix in the bucket), `gp.setGeolibre`'s `path` (a program) and a plugin command's
+parameters.
+
 A notice that says a command lost data, and has a [loss code](user-guide/loss-codes.md), is also raised
 as a Python warning: `rustgis.DroppedWarning`, `ChangedWarning`, `ApproximatedWarning` or
 `AssumedWarning`, all subclasses of `rustgis.DataLossWarning`. The warning's `code` (such as
@@ -259,6 +266,11 @@ The GeoLibre and Whitebox tools run as they do in the app, through the `geolibre
 `Session(threads=4)` sets the most threads one piece of work uses (1 to 1024, never more than the
 cores), for the whole process, every session in it included; `s.run("gp.threads", threads=None)`
 goes back to the default, the cores up to 16 (see [Environments](user-guide/analysis.md#analysis-workflows)).
+
+`Session(read_budget_mib=512)` caps the memory for complete chunked feature reads across all
+sessions in the process. The memory planner may choose a smaller budget. Omitting the argument
+leaves the current setting in place. Use `s.run("gp.readBudget", mib=None)` to return to Automatic.
+See [Large files](user-guide/data.md#large-files).
 
 ### Saved connections and secrets
 

@@ -22,7 +22,7 @@ use rustgis_data::{DataError, Dataset};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{CmdResult, Session};
+use crate::{CmdResult, OffTheWindow, Session};
 
 /// What an export wrote: the command's answer, and what it says of the file (the last says it
 /// was exported, unless `then` says it).
@@ -50,6 +50,11 @@ pub struct Wrote {
     /// say which needed a missing datum grid (`Session::say_grid_notes`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) crs_used: Vec<(String, String)>,
+    /// The coordinate systems the worker thread converted coordinates through that a missing
+    /// datum grid placed then, as (definition, label), for the session to say
+    /// (`Session::note_grid_conversions`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) crs_converted: Vec<(String, String)>,
 }
 
 impl Wrote {
@@ -72,29 +77,83 @@ pub(crate) type Then = Box<dyn FnOnce(&mut Session, &mut Value) -> Result<(), St
 pub(crate) type Work = Box<dyn FnOnce() -> Result<Wrote, String> + Send>;
 
 /// What an export reads of the session, and the work that writes its file.
-type Start = fn(&Session, &Value) -> Result<Work, String>;
+pub(crate) type Start = fn(&Session, &Value) -> Result<Work, String>;
 
-/// The exports the app writes on another thread ([`export_start`]), each with what it is called
-/// (in its progress, and a cancelled run's error) and what it reads of the session.
-pub(crate) const IN_BACKGROUND: &[(&str, &str, Start)] = &[
-    ("data.convert", "Data Interop", super::workflows::convert_work),
-    ("share.exportLayer", "Export Features", super::share::layer_work),
-    ("share.exportTable", "Export Table", super::share::table_work),
-    ("share.exportRaster", "Export Raster", super::raster::export_work),
-    ("share.exportMap", "Export Map", super::share::map_work),
-    ("map.exportOrbit", "Export Orbit", super::view::orbit_work),
-    ("map.exportBlock", "Export Block", super::block_model::export_work),
-    ("layout.export", "Export Layout", super::layout::export_work),
-    ("report.export", "Export Report", super::report::export_work),
-    ("source.publish", "Publish to Source", super::publish::publish_work),
-    #[cfg(not(target_arch = "wasm32"))]
-    ("offline.package", "Package for the Field", super::field::export_work),
-];
+fn background_export(command: &str) -> Option<(&'static str, &'static str, Start)> {
+    let spec = super::spec(command)?;
+    let OffTheWindow::Export { name, start } = spec.off_the_window else { return None };
+    Some((spec.id, name, start))
+}
 
 /// `command` and what it is called, when the app writes its file on another thread (see
 /// [`export_start`]).
 pub fn runs_in_background(command: &str) -> Option<(&'static str, &'static str)> {
-    IN_BACKGROUND.iter().find(|(c, ..)| *c == command).map(|(c, name, _)| (*c, *name))
+    background_export(command).map(|(id, name, _)| (id, name))
+}
+
+/// The parameter naming the file a command or tool writes, and that file as given (#4005): its
+/// admission binds it, so the writers check it again as they write it ([`rustgis_data::open_guard`]),
+/// whether or not the command can list every other file it reads. A tool that makes a file writes
+/// it at its `output` ([`super::gp::writes_files`]). `None` for anything else, and for a tool that
+/// writes its file under its own name.
+pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Option<(&'static str, &'a str)> {
+    /// The commands that write their file at `path`.
+    const AT_PATH: &[&str] = &[
+        "share.exportRaster",
+        "share.exportMap",
+        "share.exportLayer",
+        "share.exportTable",
+        "share.export3d",
+        "layout.export",
+        "report.export",
+        "presentation.export",
+        "project.saveTemplate",
+        "project.package",
+        "map.save",
+        "map.package",
+        "gp.package",
+        "layer.save",
+        "offline.package",
+        "data.convert",
+        "map.exportOrbit",
+        "map.exportBlock",
+        "time.export",
+        "layout.save",
+        "report.save",
+        "report.saveTemplate",
+        "presentation.save",
+        "notebook.save",
+        "style.save",
+        "ramp.save",
+        "task.save",
+        "bookmark.save",
+        "raster.saveCurve",
+        "project.newTemplate",
+        "dl.package",
+        "imagery.hostedImagery",
+        "imagery.mesh",
+        "model.export",
+        "animation.export",
+        "share.webMap",
+        "share.webLayer",
+        "share.webStyle",
+        "share.locator",
+        "share.geodataService",
+        "share.webTool",
+        "share.webScene",
+        "share.linkChart",
+    ];
+    let key = match tool {
+        Some(spec) if super::gp::writes_files(spec) => "output",
+        Some(_) => return None,
+        None if id == "layout.publication" => "coverage",
+        None if AT_PATH.contains(&id) => "path",
+        None => return None,
+    };
+    // Bound as its writer writes it: `path` as given, `output` and `coverage` trimmed.
+    let given = params.get(key)?.as_str()?;
+    let path = if key == "path" { given } else { given.trim() };
+    (!given.trim().is_empty()).then_some((key, path))
 }
 
 /// Puts an export's finished file where it goes: written at `path`, or, when it is downloaded
@@ -412,7 +471,7 @@ fn cjk_scan_pending() -> bool {
 /// ([`Session::downloads_files`]) it answers that the download is pending instead, and says what
 /// it wrote when the front end acknowledges it.
 pub(crate) fn write_here(s: &mut Session, p: &Value, command: &str) -> CmdResult {
-    let &(_, name, start) = IN_BACKGROUND.iter().find(|(c, ..)| *c == command).ok_or_else(|| format!("{command} isn't an export"))?;
+    let (_, name, start) = background_export(command).ok_or_else(|| format!("{command} isn't an export"))?;
     if uses_fonts(command) && cjk_scan_pending() {
         return Err(CJK_PENDING.into());
     }
@@ -577,6 +636,8 @@ pub(crate) fn download_command(
         owner: None,
         #[cfg(not(target_arch = "wasm32"))]
         crs_used: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        crs_converted: Vec::new(),
     };
     let mut out = match super::gp::queue_export(s, wrote) {
         Ok(out) => out,
@@ -789,6 +850,8 @@ pub(crate) fn drawn(
         owner: None,
         #[cfg(not(target_arch = "wasm32"))]
         crs_used: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        crs_converted: Vec::new(),
     })
 }
 
@@ -871,7 +934,7 @@ pub(crate) fn say(s: &mut Session, notices: Vec<(rustgis_data::diagnostics::Seve
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// An export ([`IN_BACKGROUND`]) started to write its file on another thread ([`ExportRun::run`])
+/// An export started to write its file on another thread ([`ExportRun::run`])
 /// while the session goes on: its inputs are taken now (cheaply: the features and pixels are
 /// shared, and a streamed layer's source is read on the export's thread), and [`export_land`]
 /// says what it wrote.
@@ -923,21 +986,32 @@ impl ExportRun {
         owner.check()?;
         let current = owner.clone();
         let still = std::sync::Arc::new(move || current.check().is_ok());
+        // Its file is written on this thread, under the open guard its admission fixed (#4005).
+        let guard = owner.open_guard();
         // A bug in a writer must not take the app down.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || {
-                if uses_fonts(command) {
-                    rustgis_render::fonts::with_blocking_cjk_scan(|| written_under(name, control, work))
-                } else {
-                    written_under(name, control, work)
-                }
+            rustgis_data::open_guard::with_guard(guard, || {
+                rustgis_data::raster::crs::on_worker(|| {
+                    crate::render::rustgis_tiles::cache::with_still(still, || {
+                        if uses_fonts(command) {
+                            rustgis_render::fonts::with_blocking_cjk_scan(|| written_under(name, control, work))
+                        } else {
+                            written_under(name, control, work)
+                        }
+                    })
+                })
             })
         }))
         .unwrap_or_else(|payload| {
             let incident = rustgis_data::incident::caught(payload.as_ref());
             Err(rustgis_data::incident::message(name, false, &incident.id))
         })
-        .map(|w| Wrote { owner: Some(owner), crs_used: rustgis_data::raster::crs::take_used(), ..w });
+        .map(|w| Wrote {
+            owner: Some(owner),
+            crs_used: rustgis_data::raster::crs::take_used(),
+            crs_converted: rustgis_data::raster::crs::take_approximated(),
+            ..w
+        });
         if let Some(inputs) = inputs {
             started.inputs.lock().unwrap_or_else(|e| e.into_inner()).extend(inputs.inputs());
         }
@@ -946,7 +1020,7 @@ impl ExportRun {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Starts `command` (one of [`IN_BACKGROUND`]'s) with `p`, to write its file on another thread:
+/// Starts the registered export `command` with `p` to write its file on another thread:
 /// its parameters checked and its inputs taken now.
 pub fn export_start(s: &mut Session, command: &str, p: &Value) -> Result<ExportRun, String> {
     s.start_export(command, p)
@@ -956,10 +1030,9 @@ pub fn export_start(s: &mut Session, command: &str, p: &Value) -> Result<ExportR
 /// Prepares only a registered, admitted export and seals its initiating authority.
 pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<crate::policy::CommandOp>) -> Result<ExportRun, String> {
     let crate::policy::CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered export".into()) };
-    let inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+    let inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     let (command, p) = (spec.id, params);
-    let &(_, name, start) =
-        IN_BACKGROUND.iter().find(|(c, ..)| *c == command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
+    let (_, name, start) = background_export(command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
     let owner = s.continuation()?;
     owner.check()?;
     let current = owner.clone();
@@ -973,7 +1046,7 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
         owner,
         project,
         inputs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        capture_inputs: s.log.on(),
+        capture_inputs: s.capture_project_inputs(),
     };
     let work = crate::render::rustgis_tiles::cache::with_still(still, || start(s, p))?;
     if let Some(inputs) = inputs {
@@ -996,28 +1069,29 @@ pub fn export_land(s: &mut Session, started: Started, done: Result<Wrote, String
 /// [`export_land`], before field packages' id floors are kept.
 #[cfg(not(target_arch = "wasm32"))]
 fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, String>) -> CmdResult {
-    let _inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+    let _inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     rustgis_data::provenance::record(started.inputs.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
     let Started { command, params, at, start, owner, project, .. } = started;
     let before = s.diagnostic_source.replace(command);
     let mark = s.notice_mark();
+    let mut converted: Vec<(String, String)> = Vec::new();
     let landed: CmdResult = (|| {
         if let Ok(wrote) = &done {
+            s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
+            converted.extend(wrote.crs_converted.iter().cloned());
             let completed = wrote.owner.as_ref().ok_or("the export has no initiating authority")?;
             if !owner.same_run(completed) {
                 return Err("this export result belongs to another run".into());
             }
         }
         let written_path = done.as_ref().ok().and_then(|wrote| wrote.written_path.clone());
-        if let Ok(wrote) = &done {
-            s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
-        }
         let notes = done.as_ref().ok().map(Wrote::completion_notes).unwrap_or_default();
         s.finish_export(&owner, |s| done.and_then(|wrote| said(s, wrote)))
             .map_err(|why| completion_with_notes(command, written_path.as_deref(), &notes, why))?
     })();
     // The coordinate systems its worker used that needed a missing datum grid, as the command
     // run here says them after it.
+    s.note_grid_conversions(&converted);
     s.say_grid_notes();
     // Its failure said once, under the command, as `Session::run` says one.
     if let Err(e) = &landed {
@@ -1059,6 +1133,8 @@ mod tests {
                 owner: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 crs_used: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                crs_converted: Vec::new(),
             })
         });
         let wrote = written_under("Export Raster", &control, work).unwrap();

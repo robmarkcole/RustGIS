@@ -159,8 +159,18 @@ impl DiskIndex {
     fn visit_complete(&self, extent: Option<[f32; 4]>, visit: impl FnMut(u32, Place) -> Result<()>) -> Result<(u64, bool)> {
         let db = connect(self._lease.path(), false)?;
         match extent.filter(|e| u64::from(self.covered) != self.count || !self.covers_bbox(*e)) {
-            Some(e) => self.visit_matches(&db, e, visit),
+            Some(e) => self.visit_matches(&db, e, usize::MAX, visit),
             None => self.visit_on(&db, None, u32::MAX as usize, visit),
+        }
+    }
+
+    /// Uses the same read-only connection policy as a complete draw. The extent
+    /// bitmap counts once, then visits an even sample in directory order.
+    fn visit_sampled(&self, extent: Option<[f32; 4]>, limit: usize, visit: impl FnMut(u32, Place) -> Result<()>) -> Result<(u64, bool)> {
+        let db = connect(self._lease.path(), false)?;
+        match extent.filter(|e| u64::from(self.covered) != self.count || !self.covers_bbox(*e)) {
+            Some(e) => self.visit_matches(&db, e, limit, visit),
+            None => self.visit_on(&db, None, limit, visit),
         }
     }
 
@@ -169,7 +179,13 @@ impl DiskIndex {
     /// through the directory in order: by id when few match, else in one pass over it. A join
     /// of the two tables sorted by id instead costs several seconds a few hundred thousand
     /// matches, and was run twice, once to count.
-    fn visit_matches(&self, db: &Connection, extent: [f32; 4], visit: impl FnMut(u32, Place) -> Result<()>) -> Result<(u64, bool)> {
+    fn visit_matches(
+        &self,
+        db: &Connection,
+        extent: [f32; 4],
+        limit: usize,
+        visit: impl FnMut(u32, Place) -> Result<()>,
+    ) -> Result<(u64, bool)> {
         let [x0, y0, x1, y1] = extent;
         let words = usize::try_from(self.count.div_ceil(64)).map_err(|_| bad("spatial index: too many records"))?;
         let mut hits: Vec<u64> = Vec::new();
@@ -197,7 +213,24 @@ impl DiskIndex {
                 }
             }
         }
-        self.visit_hits(db, &hits, matched, visit)
+        if limit == 0 {
+            return Ok((matched, matched == 0));
+        }
+        let stride = crate::source::stride(matched, limit);
+        if stride == 1 {
+            return self.visit_hits(db, &hits, matched, visit);
+        }
+        let mut seen = 0u64;
+        let mut visit = visit;
+        self.visit_hits(db, &hits, matched, |id, place| {
+            if seen == 0 {
+                crate::progress::begin(usize::try_from(matched.div_ceil(stride)).unwrap_or(usize::MAX));
+            }
+            let take = seen.is_multiple_of(stride);
+            seen += 1;
+            if take { visit(id, place) } else { Ok(()) }
+        })?;
+        Ok((matched, false))
     }
 
     /// Every record marked in `hits` (one bit a record), `matched` of them, in file order: by id
@@ -421,6 +454,20 @@ impl Index {
         }
         Ok(Self { count: u64::from(count), bounds, unboxed, storage: Storage::Scan { path: path.to_path_buf(), len } })
     }
+    /// Additional workspace for a whole read. The scan opens a new file buffer; the disk
+    /// directory opens its own connection with an 8 MiB page cache and no mmap. Charge the
+    /// smaller of the file and cache, allowing for page bookkeeping and statement memory.
+    pub fn whole_read_workspace(&self) -> usize {
+        match &self.storage {
+            Storage::Disk(disk) => {
+                let cap = 8 << 20;
+                let len = std::fs::metadata(disk._lease.path()).ok().and_then(|m| usize::try_from(m.len()).ok()).unwrap_or(cap);
+                len.min(cap).saturating_mul(2).saturating_add(64 << 10)
+            }
+            Storage::Scan { .. } => crate::memory::allocation_block(BUFFER),
+        }
+    }
+
     /// Complete file-order traversal without holding the shared interaction connection.
     pub fn visit_complete(&self, extent: Option<[f32; 4]>, visit: impl FnMut(u32, Place) -> Result<()>) -> Result<(u64, bool)> {
         match &self.storage {
@@ -428,6 +475,18 @@ impl Index {
             Storage::Scan { .. } => self.visit(extent, u32::MAX as usize, visit),
         }
     }
+    pub fn visit_sampled(
+        &self,
+        extent: Option<[f32; 4]>,
+        limit: usize,
+        visit: impl FnMut(u32, Place) -> Result<()>,
+    ) -> Result<(u64, bool)> {
+        match &self.storage {
+            Storage::Disk(disk) => disk.visit_sampled(extent, limit, visit),
+            Storage::Scan { .. } => self.visit(extent, limit, visit),
+        }
+    }
+
     pub fn indexed(&self) -> bool {
         matches!(self.storage, Storage::Disk(_))
     }

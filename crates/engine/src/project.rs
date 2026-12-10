@@ -107,6 +107,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-on-top",
     "graticule-color",
     "raster-shared-files",
+    "ascii-grid-crs",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -131,6 +132,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-rotation",
     "layout-grid-halo",
     "layout-grid-labels-outside",
+    "layout-grid-step-y",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -147,6 +149,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
+    "layout-legend-hidden-classes",
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
@@ -163,6 +166,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-one-row",
     "layout-picture-source",
     DBF_ENCODING,
+    LIDAR_CRS_OVERRIDE,
+    PARQUET_COLUMNS,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -172,9 +177,13 @@ pub const CAPABILITIES: &[&str] = &[
     "svg-markers",
     "label-duplicates",
     "label-stack",
+    "label-shrink",
     "layer-raster-mask",
+    "layer-shadow",
+    "layer-glow",
     "layer-credit",
     "unique-keep-order",
+    CLASSES_OFF,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -199,6 +208,13 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-adapt",
     HEAT_MAP,
     "raster-relief-preset",
+    "raster-scaled",
+    POINT_CLUSTERS,
+    "layout-element-anchor",
+    POINT_DISPLACEMENT,
+    DISPLACEMENT_CENTRE_OUTLINE,
+    SHARED_ITEM_REMOTE,
+    "raster-class-style",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -216,8 +232,29 @@ pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
 /// A point layer drawn as a heat map (`Aggregation::heat`, #882 piece 8b): an older reader would
 /// draw it as bins and save it so.
 pub(crate) const HEAT_MAP: &str = "heat-map";
+/// A point layer drawn as clusters (`Aggregation::cluster`, #882 piece 8c): an older reader would
+/// draw it as bins and save it so.
+pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
+/// Renderer classes kept switched off (a QGIS style's unticked classes under its point cluster or
+/// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
+/// group them, and save the project without them.
+pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
+/// would draw it as bins and save it so.
+pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
+/// A displacement's centre outline other than dark grey, or none (`Displacement::centre_outline`,
+/// #882 piece 8c): an older reader would draw it dark grey and save it so.
+pub(crate) const DISPLACEMENT_CENTRE_OUTLINE: &str = "displacement-centre-outline";
+/// A shared item published to a server (`SharedItem::remote`, #3262): an older reader would save
+/// the project again without its dataset key, and the next publish would make a second dataset.
+pub(crate) const SHARED_ITEM_REMOTE: &str = "shared-item-remote";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
+/// A source using an explicit CRS for LAS/LAZ coordinates.
+pub(crate) const LIDAR_CRS_OVERRIDE: &str = "lidar-crs-override";
+/// A GeoParquet layer reading nested columns as fields (`SourceLayer::columns`, #3889): an older
+/// reader would open it without them and save it so.
+pub(crate) const PARQUET_COLUMNS: &str = "parquet-columns";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// Line widths from a numeric field (`Layer::size_by` on a line layer, #3684): an older reader
@@ -501,6 +538,11 @@ pub struct Project {
     /// the project so that Undo and a rolled-back command restore it with the layers.
     #[serde(skip)]
     pub(crate) first_layer: FirstLayerSeen,
+    /// The dataset keys of shared items `share.removeItem` took out: never saved, and kept with
+    /// the project so that Undo past the removal brings the item back and Redo takes it again,
+    /// though Undo otherwise keeps items on a server as they are.
+    #[serde(skip)]
+    pub(crate) removed_shared_keys: Vec<String>,
     /// Read-time adjustments (labels, diagrams, layouts), consumed by the session and never saved.
     #[serde(skip)]
     pub(crate) read_notices: Vec<(ReadPart, ReadNotice)>,
@@ -1419,6 +1461,7 @@ impl Project {
     pub fn new(name: impl Into<String>) -> Self {
         Project {
             first_layer: FirstLayerSeen::default(),
+            removed_shared_keys: Vec::new(),
             read_notices: Vec::new(),
             styles_unread: 0,
             halos_unread: Vec::new(),
@@ -1635,7 +1678,7 @@ impl Project {
     /// [`Project::normalize_text`] after something was added to the project, its notices saying
     /// `when` the repairs were made ("while importing the map").
     pub(crate) fn normalize_after(&mut self, when: &'static str) -> Vec<ReadNotice> {
-        self.repair(false, when).into_iter().map(|(_, n)| n).collect()
+        self.repair(false, when, false).into_iter().map(|(_, n)| n).collect()
     }
 
     /// [`Project::normalize`] for a project read from its file, which also opens its plain COG
@@ -1645,8 +1688,8 @@ impl Project {
     /// as it is. Returns a notice for each kind of change that removed, cut or renamed
     /// something, and one for the presentation pages whose map the project doesn't have, each
     /// with the part of the project it is about.
-    pub(crate) fn normalize_opened(&mut self) -> Vec<(ReadPart, ReadNotice)> {
-        let mut notices = self.repair(true, "while opening the project");
+    pub(crate) fn normalize_opened(&mut self, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
+        let mut notices = self.repair(true, "while opening the project", defer_point_clouds);
         // Frames centred where their map's projection can't show the centre (a pole on Web
         // Mercator) are drawn centred elsewhere: one counted notice for them all, as
         // `layout.import` says it (#2684). Said as the project opens only, not on each later
@@ -1663,7 +1706,7 @@ impl Project {
     /// Reports removed or shortened content, renamed items and repaired group display settings
     /// with their affected part, each saying `when` it was made. Table ids absent from older
     /// formats are filled in for compatibility.
-    fn repair(&mut self, opened: bool, when: &'static str) -> Vec<(ReadPart, ReadNotice)> {
+    fn repair(&mut self, opened: bool, when: &'static str, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
         if self.maps.is_empty() {
             self.maps.push(Map::new("Map"));
         }
@@ -1716,7 +1759,6 @@ impl Project {
             ("presentation(s)", self.presentations.len()),
             ("notebook(s)", self.notebooks.len()),
             ("deep-learning model(s)", self.dl_models.len()),
-            ("shared item(s)", self.shared.len()),
             ("data store(s)", self.data_stores.len()),
             ("color ramp(s)", self.ramps.len()),
         ] {
@@ -1733,7 +1775,10 @@ impl Project {
             }
             valid
         });
-        self.shared.truncate(MAX_ITEMS);
+        // Counted as removed, not as past the limit: items on a server all stay.
+        let shared = self.shared.len();
+        crate::cmd::sharing::keep_within_limit(&mut self.shared);
+        done.over_limit.add_kind(shared - self.shared.len(), "shared item(s)");
         self.data_stores.truncate(MAX_ITEMS);
         for r in &mut self.reports {
             let repairs = r.clamp();
@@ -1932,7 +1977,11 @@ impl Project {
                 // before): reading a project fetches nothing with another session's keys.
                 if let Some(src) = &mut l.source {
                     l.dataset.windowed = true;
-                    if !src.is_open() && src.error.is_none() && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
+                    if !src.is_open()
+                        && src.error.is_none()
+                        && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
+                        && !(defer_point_clouds && src.reopens_assigned_point_cloud())
+                    {
                         match l.open_saved_source() {
                             Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
                             Ok(None) => {}
@@ -2075,39 +2124,73 @@ impl Project {
         Ok(stripped)
     }
 
+    /// Hashes the bytes during the staged write, and takes the modification time from the file
+    /// that was installed. The ordinary save buffer is released before installation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_stamped(
+        &mut self,
+        path: &Path,
+    ) -> Result<(crate::durable::Report, Option<rustgis_data::provenance::FileStamp>), String> {
+        use std::io::Write;
+        let (text, report) = self.saved_text(path.parent())?;
+        let save_error = |e: std::io::Error| format!("could not save {}: {e}", path.display());
+        let mut hash = rustgis_data::provenance::FileHash::default();
+        let (staged, ()) = rustgis_data::io::stage_streamed(path, |out| {
+            let mut out = hash.track(out);
+            for bytes in text.as_bytes().chunks(1 << 20) {
+                out.write_all(bytes)?;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .map_err(save_error)?;
+        drop(text);
+        let observed = staged.open_output().ok().and_then(|file| {
+            let meta = file.metadata().ok()?;
+            Some((file, hash.stamp(&meta)?))
+        });
+        staged.commit().map_err(save_error)?;
+        let stamp = observed.and_then(|(file, stamp)| file.metadata().ok().filter(|meta| stamp.matches_metadata(meta)).map(|_| stamp));
+        Ok((report, stamp))
+    }
+
     /// Reads a project from its JSON text (a browser upload).
     pub fn from_json(text: &str) -> Result<Project, String> {
-        Self::read_json(text, true, None, true, None, None).map(|(p, _)| p)
+        Self::read_json(text, true, None, true, None, None, false).map(|(p, _)| p)
     }
 
     /// [`Project::from_json`] for a file whose addresses reach no wider than `reach`
     /// ([`crate::Session::file_reach`]), held so before anything it names is read.
-    pub(crate) fn from_json_within(text: &str, reach: Reach) -> Result<(Project, Named), String> {
-        Self::read_json(text, true, None, true, None, Some(reach))
+    pub(crate) fn from_json_within(text: &str, reach: Reach, defer_point_clouds: bool) -> Result<(Project, Named), String> {
+        Self::read_json(text, true, None, true, None, Some(reach), defer_point_clouds)
     }
 
     /// Reads imported JSON (including package contents) without restoring a saved file's secrets.
     /// A command reads through [`Project::from_import_json_within`], which holds what it names.
     #[cfg(test)]
     pub(crate) fn from_import_json(text: &str, dir: Option<&Path>) -> Result<Project, String> {
-        Self::read_json(text, false, dir, true, None, None).map(|(p, _)| p)
+        Self::read_json(text, false, dir, true, None, None, false).map(|(p, _)| p)
     }
 
     /// Whether imported JSON reads as a project, refused as [`Project::from_import_json`] refuses
     /// it, without its repair: nothing it names is read.
     pub(crate) fn check_import_json(text: &str, dir: Option<&Path>) -> Result<(), String> {
-        Self::read_json(text, false, dir, false, None, None).map(|_| ())
+        Self::read_json(text, false, dir, false, None, None, false).map(|_| ())
     }
 
     /// [`Project::from_import_json`] within `reach`, as [`Project::from_json_within`].
-    pub(crate) fn from_import_json_within(text: &str, dir: Option<&Path>, reach: Reach) -> Result<(Project, Named), String> {
-        Self::read_json(text, false, dir, true, None, Some(reach))
+    pub(crate) fn from_import_json_within(
+        text: &str,
+        dir: Option<&Path>,
+        reach: Reach,
+        defer_point_clouds: bool,
+    ) -> Result<(Project, Named), String> {
+        Self::read_json(text, false, dir, true, None, Some(reach), defer_point_clouds)
     }
 
     /// Repairs only the maps the import will retain, so excluded maps produce no notices.
     #[cfg(test)]
     pub(crate) fn from_import_maps_json(text: &str, dir: Option<&Path>, limit: usize) -> Result<Project, String> {
-        Self::read_json(text, false, dir, true, Some(limit), None).map(|(p, _)| p)
+        Self::read_json(text, false, dir, true, Some(limit), None, false).map(|(p, _)| p)
     }
 
     /// Repairs only the maps the import will retain, so excluded maps produce no notices, holding
@@ -2118,13 +2201,13 @@ impl Project {
         limit: usize,
         reach: Reach,
     ) -> Result<(Project, Named), String> {
-        Self::read_json(text, false, dir, true, Some(limit), Some(reach))
+        Self::read_json(text, false, dir, true, Some(limit), Some(reach), false)
     }
 
     /// Peer census must precede normalization: duplicate ids cannot become proof of a unique
     /// matching slot after the normalizer renumbers or drops them. Saved-text restore is absent.
     pub(crate) fn from_peer_raw(text: &str) -> Result<Project, String> {
-        Self::read_json(text, false, None, false, None, None).map(|(p, _)| p)
+        Self::read_json(text, false, None, false, None, None, false).map(|(p, _)| p)
     }
 
     /// Validates compatibility before typed decoding. Saved files may restore exact fields;
@@ -2139,6 +2222,7 @@ impl Project {
         normalize: bool,
         map_limit: Option<usize>,
         held: Option<Reach>,
+        defer_point_clouds: bool,
     ) -> Result<(Project, Named), String> {
         check_format(text, "project")?;
         let refused = |e: serde_json::Error| {
@@ -2199,11 +2283,16 @@ impl Project {
         // Maps imported from a project are read as it opens, and said as imported.
         let repair_notices = match (normalize, map_limit) {
             (false, _) => Vec::new(),
-            (true, None) => p.normalize_opened(),
-            (true, Some(_)) => p.repair(true, "while importing the maps"),
+            (true, None) => p.normalize_opened(defer_point_clouds),
+            (true, Some(_)) => p.repair(true, "while importing the maps", false),
         };
         p.read_notices =
             label_losses::notices_for_maps(text, &p, map_limit.is_some())?.into_iter().map(|(part, text)| (part, text.into())).collect();
+        // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
+        // reads them, the offline snapshots' (not when only the maps are imported).
+        let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none()).map(|a| &a.data);
+        let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
+        p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
         p.read_notices.extend(repair_notices);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system
         // in degrees or geocentric (its cell size would be read in the wrong units) or one this
@@ -2282,12 +2371,48 @@ impl Project {
     /// Opens a project file (a regular file within [`max_bytes`]; see `read_file`), resolving
     /// its relative paths against its folder.
     pub fn load(path: &Path) -> Result<Project, String> {
-        Self::load_within(path, None).map(|(p, _)| p)
+        Self::load_within(path, None, false).map(|(p, _)| p)
     }
 
     /// [`Project::load`], holding what the file names within `held`, as
     /// [`Project::from_json_within`].
-    pub(crate) fn load_within(path: &Path, held: Option<Reach>) -> Result<(Project, Named), String> {
+    pub(crate) fn load_within(path: &Path, held: Option<Reach>, defer_point_clouds: bool) -> Result<(Project, Named), String> {
+        Self::load_with_reader(path, held, defer_point_clouds, read_file)
+    }
+
+    /// Opens as usual, hashing the bytes being read for desktop recovery when the file
+    /// stays unchanged during that read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load_observed(
+        path: &Path,
+        held: Option<Reach>,
+        defer_point_clouds: bool,
+    ) -> Result<(Project, Named, Option<rustgis_data::provenance::FileStamp>), String> {
+        use std::io::{self, Read};
+        let mut stamp = None;
+        let (project, named) = Self::load_with_reader(path, held, defer_point_clouds, |path, max| {
+            let mut hash = rustgis_data::provenance::FileHash::default();
+            let (bytes, file, before) = read_file_and_handle(path, max, |reader, bytes, size| {
+                // Give the hashing reader the handle's size up front. Leave room for the
+                // EOF check so reading an unchanged file doesn't grow the parser buffer.
+                let capacity = usize::try_from(size.saturating_add(1)).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                bytes.try_reserve_exact(capacity).map_err(io::Error::other)?;
+                hash.track(reader).read_to_end(bytes)
+            })?;
+            if read_revision_matches(&file, &before, bytes.len() as u64) {
+                stamp = hash.stamp(&before);
+            }
+            Ok(bytes)
+        })?;
+        Ok((project, named, stamp))
+    }
+
+    fn load_with_reader(
+        path: &Path,
+        held: Option<Reach>,
+        defer_point_clouds: bool,
+        read: impl FnOnce(&Path, u64) -> Result<Vec<u8>, String>,
+    ) -> Result<(Project, Named), String> {
         let max = max_bytes();
         // Past the limit: said with its size and the limit here, before anything is read.
         if let Ok(meta) = std::fs::metadata(path)
@@ -2315,10 +2440,10 @@ impl Project {
                 limit_said(max)
             ));
         }
-        let bytes = read_file(path, max)?;
+        let bytes = read(path, max)?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
-        Self::read_json(&text, true, dir.as_deref(), true, None, held)
+        Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds)
     }
 }
 
@@ -2358,6 +2483,21 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// Reading stops a byte past `max`, so a file growing as it is read can't exhaust memory either.
 pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    read_file_and_handle(path, max, |mut reader, bytes, _| reader.read_to_end(bytes)).map(|(bytes, _, _)| bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_revision_matches(file: &std::fs::File, before: &std::fs::Metadata, size: u64) -> bool {
+    use crate::observe::FileRevision;
+    before.len() == size && FileRevision::of(before).is_some_and(|before| before.matches_handle(file))
+}
+
+fn read_file_and_handle(
+    path: &Path,
+    max: u64,
+    read: impl FnOnce(std::io::Take<&std::fs::File>, &mut Vec<u8>, u64) -> std::io::Result<usize>,
+) -> Result<(Vec<u8>, std::fs::File, std::fs::Metadata), String> {
+    use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} isn't a file", path.display()));
@@ -2370,12 +2510,19 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     }
     let mut bytes = Vec::new();
     let file = rustgis_data::provenance::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    (&file).take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} isn't a file", path.display()));
+    }
+    if meta.len() > max {
+        return Err(too_large());
+    }
+    read((&file).take(max.saturating_add(1)), &mut bytes, meta.len()).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
     rustgis_data::provenance::buffer(path, &file, &bytes);
-    Ok(bytes)
+    Ok((bytes, file, meta))
 }
 
 fn empty_map() -> &'static Map {
@@ -2643,7 +2790,7 @@ pub(crate) struct ReadNotice {
 }
 
 impl ReadNotice {
-    fn loss(code: LossCode, text: NoticeText) -> Self {
+    pub(crate) fn loss(code: LossCode, text: NoticeText) -> Self {
         ReadNotice { text, loss: Some(code) }
     }
 
@@ -3100,6 +3247,7 @@ impl Durable for Project {
     fn prepare(&self, p: &mut Prepare<'_>) {
         let Self {
             first_layer: _,
+            removed_shared_keys: _,
             read_notices: _,
             styles_unread: _,
             halos_unread: _,
@@ -3325,6 +3473,25 @@ mod limit_tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_same_size_rewrite_invalidates_the_read_revision() {
+        let path = std::env::temp_dir().join(format!("rustgis-project-rewrite-{}.rgis", std::process::id()));
+        std::fs::write(&path, b"original").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let before = file.metadata().unwrap();
+        assert!(read_revision_matches(&file, &before, 8));
+
+        std::fs::write(&path, b"modified").unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.set_modified(before.modified().unwrap() - std::time::Duration::from_secs(60)).unwrap();
+        drop(writer);
+        assert_eq!(file.metadata().unwrap().len(), 8);
+        assert!(!read_revision_matches(&file, &before, 8));
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// A quarter of the memory, at 5 bytes a byte of project: a twentieth of it, from 512 MiB to
     /// 4 GiB; 512 MiB where the memory isn't known (the browser).

@@ -19,6 +19,7 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, 
 
 use crate::{View, paint, point_marks, text};
 
+mod anchor;
 mod chart;
 mod colorbar;
 mod coverage;
@@ -37,6 +38,8 @@ mod swatch;
 mod table;
 mod textbox;
 
+pub use anchor::{Anchored, anchored_at, anchored_hidden, anchored_hidden_notice};
+pub use anchor::{anchor_at_page, anchored_page, with_anchors};
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
@@ -246,6 +249,8 @@ fn render_page(
     region: Option<[f64; 4]>,
 ) -> Result<(Pixmap, PagePending), String> {
     let _budget = legend_budget();
+    let placed = with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let revisions = archive_revisions(layout, maps);
     let mut source_error = None;
     let result = if wait_shadows {
@@ -301,6 +306,8 @@ pub fn render_drawing(
     info: &PageInfo,
 ) -> Result<(crate::vector::Drawing, Vec<(u32, String)>), String> {
     let _budget = legend_budget();
+    let placed = with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let revisions = archive_revisions(layout, maps);
     let mut source_error = None;
     let result = render_drawing_inner(layout, maps, dpi, info, &mut source_error);
@@ -385,6 +392,11 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
 /// draws past that box does (an outline, a background). A scale bar's labels reach past its box by
 /// what only drawing it tells, so one within its picture's first margin of the page counts.
 pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
+    // An anchored element's box isn't where it is drawn (#3925): on a page placed by `with_anchors`
+    // its box is, and carries no anchor; on another it is taken to ink the page, as its frame decides.
+    if e.anchor.is_some() {
+        return true;
+    }
     let (w, h) = (layout.width, layout.height);
     let reach = match e.kind {
         ElementKind::ScaleBar { .. } => f64::from(picture_margin(e, 1.0)),
@@ -1033,6 +1045,7 @@ fn draw_page(
                 fit,
                 show_layer_names,
                 class_labels,
+                hidden_classes,
                 show_counts,
                 subtitle,
                 sizes,
@@ -1078,6 +1091,7 @@ fn draw_page(
                         one_row: *one_row,
                         labels,
                         class_labels,
+                        hidden_classes,
                         counts: show_counts.shown().then(|| Counts {
                             env,
                             streamed: counted.iter().find(|(id, _)| *id == e.id).map_or(&[][..], |(_, c)| c.as_slice()),
@@ -1485,6 +1499,8 @@ fn legend_pin_map() -> Map {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
@@ -1580,6 +1596,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            hidden_classes: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -1767,6 +1784,10 @@ pub(crate) fn pin_mismatches(what: &str, got: &[(String, u64)], pinned: &[u64]) 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "layout/anchor_tests.rs"]
+mod anchor_tests;
 
 #[cfg(test)]
 #[path = "layout/extent_tests.rs"]

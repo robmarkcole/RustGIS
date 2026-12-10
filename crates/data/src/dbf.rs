@@ -27,6 +27,27 @@ impl DbfEncoding {
         }
     }
 
+    /// Decode a streamed character field and detect replacements in the same pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decode_reported<'a>(
+        &self,
+        bytes: &'a [u8],
+        decoder: &dyn shapefile::dbase::Encoding,
+    ) -> (std::borrow::Cow<'a, str>, bool) {
+        match self {
+            Self::Standard(encoding) if *encoding != rs::UTF_8 => {
+                let (text, _, malformed) = encoding.decode(bytes);
+                (text, malformed && !bytes.is_ascii())
+            }
+            // Preserve a leading U+FEFF, and distinguish invalid bytes from a literal U+FFFD.
+            Self::Standard(_) | Self::Utf8 => match std::str::from_utf8(bytes) {
+                Ok(text) => (text.into(), false),
+                Err(_) => (String::from_utf8_lossy(bytes), true),
+            },
+            Self::Oem(_) => (decoder.decode(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes)), false),
+        }
+    }
+
     /// Whether `text` holds bytes this encoding can't read. Its decoder puts U+FFFD in place of
     /// them without a word, so the read counts them itself ([`not_utf8`]). It asks the decoder
     /// `dbase` calls, so a count is of the values that were replaced. A DOS page gives every
@@ -320,22 +341,30 @@ fn retype_columns(dbf: &mut [u8], from: u8, to: u8) -> Vec<usize> {
 /// dBASE's reader gives every record the header counts, one for each shape: it passes over a
 /// deleted record, which would pair every later shape with the next record. Only the records the
 /// header counts that the file holds are looked at.
-pub(crate) fn take_deleted(dbf: &mut [u8]) -> Vec<usize> {
+pub(crate) fn take_deleted(dbf: &mut [u8], allowance: usize, too_large: impl FnOnce() -> crate::DataError) -> crate::Result<Vec<usize>> {
     let le16 = |at: usize| Some(usize::from(u16::from_le_bytes([*dbf.get(at)?, *dbf.get(at + 1)?])));
-    let (Some(header_len), Some(record_len)) = (le16(8), le16(10)) else { return Vec::new() };
+    let (Some(header_len), Some(record_len)) = (le16(8), le16(10)) else { return Ok(Vec::new()) };
     let count = dbf.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_le_bytes);
     if record_len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Some(body) = dbf.get_mut(header_len..) else { return Vec::new() };
+    let Some(body) = dbf.get_mut(header_len..) else { return Ok(Vec::new()) };
+    let rows = usize::try_from(count).unwrap_or(usize::MAX);
+    let marked = body.chunks_exact(record_len).take(rows).filter(|record| record.first() == Some(&b'*')).count();
+    if crate::memory::allocation_block(marked.saturating_mul(size_of::<usize>())) > allowance {
+        return Err(too_large());
+    }
     let mut deleted = Vec::new();
-    for (k, record) in body.chunks_exact_mut(record_len).take(usize::try_from(count).unwrap_or(usize::MAX)).enumerate() {
-        if let Some(flag) = record.first_mut().filter(|f| **f == b'*') {
-            *flag = b' ';
-            deleted.push(k);
+    if marked != 0 {
+        deleted.try_reserve_exact(marked).map_err(|_| crate::DataError::Format("not enough memory for deleted dBASE records".into()))?;
+        for (k, record) in body.chunks_exact_mut(record_len).take(rows).enumerate() {
+            if let Some(flag) = record.first_mut().filter(|f| **f == b'*') {
+                *flag = b' ';
+                deleted.push(k);
+            }
         }
     }
-    deleted
+    Ok(deleted)
 }
 
 /// A column of a `.dbf` as its header describes it: its name's bytes (up to the first NUL),
@@ -412,12 +441,6 @@ fn column_descriptors(dbf: &[u8], header_len: usize) -> Option<Vec<Column>> {
 fn column_descriptor(d: &[u8]) -> Option<Column> {
     let name = d.get(..11)?.split(|b| *b == 0).next()?.to_vec();
     Some(Column { name, ty: *d.get(11)?, len: *d.get(16)?, decimals: *d.get(17)? })
-}
-
-/// The generated descriptors precede the first record even if the writer's header length wrapped.
-pub(crate) fn written_declarations(dbf: &[u8], count: usize) -> Option<Vec<Column>> {
-    let end = count.checked_mul(32)?.checked_add(32)?;
-    dbf.get(32..end)?.as_chunks::<32>().0.iter().map(|d| column_descriptor(d)).collect()
 }
 
 impl Column {

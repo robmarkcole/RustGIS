@@ -54,29 +54,50 @@ pub(super) fn hidden() -> Symbol {
 pub(super) fn turns_by_field(sym: Node) -> bool {
     sym.attribute("type") == Some("marker")
         && std::iter::once(sym)
-            .chain(sym.children().filter(|c| c.has_tag_name("layer")).take(64))
+            // The layers `read` keeps: a marker's bottom MAX_STROKES enabled ones.
+            .chain(sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(MAX_STROKES))
             .any(|n| active_properties(n).into_iter().any(|(name, p)| name == "angle" && field_angle(p).is_some()))
 }
 
 /// The symbol `sym` (a `<symbol>` element), its sizes at the reference scale `reference` where
 /// they are in map units. `turned`: the layer's markers turn by a field, so a marker symbol that
-/// doesn't is drawn as a mark that keeps still.
-pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str, report: &mut Report) -> Converted {
+/// doesn't is drawn as a mark that keeps still. `levels`: the renderer draws in symbol levels, so
+/// a marker layer's pass is its mark's level (QGIS ignores passes otherwise).
+pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
     // line's) is see-through.
     let seen = report.noted(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
     let unit = sym.attribute("outputUnit");
-    let layers: Vec<(Node, Props)> = sym
-        .children()
-        .filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
-        .take(64)
-        .map(|l| (l, settings(l, unit)))
-        .collect();
     // A marker symbol's angle from a field turns the layer's markers; its size, colours, outline
     // width and other angles become expressions; other data-defined settings are noted.
     let is_marker = !matches!(sym.attribute("type"), Some("fill") | Some("line"));
+    let enabled = || sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
+    // A marker keeps its bottom MAX_STROKES layers (a layer it can't draw takes its place among
+    // them): the rest set nothing, neither its look nor its data-defined settings. A line or fill
+    // symbol reads its bottom 64, then keeps as many strokes or fills as a layer holds.
+    let keep = if is_marker { MAX_STROKES } else { 64 };
+    let total = enabled().count();
+    if total > keep {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!(
+                "{} symbol layers past the first {keep} ({} left out)",
+                if is_marker {
+                    "marker"
+                } else if sym.attribute("type") == Some("line") {
+                    "line"
+                } else {
+                    "fill"
+                },
+                total - keep
+            ),
+        );
+    }
+    let layers: Vec<(Node, Props)> = enabled().take(keep).map(|l| (l, settings(l, unit))).collect();
     let mut rotation = None;
     let mut by = SymbolBy::default();
     // The size (in points) of the layer whose size expression was taken.
@@ -124,10 +145,28 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, layer: &str,
     }
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, layer, report),
-        Some("line") => line(&layers, reference, layer, report),
-        _ => marker(&layers, reference, turned && rotation.is_none(), layer, report),
+        Some("line") => line(&layers, reference, levels, layer, report),
+        _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
+    let data_colours = by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some();
+    // A lone marker a mark only to keep its symbol level, whose colours an expression sets: the
+    // symbol itself at level 0 (said), which takes them as a plain marker does.
+    if is_marker
+        && data_colours
+        && let [only] = out.strokes.as_slice()
+        && only.level.unwrap_or(0) > 0
+        && only.offset == 0.0
+        && only.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0 && k.rotate)
+    {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "a marker's symbol level above 0, where an expression sets its colours: drawn as the plain marker, at level 0",
+        );
+        out.strokes.clear();
+    }
     let drawn_as_marks = is_marker && !out.strokes.is_empty();
     // Marks keep their own colours and outlines.
     if drawn_as_marks && (by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some()) {
@@ -321,7 +360,14 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
     // legend shows (a pattern's as a tint of it).
     let mut stack: Vec<FillLayer> = Vec::new();
     let num = |p: &Props, k: &str| prop(p, k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+    // The fill colour as the fills kept left it: fills past the first MAX_FILLS set none of it (a
+    // layer that crosses the cap keeps its first fills but not its colour, unless no layer before
+    // it set one). Outlines aren't fills, so every layer's outline still counts.
+    let mut kept = fill;
     for (l, p) in layers {
+        if stack.len() <= crate::fills::MAX_FILLS {
+            kept = fill;
+        }
         match l.attribute("class").unwrap_or_default() {
             "SimpleFill" => {
                 let c = prop(p, "color").and_then(color).unwrap_or(none);
@@ -372,7 +418,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             }
             // Hatch lines: its line's colour and width, its angle and spacing.
             "LinePatternFill" => {
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, layer, report));
+                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, false, layer, report));
                 // QGIS 3 saves it as `angle`, QGIS 2 as `lineangle`.
                 let angle = num(p, "angle").or(num(p, "lineangle")).unwrap_or(45.0);
                 // QGIS's default: 5 mm apart.
@@ -400,7 +446,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             }
             // Markers on a grid: its marker, its spacing and shifted rows and columns.
             "PointPatternFill" => {
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, layer, report));
+                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, false, layer, report));
                 let m = sub.as_ref().map_or_else(
                     || Symbol {
                         fill: Rgba::rgb(0, 0, 0),
@@ -437,7 +483,10 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
             }
             class @ ("SVGFill" | "RasterFill" | "RandomMarkerFill") => {
                 // The pattern's own symbol's colour, as a tint over what's below.
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, layer, &mut Report::default()));
+                let sub = l
+                    .children()
+                    .find(|c| c.has_tag_name("symbol"))
+                    .map(|s| read(s, reference, false, false, layer, &mut Report::default()));
                 let c = sub.map(|s| if s.symbol.stroke.a() > 0 && s.symbol.fill.a() == 0 { s.symbol.stroke } else { s.symbol.fill });
                 if let Some(c) = c.or_else(|| prop(p, "color").and_then(color)) {
                     fill = Some(tint(c));
@@ -454,8 +503,14 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
         stack.clear();
     }
     if stack.len() > crate::fills::MAX_FILLS {
-        report.skipped(layer, format!("fills past the first {}", crate::fills::MAX_FILLS));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("fills past the first {} ({} left out)", crate::fills::MAX_FILLS, stack.len() - crate::fills::MAX_FILLS),
+        );
         stack.truncate(crate::fills::MAX_FILLS);
+        fill = kept.or(fill);
     }
     let symbol =
         Symbol { fill: fill.unwrap_or(none), stroke: stroke.unwrap_or(none), stroke_width: width, size: 0.0, marker: Marker::Circle };
@@ -483,7 +538,22 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
         if !gradient {
             report.approximated(layer, "gradient fills' colour ramps other than gradients, drawn from their first colour to their last");
         }
-        let stops = if gradient { ramp_stops(prop(r, "stops").unwrap_or_default()) } else { Stops::default() };
+        let stops = if gradient {
+            let read = read_gradient_stops(prop(r, "stops").unwrap_or_default(), crate::fills::MAX_STOPS);
+            if read.unread > 0 {
+                report.skipped(layer, format!("{} of a gradient fill's colour ramp stops, which don't read", read.unread));
+            }
+            if read.stops.len() > crate::fills::MAX_STOPS {
+                report.skipped(layer, format!("gradient fills' colour ramp stops past the first {}", crate::fills::MAX_STOPS));
+            }
+            // Its colour model, or one a stop sets for its own interval: blended in RGB.
+            if prop(r, "spec").is_some_and(|m| m.trim() != "rgb") || read.other_model > 0 {
+                report.approximated(layer, "gradient fills' colour ramps, blended in RGB rather than their colour model");
+            }
+            Stops::new(read.stops)
+        } else {
+            Stops::default()
+        };
         match (prop(r, "color1").and_then(color), prop(r, "color2").and_then(color)) {
             (Some(a), Some(b)) => (a, b, stops, gradient && prop(r, "discrete") == Some("1")),
             _ => (two.0, two.1, Stops::default(), false),
@@ -539,17 +609,43 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
     (first, FillLayer { color: None, pattern }.clamped().pattern)
 }
 
+/// What [`read_gradient_stops`] read of a gradient's `stops`.
+pub(super) struct GradientStops {
+    /// The valid stops, up to one more than asked for.
+    pub stops: Vec<Stop>,
+    /// Entries that don't read as a stop (no position, or no colour), among those looked at.
+    pub unread: usize,
+    /// Valid stops whose interval QGIS blends in a colour model of its own other than RGB.
+    pub other_model: usize,
+}
+
 /// A QGIS gradient ramp's `stops`: `position;colour` pairs split by colons (a colour may carry
-/// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it).
-fn ramp_stops(stops: &str) -> Stops {
-    // Each stop read as it ends, so only valid ones count towards what a fill keeps (and one
-    // more, to tell it has more), however many entries before them aren't.
+/// its own colon, in `…,rgb:0.2,0.4,…`, and a stop its colour spec and direction after it). The
+/// valid ones, up to one more than `most` (so a caller can tell there were more), with the
+/// entries that don't read and the stops blended in another colour model than RGB counted.
+pub(super) fn read_gradient_stops(stops: &str, most: usize) -> GradientStops {
+    // Each stop read as it ends, so only valid ones count towards what is kept (and one more,
+    // to tell it has more), however many entries before them aren't.
     let parse = |s: &str| {
         let mut f = s.split(';');
         let at = f.next()?.trim().parse::<f32>().ok().filter(|a| a.is_finite())?;
-        Some(Stop { at, color: color(f.next()?)? })
+        let stop = Stop { at, color: color(f.next()?)? };
+        let other = f.next().map(str::trim).is_some_and(|m| !m.is_empty() && m != "rgb");
+        Some((stop, other))
     };
-    let mut valid: Vec<Stop> = Vec::new();
+    let mut read = GradientStops { stops: Vec::new(), unread: 0, other_model: 0 };
+    let take = |read: &mut GradientStops, s: Option<String>| {
+        let Some(s) = s.filter(|s| !s.trim().is_empty()) else { return };
+        match parse(&s) {
+            // Past the stops kept, only those that don't read are counted.
+            Some(_) if read.stops.len() > most => {}
+            Some((stop, other)) => {
+                read.other_model += usize::from(other);
+                read.stops.push(stop);
+            }
+            None => read.unread += 1,
+        }
+    };
     let mut current: Option<String> = None;
     for part in stops.split(':') {
         // A new stop starts with its position and a semicolon; anything else goes on the last.
@@ -560,19 +656,34 @@ fn ramp_stops(stops: &str) -> Stops {
                 last.push_str(part);
             }
             _ => {
-                valid.extend(current.take().as_deref().and_then(parse));
-                if valid.len() > crate::fills::MAX_STOPS {
-                    break;
-                }
+                take(&mut read, current.take());
                 current = Some(part.to_string());
             }
         }
     }
-    valid.extend(current.as_deref().and_then(parse));
-    Stops::new(valid)
+    take(&mut read, current);
+    read
 }
 
-fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
+/// A symbol layer's level (QGIS's pass), where it gives one QGIS reads as a number; past the last
+/// level, the last, said so, where the layer is drawn in levels (none kept where it isn't).
+fn pass_of(l: Node, levels: bool, layer: &str, report: &mut Report) -> Option<u8> {
+    let read = l.attribute("pass")?.trim().parse::<u32>().ok()?;
+    if !levels && read > u32::from(u8::MAX) {
+        return None;
+    }
+    if read > u32::from(u8::MAX) {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "symbol levels past 255: drawn at level 255, together, so their order among themselves is lost",
+        );
+    }
+    Some(read.min(u32::from(u8::MAX)) as u8)
+}
+
+fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &str, report: &mut Report) -> Converted {
     let mut strokes = Vec::new();
     for (l, p) in layers {
         match l.attribute("class").unwrap_or_default() {
@@ -582,7 +693,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                 if style == "no" || c.a() == 0 {
                     continue;
                 }
-                let pass = l.attribute("pass").and_then(|v| v.trim().parse::<u8>().ok());
+                let pass = pass_of(*l, levels, layer, report);
                 let width = size(p, "line_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4);
                 strokes.push(
                     LineStroke {
@@ -607,13 +718,18 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                     .clamped(),
                 );
             }
-            class @ ("MarkerLine" | "HashLine") => strokes.extend(along(*l, p, class == "HashLine", reference, layer, report)),
+            class @ ("MarkerLine" | "HashLine") => strokes.extend(along(*l, p, class == "HashLine", reference, levels, layer, report)),
             "ArrowLine" => report.skipped(layer, "arrow lines"),
             other => report.skipped(layer, format!("{other} line symbol layers")),
         }
     }
     if strokes.len() > MAX_STROKES {
-        report.skipped(layer, format!("line strokes past the first {MAX_STROKES}"));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("line strokes past the first {MAX_STROKES} ({} left out)", strokes.len() - MAX_STROKES),
+        );
         strokes.truncate(MAX_STROKES);
     }
     // The symbol's line: the top stroke.
@@ -630,7 +746,15 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
 
 /// A marker line (`hash` false) or hashed line as strokes of markers or hash marks along the line:
 /// one for each layer of the symbol it places, bottom first, all at its places.
-fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, layer: &str, report: &mut Report) -> Vec<LineStroke> {
+fn along(
+    l: Node,
+    p: &[(String, String)],
+    hash: bool,
+    reference: Option<f64>,
+    levels: bool,
+    layer: &str,
+    report: &mut Report,
+) -> Vec<LineStroke> {
     let num = |k: &str| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let at = placements(p, layer, report);
     if at.is_empty() {
@@ -657,13 +781,22 @@ fn along(l: Node, p: &[(String, String)], hash: bool, reference: Option<f64>, la
         ..LineMarkers::default()
     };
     let across = offset(p, "offset", reference, layer, report).unwrap_or(0.0);
-    let pass = l.attribute("pass").and_then(|v| v.trim().parse::<u8>().ok());
+    let pass = pass_of(l, levels, layer, report);
     let Some(sym) = l.children().find(|c| c.has_tag_name("symbol")) else { return Vec::new() };
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
     let fade = |c: Rgba| c.with_alpha((f32::from(c.a()) * alpha).round() as u8);
     let unit = sym.attribute("outputUnit");
     let mut out = Vec::new();
-    for sub in sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(MAX_STROKES) {
+    let subs = || sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
+    if subs().nth(MAX_STROKES).is_some() {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            format!("marker line symbol layers past the first {MAX_STROKES} ({} left out)", subs().count() - MAX_STROKES),
+        );
+    }
+    for sub in subs().take(MAX_STROKES) {
         if data_defined_on(sub) {
             report.skipped(layer, "data-defined symbol settings (from fields or expressions)");
         }
@@ -823,7 +956,7 @@ fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, l
 }
 
 /// `still`: the layer's markers turn by a field, but this symbol's don't.
-fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: &str, report: &mut Report) -> Converted {
+fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
     let mut symbol = hidden();
     // Each layer as a mark, bottom first: drawn as marks when one alone (the symbol) can't say it.
     let mut marks: Vec<LineStroke> = Vec::new();
@@ -867,10 +1000,14 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         let angle = prop(p, "angle").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(0.0);
         let (x, y) = point_offset(p, (sz, sz * aspect), reference, layer, report);
         let drawn_outline = outline.filter(|_| prop(p, "outline_style") != Some("no") && width > 0.0);
+        // Its symbol level, for a layer drawn in levels (QGIS's pass: 0 where it has none, or none
+        // QGIS reads as a number; past the last level, the last).
+        let pass = levels.then(|| pass_of(*l, true, layer, report).unwrap_or(0));
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),
             offset: y,
+            level: pass,
             markers: Some(LineMarkers {
                 mark: LineMark::Marker(shape),
                 size: sz,
@@ -894,10 +1031,13 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, layer: 
         };
     }
     // One layer, centred and upright, is the symbol itself (drawn the quickest); more, or one shifted
-    // or turned, are marks, as is one that keeps still where the layer's markers turn.
+    // or turned, are marks, as is one that keeps still where the layer's markers turn, and one at a
+    // symbol level above 0 (a lone marker draws at level 0).
     let alone = !still
         && marks.len() <= 1
-        && marks.iter().all(|m| m.offset == 0.0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
+        && marks
+            .iter()
+            .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
     Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
 }

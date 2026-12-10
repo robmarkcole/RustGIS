@@ -19,12 +19,13 @@
 //! </PAMDataset>
 //! ```
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use roxmltree::ParsingOptions;
 
 /// Largest sidecar read (16 MiB): real ones hold a few histograms at most.
-const MAX_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_BYTES: u64 = 16 << 20;
 /// Most bands described.
 const MAX_BANDS: usize = 65_536;
 /// Most class names read for a band: one for each value of a 16-bit band.
@@ -52,7 +53,9 @@ pub struct PamBand {
     /// The band's number, from 1.
     pub band: usize,
     pub description: Option<String>,
+    pub(crate) colour: Option<BandColour>,
     pub nodata: Option<f64>,
+    pub(crate) nodata_exact: Option<super::Exact>,
     pub stats: Option<Stats>,
     /// The names of the band's classes, by value (GDAL's category names): `categories[v]` names
     /// value `v`, and is empty when that value has none. Empty when the band names no class.
@@ -62,12 +65,110 @@ pub struct PamBand {
     pub from_table: bool,
     /// The band's central wavelength in nanometres, when the file gives one ([`wavelength_nm`]).
     pub wavelength: Option<f64>,
+    /// The band's scale and offset, as the file gives them (GDAL's `role="scale"` and
+    /// `role="offset"` items, or a sidecar's `<Scale>` and `<Offset>`): a stored value `v` means
+    /// `v × scale + offset`. `None` when the file gives none.
+    pub scale: Option<f64>,
+    pub offset: Option<f64>,
+    /// Whether the band's scale or offset isn't a number: both are then `None`, and the band keeps
+    /// its stored values, even where an earlier document (the file's own tag) gave it a scale.
+    pub scale_refused: bool,
+}
+
+impl PamBand {
+    pub(crate) fn accepts_colour(&self, colour: &super::ColorHint, palette: bool, alpha: Option<usize>) -> bool {
+        match self.colour {
+            Some(BandColour::Gray) => self.band == 1 && !palette && matches!(colour, super::ColorHint::Gray | super::ColorHint::GrayAlpha),
+            Some(BandColour::Alpha) => Some(self.band) == alpha,
+            Some(BandColour::Palette) => self.band == 1 && palette,
+            Some(BandColour::Rgb(_)) => Some(self.band) != alpha,
+            Some(BandColour::Undefined) => true,
+            None => false,
+        }
+    }
+
+    pub fn rgb_channel(&self) -> Option<super::RgbChannel> {
+        match self.colour {
+            Some(BandColour::Rgb(channel)) => Some(channel),
+            _ => None,
+        }
+    }
+
+    /// Whether the band gives a scale or an offset at all, even one that changes nothing: a later
+    /// document's (a sidecar's) replaces an earlier one's (the file's tag) for the band, as GDAL's
+    /// sidecar overrides the file, and a scale of 1 with an offset of 0 says the values are as
+    /// stored.
+    /// A pair refused as not a number ([`PamBand::scale_refused`]) gives one: the stored values.
+    pub fn gives_scale(&self) -> bool {
+        self.scale.is_some() || self.offset.is_some() || self.scale_refused
+    }
+
+    /// The band's scale and offset, when it gives one that changes its values (not a scale of 1
+    /// with an offset of 0). A missing scale is 1, a missing offset 0.
+    pub fn scaling(&self) -> Option<Scaling> {
+        let s = Scaling { scale: self.scale.unwrap_or(1.0), offset: self.offset.unwrap_or(0.0) };
+        (self.scale.is_some() || self.offset.is_some()).then_some(s).filter(|s| s.changes())
+    }
+}
+
+/// A band's scale and offset: a stored value `v` means `v × scale + offset` (GDAL's definition).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scaling {
+    pub scale: f64,
+    pub offset: f64,
+}
+
+impl Scaling {
+    /// Whether it changes a value: not a scale of 1 with an offset of 0.
+    pub fn changes(&self) -> bool {
+        self.scale != 1.0 || self.offset != 0.0
+    }
+
+    /// Why it can't be applied, if it can't: a scale or offset that isn't a finite number, or a
+    /// scale of 0, which would turn every value into the offset.
+    pub fn refused(&self) -> Option<&'static str> {
+        if !(self.scale.is_finite() && self.offset.is_finite()) {
+            Some("its scale or offset isn't a finite number")
+        } else if self.scale == 0.0 {
+            Some("its scale is 0, which would make every value its offset")
+        } else {
+            None
+        }
+    }
+
+    /// `stored` scaled, as `f32`, and whether `f32` holds it, by the rule the Zarr reader counts
+    /// with: a whole number (`whole`) is held when unscaling its `f32` gives it back; a float
+    /// states no more precision than `f32` holds, so it is counted only when scaling takes it out
+    /// of `f32`'s range (overflowing to infinity, or a nonzero value to 0).
+    pub fn apply(&self, stored: f32, whole: bool) -> (f32, bool) {
+        let x = f64::from(stored) * self.scale + self.offset;
+        let f = x as f32;
+        let held = if stored.is_finite() && f.is_infinite() {
+            false
+        } else if whole && self.scale != 0.0 {
+            ((f64::from(f) - self.offset) / self.scale).round() == f64::from(stored)
+        } else {
+            !(f == 0.0 && x != 0.0)
+        };
+        (f, held)
+    }
+
+    /// `text` for a notice: "scaled by 0.1", "scaled by 0.01 plus 273.15", "offset by -5".
+    pub fn describe(&self) -> String {
+        match (self.scale != 1.0, self.offset != 0.0) {
+            (true, true) => format!("scaled by {} plus {}", self.scale, self.offset),
+            (true, false) => format!("scaled by {}", self.scale),
+            _ => format!("offset by {}", self.offset),
+        }
+    }
 }
 
 /// What a sidecar says about a raster's bands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pam {
     pub bands: Vec<PamBand>,
+    pub(crate) crs: Option<super::Crs>,
+    pub(crate) transform: Option<super::GeoTransform>,
     /// What [`parse`] or [`parse_gdal_metadata`] left out or cut, one line a kind with a count,
     /// for the caller to say (AGENTS.md, Never silent). Empty when the document is read whole.
     pub lost: crate::loss::Notes,
@@ -80,14 +181,44 @@ pub const GDAL_METADATA: &str = "its GDAL metadata";
 pub const SIDECAR: &str = "its .aux.xml sidecar";
 
 impl Pam {
+    /// A TIFF or other raster must already represent grey, alpha and palette roles in its
+    /// pixel layout. PAM cannot change that layout.
+    pub fn unapplied_colours(&self, colour: &super::ColorHint, palette: bool, bands: usize, from: &str) -> Option<crate::loss::Note> {
+        let alpha = colour.alpha(bands).map(|(index, _)| index + 1);
+        let mut unapplied = self.bands.iter().filter(|band| band.colour.is_some() && !band.accepts_colour(colour, palette, alpha));
+        let first = unapplied.next()?.band;
+        let count = 1 + unapplied.count();
+        Some(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedValue,
+            format!(
+                "{from}: {count} band colour interpretation(s) disagree with the raster's layout (starting with band {first}) and are left out"
+            ),
+        ))
+    }
+
     /// A document that names nothing, with the reason it was left out.
     pub fn losing(why: String) -> Pam {
-        Pam { bands: Vec::new(), lost: vec![why].into() }
+        Pam { lost: vec![crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, why)].into(), ..Pam::default() }
     }
 
     /// The band numbered `band` (from 1).
     pub fn band(&self, band: usize) -> Option<&PamBand> {
         self.bands.iter().find(|b| b.band == band)
+    }
+
+    /// What says, with [`crate::loss::LossCode::DroppedScale`], that the scales and offsets this
+    /// document gives the bands from 1 to `bands` aren't applied, as `from`'s ([`GDAL_METADATA`],
+    /// [`SIDECAR`]): for a raster whose values are read as stored, such as a file drawn in place
+    /// as tiles. `None` when it gives none that changes the values.
+    pub fn not_applied(&self, bands: usize, from: &str) -> Option<crate::loss::Note> {
+        let items: usize = self
+            .bands
+            .iter()
+            .filter(|b| (1..=bands).contains(&b.band))
+            .filter_map(PamBand::scaling)
+            .map(|s| usize::from(s.scale != 1.0) + usize::from(s.offset != 0.0))
+            .sum();
+        (items > 0).then(|| not_applied_note(from, items))
     }
 
     /// The no-data value the bands that give one agree on. A raster holds one no-data value for
@@ -98,10 +229,39 @@ impl Pam {
 
     /// [`Pam::nodata`] of the bands from 1 to `bands`: those a raster of `bands` bands has.
     pub fn nodata_within(&self, bands: usize) -> Option<f64> {
-        let mut values = self.bands.iter().filter(|b| (1..=bands).contains(&b.band)).filter_map(|b| b.nodata);
-        let first = values.next()?;
-        values.all(|v| v == first).then_some(first)
+        self.exact_nodata_within(bands).map(super::Exact::wide)
     }
+
+    pub(crate) fn exact_nodata_within(&self, bands: usize) -> Option<super::Exact> {
+        let mut values = self
+            .bands
+            .iter()
+            .filter(|b| (1..=bands).contains(&b.band))
+            .filter_map(|b| b.nodata.map(|value| b.nodata_exact.filter(|v| v.wide() == value).unwrap_or(super::Exact::Float(value))));
+        let first = values.next()?;
+        values.all(|v| first.same(v)).then_some(first)
+    }
+
+    /// The TIFF's own usable value takes precedence over the sidecar.
+    pub(crate) fn tiff_nodata(pam: Option<&Self>, inline: Option<super::Exact>, bands: usize) -> Option<super::Exact> {
+        inline
+            .filter(|v| v.wide().is_finite())
+            .or_else(|| pam.filter(|p| p.nodata_bands_within(bands) == bands).and_then(|p| p.exact_nodata_within(bands)))
+            .or(inline)
+    }
+
+    pub(crate) fn nodata_bands_within(&self, bands: usize) -> usize {
+        self.bands.iter().filter(|b| (1..=bands).contains(&b.band) && b.nodata.is_some()).count()
+    }
+}
+
+/// The notice that `items` scales or offsets (a scale and an offset that change the values being
+/// one each) from `from` aren't applied, with [`crate::loss::LossCode::DroppedScale`].
+pub(crate) fn not_applied_note(from: &str, items: usize) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedScale,
+        format!("{from}: {items} scale or offset(s) not applied: the values are as stored"),
+    )
 }
 
 /// GDAL's item for a band's central wavelength, in micrometres (its `IMAGERY` metadata domain,
@@ -222,11 +382,148 @@ fn mdi_text<'a>(node: roxmltree::Node<'a, '_>, key: &str) -> Option<&'a str> {
         .find(|t| !t.trim().is_empty())
 }
 
+/// Which adjacent name supplied the metadata for a displayed TIFF.
+#[derive(Clone, Copy, Debug)]
+enum Candidate {
+    Appended,
+    Replaced,
+}
+
+impl Candidate {
+    const ORDER: [Self; 2] = [Self::Appended, Self::Replaced];
+
+    fn path(self, image: &Path) -> PathBuf {
+        match self {
+            Self::Appended => {
+                let mut name = image.as_os_str().to_owned();
+                name.push(".aux.xml");
+                PathBuf::from(name)
+            }
+            Self::Replaced => image.with_extension("aux.xml"),
+        }
+    }
+}
+
 /// The sidecars GDAL would read for `path`: `x.tif.aux.xml`, then `x.aux.xml`.
 pub fn sidecar_paths(path: &Path) -> Vec<PathBuf> {
-    let mut long = path.as_os_str().to_owned();
-    long.push(".aux.xml");
-    vec![PathBuf::from(long), path.with_extension("aux.xml")]
+    Candidate::ORDER.into_iter().map(|candidate| candidate.path(path)).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    revision: Result<Revision, String>,
+    selected: Option<std::sync::Arc<PathBuf>>,
+    parsed: Option<std::sync::Arc<Pam>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Snapshot {
+    /// Resolves the adjacent names once, with the filesystem revision checked around parsing.
+    /// If the initial revision is unavailable, the whole-file reader can still report and use
+    /// what it read. Later reads which must pair with those pixels require a verified revision.
+    pub fn capture(path: &Path) -> Result<Self, String> {
+        let revision = Revision::of(path).map_err(|error| format!("the .aux.xml sidecar revision could not be verified ({error})"));
+        let (parsed, selected) = read_with_path(path);
+        if let Ok(revision) = &revision {
+            revision.check(path)?;
+        }
+        let selected = selected.map(|path| std::sync::Arc::new(std::path::absolute(&path).unwrap_or(path)));
+        Ok(Self { revision, selected, parsed: parsed.map(std::sync::Arc::new) })
+    }
+
+    pub(super) fn embedded_only() -> Self {
+        Self { revision: Ok(Revision::embedded_only()), selected: None, parsed: None }
+    }
+
+    pub fn revision(&self) -> Result<&Revision, &str> {
+        self.revision.as_ref().map_err(String::as_str)
+    }
+
+    pub fn current(&self, path: &Path) -> bool {
+        self.revision().is_ok_and(|revision| revision.current(path))
+    }
+
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        self.revision().map_err(|error| format!("{error}. Check sidecar access, then use Reload Data and retry"))?.check(path)
+    }
+
+    /// Both the revisions and the chosen candidate must agree, including after a cache eviction.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.selected == other.selected && matches!((self.revision(), other.revision()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    pub fn parsed(&self) -> Option<std::sync::Arc<Pam>> {
+        self.parsed.clone()
+    }
+
+    pub(super) fn metadata(&self) -> Option<&Pam> {
+        self.parsed.as_deref()
+    }
+
+    /// Includes the other candidate when its presence influenced selection.
+    pub fn record_inputs(&self, path: &Path) {
+        if let Ok(revision) = self.revision() {
+            revision.record_inputs(path);
+        }
+    }
+
+    /// A test can isolate an I/O failure from the ctime change caused by changing permissions.
+    #[cfg(all(test, unix))]
+    pub(super) fn refresh_test_revision(&mut self, image: &Path) {
+        self.revision = Revision::of(image).map_err(|error| error.to_string());
+    }
+}
+
+/// The two adjacent names are checked in precedence order. The absence of each candidate
+/// is part of the snapshot, so creating a higher-priority sidecar retires the old layout.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision([Option<super::FileRevision>; 2]);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Revision {
+    /// The expected snapshot for pixels made from embedded metadata alone, such as a new TIFF.
+    pub fn embedded_only() -> Self {
+        Self([None, None])
+    }
+
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        fn candidate(path: &Path) -> std::io::Result<Option<super::FileRevision>> {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => super::FileRevision::capture(&meta).map(Some),
+                Ok(_) => Ok(None),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        let mut revisions = [None, None];
+        for (revision, path) in revisions.iter_mut().zip(sidecar_paths(path)) {
+            *revision = candidate(&path)?;
+        }
+        Ok(Self(revisions))
+    }
+
+    pub fn current(&self, path: &Path) -> bool {
+        Self::of(path).is_ok_and(|current| current == *self)
+    }
+
+    fn record_inputs(&self, path: &Path) {
+        for (path, revision) in sidecar_paths(path).iter().zip(&self.0) {
+            if revision.is_some() {
+                crate::provenance::path(path);
+            }
+        }
+    }
+
+    /// Verifies the sidecars at the live image path against the recorded snapshot.
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        if self.current(path) {
+            Ok(())
+        } else {
+            Err("The image's .aux.xml sidecar changed. Use Reload Data, then retry the operation.".into())
+        }
+    }
 }
 
 /// The sidecar next to `path`: the first that parses. When one is there but none parses (can't be
@@ -234,35 +531,88 @@ pub fn sidecar_paths(path: &Path) -> Vec<PathBuf> {
 /// each one's reason, named, when both are there; when the first doesn't and the other does, the
 /// other is read and says the first was left out.
 pub fn read(path: &Path) -> Option<Pam> {
-    let mut whys: Vec<(String, String)> = Vec::new();
-    for p in sidecar_paths(path) {
+    read_with_path(path).0
+}
+
+/// Also records which sidecar successfully parsed, if any.
+fn read_with_path(path: &Path) -> (Option<Pam>, Option<PathBuf>) {
+    first_parsed(Candidate::ORDER.into_iter().filter_map(|candidate| {
+        let p = candidate.path(path);
         let read = match std::fs::metadata(&p) {
             // No sidecar by that name (or none can be, the name being too long).
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => continue,
-            Err(e) => Err(format!("it can't be looked at ({e})")),
-            Ok(meta) if !meta.is_file() => continue,
-            Ok(meta) if meta.len() > MAX_BYTES => Err(format!("it is over {} MiB", MAX_BYTES >> 20)),
-            Ok(_) => {
-                crate::provenance::read_to_string(&p).map_err(|e| format!("it isn't UTF-8 text ({e})")).and_then(|t| parse_sidecar(&t))
-            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => return None,
+            Err(e) => Err(format!("it can't be read ({e})")),
+            Ok(meta) if !meta.is_file() => return None,
+            Ok(meta) => read_candidate(&p, meta.len()),
         };
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Some((p, name, read))
+    }))
+}
+
+/// The first of `candidates`, in order, that parsed (each with what names it, its name as a notice
+/// writes it, and what reading it gave): with the one that did. When one before it didn't, the
+/// first is named as left out; when none did, it names nothing and says why for each
+/// ([`Pam::losing`]). `None` when there are no candidates. Lazy: those after the one that parsed
+/// aren't asked for.
+fn first_parsed<K>(candidates: impl Iterator<Item = (K, String, Result<Pam, String>)>) -> (Option<Pam>, Option<K>) {
+    let mut whys: Vec<(String, String)> = Vec::new();
+    for (key, name, read) in candidates {
         match read {
             Ok(mut pam) => {
                 if let Some((skipped, e)) = whys.first() {
-                    pam.lost.insert(0, format!("{skipped}: {e}: left out, {name} read instead"));
+                    pam.lost.insert(
+                        0,
+                        crate::loss::Note::loss(
+                            crate::loss::LossCode::DroppedValue,
+                            format!("{skipped}: {e}: left out, {name} read instead"),
+                        ),
+                    );
                 }
-                return Some(pam);
+                return (Some(pam), Some(key));
             }
             Err(e) => whys.push((name, e)),
         }
     }
     let reason = match whys.as_slice() {
-        [] => return None,
+        [] => return (None, None),
         [(_, e)] => e.clone(),
         all => all.iter().map(|(name, e)| format!("{name}: {e}")).collect::<Vec<_>>().join("; "),
     };
-    Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out")))
+    (Some(Pam::losing(format!("{reason}: its statistics, no-data, band names and wavelengths are left out"))), None)
+}
+
+/// The sidecar among `candidates` taken out of an archive, in the order GDAL reads them, each its
+/// name as a notice writes it and its bytes (or why they couldn't be taken out): as [`read`] reads
+/// those beside a file (the first that parses; the others named when it isn't the first), with
+/// the name of the one used. The iterator is read only as far as it must be.
+pub(crate) fn read_archived(candidates: impl Iterator<Item = (String, Result<Vec<u8>, String>)>) -> (Option<Pam>, Option<String>) {
+    first_parsed(candidates.map(|(name, bytes)| {
+        let read = bytes.and_then(|bytes| {
+            if bytes.len() as u64 > MAX_BYTES {
+                Err(format!("it is over {} MiB", MAX_BYTES >> 20))
+            } else {
+                std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})")).and_then(parse_sidecar)
+            }
+        });
+        (name.clone(), name, read)
+    }))
+}
+
+fn read_candidate(path: &Path, size: u64) -> Result<Pam, String> {
+    let too_large = || format!("it is over {} MiB", MAX_BYTES >> 20);
+    if size > MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let size = crate::provenance::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("it can't be read ({e})"))?;
+    if size as u64 > MAX_BYTES {
+        return Err(too_large());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})"))?;
+    parse_sidecar(text)
 }
 
 /// Parses a sidecar's text. One that doesn't read as XML, or isn't a PAM document, names nothing:
@@ -276,6 +626,8 @@ pub fn parse(text: &str) -> Option<Pam> {
 
 /// [`parse`], with why a document isn't read as the error.
 fn parse_sidecar(text: &str) -> Result<Pam, String> {
+    use crate::loss::{LossCode, Note};
+
     let opts = ParsingOptions { allow_dtd: false, nodes_limit: crate::io::XML_NODES, ..ParsingOptions::default() };
     let doc = crate::xml::parse(text, opts).map_err(|e| format!("it doesn't read as XML ({e})"))?;
     let root = doc.root_element();
@@ -284,6 +636,52 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         return Err(format!("it is a <{name}> document, not GDAL's <PAMDataset>"));
     }
     let mut pam = Pam::default();
+    let mut systems = root.children().filter(|n| n.has_tag_name("SRS"));
+    if let Some(srs) = systems.next() {
+        let text = srs.text().unwrap_or_default();
+        let parsed = if text.contains('[') { super::wkt::read_wkt(text) } else { super::Crs::parse(text).map(|crs| (crs, None)) };
+        match parsed.and_then(|(crs, note)| crs.transformer().map(|_| (crs, note))) {
+            Ok((crs, note)) => {
+                pam.crs = Some(crs);
+                pam.lost.extend(note);
+            }
+            Err(error) => pam.lost.push(Note::loss(LossCode::DroppedCrsName, format!("its coordinate system cannot be read ({error})"))),
+        }
+    }
+    let mut transforms = root.children().filter(|n| n.has_tag_name("GeoTransform"));
+    if let Some(transform) = transforms.next() {
+        let values =
+            transform.text().unwrap_or_default().split(',').take(7).map(|v| v.trim().parse::<f64>()).collect::<Result<Vec<_>, _>>();
+        if let Ok(values) = values
+            && let &[origin_x, pixel_width, 0.0, origin_y, 0.0, pixel_height] = values.as_slice()
+        {
+            let grid = super::GeoTransform { origin_x, origin_y, pixel_width, pixel_height };
+            pam.transform = (grid.is_valid() && pixel_width > 0.0 && pixel_height < 0.0).then_some(grid);
+        }
+        if pam.transform.is_none() {
+            pam.lost.push(Note::loss(LossCode::DroppedValue, "its GeoTransform is invalid or is not north-up"));
+        }
+    }
+    let unsupported = systems.count()
+        + transforms.count()
+        + root
+            .children()
+            .filter(|node| node.is_element() && !matches!(node.tag_name().name(), "SRS" | "GeoTransform" | "Metadata" | "PAMRasterBand"))
+            .count();
+    if unsupported > 0 {
+        pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{unsupported} dataset record(s) could not be read")));
+    }
+    let unread_metadata = root
+        .children()
+        .filter(|n| n.has_tag_name("Metadata"))
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element() && !(n.has_tag_name("MDI") && n.attribute("key").is_some_and(is_wavelength_item)))
+        .count();
+    if unread_metadata > 0 {
+        pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{unread_metadata} dataset metadata item(s) left out")));
+    }
+    let mut masks = 0;
+    let (mut unsupported_band_records, mut first_unsupported) = (0, None);
     // Names cut to `MAX_NAME` characters, class names past `MAX_CATEGORIES`, records for no band
     // from 1 to `MAX_BANDS`, a band's records after its first, and the scale, offset, units and
     // other band metadata items and colour tables that aren't read, counted.
@@ -313,11 +711,39 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             twice += 1;
             continue;
         }
+        let interpretation = b.children().find(|n| n.has_tag_name("ColorInterp"));
+        let colour = interpretation.and_then(|n| n.text()).and_then(colour_interpretation);
+        // The other supported or separately reported records are handled below.
+        for record in b.children().filter(|n| n.is_element()) {
+            let tag = record.tag_name().name();
+            if Some(record) == interpretation && colour.is_some() {
+                continue;
+            }
+            if !matches!(
+                tag,
+                "Description"
+                    | "NoDataValue"
+                    | "Metadata"
+                    | "CategoryNames"
+                    | "GDALRasterAttributeTable"
+                    | "Scale"
+                    | "Offset"
+                    | "UnitType"
+                    | "MaskBand"
+                    | "ColorTable"
+            ) {
+                unsupported_band_records += 1;
+                first_unsupported.get_or_insert((tag, band));
+            }
+        }
         let text_of = |tag: &str| b.children().find(|n| n.has_tag_name(tag)).and_then(|n| n.text()).map(str::trim);
-        // A scale of 1 and an offset of 0 change nothing, and an empty unit says nothing.
-        let number = |tag: &str| text_of(tag).map(|v| v.parse::<f64>().ok());
-        unscaled += usize::from(number("Scale").is_some_and(|v| v != Some(1.0)));
-        unscaled += usize::from(number("Offset").is_some_and(|v| v != Some(0.0)));
+        // A band whose scale or offset isn't a number keeps its stored values whole (its partner
+        // isn't applied alone), and is counted; an empty unit says nothing.
+        let number = |tag: &str| text_of(tag).filter(|v| !v.is_empty()).map(|v| v.parse::<f64>().ok());
+        let (scale, offset) = (number("Scale"), number("Offset"));
+        let odd_pair = scale.is_some_and(|v| v.is_none()) || offset.is_some_and(|v| v.is_none());
+        unscaled += usize::from(odd_pair);
+        let (scale, offset) = if odd_pair { (None, None) } else { (scale.flatten(), offset.flatten()) };
         units += usize::from(text_of("UnitType").is_some_and(|u| !u.is_empty()));
         // A band's metadata items of any domain other than its statistics (`STATISTICS_*`, worked
         // out again from the values when not read) aren't read, as for the GDAL tag.
@@ -340,6 +766,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
                 }
             }
         }
+        masks += b.children().filter(|node| node.has_tag_name("MaskBand")).count();
         // A colour table here isn't read (only the file's own is): one with entries is counted.
         tables += usize::from(b.children().any(|n| n.has_tag_name("ColorTable") && n.children().any(|e| e.has_tag_name("Entry"))));
         let description = text_of("Description").filter(|d| !d.is_empty()).map(&mut kept);
@@ -347,7 +774,8 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         // which no pixel equals once read, aren't).
         let given = text_of("NoDataValue").filter(|v| !v.is_empty());
         odd_nodata += usize::from(given.is_some_and(|v| v.parse::<f64>().is_err()));
-        let nodata = given.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+        let nodata_exact = given.and_then(super::Exact::parse).filter(|v| v.wide().is_finite());
+        let nodata = nodata_exact.map(super::Exact::wide);
         // Only the default (unnamed) metadata domain holds the statistics.
         let mdi = |key: &str| {
             b.children()
@@ -388,7 +816,30 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
                 rat.named += usize::from(name_column(&table_fields(table)).is_some());
             }
         }
-        pam.bands.push(PamBand { band, description, nodata, stats, categories, from_table, wavelength });
+        pam.bands.push(PamBand {
+            band,
+            description,
+            colour,
+            nodata,
+            nodata_exact,
+            stats,
+            categories,
+            from_table,
+            wavelength,
+            scale,
+            offset,
+            scale_refused: odd_pair,
+        });
+    }
+    if masks > 0 {
+        pam.lost.push(Note::loss(LossCode::DroppedValue, format!("{masks} PAM band mask(s) left out: pixels are read as stored")));
+    }
+    if let Some((tag, band)) = first_unsupported {
+        let tag = tag.chars().take(40).collect::<String>();
+        pam.lost.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("{unsupported_band_records} unsupported PAM band record(s) left out, starting with <{tag}> on band {band}"),
+        ));
     }
     if odd_bands > 0 {
         pam.lost.push(format!("{odd_bands} band record(s) for no band from 1 to {MAX_BANDS} left out"));
@@ -397,7 +848,10 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         pam.lost.push(format!("{twice} band record(s) given again left out (the first is kept)"));
     }
     if unscaled > 0 {
-        pam.lost.push(format!("{unscaled} scale or offset(s) not applied: the values are as stored"));
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!("{unscaled} band(s) whose scale or offset isn't a number keep their stored values"),
+        ));
     }
     if units > 0 {
         pam.lost.push(format!("{units} band unit(s) not read: left out"));
@@ -409,7 +863,10 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         pam.lost.push(format!("{tables} band colour table(s) not read: left out (only the file's own is drawn)"));
     }
     if odd_nodata > 0 {
-        pam.lost.push(format!("{odd_nodata} no-data value(s) that aren't numbers left out: those pixels are read as values"));
+        pam.lost.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("{odd_nodata} no-data value(s) that aren't numbers left out: those pixels are read as values"),
+        ));
     }
     if odd_wavelengths > 0 {
         pam.lost.push(format!(
@@ -601,6 +1058,23 @@ fn table_names(table: roxmltree::Node<'_, '_>, kept: &mut dyn FnMut(&str) -> Str
     categories
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BandColour {
+    Rgb(super::RgbChannel),
+    Gray,
+    Alpha,
+    Palette,
+    Undefined,
+}
+
+fn colour_interpretation(text: &str) -> Option<BandColour> {
+    let text = text.trim();
+    [("Gray", BandColour::Gray), ("Alpha", BandColour::Alpha), ("Palette", BandColour::Palette), ("Undefined", BandColour::Undefined)]
+        .into_iter()
+        .find_map(|(name, role)| text.eq_ignore_ascii_case(name).then_some(role))
+        .or_else(|| super::RgbChannel::from_name(text).map(BandColour::Rgb))
+}
+
 /// The band descriptions a GeoTIFF holds itself, in GDAL's metadata tag (`GDAL_METADATA`, 42112),
 /// where GDAL and rasterio write them: `None` when it names no band and loses nothing.
 /// Its `sample` counts from 0. Class names may be dataset items named `CLASS_<value>`, as the
@@ -661,20 +1135,46 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
             twice += 1;
         }
     }
+    // A colour interpretation does not replace the band's description.
+    let mut colours = std::collections::BTreeMap::new();
+    let mut unread_colours = 0;
+    for item in root.children().filter(|n| n.has_tag_name("Item") && n.attribute("role") == Some("colorinterp")) {
+        let band = item
+            .attribute("sample")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|s| s.checked_add(1))
+            .filter(|n| *n <= MAX_BANDS);
+        if let Some((band, colour)) = band.zip(item.text().and_then(colour_interpretation))
+            && let std::collections::btree_map::Entry::Vacant(slot) = colours.entry(band)
+        {
+            slot.insert(colour);
+        } else {
+            unread_colours += 1;
+        }
+    }
+    for band in &mut pam.bands {
+        band.colour = colours.remove(&band.band);
+    }
+    pam.bands.extend(colours.into_iter().map(|(band, colour)| PamBand { band, colour: Some(colour), ..PamBand::default() }));
     let (odd_wavelengths, other_wavelengths, units_again) = read_wavelengths(root, &mut pam);
-    // A band's scale and offset aren't applied: the values stay as stored. One that changes
-    // nothing (a scale of 1, an offset of 0) isn't counted.
-    let unscaled = root
-        .children()
-        .filter(|n| n.has_tag_name("Item"))
-        .filter(|n| match n.attribute("role") {
-            Some("scale") => n.text().and_then(|t| t.trim().parse::<f64>().ok()) != Some(1.0),
-            Some("offset") => n.text().and_then(|t| t.trim().parse::<f64>().ok()) != Some(0.0),
-            _ => false,
-        })
-        .count();
-    if unscaled > 0 {
-        pam.lost.push(format!("{unscaled} scale or offset item(s) not applied: the values are as stored"));
+    let (odd_scales, scales_again, not_numbers) = read_scales(root, &mut pam);
+    if not_numbers > 0 {
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!("{not_numbers} band(s) whose scale or offset isn't a number keep their stored values"),
+        ));
+    }
+    if odd_scales > 0 {
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!("{odd_scales} scale or offset item(s) for no band from 1 to {MAX_BANDS} left out"),
+        ));
+    }
+    if scales_again > 0 {
+        pam.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedScale,
+            format!("{scales_again} other scale or offset item(s) for a band that has one left out (the first is kept)"),
+        ));
     }
     // Class names, by value: dataset items (no band, no role) named CLASS_ and a whole number. One
     // given for a band or a role isn't read, and is counted.
@@ -693,11 +1193,12 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
     let unread = root
         .children()
         .filter(|n| n.has_tag_name("Item") && (n.attribute("sample").is_some() || n.attribute("role").is_some()))
-        .filter(|n| !matches!(n.attribute("role"), Some("description" | "scale" | "offset")))
+        .filter(|n| !matches!(n.attribute("role"), Some("description" | "scale" | "offset" | "colorinterp")))
         .filter(|n| n.attribute("name").is_none_or(|name| !name.starts_with("CLASS_") && !name.starts_with("STATISTICS_")))
         // Wavelengths, a band's, are read (one that isn't a length is counted with them).
         .filter(|n| n.attribute("sample").is_none() || n.attribute("name").is_none_or(|name| !is_wavelength_item(name)))
         .count();
+    let unread = unread + unread_colours;
     if unread > 0 {
         pam.lost.push(format!("{unread} band item(s) not read: left out"));
     }
@@ -755,6 +1256,62 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
         }
     }
     (!pam.bands.is_empty() || !pam.lost.is_empty()).then_some(pam)
+}
+
+/// Reads the bands' scales and offsets of GDAL's metadata tag into `pam`: its `role="scale"` and
+/// `role="offset"` items, by `sample` (from 0). Returns how many were left out: for no band from 1
+/// to `MAX_BANDS`, and given again for a band that has one (the first is read); and how many bands
+/// were given one that isn't a number, which keep their stored values whole.
+fn read_scales(root: roxmltree::Node<'_, '_>, pam: &mut Pam) -> (usize, usize, usize) {
+    let (mut odd, mut again) = (0usize, 0usize);
+    // The bands an item that isn't a number is given for: they keep their stored values whole.
+    let mut not_numbers = std::collections::BTreeSet::new();
+    // Where each band is in `pam.bands`, so a long document isn't searched again for each item.
+    let mut at_of: std::collections::HashMap<usize, usize> = pam.bands.iter().enumerate().map(|(i, b)| (b.band, i)).collect();
+    for item in root.children().filter(|n| n.has_tag_name("Item")) {
+        let is_scale = match item.attribute("role") {
+            Some("scale") => true,
+            Some("offset") => false,
+            _ => continue,
+        };
+        let band = item
+            .attribute("sample")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|s| s.checked_add(1))
+            .filter(|n| *n <= MAX_BANDS);
+        let value = item.text().and_then(|t| t.trim().parse::<f64>().ok());
+        let Some(band) = band else {
+            odd += 1;
+            continue;
+        };
+        let Some(value) = value else {
+            not_numbers.insert(band);
+            continue;
+        };
+        let at = *at_of.entry(band).or_insert_with(|| {
+            pam.bands.push(PamBand { band, ..PamBand::default() });
+            pam.bands.len() - 1
+        });
+        let Some(b) = pam.bands.get_mut(at) else { continue };
+        let slot = if is_scale { &mut b.scale } else { &mut b.offset };
+        if slot.is_some() {
+            again += 1;
+        } else {
+            *slot = Some(value);
+        }
+    }
+    for &band in &not_numbers {
+        let at = *at_of.entry(band).or_insert_with(|| {
+            pam.bands.push(PamBand { band, ..PamBand::default() });
+            pam.bands.len() - 1
+        });
+        if let Some(b) = pam.bands.get_mut(at) {
+            (b.scale, b.offset, b.scale_refused) = (None, None, true);
+        }
+    }
+    // A band given only a scale of 1 and an offset of 0 is told nothing that changes it.
+    pam.bands.retain(|b| b.scaling().is_some() || b != &PamBand { band: b.band, scale: b.scale, offset: b.offset, ..PamBand::default() });
+    (odd, again, not_numbers.len())
 }
 
 /// Reads the bands' wavelengths of GDAL's metadata tag into `pam`: a band's (`sample`) first item
@@ -832,8 +1389,14 @@ pub fn xml_cannot_hold(c: char) -> bool {
 /// as a space: names read from GDAL's metadata never hold one, since XML can't.
 ///
 /// Each band's wavelength in `wavelengths` (nanometres, in the order of `descriptions`) is written
-/// as GDAL's `CENTRAL_WAVELENGTH_UM`, in micrometres, in its `IMAGERY` domain.
-pub fn gdal_metadata(descriptions: &[Option<&str>], classes: &[String], wavelengths: &[Option<f64>]) -> Option<String> {
+/// as GDAL's `CENTRAL_WAVELENGTH_UM`, in micrometres, in its `IMAGERY` domain. RGB
+/// interpretations are written as `COLORINTERP` band items.
+pub fn gdal_metadata(
+    descriptions: &[Option<&str>],
+    classes: &[String],
+    wavelengths: &[Option<f64>],
+    colours: &[Option<super::RgbChannel>],
+) -> Option<String> {
     let mut items = String::new();
     let mut put = |open: String, name: &str| {
         items.push_str(&open);
@@ -854,6 +1417,16 @@ pub fn gdal_metadata(descriptions: &[Option<&str>], classes: &[String], waveleng
             put(format!("<Item name=\"DESCRIPTION\" sample=\"{sample}\" role=\"description\">"), d);
         }
     }
+    for (sample, colour) in colours.iter().enumerate() {
+        use super::RgbChannel::{Blue, Green, Red};
+        let name = match colour {
+            Some(Red) => "Red",
+            Some(Green) => "Green",
+            Some(Blue) => "Blue",
+            None => continue,
+        };
+        put(format!("<Item name=\"COLORINTERP\" sample=\"{sample}\" role=\"colorinterp\">"), name);
+    }
     for (value, name) in classes.iter().enumerate() {
         if !name.trim().is_empty() {
             put(format!("<Item name=\"CLASS_{value}\">"), name.trim());
@@ -873,19 +1446,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multiband_rasters_recognize_standard_non_rgb_interpretations() {
+        let pam = parse(
+            r#"<PAMDataset>
+                <PAMRasterBand band="1"><ColorInterp>Gray</ColorInterp></PAMRasterBand>
+                <PAMRasterBand band="2"><ColorInterp>Alpha</ColorInterp></PAMRasterBand>
+                <PAMRasterBand band="3"><ColorInterp>Undefined</ColorInterp></PAMRasterBand>
+            </PAMDataset>"#,
+        )
+        .unwrap();
+        assert!(pam.lost.is_empty(), "standard PAM colours are recognized: {:?}", pam.lost);
+        let invalid =
+            parse(r#"<PAMDataset><PAMRasterBand band="1"><ColorInterp>unexpected</ColorInterp></PAMRasterBand></PAMDataset>"#).unwrap();
+        assert!(!invalid.lost.is_empty());
+        let inline =
+            parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Gray</Item></GDALMetadata>"#);
+        assert!(inline.is_none_or(|pam| pam.lost.is_empty()));
+    }
+
+    /// What says a document's scales aren't applied counts those of the bands a raster has (1 to
+    /// `bands`) alone: a scale and an offset that change the values count one each, a band past
+    /// the raster's none, and a document giving only those says nothing.
+    #[test]
+    fn scales_not_applied_are_counted_for_the_bands_a_raster_has() {
+        let pam = parse(
+            r#"<PAMDataset>
+                <PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand>
+                <PAMRasterBand band="2"><Scale>2</Scale><Offset>-5</Offset></PAMRasterBand>
+                <PAMRasterBand band="3"><Scale>0.5</Scale><Offset>1</Offset></PAMRasterBand>
+            </PAMDataset>"#,
+        )
+        .unwrap();
+        let note = pam.not_applied(2, SIDECAR).unwrap();
+        assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedScale));
+        assert!(note.text.contains(": 3 scale or offset(s) not applied"), "{}", note.text);
+        let note = pam.not_applied(3, SIDECAR).unwrap();
+        assert!(note.text.contains(": 5 scale or offset(s) not applied"), "{}", note.text);
+        let past = parse(r#"<PAMDataset><PAMRasterBand band="4"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#).unwrap();
+        assert!(past.not_applied(3, SIDECAR).is_none());
+    }
+
+    #[test]
     fn band_and_class_names_written_are_read_back() {
         let classes = vec![String::new(), "Floresta & savana".into(), String::new(), "Formação <campestre>".into()];
-        let xml = gdal_metadata(&[Some("classe_mapbiomas"), None], &classes, &[]).unwrap();
+        let xml = gdal_metadata(&[Some("classe_mapbiomas"), None], &classes, &[], &[]).unwrap();
         assert!(xml.is_ascii(), "{xml}");
         let pam = parse_gdal_metadata(&xml).unwrap();
         assert_eq!(pam.band(1).unwrap().categories, classes);
         assert_eq!(pam.band(1).unwrap().description.as_deref(), Some("classe_mapbiomas"));
         assert!(pam.band(2).is_none() && pam.lost.is_empty(), "{pam:?}");
         // Nothing named, no document.
-        assert_eq!(gdal_metadata(&[None, Some(" ")], &[String::new(), " ".into()], &[None, Some(f64::NAN)]), None);
+        assert_eq!(gdal_metadata(&[None, Some(" ")], &[String::new(), " ".into()], &[None, Some(f64::NAN)], &[]), None);
         // A character XML can't hold is written as a space, so the document still reads.
-        let xml = gdal_metadata(&[Some("a\u{1}b")], &[], &[]).unwrap();
+        let xml = gdal_metadata(&[Some("a\u{1}b")], &[], &[], &[]).unwrap();
         assert_eq!(parse_gdal_metadata(&xml).unwrap().band(1).unwrap().description.as_deref(), Some("a b"));
+    }
+
+    /// A band whose scale or offset isn't a number keeps its stored values whole: the number its
+    /// partner gives isn't applied alone, in a sidecar or in the file's tag.
+    #[test]
+    fn a_pair_with_one_item_that_isnt_a_number_is_left_whole() {
+        let side =
+            parse(r#"<PAMDataset><PAMRasterBand band="1"><Scale>2</Scale><Offset>oops</Offset></PAMRasterBand></PAMDataset>"#).unwrap();
+        assert_eq!(side.band(1).and_then(PamBand::scaling), None);
+        assert!(side.lost.iter().any(|l| l.text.starts_with("1 band(s) whose scale or offset isn't a number")), "{:?}", side.lost);
+        let tag = parse_gdal_metadata(
+            r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">2</Item><Item name="OFFSET" sample="0" role="offset">oops</Item></GDALMetadata>"#,
+        )
+        .unwrap();
+        assert_eq!(tag.band(1).and_then(PamBand::scaling), None);
+        assert!(tag.lost.iter().any(|l| l.text.starts_with("1 band(s) whose scale or offset isn't a number")), "{:?}", tag.lost);
+        assert!(side.lost.iter().chain(tag.lost.iter()).all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale)));
     }
 
     #[test]
@@ -918,12 +1549,29 @@ mod tests {
         // A signed value isn't a class's.
         let signed = parse_gdal_metadata(r#"<GDALMetadata><Item name="CLASS_+5">Water</Item></GDALMetadata>"#).unwrap();
         assert!(signed.bands.is_empty() && signed.lost.len() == 1, "{signed:?}");
-        // A scale or offset that changes the values isn't applied, and is said; 1 and 0 aren't.
+        // A band's scale and offset are read by sample; 1 and 0 change nothing, and say nothing.
         let scaled = parse_gdal_metadata(
             r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.0001</Item><Item name="OFFSET" sample="0" role="offset">-0.1</Item></GDALMetadata>"#,
         )
         .unwrap();
-        assert_eq!(scaled.lost, ["2 scale or offset item(s) not applied: the values are as stored"]);
+        assert!(scaled.lost.is_empty(), "{scaled:?}");
+        assert_eq!(scaled.band(1).and_then(PamBand::scaling), Some(Scaling { scale: 0.0001, offset: -0.1 }));
+        // One that isn't a number or is for no band, and one given again, are said.
+        let odd = parse_gdal_metadata(
+            r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="SCALE" sample="0" role="scale">0.5</Item>
+            <Item name="SCALE" sample="1" role="scale">x</Item><Item name="OFFSET" role="offset">3</Item></GDALMetadata>"#,
+        )
+        .unwrap();
+        assert_eq!(odd.band(1).and_then(|b| b.scale), Some(0.1));
+        assert!(odd.lost.iter().all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale)), "{:?}", odd.lost);
+        assert_eq!(
+            odd.lost.texts().collect::<Vec<_>>(),
+            [
+                "1 band(s) whose scale or offset isn't a number keep their stored values".to_string(),
+                format!("1 scale or offset item(s) for no band from 1 to {MAX_BANDS} left out"),
+                "1 other scale or offset item(s) for a band that has one left out (the first is kept)".to_string(),
+            ]
+        );
         assert!(
             parse_gdal_metadata(
                 r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">1</Item><Item name="OFFSET" sample="0" role="offset">0</Item></GDALMetadata>"#
@@ -939,9 +1587,75 @@ mod tests {
     }
 
     #[test]
+    fn pam_grid_and_exact_nodata_only_report_discarded_metadata() {
+        use crate::loss::LossCode;
+        let clean = parse(
+            r#"<PAMDataset><SRS>EPSG:3857</SRS><GeoTransform>100, 10, 0, 200, 0, -10</GeoTransform>
+               <PAMRasterBand band="1"><NoDataValue>9007199254740993</NoDataValue><Scale>0.5</Scale><Offset>3</Offset></PAMRasterBand>
+               </PAMDataset>"#,
+        )
+        .unwrap();
+        assert_eq!(clean.crs, Some(crate::raster::Crs::WebMercator));
+        assert_eq!(clean.transform.unwrap().pixel_height, -10.);
+        assert_eq!(clean.exact_nodata_within(1), Some(crate::raster::Exact::Whole(9_007_199_254_740_993)));
+        assert_eq!(clean.band(1).unwrap().scaling(), Some(Scaling { scale: 0.5, offset: 3. }));
+        assert!(clean.lost.is_empty());
+
+        let broken =
+            parse("<PAMDataset><SRS>unrecognised</SRS><GeoTransform>0, 1, 1, 0, 0, -1</GeoTransform><GCPList/></PAMDataset>").unwrap();
+        assert!(broken.crs.is_none() && broken.transform.is_none());
+        assert_eq!(
+            broken.lost.iter().map(|note| note.loss).collect::<Vec<_>>(),
+            [Some(LossCode::DroppedCrsName), Some(LossCode::DroppedValue), Some(LossCode::DroppedValue)]
+        );
+    }
+
+    #[test]
+    fn pam_reports_unapplied_wkt_grid_shift() {
+        let wkt = super::super::wkt::tests::BOUND_BY_A_GRID;
+        let pam = parse(&format!("<PAMDataset><SRS>{wkt}</SRS></PAMDataset>")).unwrap();
+        assert!(pam.crs.is_some());
+        assert_eq!(pam.lost.len(), 1);
+        assert_eq!(pam.lost[0].loss, Some(crate::loss::LossCode::ApproximatedTransformation));
+        assert!(pam.lost[0].contains("conus"));
+        let clean = parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>").unwrap();
+        assert!(clean.lost.is_empty());
+    }
+
+    #[test]
+    fn pam_reports_duplicate_georeferencing_records() {
+        use crate::loss::{LossCode, Note};
+
+        let first = "<SRS>EPSG:3857</SRS><GeoTransform>100,10,0,200,0,-10</GeoTransform>";
+        let extra = "<SRS>EPSG:4326</SRS><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform><SRS>EPSG:32631</SRS>";
+        let clean = parse(&format!("<PAMDataset>{first}</PAMDataset>")).unwrap();
+        let repeated = parse(&format!("<PAMDataset>{first}{extra}</PAMDataset>")).unwrap();
+        assert!(clean.lost.is_empty());
+        assert_eq!(repeated.crs, Some(crate::raster::Crs::WebMercator));
+        assert_eq!(repeated.transform, clean.transform);
+        assert_eq!(repeated.lost, [Note::loss(LossCode::DroppedValue, "3 dataset record(s) could not be read")]);
+        let header = super::super::cog::Sparse::default().with(0, super::super::cog::example(32, 16));
+        assert!(super::super::cog::layout_with_pam(&header, Some(&clean)).is_ok());
+        let error = super::super::cog::layout_with_pam(&header, Some(&repeated)).err().unwrap();
+        assert!(error.to_string().contains(".aux.xml sidecar: 3 dataset record(s)"), "{error}");
+    }
+
+    #[test]
+    fn pam_reports_unread_dataset_metadata() {
+        let units = r#"<Metadata><MDI key="wavelength_units">nm</MDI></Metadata>"#;
+        let clean = parse(&format!("<PAMDataset>{units}</PAMDataset>")).unwrap();
+        assert!(clean.lost.is_empty());
+        let raw = format!(
+            r#"<PAMDataset>{units}<Metadata domain="RPC"><MDI key="LINE_OFF">123</MDI></Metadata><Metadata><MDI key="SOURCE">test</MDI></Metadata></PAMDataset>"#
+        );
+        let pam = parse(&raw).unwrap();
+        assert_eq!(pam.lost, [crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, "2 dataset metadata item(s) left out")]);
+    }
+
+    #[test]
     fn reads_band_descriptions_nodata_and_statistics() {
         let xml = r#"<PAMDataset>
-  <SRS>GEOGCS["WGS 84"]</SRS>
+  <SRS>EPSG:4326</SRS>
   <PAMRasterBand band="2"><Description>Green</Description></PAMRasterBand>
   <PAMRasterBand band="1">
     <Description> Blue </Description>
@@ -958,6 +1672,8 @@ mod tests {
   <PAMRasterBand band="3"><NoDataValue>nan</NoDataValue><Description></Description></PAMRasterBand>
 </PAMDataset>"#;
         let pam = parse(xml).unwrap();
+        assert_eq!(pam.crs, Some(crate::raster::Crs::LonLat));
+        assert!(pam.transform.is_none());
         assert_eq!(pam.bands.len(), 3, "band 0 isn't a band");
         let b1 = pam.band(1).unwrap();
         assert_eq!(b1.description.as_deref(), Some("Blue"));
@@ -1018,8 +1734,8 @@ mod tests {
                 Some(crate::loss::LossCode::DroppedOverLimit)
             )]
         );
-        // A record for no band, a scale, an offset and a unit are said; a scale of 1 and an offset
-        // of 0 aren't.
+        // A record for no band and a unit are said; a scale and an offset are read (one that isn't a
+        // number is said).
         let odd = parse(
             r#"<PAMDataset><PAMRasterBand band="0"><Description>x</Description></PAMRasterBand>
             <PAMRasterBand band="1"><Scale>0.01</Scale><Offset>-5</Offset><UnitType>m</UnitType></PAMRasterBand>
@@ -1027,25 +1743,33 @@ mod tests {
             <Metadata domain="x"><MDI key="SOURCE">y</MDI><MDI key="STATISTICS_MEAN">1</MDI></Metadata>
             <ColorTable><Entry c1="0" c2="0" c3="0" c4="255"/></ColorTable><ColorTable/></PAMRasterBand>
             <PAMRasterBand band="3"><ColorTable/><NoDataValue>-9.999,0</NoDataValue></PAMRasterBand>
-            <PAMRasterBand band="4"><NoDataValue>nan</NoDataValue></PAMRasterBand>
+            <PAMRasterBand band="4"><NoDataValue>nan</NoDataValue><Scale>ten</Scale></PAMRasterBand>
             <PAMRasterBand band="1"><Description>again</Description></PAMRasterBand></PAMDataset>"#,
         )
         .unwrap();
         // A band given again keeps its first record.
         assert!(odd.bands.len() == 4 && odd.band(1).unwrap().description.is_none(), "{odd:?}");
         assert_eq!((odd.band(3).unwrap().nodata, odd.band(4).unwrap().nodata), (None, None));
+        assert_eq!(odd.band(1).and_then(PamBand::scaling), Some(Scaling { scale: 0.01, offset: -5.0 }));
+        assert_eq!((odd.band(2).and_then(PamBand::scaling), odd.band(4).and_then(PamBand::scaling)), (None, None));
+        // The scale is said with its code; the others aren't codes' (yet).
+        let scale_noted = |lost: &crate::loss::Notes| {
+            lost.iter().filter(|l| l.text.contains("scale or offset")).all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale))
+        };
+        assert!(scale_noted(&odd.lost), "{:?}", odd.lost);
         assert_eq!(
-            odd.lost,
+            odd.lost.texts().collect::<Vec<_>>(),
             [
                 format!("1 band record(s) for no band from 1 to {MAX_BANDS} left out"),
                 "1 band record(s) given again left out (the first is kept)".to_string(),
-                "2 scale or offset(s) not applied: the values are as stored".to_string(),
+                "1 band(s) whose scale or offset isn't a number keep their stored values".to_string(),
                 "1 band unit(s) not read: left out".to_string(),
                 "1 band metadata item(s) not read: left out".to_string(),
                 "1 band colour table(s) not read: left out (only the file's own is drawn)".to_string(),
                 "1 no-data value(s) that aren't numbers left out: those pixels are read as values".to_string(),
             ]
         );
+        assert_eq!(odd.lost[6].loss, Some(crate::loss::LossCode::DroppedValue));
     }
 
     /// A band's raster attribute table, as GDAL writes it, from its attributes, fields and rows.
@@ -1267,6 +1991,7 @@ mod tests {
         std::fs::write(dir.join("x.tif.aux.xml"), [0xff, 0xfe, 0x00]).unwrap();
         let junk = read(&tif).unwrap();
         assert!(junk.bands.is_empty() && junk.lost[0].starts_with("it isn't UTF-8 text"), "{junk:?}");
+        assert_eq!(junk.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         // The other name, when it parses, is read instead, and says the first was left out.
         std::fs::write(
             dir.join("x.aux.xml"),
@@ -1295,6 +2020,10 @@ mod tests {
         // A sidecar that parses first says nothing of the other.
         std::fs::write(dir.join("x.tif.aux.xml"), "<PAMDataset/>").unwrap();
         assert!(read(&tif).unwrap().lost.is_empty());
+        std::fs::File::create(dir.join("x.tif.aux.xml")).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        let oversized = read(&tif).unwrap();
+        assert!(oversized.lost[0].contains("over 16 MiB"));
+        assert_eq!(oversized.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1416,7 +2145,7 @@ mod tests {
     /// Wavelengths written (as GDAL's `CENTRAL_WAVELENGTH_UM`) are read back as they were.
     #[test]
     fn wavelengths_written_are_read_back() {
-        let xml = gdal_metadata(&[None, None, Some("SWIR 2")], &[], &[Some(482.5), None, Some(2200.0)]).unwrap();
+        let xml = gdal_metadata(&[None, None, Some("SWIR 2")], &[], &[Some(482.5), None, Some(2200.0)], &[]).unwrap();
         assert!(xml.contains(r#"name="CENTRAL_WAVELENGTH_UM" sample="0" domain="IMAGERY">0.4825<"#), "{xml}");
         let pam = parse_gdal_metadata(&xml).unwrap();
         assert_eq!(pam.band(1).and_then(|b| b.wavelength), Some(482.5));
@@ -1525,5 +2254,60 @@ mod tests {
     fn sidecar_names() {
         let p = sidecar_paths(Path::new("/d/scene.tif"));
         assert_eq!(p, vec![PathBuf::from("/d/scene.tif.aux.xml"), PathBuf::from("/d/scene.aux.xml")]);
+    }
+
+    #[test]
+    fn pam_rejects_an_rgb_role_on_alpha() {
+        use crate::loss::LossCode;
+        use crate::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let colour = ColorHint::Rgb { alpha: true };
+        for (role, expected_loss) in [("Red", true), ("Green", true), ("Blue", true), ("Alpha", false)] {
+            let mut r = Raster::new("rgba", 2, 2, vec![vec![255.0; 4]; 4], gt, Crs::LonLat, None, colour.clone(), "UInt8").unwrap();
+            let pam =
+                parse(&format!(r#"<PAMDataset><PAMRasterBand band="4"><ColorInterp>{role}</ColorInterp></PAMRasterBand></PAMDataset>"#))
+                    .unwrap();
+            r.apply_tiff_pam(&pam);
+            assert_eq!(r.bands[3].rgb_channel, None, "a PAM RGB role cannot replace alpha");
+            assert_eq!(
+                r.lost.iter().filter(|n| n.loss == Some(LossCode::DroppedValue) && n.text.contains("colour interpretation")).count(),
+                usize::from(expected_loss),
+                "{role}"
+            );
+            let saved = geotiff::write_all(&r).unwrap();
+            let back = geotiff::read(std::io::Cursor::new(saved), "saved").unwrap();
+            assert_eq!(back.color, colour);
+            assert_eq!(back.bands[3].rgb_channel, None);
+        }
+    }
+
+    #[test]
+    fn pam_alpha_must_match_the_raster() {
+        use crate::raster::cog::{self, Example, Parse, Sparse};
+        let sidecar =
+            parse(r#"<PAMDataset><PAMRasterBand band="2"><ColorInterp>Alpha</ColorInterp></PAMRasterBand></PAMDataset>"#).unwrap();
+        let inline =
+            parse_gdal_metadata(r#"<GDALMetadata><Item name="COLORINTERP" sample="1" role="colorinterp">Alpha</Item></GDALMetadata>"#)
+                .unwrap();
+        for alpha in [false, true] {
+            let file = cog::example_with(&Example { size: 64, tile: 16, bands: 2, alpha, ..Example::default() });
+            let mut r = crate::raster::geotiff::read(std::io::Cursor::new(&file), "alpha").unwrap();
+            r.apply_tiff_pam(&sidecar);
+            let count = |r: &crate::raster::Raster| {
+                r.lost
+                    .iter()
+                    .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedValue) && n.text.contains("colour interpretation"))
+                    .count()
+            };
+            assert_eq!(count(&r), usize::from(!alpha), "PAM Alpha is reported when the TIFF has no alpha");
+            let bytes = Sparse::default().with_len(file.len() as u64).with(0, file);
+            let Parse::Done(layout) = cog::layout_with_pam(&bytes, Some(&sidecar)).unwrap() else { panic!("the COG remains readable") };
+            assert_eq!(layout.pam_colour_loss.as_ref().and_then(|note| note.loss), (!alpha).then_some(crate::loss::LossCode::DroppedValue));
+            cog::describe_overview(&mut r, "alpha", &layout, 0, Vec::new());
+            assert_eq!(count(&r), usize::from(!alpha), "an overview reports the mismatch once");
+            r.lost = Default::default();
+            r.apply_pam(&inline, GDAL_METADATA);
+            assert_eq!(count(&r), usize::from(!alpha), "the TIFF's inline GDAL metadata uses the same check");
+        }
     }
 }

@@ -19,12 +19,17 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
         c.visible = e.visible;
         c.background = e.background;
         c.rotation = e.rotation;
+        c.anchor = e.anchor;
     }
     // A profile's copy keeps beside the same frame: its box is the frame's side.
     l.fit_profiles();
     if profile {
         let why = "Duplicate Element: a profile's copy is put beside its frame, over the original";
         s.notify(format!("{why}: its box is the frame's side, so it takes no offset"), false);
+    }
+    if e.anchor.is_some() {
+        let why = "Duplicate Element: the copy follows the same place on its frame's map";
+        s.notify(format!("{why}, so it sits over the original; change its anchor to move it"), false);
     }
     crate::cmd::say_name_cut(s, "Duplicate Element", "the copy's name", &e.name, &name);
     // Its offset can take a text's ink past the page's edge, as a move does (#2703); the lines it
@@ -212,6 +217,54 @@ pub(in crate::cmd::layout) fn element_background(p: &Value, current: Option<Back
     ))
 }
 
+/// What a command's `anchor` asks for (#3925).
+pub(in crate::cmd::layout) enum AnchorParam {
+    /// Not given: the element keeps what it has.
+    Absent,
+    /// `null`: none.
+    Remove,
+    /// The place to follow.
+    Set(Anchor),
+}
+
+/// Said when an anchor is given to a kind that sits by its own box or points.
+pub(in crate::cmd::layout) const NO_ANCHOR: &str =
+    "a map frame, line, arrow, profile, grid, extent indicator or section takes no anchor: each sits by its own box, points or frame";
+
+/// An element's `anchor` from `p` (#3925): `null` for none, else `{"frame", "lon", "lat"}` over
+/// `current`, the keys it doesn't give keeping theirs; a new anchor gives all three. The frame is a
+/// map frame of `l`, the longitude within -540 to 540 and the latitude within -90 to 90.
+pub(in crate::cmd::layout) fn element_anchor(p: &Value, l: &Layout, current: Option<Anchor>) -> Result<AnchorParam, String> {
+    let Some(v) = p.get("anchor") else { return Ok(AnchorParam::Absent) };
+    let o = match v {
+        Value::Null => return Ok(AnchorParam::Remove),
+        Value::Object(o) => o,
+        _ => return Err("anchor is an object of frame, lon and lat, or null for none".into()),
+    };
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "frame" | "lon" | "lat")) {
+        return Err(format!("anchor takes frame, lon and lat, not '{k}'"));
+    }
+    let number = |k: &str, range: std::ops::RangeInclusive<f64>, said: &str| -> Result<Option<f64>, String> {
+        match o.get(k) {
+            None => Ok(None),
+            Some(x) => x.as_f64().filter(|n| range.contains(n)).map(Some).ok_or_else(|| format!("an anchor's {k} is {said}")),
+        }
+    };
+    let frame = match o.get("frame") {
+        None => current.map(|a| a.frame),
+        Some(x) => Some(x.as_u64().and_then(|id| u32::try_from(id).ok()).ok_or("an anchor's frame is the id of a map frame")?),
+    };
+    let lon = number("lon", -540.0..=540.0, "a longitude in degrees, -540 to 540")?.or(current.map(|a| a.lon));
+    let lat = number("lat", -90.0..=90.0, "a latitude in degrees, -90 to 90")?.or(current.map(|a| a.lat));
+    let (Some(frame), Some(lon), Some(lat)) = (frame, lon, lat) else {
+        return Err("a new anchor gives its frame, lon and lat".into());
+    };
+    if !matches!(l.element(frame).map(|e| &e.kind), Some(ElementKind::MapFrame { .. })) {
+        return Err(format!("an anchor's frame, element {frame}, isn't a map frame"));
+    }
+    Ok(AnchorParam::Set(Anchor { frame, lon, lat }))
+}
+
 /// A rectangle's or ellipse's outline `width` in points: the least and the most a command keeps.
 pub(in crate::cmd::layout) const SHAPE_WIDTH: (f64, f64) = (0.0, 50.0);
 /// A line's or arrow's `width` in points: the least and the most a command keeps.
@@ -317,7 +370,7 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
 }
 
 /// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416), and a
-/// sort field its layer no longer has (#3409), measured as [`super::text::text_fit_loss`] measures
+/// sort field its layer no longer has (#3409), measured as [`super::text::text_fit_losses`] measures
 /// a text; nothing of another element. With a definition query on the table's layer, the count
 /// reads it over every feature, once, on the command's thread and without a look at Cancel, as
 /// drawing the table does on every draw of the page.
@@ -440,6 +493,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "classLabels") {
         return Err(ONLY_LEGEND_CLASS_LABELS.into());
     }
+    if kind != "legend" && gives(p, "hiddenClasses") {
+        return Err(ONLY_LEGEND_HIDDEN_CLASSES.into());
+    }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
     if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar" | "legend") && gives_font(p) {
@@ -527,6 +583,14 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         BackgroundParam::Absent | BackgroundParam::Remove => None,
     };
     let i = index(s, p)?;
+    // Where it follows its frame's map (#3925); a kind that sits by its own box refuses it.
+    let anchor = match element_anchor(p, s.project.layouts.get(i).ok_or("no layout")?, None)? {
+        AnchorParam::Set(_) if matches!(kind, "line" | "arrow" | "section" | "grid" | "extentIndicator" | "profile") => {
+            return Err(NO_ANCHOR.into());
+        }
+        AnchorParam::Set(a) => Some(a),
+        AnchorParam::Absent | AnchorParam::Remove => None,
+    };
     // A picture's image, read and checked to draw before anything is added.
     let picture = if kind == "picture" { Some(picture_given(p)?.ok_or(NO_PICTURE)?) } else { None };
     let unremembered = picture.as_ref().is_some_and(|g| g.unremembered);
@@ -560,6 +624,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let class_labels = match legend_class_labels(s, l, frame, p)? {
                 Some(given) => with_class_labels(&ClassLabels::default(), given)?,
                 None => ClassLabels::default(),
+            };
+            let hidden_classes = match legend_hidden_classes(s, (l, frame), &HiddenClasses::NONE, p)? {
+                Some(given) => with_hidden_classes(&HiddenClasses::default(), given)?,
+                None => HiddenClasses::default(),
             };
             let text_size =
                 text_size_param(p, "textSize", rustgis_map::layout::LEGEND_TEXT_PT)?.unwrap_or(rustgis_map::layout::LEGEND_TEXT_PT);
@@ -597,6 +665,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     fit,
                     show_layer_names,
                     class_labels,
+                    hidden_classes,
                     show_counts,
                     subtitle,
                     sizes,
@@ -910,6 +979,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let id = l.add(name, rect, k);
     if let Some(e) = l.element_mut(id) {
         e.background = background;
+        e.anchor = anchor;
         if let Some(turn) = turn {
             e.set_rotation(turn);
         }
@@ -1197,6 +1267,7 @@ pub(in crate::cmd::layout) const GRID_OPTION_KEYS: &[&str] = &[
     "type",
     "crs",
     "step",
+    "stepY",
     "short",
     "mgrs",
     "color",
@@ -1231,6 +1302,7 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
     "type",
     "crs",
     "step",
+    "stepY",
     "short",
     "mgrs",
     "color",
@@ -1256,7 +1328,7 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
 /// no frame to read for: it says so (`say_frame_ignored`), as steps recorded when the ribbon sent
 /// it with every kind still give it. The ribbon now sends it only to the kinds that read it
 /// ([`add_element_reads_frame`]).
-const ADD_ACCEPTED_KEYS: &[&str] = &["frame", "name"];
+const ADD_ACCEPTED_KEYS: &[&str] = &["frame", "name", "anchor"];
 
 /// Whether `layout.addElement` reads a `frame` for an element of `kind`: a north arrow, scale bar,
 /// legend, colorbar, table, chart, grid, extent indicator, section or profile does; the others
@@ -1341,6 +1413,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "columns",
     "labels",
     "classLabels",
+    "hiddenClasses",
     "textSize",
     "fit",
     "showLayerNames",
@@ -1534,6 +1607,43 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::{Project, Session};
+
+    #[test]
+    fn a_grid_takes_a_step_across_apart_from_its_step() {
+        let (mut s, frame) = layout_session();
+        let grid = |s: &Session| {
+            let Some(ElementKind::MapFrame { grid: Some(g), .. }) = s.project.layouts[0].element(frame).map(|e| &e.kind) else {
+                panic!("expected grid on frame");
+            };
+            g.clone()
+        };
+        s.run("layout.addElement", &json!({"layout": 0, "kind": "grid", "frame": frame, "step": 10, "stepY": 5})).unwrap();
+        let g = grid(&s);
+        assert_eq!((g.step, g.step_y), (10.0, Some(5.0)));
+        // Past the limit it is held to it; 0 and null take the first step's again.
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 500}})).unwrap();
+        assert_eq!(grid(&s).step_y, Some(90.0));
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 0}})).unwrap();
+        assert_eq!(grid(&s).step_y, None);
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 4}})).unwrap();
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": null}})).unwrap();
+        assert_eq!(grid(&s).step_y, None);
+        // A new type of grid starts with no step of its own either way, and MGRS has one.
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 4}})).unwrap();
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"type": "measured"}})).unwrap();
+        assert_eq!((grid(&s).step, grid(&s).step_y), (0.0, None));
+        // MGRS turned on over a step across keeps it (not drawn then, back when MGRS is off), and
+        // says nothing as nothing is lost; both asked together is refused.
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"stepY": 4000}})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"mgrs": true}})).unwrap();
+        assert_eq!(grid(&s).step_y, Some(4000.0));
+        assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+        s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"mgrs": false}})).unwrap();
+        assert_eq!(grid(&s).step_y, Some(4000.0));
+        let err = s.run("layout.update", &json!({"layout": 0, "element": frame, "grid": {"mgrs": true, "stepY": 4000}})).unwrap_err();
+        assert!(err.contains("one step both ways"), "{err}");
+    }
 
     fn layout_session() -> (Session, u32) {
         let mut s = Session::new(Project::default());
@@ -1994,7 +2104,7 @@ mod tests {
         assert_eq!(
             ignores(&s, mark),
             [
-                "layout.update grid ignores 'stpe' (it reads type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth)"
+                "layout.update grid ignores 'stpe' (it reads type, crs, step, stepY, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth)"
             ]
         );
 

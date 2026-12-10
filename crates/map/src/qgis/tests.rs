@@ -124,6 +124,8 @@ fn a_project_reads_into_layers_in_tree_order_with_their_styles() {
     assert_eq!(names, ["Towns", "Roads", "Land"], "top first");
     let visible: Vec<bool> = p.layers.iter().map(|l| l.visible).collect();
     assert_eq!(visible, [true, false, true], "Roads is in an unchecked group");
+    // A heat map radius in map units is in the project's units, as QGIS draws it.
+    assert!(p.layers.iter().all(|l| l.style.heat_units.as_deref() == Some("EPSG:2056")));
 
     // Land: a GeoPackage table, filtered; graduated; opacity, blending, scales, reference scale.
     let land = &p.layers[2];
@@ -845,17 +847,77 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
     assert_eq!((ramp.pick(0, 3), ramp.pick(2, 3)), (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 0, 255)));
     assert_eq!((r.mask.min, r.mask.max), (Some(400.0), Some(600.0)));
 
-    // Exact and paletted: a colour per value, sorted.
+    // Exact and paletted: a colour per value, sorted; class labels are kept (#889).
     for renderer in [
         r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="EXACT">
-            <item value="7" color="#00ff00"/><item value="3" color="#ff0000"/></colorrampshader></rastershader></rasterrenderer>"##,
-        r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="7" color="#00ff00" alpha="255"/><paletteEntry value="3" color="#ff0000" alpha="255"/></colorPalette></rasterrenderer>"##,
+            <item value="7" color="#00ff00" label="Forest"/><item value="3" color="#ff0000" label="Water"/></colorrampshader></rastershader></rasterrenderer>"##,
+        r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="7" color="#00ff00" alpha="255" label="Forest"/><paletteEntry value="3" color="#ff0000" alpha="255" label="Water"/></colorPalette></rasterrenderer>"##,
     ] {
-        let (s, _) = read(renderer, "");
+        let (s, report) = read(renderer, "");
         let r = s.raster.unwrap();
         let RasterRenderer::UniqueValues { band: 0, values, .. } = &r.renderer else { panic!("{:?}", r.renderer) };
         assert_eq!(values, &[(3.0, Rgba::rgb(255, 0, 0)), (7.0, Rgba::rgb(0, 255, 0))]);
+        assert_eq!(r.renderer.class_label_for_value(3.0), Some("Water"));
+        assert_eq!(r.renderer.class_label_for_value(7.0), Some("Forest"));
+        assert!(report.notes.is_empty(), "clean labels give no notice: {:?}", report.notes);
     }
+
+    // Interpolated ramps drop custom labels with a notice, while default numeric labels give none;
+    // discrete, exact and paletted labels past MAX_LABEL are cut and reported with ChangedCut.
+    let (s, report) = read(
+        r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="INTERPOLATED">
+            <item value="0" color="#000000" label="Sea level"/><item value="100" color="#ffffff" label="Peak"/></colorrampshader></rastershader></rasterrenderer>"##,
+        "",
+    );
+    assert!(matches!(s.raster.unwrap().renderer, RasterRenderer::Stretch { .. }));
+    assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+    assert_eq!(report.notes[0].kind, NoteKind::Skipped);
+    assert!(report.notes[0].text.contains("2 interpolated colour ramp label"), "{:?}", report.notes);
+
+    let long = "a".repeat(crate::symbology::MAX_LABEL + 25);
+    let ok_len = "b".repeat(crate::symbology::MAX_LABEL);
+    for (name, xml) in [
+        (
+            "EXACT",
+            format!(
+                r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="EXACT">
+                <item value="1" color="#ff0000" label="{long}"/><item value="2" color="#00ff00" label="{ok_len}"/></colorrampshader></rastershader></rasterrenderer>"##
+            ),
+        ),
+        (
+            "DISCRETE",
+            format!(
+                r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="DISCRETE">
+                <item value="10" color="#ff0000" label="{long}"/><item value="20" color="#00ff00" label="{ok_len}"/></colorrampshader></rastershader></rasterrenderer>"##
+            ),
+        ),
+        (
+            "paletted",
+            format!(
+                r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="1" color="#ff0000" alpha="255" label="{long}"/><paletteEntry value="2" color="#00ff00" alpha="255" label="{ok_len}"/></colorPalette></rasterrenderer>"##
+            ),
+        ),
+    ] {
+        let (s, report) = read(&xml, "");
+        let r = s.raster.unwrap();
+        let kept = match &r.renderer {
+            RasterRenderer::UniqueValues { .. } => r.renderer.class_label_for_value(1.0).unwrap(),
+            RasterRenderer::Classify { .. } => r.renderer.class_label_for_index(0).unwrap(),
+            other => panic!("{name}: unexpected {other:?}"),
+        };
+        assert_eq!(kept.chars().count(), crate::symbology::MAX_LABEL, "{name}");
+        assert_eq!(report.notes.len(), 1, "{name}: {:?}", report.notes);
+        assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::ChangedCut), "{name}: {:?}", report.notes);
+        assert!(report.notes[0].text.contains("1 raster class label(s) cut"), "{name}: {:?}", report.notes);
+    }
+    let (_, clean_discrete) = read(
+        &format!(
+            r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="DISCRETE">
+            <item value="10" color="#ff0000" label="{ok_len}"/></colorrampshader></rastershader></rasterrenderer>"##
+        ),
+        "",
+    );
+    assert!(clean_discrete.notes.is_empty(), "labels within MAX_LABEL give no notice: {:?}", clean_discrete.notes);
 
     // Grey: black to white, stretched to its enhancement's bounds; a value made transparent and
     // a user no-data value hide those values.
@@ -934,6 +996,147 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
         let (s, report) = read(bad, "");
         assert!(s.raster.is_none() && report.notes.iter().any(|n| n.text.contains("couldn't read")), "{bad}: {report:?}");
     }
+}
+
+/// `singlebandcolordata` (web tiles and pre-coloured RGBA rasters) leaves the layer in RustGIS's
+/// default look with no note, while still reading opacity and noting pipe/renderer adjustments
+/// RustGIS doesn't apply there; unknown renderers stay noted as skipped.
+#[test]
+fn singlebandcolordata_is_not_a_loss_and_notes_unapplied_pipe_settings() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    for file in ["provider-xyz.qgs", "provider-wms.qgs", "provider-arcgismapserver.qgs"] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let mut report = Report::default();
+        let p = read_project(&text, "/p/qgs", &mut report).unwrap();
+        assert_eq!(p.layers.len(), 1, "{file}");
+        assert!(p.layers[0].style.raster.is_none(), "{file}");
+        assert_eq!(p.layers[0].style.transparency, None, "{file}: opacity 1 stays default opaque");
+        assert!(
+            !report.notes.iter().any(|n| n.text.contains("singlebandcolordata") || n.text.contains("raster colouring")),
+            "{file}: {:?}",
+            report.notes
+        );
+        assert!(report.notes.is_empty(), "{file}: {:?}", report.notes);
+    }
+    // Opacity on `singlebandcolordata` still carries over with no note.
+    let xyz = std::fs::read_to_string(root.join("provider-xyz.qgs")).unwrap();
+    let mut report = Report::default();
+    let p = read_project(
+        &xyz.replace(r#"opacity="1" type="singlebandcolordata""#, r#"opacity="0.4" type="singlebandcolordata""#),
+        "/p/qgs",
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(p.layers[0].style.transparency, Some(60.0));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    let tile_qgs = |renderer: &str, pipe: &str, extra: &str| {
+        format!(
+            r#"<qgis version="3.42.0"><projectlayers><maplayer type="raster">
+              <id>osm</id><layername>OSM</layername><provider>wms</provider>
+              <datasource>type=xyz&amp;url=https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png&amp;zmax=19&amp;zmin=0</datasource>
+              <pipe>{renderer}{pipe}</pipe>{extra}</maplayer></projectlayers></qgis>"#
+        )
+    };
+    let read_tile = |renderer: &str, pipe: &str, extra: &str| {
+        let mut report = Report::default();
+        let p = read_project(&tile_qgs(renderer, pipe, extra), "", &mut report).unwrap();
+        (p.layers.into_iter().next().unwrap(), report)
+    };
+
+    // Clean tile layer with opacity and neutral pipe settings: no notes.
+    let (l, report) = read_tile(
+        r#"<rasterrenderer type="singlebandcolordata" opacity="0.75" alphaBand="-1" band="1"/>"#,
+        r#"<brightnesscontrast brightness="0" contrast="0" gamma="1"/>
+           <huesaturation saturation="0" grayscaleMode="0" colorizeOn="0" invertColors="0"/>
+           <provider><resampling enabled="false" zoomedInResamplingMethod="nearestNeighbour"/></provider>"#,
+        "",
+    );
+    assert!(l.style.raster.is_none());
+    assert_eq!(l.style.transparency, Some(25.0));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // Pipe and renderer adjustments RustGIS doesn't draw on `singlebandcolordata` are still noted.
+    for (renderer, pipe, extra, expected) in [
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<brightnesscontrast brightness="51" contrast="0" gamma="1"/>"#,
+            "",
+            "brightness, contrast and gamma",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<brightnesscontrast brightness="0" contrast="-15" gamma="1"/>"#,
+            "",
+            "brightness, contrast and gamma",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<brightnesscontrast brightness="0" contrast="0" gamma="1.5"/>"#,
+            "",
+            "brightness, contrast and gamma",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<huesaturation saturation="-30" grayscaleMode="0" colorizeOn="0" invertColors="0"/>"#,
+            "",
+            "hue and saturation",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<provider><resampling enabled="true" zoomedInResamplingMethod="bilinear"/></provider>"#,
+            "",
+            "resampling",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<provider><resampling enabled="true" zoomedInResamplingMethod="nearestNeighbour" zoomedOutResamplingMethod="bilinear"/></provider>"#,
+            "",
+            "resampling",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<rasterresampler zoomedOutResampler="bilinear"/>"#,
+            "",
+            "resampling",
+        ),
+        (r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="2" band="1"/>"#, "", "", "a raster band as its transparency"),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"><rasterTransparency><singleValuePixelList>
+              <pixelListEntry min="0" max="0" percentTransparent="100"/></singleValuePixelList></rasterTransparency></rasterrenderer>"#,
+            "",
+            "",
+            "transparent pixel values",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            "",
+            r#"<noData><noDataList bandNo="1" useSrcNoData="0"><noDataRange min="0" max="0"/></noDataList></noData>"#,
+            "values set as no data",
+        ),
+    ] {
+        let (l, report) = read_tile(renderer, pipe, extra);
+        assert!(l.style.raster.is_none());
+        assert!(
+            report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains(expected)),
+            "{expected}: {:?}",
+            report.notes
+        );
+        assert!(
+            !report.notes.iter().any(|n| n.text.contains("singlebandcolordata") || n.text.contains("raster colouring")),
+            "{expected}: {:?}",
+            report.notes
+        );
+    }
+
+    // An unknown renderer name still reports as skipped (left out).
+    let (l, report) = read_tile(r#"<rasterrenderer type="madeup" opacity="1" alphaBand="-1" band="1"/>"#, "", "");
+    assert!(l.style.raster.is_none());
+    assert!(
+        report.notes.iter().any(|n| n.kind == NoteKind::Skipped && n.text == "its raster colouring (madeup renderer)"),
+        "{:?}",
+        report.notes
+    );
 }
 
 /// QGIS's annotation items come in as graphics, in z order, with their look; what RustGIS draws
@@ -1123,7 +1326,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 129, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 135, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -2104,9 +2307,18 @@ fn gradient_and_shapeburst_fills_carry_over() {
     // Invalid stops before a valid one don't use up what a fill keeps.
     let junk: String = (0..20).map(|_| "0.1;not a colour:").collect();
     let late = burst.replace(r#"<prop k="stops" v=""#, &format!(r#"<prop k="stops" v="{junk}0.5;255,0,0,255:"#));
-    let (fills, _) = read(&late);
+    let (fills, report) = read(&late);
     let FillPattern::Shapeburst { stops, .. } = fills[0].pattern else { panic!("{fills:?}") };
     assert!(stops.as_slice().iter().any(|s| s.at == 0.5 && s.color.0[..3] == [255, 0, 0]), "{stops:?}");
+    // Those that don't read are left out, said.
+    assert!(report.notes.iter().any(|n| n.text == "20 of a gradient fill's colour ramp stops, which don't read"), "{:?}", report.notes);
+    // Past the stops a fill keeps, and blended in another colour model: said.
+    let many: String = (0..17).map(|i| format!("0.{:02};0,0,0,255:", i + 1)).collect();
+    let more = burst.replace(r#"<prop k="stops" v=""#, &format!(r#"<prop k="stops" v="0.5;0,255,0,255;hsv;ccw:{many}"#));
+    let (_, report) = read(&more);
+    let t: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert!(t.contains(&"gradient fills' colour ramp stops past the first 16"), "{t:?}");
+    assert!(t.contains(&"gradient fills' colour ramps, blended in RGB rather than their colour model"), "{t:?}");
     // Over the whole shape; an offset, which is left out, noted.
     let whole =
         burst.replace(r#"<prop k="use_whole_shape" v="0"/>"#, r#"<prop k="use_whole_shape" v="1"/>"#).replace(r#"v="0,0""#, r#"v="1,2""#);
@@ -2472,6 +2684,8 @@ fn a_categorized_renderer_by_an_expression_classes_by_it() {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     assert!(!rename_class(&mut r, "true", "x") && !rename_class(&mut r, "nosuch", "y"));
     assert!(rename_class(&mut r, "true", "True"));
@@ -3711,7 +3925,8 @@ fn text_matched_ignoring_case_is_noted_where_qgis_tells_case_apart() {
         ("./a.shp", r#"&quot;kind&quot; &gt; 'M'"#, false),
         ("./a.shp", r#"&quot;kind&quot; &gt; 'É'"#, true),
         ("./a.gpkg", r#"&quot;kind&quot; = '12' AND &quot;pop&quot; &gt; 5"#, false),
-        ("./a.gpkg", r#"&quot;kind&quot; = 'é'"#, false),
+        ("./a.gpkg", r#"&quot;kind&quot; = 'é'"#, true),
+        ("./a.shp", r#"&quot;kind&quot; = 'é'"#, true),
     ] {
         let project = format!(
             r#"<qgis><projectlayers><maplayer type="vector"><id>a</id><datasource>{file}|layername=a|subset={subset}</datasource><layername>A</layername><provider>ogr</provider></maplayer></projectlayers></qgis>"#
@@ -4206,4 +4421,904 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     let mut report = Report::default();
     let s = read_style(&by_kind, "polygons", &mut report).unwrap();
     assert!(s.symbol_by.as_ref().and_then(|b| b.fill.as_deref()).is_some_and(|f| f.contains("kind")), "{:?}", s.symbol_by);
+}
+
+/// A point layer with the corpus's fields (`kind`, `value`), held in `crs`.
+fn points_in(crs: rustgis_data::raster::Crs) -> crate::Layer {
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    let fields = vec![Field::new("kind", FieldType::Text), Field::new("value", FieldType::Double)];
+    let mut ds = Dataset::new("points", GeometryType::Point, fields);
+    ds.held_in = crs;
+    crate::Layer::new(1, ds)
+}
+
+/// QGIS's heat map renderer is RustGIS's heat map (#882 piece 8b): its radius in its unit (map
+/// units as the project's, or the layer's for a style on its own, made metres), its weight counted
+/// as QGIS counts it, maximum and colour ramp (checked against QGIS 4.4.0); what differs is noted,
+/// and a weight that doesn't read on the layer counts each point 1, noted.
+#[test]
+fn a_heat_map_renderer_is_a_heat_map() {
+    use crate::effects::HeatMap;
+    use rustgis_data::raster::Crs;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |file: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(file)).unwrap(), "points", &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let heat = |l: &crate::Layer| l.aggregation.as_ref().and_then(|a| a.heat.clone()).unwrap();
+    let ramp_at = |h: &HeatMap, t: f64| h.ramp.at(t);
+
+    // 8 mm, by the `value` field, a gradient from transparent through orange to dark red.
+    let (s, report) = read("renderer-heatmapRenderer-weight-field-faded.qml");
+    let h = s.heat.clone().unwrap();
+    assert!((h.radius - 8.0 * 96.0 / 25.4).abs() < 1e-9 && !h.metres, "{h:?}");
+    assert_eq!((h.weight.as_deref(), h.max), (Some("value"), None));
+    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 0));
+    assert_eq!(ramp_at(&h, 0.5), Rgba::rgb(253, 141, 60));
+    assert_eq!(ramp_at(&h, 1.0), Rgba::rgb(189, 0, 38));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("legend's colour bar")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("lowest density")), "its first colour is transparent: {t:?}");
+    assert!(s.renderer.is_none(), "the layer keeps its symbol");
+    let mut l = points_in(Crs::Epsg(2056));
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_heat(&mut l, "points", &mut report);
+    // A field of numbers as it is: QGIS counts an empty one 0, as RustGIS does.
+    assert_eq!(heat(&l).weight.as_deref(), Some("value"));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let a = l.aggregation.as_ref().unwrap();
+    assert_eq!((a.hexagons, a.size), (true, 24.0), "bins for the way back");
+    // A text field counts 1 where it isn't a number, 0 where empty; an expression 1 where it
+    // gives no number, empty included (QGIS 4.4.0, a point weighted each way).
+    let weighed = |w: &str| {
+        let mut s = s.clone();
+        s.heat.as_mut().unwrap().weight = Some(w.into());
+        let mut l = points_in(Crs::Epsg(2056));
+        s.apply(&mut l);
+        s.check_heat(&mut l, "points", &mut Report::default());
+        heat(&l).weight.unwrap()
+    };
+    assert_eq!(weighed("KIND"), "if(\"kind\" IS NULL, NULL, coalesce(to_real(\"kind\"), 1))");
+    assert_eq!(weighed("\"value\" * 2"), "coalesce(to_real(\"value\" * 2), 1)");
+    let fields = |text: &str| {
+        let mut ds = rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Point, points_in(Crs::LonLat).dataset.fields.clone());
+        for v in [rustgis_data::Value::Text("n/a".into()), rustgis_data::Value::Text("0.5".into()), rustgis_data::Value::Null] {
+            ds.push(None, vec![v, rustgis_data::Value::Null]);
+        }
+        let e = rustgis_data::query::parse_fields(text, &ds).unwrap();
+        (0..3).map(|r| rustgis_data::query::value(&e, &ds, r, &rustgis_data::query::Env::default()).as_f64()).collect::<Vec<_>>()
+    };
+    assert_eq!(fields(&weighed("kind")), [Some(1.0), Some(0.5), None]);
+    // A field whose name holds a double quote can't be named in an expression: left out, noted.
+    let mut l = points_in(Crs::Epsg(2056));
+    l.dataset.fields.push(rustgis_data::Field::new("a\"b", rustgis_data::FieldType::Double));
+    let mut q = s.clone();
+    q.heat.as_mut().unwrap().weight = Some("a\"b".into());
+    q.apply(&mut l);
+    let mut report = Report::default();
+    q.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).weight, None);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its name holds a double quote") && t.contains("each point counts 1")),
+        "{:?}",
+        report.notes
+    );
+    // A field of numbers whose name doesn't read bare is quoted, so it reads as that field.
+    for name in ["Pop total", "2020", "dist-km", "end"] {
+        let mut l = points_in(Crs::Epsg(2056));
+        l.dataset.fields.push(rustgis_data::Field::new(name, rustgis_data::FieldType::Double));
+        let mut s = s.clone();
+        s.heat.as_mut().unwrap().weight = Some(name.into());
+        s.apply(&mut l);
+        let mut report = Report::default();
+        s.check_heat(&mut l, "points", &mut report);
+        let w = heat(&l).weight.unwrap();
+        assert!(name == "end" || w == format!("\"{name}\""), "{w}");
+        assert!(matches!(rustgis_data::query::parse_fields(&w, &l.dataset), Ok(rustgis_data::query::Expr::Field(2))), "{name}");
+    }
+    assert_eq!(fields(&weighed("\"value\" * 2")), [Some(1.0), Some(1.0), Some(1.0)]);
+    // Another renderer takes the heat map's place, as in QGIS: points drawn with its symbols, not
+    // binned. A layer binned without a heat map stays binned.
+    let (other, _) = read("renderer-categorizedSymbol.qml");
+    other.apply(&mut l);
+    assert!(l.aggregation.is_none(), "{:?}", l.aggregation);
+    let mut binned = points_in(Crs::Epsg(2056));
+    binned.aggregation = Some(crate::effects::Aggregation::bins(false, 30.0));
+    other.apply(&mut binned);
+    assert!(binned.aggregation.is_some());
+
+    // 200 map units with a fixed maximum and QGIS's default ramp (opaque white to black).
+    let (s, report) = read("renderer-heatmapRenderer-map-units-fixed-max.qml");
+    let h = s.heat.clone().unwrap();
+    assert_eq!((h.radius, h.metres, h.weight.as_deref(), h.max), (200.0, true, None, Some(2.5)));
+    assert!(s.heat_in_map_units);
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("lowest density") && t.contains("#FFFFFF")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("render quality")), "quality 1, not QGIS's default 3: {t:?}");
+    // On its own, the radius is in the layer's units, noted: metres stay metres, US survey feet
+    // become metres, degrees are taken at the equator.
+    for (crs, radius, says) in [
+        (Crs::Epsg(2056), 200.0, None),
+        (Crs::Epsg(2229), 200.0 * 0.304_800_609_601_219, None),
+        (Crs::LonLat, 1_000_000.0, Some("111,320 m a degree")),
+    ] {
+        let mut l = points_in(crs);
+        s.apply(&mut l);
+        let mut report = Report::default();
+        s.check_heat(&mut l, "points", &mut report);
+        assert!((heat(&l).radius - radius).abs() < 1e-6, "{crs:?}: {}", heat(&l).radius);
+        let t = texts(&report);
+        assert!(t.iter().any(|t| t.contains("taken in the layer's units (QGIS takes them in its project's)")), "{t:?}");
+        if let Some(says) = says {
+            assert!(t.iter().any(|t| t.contains(says)), "{t:?}");
+            // 200 degrees is 22,264 km: held to RustGIS's most.
+            assert!(t.iter().any(|t| t.contains("radius of 22264000 m, held to RustGIS's 0.01 to 1000000 m")), "{t:?}");
+        }
+    }
+    // In a project, the radius is in the project's units, as QGIS draws it: 200 m on a layer in
+    // degrees, without a note; Web Mercator's metres made ground metres where the points are.
+    let mut in_project = s.clone();
+    in_project.heat_units = Some("EPSG:2056".into());
+    let mut l = points_in(Crs::LonLat);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).radius, 200.0);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    in_project.heat_units = Some("EPSG:3857".into());
+    let mut l = points_in(Crs::LonLat);
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-9, "{}", heat(&l).radius);
+    assert!(texts(&report).iter().any(|t| t.contains("Mercator units, as ground metres at 60° latitude")), "{:?}", report.notes);
+    // The same on a layer held in Web Mercator: its latitude is read from its lon/lat extent, not
+    // its own y.
+    let mut l = points_in(Crs::WebMercator);
+    let y = 6_378_137.0 * (std::f64::consts::FRAC_PI_4 + 60f64.to_radians() / 2.0).tan().ln();
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1_113_195.0, y))), vec![rustgis_data::Value::Null; 2]);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{}", heat(&l).radius);
+    assert!(texts(&report).iter().any(|t| t.contains("Mercator units, as ground metres at 60° latitude")), "{:?}", report.notes);
+    // Web Mercator given by its PROJ definition (a project CRS without a code) is Web Mercator.
+    // So is another Mercator, by its own scale: in feet, at a standard parallel of 60° (its units
+    // ground metres there) or scaled by a half.
+    for (proj, radius) in [
+        ("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs", 100.0),
+        ("+proj=webmerc +datum=WGS84 +units=m +no_defs", 100.0),
+        ("+proj=merc +datum=WGS84 +units=ft +no_defs", 100.0 * 0.3048),
+        ("+proj=merc +a=6378137 +b=6378137 +lat_ts=60 +units=m +no_defs", 200.0),
+        ("+proj=merc +a=6378137 +b=6378137 +k=0.5 +units=m +no_defs", 200.0),
+    ] {
+        let mut by_proj = in_project.clone();
+        by_proj.heat_units = Some(proj.into());
+        let mut l = points_in(Crs::LonLat);
+        l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+        by_proj.apply(&mut l);
+        let mut report = Report::default();
+        by_proj.check_heat(&mut l, "points", &mut report);
+        assert!((heat(&l).radius - radius).abs() < 1e-6, "{proj}: {} {:?}", heat(&l).radius, report.notes);
+        assert!(
+            texts(&report).iter().any(|t| t.contains("Mercator units, as ground metres at 60° latitude")),
+            "{proj}: {:?}",
+            report.notes
+        );
+    }
+    // Off a Mercator's seam, opposite its central meridian.
+    let mut by_proj = in_project.clone();
+    by_proj.heat_units = Some("+proj=merc +lon_0=10 +a=6378137 +b=6378137 +units=m +no_defs".into());
+    let mut l = points_in(Crs::LonLat);
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(-170.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+    by_proj.apply(&mut l);
+    let mut report = Report::default();
+    by_proj.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{} {:?}", heat(&l).radius, report.notes);
+    // At the antimeridian too.
+    let mut by_proj = in_project.clone();
+    by_proj.heat_units = Some("+proj=webmerc +datum=WGS84 +units=m +no_defs".into());
+    let mut l = points_in(Crs::LonLat);
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(180.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+    by_proj.apply(&mut l);
+    let mut report = Report::default();
+    by_proj.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-6, "{} {:?}", heat(&l).radius, report.notes);
+    // A radius too large to hold once converted (here 1e308 degrees) is held to the most, said.
+    let mut huge = in_project.clone();
+    huge.heat_units = Some("EPSG:4326".into());
+    huge.heat.as_mut().unwrap().radius = 1e308;
+    let mut l = points_in(Crs::LonLat);
+    huge.apply(&mut l);
+    let mut report = Report::default();
+    huge.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).radius, crate::effects::HEAT_RADIUS_METRES.1);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its heat map radius, too large to hold, held to RustGIS's 0.01 to 1000000 m")),
+        "{:?}",
+        report.notes
+    );
+    // With no place to scale at (no points), taken as ground metres, noted.
+    let mut l = points_in(Crs::LonLat);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).radius, 200.0);
+    assert!(texts(&report).iter().any(|t| t.contains("taken as ground metres (the layer has no place")), "{:?}", report.notes);
+
+    // 20 points, an expression weight, a preset ramp of three colours, each over a third of the
+    // densities, as QGIS 4.4.0 steps them.
+    let (s, report) = read("renderer-heatmapRenderer-points-expression-preset.qml");
+    let h = s.heat.clone().unwrap();
+    assert!((h.radius - 20.0 * 96.0 / 72.0).abs() < 1e-9, "{h:?}");
+    assert_eq!(h.weight.as_deref(), Some("\"value\" / 10 + 1"));
+    assert_eq!(
+        (ramp_at(&h, 0.0), ramp_at(&h, 0.5), ramp_at(&h, 1.0)),
+        (Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0))
+    );
+    assert_eq!(
+        [0.2, 0.3, 0.34, 0.6, 0.7].map(|t| ramp_at(&h, t)),
+        [Rgba::new(0, 0, 255, 0), Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0)]
+    );
+    assert!(!texts(&report).iter().any(|t| t.contains("preset")), "{:?}", report.notes);
+    // A layer without the field counts each point 1, noted.
+    let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Point, Vec::new()));
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).weight, None);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("weight `\"value\" / 10 + 1`, which doesn't read") && t.contains("each point counts 1")),
+        "{:?}",
+        report.notes
+    );
+    // A layer that isn't of points takes none, noted.
+    let mut l = polygons_in(Crs::Epsg(2056));
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_heat(&mut l, "polygons", &mut report);
+    assert!(l.aggregation.is_none());
+    assert!(texts(&report).iter().any(|t| t.contains("draws only points")), "{:?}", report.notes);
+
+    // QGIS's own default (the corpus's first heat map style): 10 mm, automatic, white to black.
+    let (s, report) = read("renderer-heatmapRenderer.qml");
+    let h = s.heat.unwrap();
+    assert!((h.radius - 10.0 * 96.0 / 25.4).abs() < 1e-9 && h.max.is_none() && h.weight.is_none(), "{h:?}");
+    assert!(!texts(&report).iter().any(|t| t.contains("weight below 0")), "{:?}", report.notes);
+    assert!(!texts(&report).iter().any(|t| t.contains("render quality")), "{:?}", report.notes);
+
+    // A unit by name (QGIS reads it as millimetres), too small a radius held, a weight that
+    // measures, an unread ramp.
+    let qml = |attrs: &str, ramp: &str| {
+        format!(r#"<qgis version="3.10.0"><renderer-v2 type="heatmapRenderer" {attrs}>{ramp}</renderer-v2></qgis>"#)
+    };
+    let mut report = Report::default();
+    let s = read_style(
+        &qml(r#"radius="0.1" radius_unit="Pixel" weight_expression="$area""#, r#"<colorramp type="cpt-city" name="[source]"/>"#),
+        "p",
+        &mut report,
+    )
+    .unwrap();
+    let h = s.heat.clone().unwrap();
+    assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, Some("$area"), HeatMap::default().ramp));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("radius in unit `Pixel`, taken as millimetres")), "{t:?}");
+    // A weighted heat map: a weight below 0, which QGIS takes off, may add nothing, said.
+    assert!(
+        t.iter().any(|t| t.contains("its heat map weight, where a weight below 0 adds nothing (QGIS takes it off), if there is one")),
+        "{t:?}"
+    );
+    // A radius that doesn't read: QGIS's 50 mm, said.
+    let mut report = Report::default();
+    let s3 = read_style(&qml(r#"radius="abc""#, ""), "p", &mut report).unwrap();
+    assert!((s3.heat.unwrap().radius - 50.0 * 96.0 / 25.4).abs() < 1e-9);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its heat map radius `abc`, which doesn't read: taken as 50 in its unit, QGIS's default")),
+        "{:?}",
+        report.notes
+    );
+    assert_eq!(t.iter().filter(|t| t.contains("Inferno")).count(), 1, "{t:?}");
+    assert!(t.iter().any(|t| t.contains("its heat map cpt-city colour ramp, which isn't read: drawn with Inferno")), "{t:?}");
+    let mut l = points_in(Crs::Epsg(2056));
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_heat(&mut l, "p", &mut report);
+    assert_eq!((heat(&l).radius, heat(&l).weight.as_deref()), (1.0, None));
+    assert!(texts(&report).iter().any(|t| t.contains("radius of 0.38 points, held to RustGIS's 1 to 200 points")), "{:?}", report.notes);
+    assert!(
+        texts(&report).iter().any(|t| t.contains("its heat map weight `$area`, which measures geometry: each point counts 1")),
+        "{:?}",
+        report.notes
+    );
+    // A field of that name is the field, as QGIS looks a name up first; so is one named
+    // `@map_scale`, not the map's scale.
+    for field in ["$area", "@map_scale"] {
+        let mut s = s.clone();
+        s.heat.as_mut().unwrap().weight = Some(field.into());
+        let mut l = points_in(Crs::Epsg(2056));
+        l.dataset.fields.push(rustgis_data::Field::new(field, rustgis_data::FieldType::Double));
+        s.apply(&mut l);
+        let mut report = Report::default();
+        s.check_heat(&mut l, "p", &mut report);
+        assert_eq!(heat(&l).weight.as_deref(), Some(format!("\"{field}\"").as_str()), "{:?}", report.notes);
+        assert!(!texts(&report).iter().any(|t| t.contains("weight")), "{:?}", report.notes);
+    }
+    // A weight that reads but not once wrapped, 63 brackets deep: left out, said.
+    let mut s2 = s.clone();
+    s2.heat.as_mut().unwrap().weight = Some(format!("{}1{}", "(".repeat(63), ")".repeat(63)));
+    let mut l = points_in(Crs::Epsg(2056));
+    s2.apply(&mut l);
+    let mut report = Report::default();
+    s2.check_heat(&mut l, "p", &mut report);
+    assert_eq!(heat(&l).weight, None);
+    assert!(texts(&report).iter().any(|t| t.contains("which doesn't read once counted as QGIS counts it")), "{:?}", report.notes);
+
+    // No radius: QGIS's 50 mm. Percent, stops outside the ramp and preset colours that don't
+    // read are noted.
+    let mut report = Report::default();
+    let gradient = r#"<colorramp type="gradient" name="[source]"><Option type="Map"><Option name="color1" value="0,0,0,255" type="QString"/><Option name="color2" value="255,255,255,255" type="QString"/><Option name="stops" value="1.5;255,0,0,255:0.4;not-a-colour:0.5;0,255,0,255:0.6;0,0,255,255;hsv;ccw" type="QString"/></Option></colorramp>"#;
+    let s = read_style(&qml(r#"radius_unit="3""#, gradient), "p", &mut report).unwrap();
+    let h = s.heat.unwrap();
+    assert!((h.radius - 50.0 * 96.0 / 25.4).abs() < 1e-9, "{h:?}");
+    assert_eq!(h.ramp.at(0.5), Rgba::rgb(0, 255, 0));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("radius in percent, taken as millimetres")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("1 of its heat map colour ramp's stops, placed outside the ramp")), "{t:?}");
+    // A stop that doesn't read is left out, said; one blended in HSV (its interval's own model)
+    // is blended in RGB, said.
+    assert!(t.iter().any(|t| t.contains("1 of its heat map colour ramp's stops, which don't read")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("blended in RGB rather than its colour model")), "{t:?}");
+    let mut report = Report::default();
+    let preset = r#"<colorramp type="preset" name="[source]"><Option type="Map"><Option name="preset_color_0" value="0,0,0,255" type="QString"/><Option name="preset_color_1" value="not a colour" type="QString"/><Option name="preset_color_name_0" value="x" type="QString"/></Option></colorramp>"#;
+    let s = read_style(&qml(r#"radius="5""#, preset), "p", &mut report).unwrap();
+    assert_eq!(s.heat.unwrap().ramp.at(0.9), Rgba::rgb(0, 0, 0));
+    assert!(texts(&report).iter().any(|t| t.contains("1 of its heat map's preset colours, which don't read")), "{:?}", report.notes);
+}
+
+/// Gradient stops that don't read are counted past the stops kept too.
+#[test]
+fn gradient_stops_that_dont_read_are_counted_past_those_kept() {
+    let valid: String = (0..10).map(|i| format!("0.{i};0,0,0,255:")).collect();
+    let read = super::symbol::read_gradient_stops(&format!("{valid}0.5;not a colour:0.6;also not"), 3);
+    assert_eq!((read.stops.len(), read.unread), (4, 2));
+}
+
+/// A number too large to round to hundredths is said as it is.
+#[test]
+fn two_places_says_a_huge_number() {
+    assert_eq!(super::two_places(12.345), "12.35");
+    assert_eq!(super::two_places(1e307), "1e307");
+}
+
+/// QGIS's point cluster and displacement renderers are RustGIS's clusters and displacement (#882
+/// piece 8c): their distance on the page, a cluster's circle and number, a displacement's
+/// placement, ring and centre symbol, in QGIS's millimetres as RustGIS's points (1/96 inch); the
+/// renderer inside as the layer's. What differs is noted, and both go only on a point layer.
+#[test]
+fn point_cluster_and_displacement_renderers_are_read() {
+    use crate::effects::Placement;
+    use crate::layout::PT_PER_MM;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |file: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(file)).unwrap(), "points", &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+    // QGIS's own: 3 mm apart, a 4 mm circle in its red, outlined dark grey, the number in white.
+    let (s, report) = read("renderer-pointCluster.qml");
+    let c = s.cluster.clone().unwrap();
+    assert!(near(c.distance, 3.0 * PT_PER_MM) && near(c.size, 4.0 * PT_PER_MM), "{c:?}");
+    assert_eq!((c.fill, c.outline, c.count), (Some(Rgba::rgb(245, 75, 80)), Rgba::rgb(35, 35, 35), Some(Rgba::rgb(255, 255, 255))));
+    assert!(s.grouping_notes.is_empty() && s.renderer.is_some() && s.displacement.is_none(), "{:?}", texts(&report));
+    assert!(!texts(&report).iter().any(|t| t.contains("cluster")), "{:?}", texts(&report));
+    // A symbol with no simple marker: drawn as RustGIS's circle (noted), QGIS's 3.2 mm number
+    // being four fifths of the 4 mm circle drawn (not noted).
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster.qml")).unwrap();
+    let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
+    let text = format!("{head}name=\"centerSymbol\"{}", centre.replacen("class=\"SimpleMarker\"", "class=\"EllipseMarker\"", 1));
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert!(near(s.cluster.unwrap().size, 4.0 * PT_PER_MM));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("has no simple marker")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("four fifths")), "{t:?}");
+    // A number by another expression than the count: written as the count, noted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster.qml"))
+        .unwrap()
+        .replace("value=\"@cluster_size\"", "value=\"@cluster_size * 2\"");
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert_eq!(s.cluster.unwrap().count, Some(Rgba::rgb(255, 255, 255)));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("text by the expression `@cluster_size * 2`, written as the number of points")), "{t:?}");
+    // A number's colour that doesn't read: QGIS's black, noted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster-symbol-mm.qml"))
+        .unwrap()
+        .replace("value=\"255,230,0,255,rgb:1,0.9019608,0,1\"", "value=\"not a colour\"");
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert_eq!(s.cluster.unwrap().count, Some(Rgba::rgb(0, 0, 0)));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("cluster symbol's number colour `not a colour")), "{t:?}");
+    // A circle's size that isn't a number: QGIS's default, noted as such (not as map units).
+    let text = std::fs::read_to_string(dir.join("renderer-pointCluster-symbol-mm.qml"))
+        .unwrap()
+        .replace("<Option name=\"size\" type=\"QString\" value=\"6\"/>", "<Option name=\"size\" type=\"QString\" value=\"six\"/>");
+    let mut report = Report::default();
+    let s = read_style(&text, "points", &mut report).unwrap();
+    assert!(near(s.cluster.unwrap().size, 4.0 * PT_PER_MM));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("cluster symbol's size that isn't a number, taken as QGIS's default 4 mm")), "{t:?}");
+    // Its settings: 5 mm apart, a 6 mm circle without an outline, the number in yellow.
+    let (s, _) = read("renderer-pointCluster-symbol-mm.qml");
+    let c = s.cluster.clone().unwrap();
+    assert!(near(c.distance, 5.0 * PT_PER_MM) && near(c.size, 6.0 * PT_PER_MM), "{c:?}");
+    assert_eq!((c.fill, c.outline.a(), c.count), (Some(Rgba::rgb(30, 100, 200)), 0, Some(Rgba::rgb(255, 230, 0))));
+    assert!(s.grouping_notes.is_empty(), "{:?}", s.grouping_notes);
+
+    // QGIS's own displacement: 3 mm apart on a ring 0.4 mm wide in grey, a red 2 mm centre.
+    let (s, _) = read("renderer-pointDisplacement.qml");
+    let d = s.displacement.clone().unwrap();
+    assert!(near(d.distance, 3.0 * PT_PER_MM) && near(d.ring_width, 0.4 * PT_PER_MM) && near(d.gap, 0.0), "{d:?}");
+    assert!(near(d.centre_size, 2.0 * PT_PER_MM), "{d:?}");
+    assert_eq!((d.placement, d.ring, d.centre), (Placement::Ring, Some(Rgba::rgb(125, 125, 125)), Some(Rgba::rgb(255, 0, 0))));
+    assert!(s.grouping_notes.is_empty() && s.cluster.is_none(), "{:?}", s.grouping_notes);
+    // Concentric rings, 10 points apart, a blue ring 0.8 mm wide with 1.5 mm more room, a green
+    // 3 mm centre; its labels by `name` beside each point aren't drawn: noted.
+    let (s, report) = read("renderer-pointDisplacement-rings-labels.qml");
+    let d = s.displacement.clone().unwrap();
+    assert!(near(d.distance, 10.0 * 96.0 / 72.0) && near(d.ring_width, 0.8 * PT_PER_MM) && near(d.gap, 1.5 * PT_PER_MM), "{d:?}");
+    assert!(near(d.centre_size, 3.0 * PT_PER_MM), "{d:?}");
+    assert_eq!((d.placement, d.ring, d.centre), (Placement::Rings, Some(Rgba::rgb(0, 0, 255)), Some(Rgba::rgb(0, 160, 0))));
+    assert!(texts(&report).iter().any(|t| t.contains("labels of `name` beside each displaced point")), "{:?}", texts(&report));
+    // A grid with no lines, 0.001 map units apart (QGIS's default 3 mm, noted), a square
+    // centre drawn as a circle (noted).
+    let (s, report) = read("renderer-pointDisplacement-grid-map-units.qml");
+    let d = s.displacement.clone().unwrap();
+    assert_eq!((d.placement, d.ring), (Placement::Grid, None));
+    assert!(near(d.distance, 3.0 * PT_PER_MM), "{d:?}");
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
+    // A centre outline dashed and 0.5 mm wide: drawn solid and half a point wide, noted; a clear
+    // centre symbol keeps its place and draws nothing, as in QGIS, unnoted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
+    let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
+    let dashed = centre
+        .replacen("name=\"outline_style\" type=\"QString\" value=\"solid\"", "name=\"outline_style\" type=\"QString\" value=\"dash\"", 1)
+        .replacen("name=\"outline_width\" type=\"QString\" value=\"0\"", "name=\"outline_width\" type=\"QString\" value=\"0.5\"", 1);
+    let mut report = Report::default();
+    let st = read_style(&format!("{head}name=\"centerSymbol\"{dashed}"), "points", &mut report).unwrap();
+    assert!(st.displacement.unwrap().centre.is_some());
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("centre symbol's outline style `dash`, drawn solid")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("centre symbol's outline 1.89 points wide, drawn half a point wide")), "{t:?}");
+    // (Its opacity is set before its name, on its <symbol>.)
+    let at = head.rfind("alpha=\"1\"").unwrap();
+    let clear = format!("{}alpha=\"0\"{}", &head[..at], &head[at + "alpha=\"1\"".len()..]);
+    let mut report = Report::default();
+    let st = read_style(&format!("{clear}name=\"centerSymbol\"{centre}"), "points", &mut report).unwrap();
+    // Its place kept, its fill clear and no outline.
+    let d2 = st.displacement.unwrap();
+    assert_eq!((d2.centre.map(|c| c.a()), d2.centre_outline), (Some(0), None), "{:?}", texts(&report));
+    assert!(!texts(&report).iter().any(|t| t.contains("centre symbol") && t.contains("opacity")), "{:?}", texts(&report));
+    // A centre with no outline, or one of another colour: drawn so, unnoted.
+    let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();
+    let (head, centre) = text.split_once("name=\"centerSymbol\"").unwrap();
+    let centre = centre.replacen(
+        "name=\"outline_style\" type=\"QString\" value=\"solid\"",
+        "name=\"outline_style\" type=\"QString\" value=\"no\"",
+        1,
+    );
+    let mut report = Report::default();
+    let st = read_style(&format!("{head}name=\"centerSymbol\"{centre}"), "points", &mut report).unwrap();
+    assert_eq!(st.displacement.unwrap().centre_outline, None);
+    assert!(!texts(&report).iter().any(|t| t.contains("outline")), "{:?}", texts(&report));
+    let blue = centre.replacen("outline_style\" type=\"QString\" value=\"no\"", "outline_style\" type=\"QString\" value=\"solid\"", 1);
+    let at = blue.find("name=\"outline_color\"").expect("an outline colour in the fixture");
+    let value = blue[at..].find("value=\"").unwrap() + at + "value=\"".len();
+    let end = blue[value..].find('"').unwrap() + value;
+    let blue = format!("{}0,0,255,255{}", &blue[..value], &blue[end..]);
+    let st = read_style(&format!("{head}name=\"centerSymbol\"{blue}"), "points", &mut Report::default()).unwrap();
+    assert_eq!(st.displacement.unwrap().centre_outline, Some(Rgba::rgb(0, 0, 255)));
+    // A centre with no simple marker (an SVG marker of 5 mm): its room kept, nothing drawn, noted.
+    let svg = r#"name="centerSymbol" type="marker"><layer class="SvgMarker" enabled="1"><Option type="Map"><Option name="size" type="QString" value="5"/></Option></layer></symbol>"#;
+    let at = centre.find("</symbol>").unwrap() + "</symbol>".len();
+    let mut report = Report::default();
+    let st = read_style(&format!("{head}{svg}{}", &centre[at..]), "points", &mut report).unwrap();
+    let d3 = st.displacement.unwrap();
+    assert_eq!((d3.centre.map(|c| c.a()), d3.centre_outline), (Some(0), None), "{:?}", texts(&report));
+    assert!(near(d3.centre_size, 5.0 * PT_PER_MM), "{d3:?}");
+    assert!(
+        texts(&report).iter().any(|t| t.contains("no simple marker among them: the centre is drawn empty, its room kept")),
+        "{:?}",
+        texts(&report)
+    );
+
+    // On a point layer, in place of its heat map (its bins kept); on another, the renderer inside.
+    let mut l = points_in(rustgis_data::raster::Crs::LonLat);
+    l.aggregation = Some(crate::effects::Aggregation {
+        heat: Some(crate::effects::HeatMap::default()),
+        ..crate::effects::Aggregation::bins(false, 30.0)
+    });
+    assert_eq!(
+        s.replaced_effect(&l).as_deref(),
+        Some("the layer's heat map, which the style's point displacement takes the place of (its settings aren't kept)")
+    );
+    s.apply(&mut l);
+    let a = l.aggregation.clone().unwrap();
+    assert_eq!((a.heat, a.cluster, a.displacement.as_ref(), a.hexagons, a.size), (None, None, Some(&d), false, 30.0));
+    let mut polygons = crate::Layer::new(2, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Polygon, Vec::new()));
+    s.apply(&mut polygons);
+    let mut report = Report::default();
+    s.check_grouping(&polygons, "p", &mut report);
+    assert!(polygons.aggregation.is_none());
+    assert_eq!(texts(&report), ["its point displacement renderer, which groups only points: its features drawn ungrouped"]);
+}
+
+/// QGIS's unticked categories and ranges, and the rest where no category or rule draws it, are
+/// read as switched off ([`Renderer::switched_off`]) under a point cluster or displacement
+/// renderer: left out of its groups, as QGIS groups only what its renderer draws. A category
+/// switched on whose marker is clear and of no size isn't: QGIS groups it. Outside such a renderer
+/// none is kept, as it changes nothing drawn.
+#[test]
+fn unticked_classes_are_read_as_switched_off() {
+    let symbols = r#"<symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"><prop k="color" v="255,0,0,255"/></layer></symbol>
+        <symbol type="marker" name="1"><layer class="SimpleMarker" enabled="1"><prop k="color" v="0,0,0,0"/><prop k="outline_style" v="no"/><prop k="size" v="0"/></layer></symbol></symbols>"#;
+    let grouped = |inner: &str, kind: &str| {
+        format!(r#"<qgis version="3.10"><renderer-v2 type="{kind}" tolerance="3" toleranceUnit="MM">{inner}</renderer-v2></qgis>"#)
+    };
+    let categories = format!(
+        r#"<renderer-v2 type="categorizedSymbol" attr="kind"><categories><category value="a" symbol="0" render="false"/><category value="b" symbol="1"/><category value="c" symbol="0"/></categories>{symbols}</renderer-v2>"#
+    );
+    let s = read_style(&grouped(&categories, "pointCluster"), "points", &mut Report::default()).unwrap();
+    let Some(Renderer::Unique { off, other_off, .. }) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(off.iter().map(String::as_str).collect::<Vec<_>>(), ["a"]);
+    assert!(*other_off, "no category for the rest: QGIS draws it not");
+    // A category for the rest, switched on: the rest is grouped.
+    let rest = categories.replace(r#"<category value="c" symbol="0"/>"#, r#"<category value="" symbol="0"/>"#);
+    let s = read_style(&grouped(&rest, "pointDisplacement"), "points", &mut Report::default()).unwrap();
+    assert!(matches!(&s.renderer, Some(Renderer::Unique { other_off: false, .. })), "{:?}", s.renderer);
+    // Not grouped: none kept.
+    let plain = format!(r#"<qgis version="3.10">{categories}</qgis>"#);
+    let s = read_style(&plain, "points", &mut Report::default()).unwrap();
+    assert!(s.renderer.as_ref().is_some_and(|r| !r.has_off()), "{:?}", s.renderer);
+    // Ranges: the second unticked.
+    let ranges = format!(
+        r#"<renderer-v2 type="graduatedSymbol" attr="v"><ranges><range lower="0" upper="1" symbol="0"/><range lower="1" upper="2" symbol="0" render="false"/></ranges>{symbols}</renderer-v2>"#
+    );
+    let s = read_style(&grouped(&ranges, "pointCluster"), "points", &mut Report::default()).unwrap();
+    let Some(Renderer::Graduated { off, .. }) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(off.iter().copied().collect::<Vec<_>>(), [1]);
+    // Applied: kept on a point layer the style groups, not on another.
+    let s = read_style(&grouped(&categories, "pointCluster"), "points", &mut Report::default()).unwrap();
+    let mut points = points_in(rustgis_data::raster::Crs::LonLat);
+    s.apply(&mut points);
+    assert!(points.renderer.has_off());
+    let mut polygons = crate::Layer::new(
+        2,
+        rustgis_data::Dataset::new(
+            "p",
+            rustgis_data::GeometryType::Polygon,
+            vec![rustgis_data::Field::new("kind", rustgis_data::FieldType::Text)],
+        ),
+    );
+    s.apply(&mut polygons);
+    assert!(matches!(polygons.renderer, Renderer::Unique { .. }) && !polygons.renderer.has_off(), "{:?}", polygons.renderer);
+    // A heat map style after it, with no renderer of its own, takes the grouping's place: none kept.
+    let heat = r#"<qgis version="3.40.0"><renderer-v2 type="heatmapRenderer" radius="10" radius_unit="0"/></qgis>"#;
+    let h = read_style(heat, "points", &mut Report::default()).unwrap();
+    assert!(h.renderer.is_none() && h.heat.is_some(), "{:?}", (h.renderer.is_some(), h.heat.is_some()));
+    h.apply(&mut points);
+    assert!(!points.renderer.has_off(), "{:?}", points.renderer);
+}
+
+/// A cluster circle or displacement centre with settings set by expressions is drawn as set,
+/// noted by name (the number's characters, read as `@cluster_size`, aside); a size in metres is
+/// named so.
+#[test]
+fn grouping_symbols_set_by_expressions_are_noted() {
+    let dd = |name: &str| {
+        format!(
+            r#"<data_defined_properties><Option type="Map"><Option name="properties" type="Map"><Option name="{name}" type="Map"><Option name="active" value="true" type="bool"/><Option name="expression" value="@cluster_size * 2" type="QString"/><Option name="type" value="3" type="int"/></Option></Option></Option></data_defined_properties>"#
+        )
+    };
+    let qml = format!(
+        r#"<qgis version="3.40.0"><renderer-v2 type="pointCluster" tolerance="3" toleranceUnit="MM"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2>
+        <symbol type="marker" name="centerSymbol"><layer class="SimpleMarker" enabled="1"><prop k="size" v="3"/><prop k="size_unit" v="RenderMetersInMapUnits"/>{}</layer></symbol></renderer-v2></qgis>"#,
+        dd("size")
+    );
+    let mut report = Report::default();
+    read_style(&qml, "points", &mut report).unwrap();
+    let t: Vec<String> = report.notes.iter().map(|n| n.text.clone()).collect();
+    assert!(
+        t.iter().any(|t| t.contains("its cluster symbol's settings set by expressions (size), drawn with their fixed values")),
+        "{t:?}"
+    );
+    assert!(t.iter().any(|t| t.contains("its cluster symbol's size in metres")), "{t:?}");
+}
+
+/// Symbol levels on a point layer: each marker layer's pass is its mark's level; a lone marker
+/// at a pass above 0 stays a mark, so its level is kept; a polygon layer's stacked fills, which
+/// RustGIS draws feature by feature still, are noted.
+#[test]
+fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
+    let marker = |pass: u8, colour: &str, size: f32| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1" pass="{pass}"><Option type="Map"><Option name="name" value="circle"/><Option name="color" value="{colour}"/><Option name="size" value="{size}"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let qml_levels = |kind: &str, layers: &str, on: u8| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol" symbollevels="{on}"><symbols><symbol type="{kind}" name="0" alpha="1">{layers}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let qml = |kind: &str, layers: &str| qml_levels(kind, layers, 1);
+    let mut report = Report::default();
+    let layers = format!("{}{}", marker(0, "0,0,0,255", 6.0), marker(1, "255,0,0,255", 2.0));
+    let s = read_style(&qml("marker", &layers), "Towns", &mut report).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!((s.stroke_levels, levels), (Some(true), vec![Some(0), Some(1)]));
+    assert!(!report.notes.iter().any(|n| n.text.contains("levels")), "{:?}", report.notes);
+    // More marker layers than a layer holds strokes: the first MAX_STROKES kept, the rest said.
+    // The one past the limit, red and larger (9 mm, 34 points against 7.6), sets nothing of the
+    // symbol either.
+    let many: String = (0..=crate::symbology::MAX_STROKES)
+        .map(|i| if i < crate::symbology::MAX_STROKES { marker(i as u8, "0,0,0,255", 2.0) } else { marker(i as u8, "255,0,0,255", 9.0) })
+        .collect();
+    let mut report = Report::default();
+    let s = read_style(&qml("marker", &many), "Towns", &mut report).unwrap();
+    {
+        let seventy: String = (0..70).map(|i| marker((i % 200) as u8, "0,0,0,255", 2.0)).collect();
+        let mut report = Report::default();
+        read_style(&qml("marker", &seventy), "Towns", &mut report).unwrap();
+        assert!(report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first 16 (54 left out)")), "{:?}", report.notes);
+    }
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!((sym.fill, sym.size < 10.0), (Rgba::new(0, 0, 0, 255), true), "{sym:?}");
+    // Nor do its data-defined settings: its angle from a field turns none of the kept marks,
+    // where the same angle on a kept layer turns them.
+    let angled = |pass: u8| {
+        marker(pass, "255,0,0,255", 9.0).replace(
+            "</Option></layer>",
+            r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="angle"><Option value="true" type="bool" name="active"/><Option value="&quot;rot&quot;" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#,
+        )
+    };
+    let below = |n: usize| (0..n).map(|i| marker(i as u8, "0,0,0,255", 2.0)).collect::<String>();
+    let turned = |s: &Style| matches!(s.marker_rotation, Some(Some(_))) || s.symbol_by.as_ref().is_some_and(|b| b.angle.is_some());
+    let max = crate::symbology::MAX_STROKES;
+    let t = read_style(&qml("marker", &format!("{}{}", below(max), angled(16))), "Towns", &mut Report::default()).unwrap();
+    assert!(!turned(&t), "{:?} {:?}", t.marker_rotation, t.symbol_by);
+    let t = read_style(&qml("marker", &format!("{}{}", below(max - 1), angled(15))), "Towns", &mut Report::default()).unwrap();
+    assert!(turned(&t), "{:?} {:?}", t.marker_rotation, t.symbol_by);
+    let kept: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    // The bottom ones, as QGIS draws them first.
+    assert_eq!(kept, (0..crate::symbology::MAX_STROKES as u8).map(Some).collect::<Vec<_>>());
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first 16 (1 left out)")
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+        "{:?}",
+        report.notes
+    );
+    // Markers with no pass: all at pass 0, as QGIS reads them, so they draw a feature at a time.
+    let unpassed = layers.replace(" pass=\"0\"", "").replace(" pass=\"1\"", "");
+    let s = read_style(&qml("marker", &unpassed), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(0)]);
+    // A lone marker at pass 2 whose colour an expression sets: the symbol, with its colour, at
+    // level 0, said.
+    let by_colour = marker(2, "0,0,255,255", 3.0).replace(
+        "</Option></layer>",
+        r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="fillColor"><Option value="true" type="bool" name="active"/><Option value="'red'" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#,
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml("marker", &by_colour), "Towns", &mut report).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("drawn as the plain marker, at level 0") && n.loss.is_some()),
+        "{:?}",
+        report.notes
+    );
+    // A pass past the last level: the last.
+    let high = layers.replace(" pass=\"1\"", " pass=\"300\"");
+    let s = read_style(&qml("marker", &high), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(255)]);
+    let mut report = Report::default();
+    read_style(&qml("marker", &high), "Towns", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("past 255") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)));
+    let mut report = Report::default();
+    read_style(&qml("marker", &layers), "Towns", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("past 255")), "{:?}", report.notes);
+    // A line stroke's level past 255 is said the same way, and drawn at 255.
+    let stroke_at = |pass: u32| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1" pass="{pass}"><Option type="Map"><Option name="line_color" value="0,0,0,255"/><Option name="line_width" value="1"/></Option></layer>"#
+        )
+    };
+    let line_qml = |levels: u8| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol" symbollevels="{levels}"><symbols><symbol type="line" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            stroke_at(0),
+            stroke_at(300)
+        )
+    };
+    let mut report = Report::default();
+    let s = read_style(&line_qml(1), "Roads", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("past 255") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)));
+    let levels: Vec<_> = s.line_strokes.unwrap_or_default().iter().map(|k| k.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(255)]);
+    let mut report = Report::default();
+    let s = read_style(&line_qml(0), "Roads", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("past 255")), "{:?}", report.notes);
+    // Without levels, none is kept for it, as before.
+    let levels: Vec<_> = s.line_strokes.unwrap_or_default().iter().map(|k| k.level).collect();
+    assert_eq!(levels, vec![Some(0), None]);
+    // A lone marker at pass 2: a mark at level 2, not the plain symbol (at level 0).
+    let s = read_style(&qml("marker", &marker(2, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(2)]);
+    // At pass 0, the plain symbol as before; at pass 2 with symbol levels off too, as QGIS
+    // takes no pass then.
+    let s = read_style(&qml("marker", &marker(0, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    let s = read_style(&qml_levels("marker", &marker(2, "0,0,255,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    // A polygon's stacked fills in levels: noted where they are at different passes; one fill
+    // alone, or fills at one pass, draw alike, unnoted.
+    let hatch = r#"<layer class="SimpleFill" enabled="1" pass="1"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#;
+    let mut report = Report::default();
+    read_style(&qml("fill", hatch), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+    let same = format!("{hatch}{}", hatch.replace("horizontal", "vertical"));
+    let mut report = Report::default();
+    read_style(&qml("fill", &same), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+    let hatch = format!("{hatch}{}", hatch.replace("horizontal", "vertical").replace("pass=\"1\"", "pass=\"2\""));
+    let mut report = Report::default();
+    read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("symbol levels of polygon fills") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)),
+        "{:?}",
+        report.notes
+    );
+    // A class switched off draws nothing: its fill at another pass is not noted.
+    let fill_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let categorized = |second_on: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            fill_at(0),
+            fill_at(1)
+        )
+    };
+    let noted = |r: &Report| r.notes.iter().any(|n| n.text.contains("symbol levels of polygon fills"));
+    let mut report = Report::default();
+    read_style(&categorized("false"), "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&categorized("true"), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    // Nor does a symbol no class refers to.
+    let unused = categorized("true").replace(r#"<category value="b" symbol="1" render="true" label="b"/>"#, "");
+    let mut report = Report::default();
+    read_style(&unused, "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    // So does a rule inactive, or under an inactive rule.
+    let ruled = |active: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="RuleRenderer" symbollevels="1"><rules key="r"><rule key="a" symbol="0"/><rule key="p" active="{active}"><rule key="b" symbol="1"/></rule></rules><symbols><symbol type="fill" name="0" alpha="1">{}</symbol><symbol type="fill" name="1" alpha="1">{}</symbol></symbols></renderer-v2></qgis>"#,
+            fill_at(0),
+            fill_at(1)
+        )
+    };
+    let mut report = Report::default();
+    read_style(&ruled("0"), "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&ruled("1"), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    // Symbol levels switched off, said so: a style applied to a layer in levels turns them off.
+    let s = read_style(&qml_levels("marker", &marker(0, "0,0,0,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
+    assert_eq!(s.stroke_levels, Some(false));
+    // Without symbol levels: nothing said.
+    let mut report = Report::default();
+    read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+}
+
+/// A line symbol with more strokes, or a fill symbol with more fills, than a layer holds keeps
+/// the bottom ones and says the rest with `dropped.symbol-layers`; one at the limit says nothing.
+#[test]
+fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
+    let qml = |kind: &str, layers: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol"><symbols><symbol type="{kind}" name="0" alpha="1">{layers}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let coded = |r: &Report| {
+        r.notes.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)).map(|n| n.count).sum::<usize>()
+    };
+    let line = |i: usize| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1"><prop k="line_color" v="{},0,0,255"/><prop k="line_width" v="{}"/></layer>"#,
+            i % 250,
+            1 + i % 20
+        )
+    };
+    let lines = |n: usize| (0..n).map(line).collect::<String>();
+    let mut report = Report::default();
+    let s = read_style(&qml("line", &lines(crate::symbology::MAX_STROKES + 1)), "Roads", &mut report).unwrap();
+    assert_eq!(s.line_strokes.unwrap_or_default().len(), crate::symbology::MAX_STROKES);
+    assert_eq!(coded(&report), 1, "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("line", &lines(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
+    assert_eq!(coded(&report), 0, "{:?}", report.notes);
+    // Every layer counts, past the 64 a symbol reads too.
+    let mut report = Report::default();
+    read_style(&qml("line", &lines(70)), "Roads", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("line symbol layers past the first 64 (6 left out)")), "{:?}", report.notes);
+    // A marker line's own symbol: its layers past 16 said too.
+    let sub = |i: usize| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="circle"/><Option name="color" value="{i},0,0,255"/></Option></layer>"#
+        )
+    };
+    let marker_line = |n: usize| {
+        format!(
+            r#"<layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" value="3"/></Option><symbol type="marker" name="@0@0" alpha="1">{}</symbol></layer>"#,
+            (0..n).map(sub).collect::<String>()
+        )
+    };
+    let past = |r: &Report| {
+        r.notes.iter().any(|n| {
+            n.text.contains("marker line symbol layers past the first 16 (1 left out)")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)
+        })
+    };
+    let mut report = Report::default();
+    read_style(&qml("line", &marker_line(crate::symbology::MAX_STROKES + 1)), "Roads", &mut report).unwrap();
+    assert!(past(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("line", &marker_line(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
+    assert!(!past(&report), "{:?}", report.notes);
+    let fill = |i: usize| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" value="0,{i},0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let fills = |n: usize| (0..n).map(fill).collect::<String>();
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS + 1)), "Fields", &mut report).unwrap();
+    // The one left out sets nothing of the symbol's colour: it is that of the eight kept.
+    let look = |s: &Style| match &s.renderer {
+        Some(Renderer::Single(sym)) => (sym.fill, sym.stroke, sym.stroke_width),
+        other => panic!("{other:?}"),
+    };
+    let eight = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(look(&s), look(&eight));
+    // An outline past them still counts: outlines aren't fills.
+    let outline = r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="style" value="no"/><Option name="outline_color" value="0,0,255,255"/><Option name="outline_width" value="0.5"/></Option></layer>"#;
+    let outlined =
+        read_style(&qml("fill", &format!("{}{outline}", fills(crate::fills::MAX_FILLS + 1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(look(&outlined).0, look(&eight).0);
+    assert_eq!(look(&outlined).1, Rgba::new(0, 0, 255, 255));
+    assert_eq!(s.fill_layers.unwrap_or_default().len(), crate::fills::MAX_FILLS);
+    assert_eq!(coded(&report), 1, "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut report).unwrap();
+    assert_eq!(coded(&report), 0, "{:?}", report.notes);
 }

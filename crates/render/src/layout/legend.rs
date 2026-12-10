@@ -1,7 +1,7 @@
 //! The legend: its rows, columns, sizes and the wait for service legend pictures.
 
 use super::*;
-use rustgis_map::layout::{ClassLabels, LegendLevel, LegendSizes, LegendStyles};
+use rustgis_map::layout::{ClassLabels, HiddenClasses, LegendLevel, LegendSizes, LegendStyles};
 
 /// Each visible layer's legend for what it draws at a scale denominator (#207), by layer id; a
 /// layer that draws nothing there isn't listed. The scale is the one the renderer draws the frame
@@ -213,6 +213,8 @@ pub(super) struct LegendOptions<'a> {
     pub(super) one_row: bool,
     pub(super) labels: &'a BTreeMap<String, String>,
     pub(super) class_labels: &'a ClassLabels,
+    /// The classes it leaves out, by the label their layer gives them (#3735).
+    pub(super) hidden_classes: &'a HiddenClasses,
     /// Its features' numbers (#3237); none, no numbers.
     pub(super) counts: Option<Counts<'a>>,
     pub(super) scale: f64,
@@ -764,6 +766,8 @@ pub(super) fn on_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool
 /// on its way, at its frame's scale. The interactive page is drawn again once it lands. A legend
 /// wholly off the page shows none of its pictures, so it is not waited for.
 pub fn legends_pending(layout: &Layout, maps: &[Map]) -> bool {
+    // Where the page draws each legend (#3925).
+    let layout = &*super::anchored_page(layout, maps);
     layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).any(|e| {
         let ElementKind::Legend { frame, exclude, .. } = &e.kind else { return false };
         let Some(ElementKind::MapFrame { map, center, scale, bearing, pitch, .. }) = layout.element(*frame).map(|f| &f.kind) else {
@@ -1349,9 +1353,9 @@ pub fn class_row_labels(l: &rustgis_map::Layer) -> Vec<String> {
 
 /// The rows of the legend of a frame's map. With `drawn` (from [`shown_legends`]) it shows what the
 /// frame draws: only the layers listed there, with their classes. Without, every class of every
-/// visible layer. `opts` leaves out `<all other values>` and the layers it names, either way, and
-/// without `names` the name over a layer's classes or its legend picture: a layer drawn in one
-/// symbol keeps its row, whose name labels its swatch.
+/// visible layer. `opts` leaves out `<all other values>`, the classes it hides and the layers it
+/// names, either way, and without `names` the name over a layer's classes or its legend picture: a
+/// layer drawn in one symbol keeps its row, whose name labels its swatch.
 pub(super) fn legend_rows<'a>(map: &'a Map, drawn: Option<&[(u32, Vec<LegendEntry>)]>, opts: &LegendOptions<'a>) -> Vec<LegendRow<'a>> {
     legend_rows_missing(map, drawn, opts).0
 }
@@ -1451,6 +1455,14 @@ pub(super) fn legend_rows_missing<'a>(
         // A layer with a diagram lists its categories under its classes.
         if let Some(d) = &l.diagram {
             entries.extend(d.legend(l.geometry_type()));
+        }
+        // The classes the legend leaves out, by the label the layer gives them (#3735): with none
+        // left, the layer goes, as one whose fallback row alone is hidden does.
+        if let Some(hidden) = opts.hidden_classes.of(&l.name).filter(|h| entries.iter().any(|e| h.contains(&e.label))) {
+            entries.retain(|e| !hidden.contains(&e.label));
+            if entries.is_empty() {
+                continue;
+            }
         }
         if entries.is_empty() {
             // A Unique Values layer that lists nothing draws nothing visible (#207); a raster has
@@ -1780,7 +1792,8 @@ pub(super) fn legend_column(
             }
             LegendRow::Sizes(l, block) => nested::draw(
                 pm,
-                (r.x() + swatch_in, y, sw),
+                // Its room left of the column: its indent and what lies left of the column.
+                (r.x() + swatch_in, y, sw, lead + swatch_in),
                 (l, block.as_slice()),
                 (map.layer_opacity(l), opts.scale),
                 (size, text),
@@ -1878,7 +1891,7 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
     // Measured with no class labels: publication's legends have none, and the public sizers that
     // come here (`legend_sizes_mm`, `legend_sizes_with_no_data_mm`) take none. A saved legend is
     // measured through `LegendAsked`, which carries its own.
-    let class_labels = &ClassLabels::NONE;
+    let (class_labels, hidden_classes) = (&ClassLabels::NONE, &HiddenClasses::NONE);
     let asked = LegendAsked {
         all_classes,
         hide_other,
@@ -1892,6 +1905,7 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
         one_row: false,
         labels,
         class_labels,
+        hidden_classes,
         show_counts: false,
         sizes: Default::default(),
         patch: (rustgis_map::layout::LEGEND_PATCH_WIDTH_PT, rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT),
@@ -1919,6 +1933,8 @@ pub struct LegendAsked<'a> {
     pub one_row: bool,
     pub labels: &'a BTreeMap<String, String>,
     pub class_labels: &'a ClassLabels,
+    /// The classes it leaves out (#3735).
+    pub hidden_classes: &'a HiddenClasses,
     pub show_counts: bool,
     pub sizes: LegendSizes,
     /// How wide and how tall its line and polygon patches are, in points at its default text
@@ -1970,6 +1986,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         one_row,
         labels,
         class_labels,
+        hidden_classes,
         show_counts,
         sizes,
         patch,
@@ -1993,6 +2010,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         one_row,
         labels,
         class_labels,
+        hidden_classes,
         counts,
         scale,
         size,
@@ -2067,6 +2085,18 @@ pub fn legend_fitted_mm(
 /// `text_size` points (#3095): it takes no font of its own, so this measures in the sans.
 pub fn legend_title_width_mm(title: &str, text_size: f64) -> f64 {
     f64::from(text::measure(title, LEGEND_TITLE_PT * legend_size(text_size), true)) / PT_PER_MM
+}
+
+/// How wide in mm a class label can be before it runs past the legend's box (#3854): the room of
+/// one of `columns` columns in a box `box_mm` wide, less the gaps between columns, the patch (which
+/// is `patch_width` points at the default text size) and the indent of the label's text, in a
+/// legend whose text is `text_size` points. A point layer's larger symbols and a fit that shrinks
+/// the text change it; this is the start a width is offered from. Never below 0.
+pub fn legend_wrap_room_mm(box_mm: f64, columns: usize, text_size: f64, patch_width: f64) -> f64 {
+    let size = f64::from(legend_size(text_size));
+    let columns = columns.max(1) as f64;
+    let column = (box_mm * PT_PER_MM - f64::from(LEGEND_COLUMN_GAP) * size * (columns - 1.0)) / columns;
+    ((column - (patch_width + f64::from(class_indents(false).1)) * size) / PT_PER_MM).max(0.0)
 }
 
 /// The height in mm [`legend`] gives a title of one line above its rows, which [`legend_sizes_mm`]

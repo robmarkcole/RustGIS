@@ -16,6 +16,7 @@ use super::cog::Sparse;
 use super::crs::CustomCrs;
 use super::{ColorHint, Crs, Exact, GeoTransform, ImageGrid, Raster, Uncounted, max_samples};
 use crate::capped::Limit;
+use crate::loss::{LossCode, Note};
 use crate::{DataError, Result};
 
 fn err(e: impl std::fmt::Display) -> DataError {
@@ -33,7 +34,6 @@ struct Geo {
     /// An EPSG code that was named but isn't known.
     unknown_epsg: Option<u32>,
     geographic_model: bool,
-    nodata: Option<f64>,
     /// The no-data value exactly as the tag writes it (a whole number past 2^53 stays whole).
     nodata_exact: Option<Exact>,
     /// Why the file's own projection couldn't be read, if it has one.
@@ -42,13 +42,41 @@ struct Geo {
     referenced: bool,
 }
 
+impl Geo {
+    /// A supported PAM georeference takes precedence over the file's tags, as in GDAL.
+    fn apply_pam_grid(&mut self, pam: Option<&super::pam::Pam>) -> Option<Note> {
+        let pam = pam?;
+        let mut replaced_grid = false;
+        if let Some(grid) = pam.transform {
+            replaced_grid = self.referenced && (self.affine.is_some() || self.transform != grid);
+            self.transform = grid;
+            self.affine = None;
+            self.referenced = true;
+        }
+        let mut replaced_crs = false;
+        if let Some(crs) = pam.crs {
+            replaced_crs = self.crs.is_some_and(|embedded| embedded != crs) || self.unknown_epsg.is_some() || self.custom_error.is_some();
+            self.crs = Some(crs);
+            self.custom_error = None;
+            self.unknown_epsg = None;
+        }
+        let replaced = match (replaced_grid, replaced_crs) {
+            (true, true) => "its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing",
+            (true, false) => "its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform",
+            (false, true) => "its .aux.xml sidecar's coordinate system overrides the GeoTIFF's embedded coordinate system",
+            (false, false) => return None,
+        };
+        Some(Note::loss(LossCode::DroppedGeoreference, replaced))
+    }
+}
+
 /// Reads the first image's original dimensions, CRS and full affine grid without decoding
 /// pixels, choosing an overview or resampling north-up. Accepts a byte cursor or a seekable
 /// file reader. Unlike [`read`], this requires embedded georeferencing and a recognised CRS;
 /// it never substitutes a scan's stand-in grid or assumes WGS 84 from coordinate ranges.
 ///
-/// PixelIsPoint tie points are normalised to pixel corners, as in [`ImageGrid`]. Sidecars,
-/// subdatasets and externally supplied georeferencing are not applied. This performs synchronous
+/// PixelIsPoint tie points are normalised to pixel corners, as in [`ImageGrid`]. For a displayed
+/// local TIFF paired with its sidecar, use `Raster::read_original_image_grid`. This performs synchronous
 /// header I/O, with individual tag values limited to 1 MiB: desktop callers should use a
 /// background read. Cancel is checked before/after
 /// parsing and between tie points; an individual TIFF decoder/header read cannot be interrupted.
@@ -66,6 +94,10 @@ struct Geo {
 /// # }
 /// ```
 pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
+    read_image_grid_with_pam(input, None)
+}
+
+pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&super::pam::Pam>) -> Result<ImageGrid> {
     crate::progress::check()?;
     let result = (|| {
         let mut limits = Limits::default();
@@ -75,8 +107,19 @@ pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
             return Err(err("image grid requires a full-resolution first image, not an overview or mask"));
         }
         let (width, height) = dec.dimensions().map_err(err)?;
-        let keys = image_grid_tags(&mut dec)?;
-        let geo = geo_tags_with_keys(&mut dec, &keys)?;
+        let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
+        let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
+        // With a PAM CRS, interpret any embedded pixel registration the same way as the display.
+        let keys = if pam_crs { read_geo_keys(&mut dec) } else { image_grid_keys(&mut dec)? };
+        if !pam_transform {
+            check_image_grid_transform(&mut dec)?;
+        }
+        let mut geo = geo_tags_with_keys(&mut dec, &keys, pam)?;
+        // The display read already reported any metadata replaced by PAM.
+        drop(geo.apply_pam_grid(pam));
+        if !geo.referenced {
+            return Err(err("image grid requires a pixel transform from the GeoTIFF or its .aux.xml sidecar"));
+        }
         let crs = geo.crs.ok_or_else(|| match geo.unknown_epsg {
             Some(code) => err(super::crs::unusable_epsg(code)),
             None => err(geo.custom_error.as_deref().unwrap_or("image grid requires a recognised embedded coordinate system")),
@@ -90,7 +133,7 @@ pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
 
 /// The exact-grid API refuses malformed georeferencing rather than taking a partial matrix,
 /// falling back to another tag, or interpreting inconsistent ground-control points as affine.
-fn image_grid_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
+fn image_grid_keys<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
     let mut keys = dec
         .find_tag(Tag::GeoKeyDirectoryTag)
         .map_err(err)?
@@ -131,13 +174,21 @@ fn image_grid_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
         if matches!(key, 2048 | 3072) && (location != 0 || count != 1) {
             return Err(err("image grid has an invalid coordinate system GeoKey"));
         }
-        if key == 1024 && (location != 0 || count != 1 || !matches!(value, 1 | 2)) {
+        if key == 1024 && !matches!(value, 1 | 2) {
             return Err(err("image grid requires a projected or geographic coordinate system (GTModelTypeGeoKey 1 or 2)"));
         }
         if key == 1025 && (location != 0 || count != 1 || !matches!(value, 1 | 2)) {
             return Err(err("image grid requires two-dimensional area or point GeoTIFF georeferencing"));
         }
     }
+    keys.truncate(4 + usize::from(count) * 4);
+    Ok(keys)
+}
+
+fn check_image_grid_transform<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
+    let doubles = |dec: &mut Decoder<R>, tag| -> Result<Option<Vec<f64>>> {
+        dec.find_tag(Tag::Unknown(tag)).map_err(err)?.map(|v| v.into_f64_vec().map_err(err)).transpose()
+    };
     if let Some(m) = doubles(dec, 34264)? {
         if m.len() != 16 || !m.iter().all(|v| v.is_finite()) || m.get(12..) != Some(&[0., 0., 0., 1.]) {
             return Err(err("image grid requires a finite 4 × 4 affine transformation matrix"));
@@ -163,8 +214,7 @@ fn image_grid_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Vec<u16>> {
             }
         }
     }
-    keys.truncate(4 + usize::from(count) * 4);
-    Ok(keys)
+    Ok(())
 }
 
 /// Whether the first sample past the colour ones is declared alpha (extra sample 1, associated, or
@@ -181,13 +231,19 @@ pub(super) fn multiband_color<R: Read + Seek>(dec: &mut Decoder<R>, n: u16) -> C
     if n >= 2 && extra_alpha(dec) { ColorHint::GrayAlpha } else { ColorHint::Gray }
 }
 
-fn geo_tags<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Geo> {
-    let keys: Vec<u16> = dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().and_then(|v| v.into_u16_vec().ok()).unwrap_or_default();
-    geo_tags_with_keys(dec, &keys)
+fn read_geo_keys<R: Read + Seek>(dec: &mut Decoder<R>) -> Vec<u16> {
+    dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().and_then(|v| v.into_u16_vec().ok()).unwrap_or_default()
 }
 
-/// Ordinary readers pass their legacy whole directory; exact grids pass validated declared keys.
-fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Result<Geo> {
+fn geo_tags<R: Read + Seek>(dec: &mut Decoder<R>, pam: Option<&super::pam::Pam>) -> Result<Geo> {
+    let keys = read_geo_keys(dec);
+    geo_tags_with_keys(dec, &keys, pam)
+}
+
+/// Exact grids validate the declared keys when they rely on the embedded CRS.
+fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16], pam: Option<&super::pam::Pam>) -> Result<Geo> {
+    let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
+    let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
     let doubles =
         |dec: &mut Decoder<R>, tag: u16| -> Option<Vec<f64>> { dec.find_tag(Tag::Unknown(tag)).ok().flatten()?.into_f64_vec().ok() };
     let key = |k: u16| -> Option<u16> {
@@ -208,24 +264,29 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Res
     };
     // PCSCitation, else GTCitation.
     let system = || citation(3073).or_else(|| citation(1026)).unwrap_or_else(|| "the file's own projection".into());
-    // A projection of another body's planetographic longitude/latitude is refused when a citation
-    // says so, as GDAL names one. GeoTIFF has no key for axis directions, and PROJ gives such a
-    // projection westings.
+    // A projection of another body's planetographic longitude/latitude is refused unless PAM
+    // replaces it. GeoTIFF has no key for axis directions, and PROJ gives it westings.
+    let mut custom_error = None;
     if user_defined
         && planetary_axes(keys, &gdoubles, &gascii).is_some()
         // PCSCitation, GTCitation, GeogCitation.
         && [3073, 1026, 2049].into_iter().filter_map(citation).any(|t| super::planetary::ographic_name(&t))
     {
-        return Err(err(super::planetary::refused(&system(), super::planetary::OGRAPHIC_PROJECTED)));
+        let reason = super::planetary::refused(&system(), super::planetary::OGRAPHIC_PROJECTED);
+        if !pam_crs {
+            return Err(err(reason));
+        }
+        custom_error = Some(reason);
     }
     // A projection the keys don't describe well enough is left unknown (the open goes on, and fails
     // later only if the coordinates aren't degrees), its reason kept for the message.
-    let mut custom_error = None;
     let by_code = || {
         let code = key(3072).filter(usable).or(key(2048).filter(usable)).map(u32::from);
         (code, code.and_then(Crs::from_epsg))
     };
-    let (code, crs) = if user_defined {
+    let (code, crs) = if custom_error.is_some() {
+        (None, None)
+    } else if user_defined {
         match custom_crs(keys, &gdoubles, &gascii) {
             Ok(crs) => (None, Some(crs)),
             // A user-defined model type whose keys can't be read, but that names a code, is read
@@ -244,16 +305,25 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Res
     // A projection of it that can't be read is refused, because its metres would be read as
     // degrees.
     let crs = match crs {
-        None if geographic_model && key(2048).is_none_or(|c| !usable(&c)) => planetary_geographic(keys, &gdoubles, &gascii)?.or(crs),
+        None if geographic_model && key(2048).is_none_or(|c| !usable(&c)) => match planetary_geographic(keys, &gdoubles, &gascii) {
+            Ok(crs) => crs,
+            Err(e) if pam_crs => {
+                custom_error = Some(e.to_string());
+                None
+            }
+            Err(e) => return Err(e),
+        },
         crs => crs,
     };
-    if let Some(e) = &custom_error
+    if !pam_crs
+        && let Some(e) = &custom_error
         && planetary_axes(keys, &gdoubles, &gascii).is_some()
     {
         return Err(err(super::planetary::refused(&system(), e.strip_prefix("GeoTIFF: ").unwrap_or(e))));
     }
 
-    // A TIFF with none of the GeoTIFF tags is a scan; one with only some of them is damaged.
+    // A TIFF with none of the GeoTIFF tags is a scan. Partial tags need a usable transform
+    // from the sidecar, which the caller applies before using this grid.
     let tagless = keys.is_empty() && [33550u16, 33922, 34264].iter().all(|t| dec.find_tag(Tag::Unknown(*t)).ok().flatten().is_none());
     let mut referenced = true;
     let mut affine = None;
@@ -270,7 +340,7 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Res
                 let t = |i: usize| tie.get(i).copied().unwrap_or(0.0);
                 GeoTransform { origin_x: t(3) - t(0) * s(0), origin_y: t(4) + t(1) * s(1), pixel_width: s(0), pixel_height: -s(1) }
             }
-            _ if tagless => {
+            _ if tagless || pam_transform => {
                 referenced = false;
                 GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 1.0, pixel_height: -1.0 }
             }
@@ -299,25 +369,32 @@ fn geo_tags_with_keys<R: Read + Seek>(dec: &mut Decoder<R>, keys: &[u16]) -> Res
         .flatten()
         .and_then(|v| v.into_string().ok())
         .and_then(|s| Exact::parse(s.trim_matches(|c: char| c == '\0' || c.is_whitespace())));
-    let nodata = nodata_exact.map(Exact::wide);
     Ok(Geo {
         transform,
         affine,
         crs,
         unknown_epsg: code.filter(|_| crs.is_none()),
         geographic_model,
-        nodata,
         nodata_exact,
         custom_error,
         referenced,
     })
 }
 
+pub(crate) struct CogGeo {
+    pub crs: Crs,
+    pub transform: GeoTransform,
+    pub nodata: Option<Exact>,
+    pub assumed: bool,
+    pub pam_override: Option<Note>,
+}
+
 /// A cloud-optimised GeoTIFF's coordinate system, georeferencing and no-data value, from its first
 /// image (as [`read`] finds them); `None` for a rotated or skewed image, or one with no GeoTIFF
 /// tags (a scan), which is read whole.
-pub(crate) fn cog_geo<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Option<(Crs, GeoTransform, Option<Exact>, bool)>> {
-    let geo = geo_tags(dec)?;
+pub(crate) fn cog_geo<R: Read + Seek>(dec: &mut Decoder<R>, pam: Option<&super::pam::Pam>) -> Result<Option<CogGeo>> {
+    let mut geo = geo_tags(dec, pam)?;
+    let pam_override = geo.apply_pam_grid(pam);
     if geo.affine.is_some() || !geo.referenced {
         return Ok(None);
     }
@@ -335,7 +412,7 @@ pub(crate) fn cog_geo<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<Option<(Cr
             }
         },
     };
-    Ok(Some((crs, geo.transform, geo.nodata_exact, assumed)))
+    Ok(Some(CogGeo { crs, transform: geo.transform, nodata: geo.nodata_exact, assumed, pam_override }))
 }
 
 /// What reading a geographic GeoTIFF without an EPSG code assumes, said whether it is read whole or
@@ -407,8 +484,8 @@ enum KeyValue {
     Ascii(String),
 }
 
-/// Preserve ordinary readers' legacy scan when a file misstates its key count. The exact-grid
-/// API passes only the declared entries, validated separately, so it cannot scan parameter tails.
+/// Preserve ordinary readers' legacy scan when a file misstates its key count. Exact grids that
+/// rely on the embedded CRS pass only the validated, declared entries.
 fn key_entries(keys: &[u16]) -> Option<&[[u16; 4]]> {
     Some(keys.get(4..)?.as_chunks::<4>().0)
 }
@@ -661,7 +738,7 @@ fn to_f32(buf: DecodingResult, (w, h): (usize, usize)) -> Result<(Vec<f32>, &'st
 }
 
 /// How many samples were decoded.
-fn sample_count(buf: &DecodingResult) -> usize {
+pub(super) fn sample_count(buf: &DecodingResult) -> usize {
     match buf {
         DecodingResult::U8(v) => v.len(),
         DecodingResult::I8(v) => v.len(),
@@ -679,7 +756,7 @@ fn sample_count(buf: &DecodingResult) -> usize {
 
 /// Whether some values of this pixel type can't be held exactly as `f32`: 32- and 64-bit whole
 /// numbers and 64-bit floats.
-fn can_round(buf: &DecodingResult) -> bool {
+pub(super) fn can_round(buf: &DecodingResult) -> bool {
     matches!(
         buf,
         DecodingResult::U32(_) | DecodingResult::I32(_) | DecodingResult::U64(_) | DecodingResult::I64(_) | DecodingResult::F64(_)
@@ -707,7 +784,7 @@ pub(crate) fn rounded_bits(buf: &DecodingResult, nodata: Uncounted) -> Option<Ve
 /// Whether `f32` holds sample `j` of `buf` exactly, as [`to_f32`] converts it: whole numbers past
 /// ±16,777,216 and 64-bit floats with more precision than `f32` are rounded. NaN, a missing sample
 /// and no-data samples (by [`Uncounted`]'s rule) count as held.
-fn held_exactly(buf: &DecodingResult, j: usize, nodata: Uncounted) -> bool {
+pub(super) fn held_exactly(buf: &DecodingResult, j: usize, nodata: Uncounted) -> bool {
     let held = |nan: bool, f: f32, exact: bool, value: Exact| nan || nodata.decides(f, || Some(value)).unwrap_or(exact);
     // Whole numbers are compared in i128, which holds every u64 and i64 and the f32 just past them.
     let whole = |f: f32, i: i128| held(false, f, f as i128 == i, Exact::Whole(i));
@@ -855,21 +932,36 @@ fn fill_order_2<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
 pub(super) fn ycbcr_to_rgb(bands: &mut [Vec<f32>]) {
     let [y, cb, cr] = bands else { return };
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
-        let (luma, blue, red) = (*y, *cb - 128.0, *cr - 128.0);
-        if blue == 0.0 && red == 0.0 {
-            (*cb, *cr) = (luma, luma);
-            continue;
-        }
-        *y = (luma + 1.402 * red).round().clamp(0.0, 255.0);
-        *cb = (luma - 0.344_136 * blue - 0.714_136 * red).round().clamp(0.0, 255.0);
-        *cr = (luma + 1.772 * blue).round().clamp(0.0, 255.0);
+        [*y, *cb, *cr] = rgb_from_ycbcr(*y, *cb, *cr);
     }
+}
+
+pub(super) fn rgb_from_ycbcr(luma: f32, cb: f32, cr: f32) -> [f32; 3] {
+    let (blue, red) = (cb - 128.0, cr - 128.0);
+    if blue == 0.0 && red == 0.0 {
+        return [luma; 3];
+    }
+    [
+        (luma + 1.402 * red).round().clamp(0.0, 255.0),
+        (luma - 0.344_136 * blue - 0.714_136 * red).round().clamp(0.0, 255.0),
+        (luma + 1.772 * blue).round().clamp(0.0, 255.0),
+    ]
 }
 
 /// Whether the current image is JPEG-compressed YCbCr, which the decoder leaves as it is: its bands
 /// are turned into colours with [`ycbcr_to_rgb`] (#692).
 pub(super) fn is_ycbcr_jpeg<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
     matches!(dec.colortype(), Ok(ColorType::YCbCr(_))) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(7)
+}
+
+/// Bits per sample of the GeoTIFF at `path`'s first image (the most of any sample): the width its
+/// samples are decoded at, whatever type they are held as once read. `None` when it can't be read.
+pub(crate) fn sample_bits(path: &std::path::Path) -> Option<u16> {
+    // Opened by path: checked under the thread's open guard first (#4005).
+    crate::open_guard::check(path).ok()?;
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut dec = Decoder::new(reader(file).ok()?).ok()?.with_limits(Limits::default());
+    Some(bits(&mut dec))
 }
 
 /// Bits per sample of the current image (the most of any sample).
@@ -1237,6 +1329,8 @@ impl Span {
 /// the GeoTIFF at `path`, as its tags give them; `None` when it can't be read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn chunk_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    // Opened by path: checked under the thread's open guard first (#4005).
+    crate::open_guard::check(path).ok()?;
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let mut dec = Decoder::new(reader(file).ok()?).ok()?.with_limits(Limits::default());
     let (w, h) = dec.dimensions().ok()?;
@@ -1761,19 +1855,25 @@ fn decimate_parallel(
 /// fits, when the file has overviews; otherwise an overview is made as the image is read, a strip
 /// or tile at a time (a regular, not cloud-optimised, file).
 pub fn read<R: Read + Seek>(r: R, name: &str) -> Result<Raster> {
-    read_with_nodata(r, name, None)
+    read_with_pam(r, name, None)
 }
 
-/// [`read`], with the no-data value a sidecar gives (see [`read_limited_with_nodata`]).
-pub(super) fn read_with_nodata<R: Read + Seek>(r: R, name: &str, sidecar_nodata: Option<f64>) -> Result<Raster> {
-    read_limited_with_nodata(reader(r).map_err(err)?, name, max_samples(), None, sidecar_nodata, None)
+/// [`read`] with the TIFF's adjacent metadata.
+pub(super) fn read_with_pam<R: Read + Seek>(r: R, name: &str, pam: Option<&super::pam::Pam>) -> Result<Raster> {
+    read_limited_with_pam(reader(r).map_err(err)?, name, max_samples(), None, pam, None)
+}
+
+#[cfg(test)]
+pub(super) fn read_with_nodata<R: Read + Seek>(r: R, name: &str, nodata: Option<f64>) -> Result<Raster> {
+    let pam = super::pam::Pam { bands: vec![super::pam::PamBand { band: 1, nodata, ..Default::default() }], ..Default::default() };
+    read_with_pam(r, name, Some(&pam))
 }
 
 /// [`read`] of a file asked for in `asked` (a WCS coverage requested in its own system, #2032):
 /// a file that doesn't say its coordinate system, and whose coordinates aren't degrees, is read in
 /// `asked`, and said. One that names a system is read in it, as [`read`] reads it.
 pub fn read_asked_in<R: Read + Seek>(r: R, name: &str, asked: Crs) -> Result<Raster> {
-    read_limited_with_nodata(reader(r).map_err(err)?, name, max_samples(), None, None, Some(asked))
+    read_limited_with_pam(reader(r).map_err(err)?, name, max_samples(), None, None, Some(asked))
 }
 
 /// A single-band `UInt32` GeoTIFF of packed colour, each pixel `0xAABBGGRR` (alpha, blue, green
@@ -1810,7 +1910,7 @@ fn unpack_rgba_within(grey: &Raster, bytes: &[u8], limit: usize) -> Result<Optio
     }
     let mut dec = Decoder::new(reader(std::io::Cursor::new(bytes)).map_err(err)?).map_err(err)?.with_limits(limits());
     let (w, h) = dec.dimensions().map_err(err)?;
-    let rotated = geo_tags(&mut dec)?.affine.is_some();
+    let rotated = geo_tags(&mut dec, None)?.affine.is_some();
     let n = (w as usize).saturating_mul(h as usize);
     let too_many =
         || err(format!("its {w} × {h} pixels are too many to hold as four bands: clip the tool's inputs to a smaller area first"));
@@ -1897,18 +1997,31 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
-    read_file_with_nodata(path, name, None)
+    let mut raster = read_file_with_pam(path, name, None, None)?;
+    // This entry point explicitly uses only embedded metadata.
+    raster.set_pam_snapshot(super::pam::Snapshot::embedded_only());
+    Ok(raster)
 }
 
-/// [`read_file`], with the no-data value a sidecar gives (see [`read_limited_with_nodata`]).
+/// [`read_file`], with the no-data value a sidecar gives (see [`read_limited_with_pam`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_file_with_nodata(path: &std::path::Path, name: &str, sidecar_nodata: Option<f64>) -> Result<Raster> {
+pub(super) fn read_file_with_pam(
+    path: &std::path::Path,
+    name: &str,
+    pam: Option<&super::pam::Pam>,
+    same_as: Option<&Raster>,
+) -> Result<Raster> {
     let file = crate::provenance::open(path).map_err(err)?;
     let revision = file.metadata().and_then(|metadata| super::file_revision::FileRevision::capture(&metadata));
-    read_file_with_revision(path, name, sidecar_nodata, file, revision)
+    if let Some(original) = same_as
+        && !revision.as_ref().is_ok_and(|revision| original.is_from(revision))
+    {
+        return Err(err("the TIFF changed since its pixels were loaded. Use Reload Data, then retry the operation"));
+    }
+    read_file_with_revision(path, name, pam, file, revision)
 }
 
-/// [`read_file_with_nodata`] of `part` of the image only, at the finest level whose part of it
+/// [`read_file_with_pam`] of `part` of the image only, at the finest level whose part of it
 /// fits `max` samples, decoding only the chunks that hold it (see [`read_part`]): `Ok(None)` when
 /// the file can't be read by part, or isn't the revision `same_as` was read from. The raster's
 /// pixels aren't the file's whole grid, so it keeps no revision of the file to pair later reads of
@@ -1917,7 +2030,7 @@ pub(super) fn read_file_with_nodata(path: &std::path::Path, name: &str, sidecar_
 pub(super) fn read_file_part(
     path: &std::path::Path,
     name: &str,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     part: super::Part,
     max: usize,
     same_as: Option<&Raster>,
@@ -1931,7 +2044,7 @@ pub(super) fn read_file_part(
     {
         return Ok(None);
     }
-    read_file_revision_part(path, name, sidecar_nodata, file, revision, Some(part), max)
+    read_file_revision_part(path, name, pam, file, revision, Some(part), max)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1945,11 +2058,11 @@ fn load_revision_error(reason: impl std::fmt::Display) -> String {
 fn read_file_with_revision(
     path: &std::path::Path,
     name: &str,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     file: std::fs::File,
     revision: std::io::Result<super::file_revision::FileRevision>,
 ) -> Result<Raster> {
-    read_file_revision_part(path, name, sidecar_nodata, file, revision, None, max_samples())?
+    read_file_revision_part(path, name, pam, file, revision, None, max_samples())?
         .map(|p| p.raster)
         .ok_or_else(|| err("the image couldn't be read"))
 }
@@ -1960,7 +2073,7 @@ fn read_file_with_revision(
 fn read_file_revision_part(
     path: &std::path::Path,
     name: &str,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     file: std::fs::File,
     revision: std::io::Result<super::file_revision::FileRevision>,
     part: Option<super::Part>,
@@ -1980,8 +2093,7 @@ fn read_file_revision_part(
         }
         reader(std::io::BufReader::new(file))
     };
-    let decoded =
-        reader(std::io::BufReader::new(file)).map_err(err).and_then(|r| read_image(r, name, max, Some(&open), sidecar_nodata, None, part));
+    let decoded = reader(std::io::BufReader::new(file)).map_err(err).and_then(|r| read_image(r, name, max, Some(&open), pam, None, part));
     // A file cut short while it is read fails to decode: the revision says whether that was a
     // change to wait out (Cancel is said as itself).
     if let Ok(original) = &revision
@@ -2005,24 +2117,24 @@ fn read_file_revision_part(
 /// [`read`], holding at most `max` samples (the tests' small limit exercises the overviews), with
 /// `open` making more readers of the same file for decoding it on several threads.
 pub(super) fn read_limited(r: Reader<'_>, name: &str, max: usize, open: Option<Opener<'_>>) -> Result<Raster> {
-    read_limited_with_nodata(r, name, max, open, None, None)
+    read_limited_with_pam(r, name, max, open, None, None)
 }
 
 /// [`read_limited`], with the no-data value a sidecar gives (`.aux.xml`, applied after reading by
 /// [`Raster::apply_pam`]): when the file has none of its own, its pixels aren't counted as rounded.
-pub(super) fn read_limited_with_nodata(
+pub(super) fn read_limited_with_pam(
     r: Reader<'_>,
     name: &str,
     max: usize,
     open: Option<Opener<'_>>,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     asked: Option<Crs>,
 ) -> Result<Raster> {
     // Only a part is ever not read.
-    read_image(r, name, max, open, sidecar_nodata, asked, None)?.map(|p| p.raster).ok_or_else(|| err("the image couldn't be read"))
+    read_image(r, name, max, open, pam, asked, None)?.map(|p| p.raster).ok_or_else(|| err("the image couldn't be read"))
 }
 
-/// [`read_limited_with_nodata`] of `part` of the image only: the finest level (the full image, an
+/// [`read_limited_with_pam`] of `part` of the image only: the finest level (the full image, an
 /// overview, or every `k`-th pixel of the full image when it has none fine enough) whose part
 /// fits `max`, its part read out to whole pixels, decoding only the strips or tiles that hold it.
 /// Its transparency mask is read for the part alike. `Ok(None)` when the image can't be read by
@@ -2035,13 +2147,13 @@ pub(super) fn read_part(r: Reader<'_>, name: &str, max: usize, part: super::Part
     read_image(r, name, max, None, None, None, Some(part))
 }
 
-/// [`read_limited_with_nodata`], or of `part` of the image only ([`read_part`]).
+/// [`read_limited_with_pam`], or of `part` of the image only ([`read_part`]).
 fn read_image(
     r: Reader<'_>,
     name: &str,
     max: usize,
     open: Option<Opener<'_>>,
-    sidecar_nodata: Option<f64>,
+    pam: Option<&super::pam::Pam>,
     asked: Option<Crs>,
     part: Option<super::Part>,
 ) -> Result<Option<super::PartRead>> {
@@ -2055,14 +2167,13 @@ fn read_image(
     let mut dec = Decoder::new(r).map_err(err)?.with_limits(limits.clone());
     let sample_bits = u8::try_from(bits(&mut dec)).ok().filter(|b| matches!(b, 1 | 2 | 4));
     let (full_w, full_h) = dec.dimensions().map_err(err)?;
-    let geo = geo_tags(&mut dec)?;
+    let mut geo = geo_tags(&mut dec, pam)?;
+    let pam_override = geo.apply_pam_grid(pam);
     // A turned image is resampled north up whole, and one without coordinates may be placed by a
     // world file: neither is read by part.
     if part.is_some() && (geo.affine.is_some() || !geo.referenced) {
         return Ok(None);
     }
-    // The no-data value whose pixels aren't counted as rounded.
-    let uncounted = Uncounted::new(geo.nodata_exact, sidecar_nodata);
     // The bands' descriptions GDAL keeps in the file (an `.aux.xml` sidecar's are applied after).
     // A tag that doesn't decode is left out, and said (`Raster::lost`).
     let described = match dec.find_tag(Tag::Unknown(42112)) {
@@ -2219,6 +2330,9 @@ fn read_image(
         ColorType::Multiband { num_samples, .. } => (num_samples.max(1) as usize, multiband_color(&mut dec, num_samples)),
         other => return Err(err(format!("{other:?} images aren't supported"))),
     };
+    let nodata_exact = super::pam::Pam::tiff_nodata(pam, geo.nodata_exact, nbands);
+    let uncounted = Uncounted::new(nodata_exact, None);
+    let nodata = nodata_exact.map(Exact::wide);
     let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok().flatten() == Some(2);
     // The image's extent in the grid's pixels: every k-th pixel's grid passes its edge when k
     // doesn't divide its size.
@@ -2315,7 +2429,7 @@ fn read_image(
         // What the chunks the file leaves out (a sparse file's) hold, as GDAL reads them: the
         // no-data value, the file's or its sidecar's, else 0.
         // A JPEG's YCbCr is turned into colours after: its fill is that value's grey in YCbCr.
-        let fill = geo.nodata.or(sidecar_nodata).map_or(0.0, |v| v as f32);
+        let fill = nodata.map_or(0.0, |v| v as f32);
         let fill = if ycbcr { vec![fill, 128.0, 128.0] } else { vec![fill] };
         // Already one vector per band.
         decimate(&mut dec, iw, ih, nbands, planar, decimate_by, span, uncounted, &fill, open)?
@@ -2348,7 +2462,7 @@ fn read_image(
     let mask_lost = mask_lost.map(|why| format!("its transparency mask isn't applied ({why}): masked pixels draw as stored"));
     // A scan keeps a stand-in transform, sized to the pixels read.
     if !geo.referenced {
-        let mut r = Raster::new(name, w, h, bands, super::unreferenced(w, h), Crs::LonLat, geo.nodata, color, data_type)?;
+        let mut r = Raster::new(name, w, h, bands, super::unreferenced(w, h), Crs::LonLat, nodata, color, data_type)?;
         r.georeferenced = false;
         r.white_is_zero = white_is_zero;
         r.sample_bits = sample_bits;
@@ -2445,7 +2559,7 @@ fn read_image(
         }
         None => (w, h, overview),
     };
-    let mut r = Raster::new(name, w, h, bands, transform, crs, geo.nodata, color, data_type)?;
+    let mut r = Raster::new(name, w, h, bands, transform, crs, nodata, color, data_type)?;
     r.white_is_zero = white_is_zero;
     r.sample_bits = sample_bits;
     r.overview = overview;
@@ -2454,6 +2568,7 @@ fn read_image(
     r.rounded = rounded;
     r.copyright = copyright.filter(|c| !c.is_empty());
     r.lost.extend(copyright_lost);
+    r.lost.extend(pam_override);
     r.lost.extend(super::planetary::note_of(crs));
     r.crs_assumed = assumed.is_some();
     r.lost.extend(assumed);
@@ -2668,7 +2783,8 @@ fn put_cells<T: Sync, const N: usize>(
 
 /// [`write`] (or with `every`, [`write_all`]). Whether a single 8-bit band's cells are all bytes
 /// is one look over the band, on several threads, with no look at Cancel inside it: Cancel is
-/// looked at after it, and between strips as they are written.
+/// checked after it. The writing thread checks Cancel at each strip, including when workers
+/// prepare the strips in parallel.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
     use super::cogwrite::{Sample, Strips, few_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
@@ -2754,12 +2870,8 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // the second, so a colour hint on too few bands for colour marks none.
         let alpha = if rgb { matches!(r.color, ColorHint::Rgb { alpha: true }) } else { matches!(r.color, ColorHint::GrayAlpha) };
         let extras: Vec<u16> = (0..all.len() - if rgb { 3 } else { 1 }).map(|i| if i == 0 && alpha { 2 } else { 0 }).collect();
-        // The samples interleaved, as large as the raster: reserved first, so a raster this
-        // machine can't hold twice is an error, and a cancel is heard while they are copied.
-        // Bytes when every band is whole bytes (and an empty cell can be written as no-data),
-        // so an 8-bit image reads back as one; otherwise 32-bit floats.
-        let n = (w as usize) * (h as usize);
-        let samples = n.checked_mul(all.len()).ok_or_else(|| err("the raster is too large to write"))?;
+        // Interleave one strip at a time. Bytes keep an 8-bit image's type when every value
+        // fits and no-data can be written; otherwise use 32-bit floats.
         // Decided from the values, not the statistics (a raster read in part has none): every
         // valid value a whole number in 0–255, and an empty cell only where no-data can mark it.
         // An 8-bit raster can hold fractions after resampling; those stay floats.
@@ -2771,15 +2883,16 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)));
         macro_rules! wide {
             ($sample:expr, $kind:expr, $le:expr) => {{
-                let mut data = super::room(samples, w as usize, h as usize)?;
-                for i in 0..n {
-                    if i % (1 << 20) == 0 {
-                        crate::progress::check()?;
+                super::cogwrite::write_strips(image(&all, $kind, extras)?, out, |rows, buf| {
+                    let width = w as usize;
+                    for i in rows.start * width..rows.end * width {
+                        for (bi, band) in r.bands.iter().enumerate() {
+                            let value = $sample(bi, band.data.get(i).copied().unwrap_or(f32::NAN));
+                            buf.extend_from_slice(&$le(value));
+                        }
                     }
-                    // Every band holds `n` values (checked above), so none is filled in.
-                    data.extend(r.bands.iter().enumerate().map(|(bi, b)| $sample(bi, b.data.get(i).copied().unwrap_or(f32::NAN))));
-                }
-                put(image(&all[..], $kind, extras)?, &data, $le, out)?;
+                    Ok(())
+                })?;
             }};
         }
         if as_bytes {
@@ -3787,7 +3900,10 @@ mod tests {
             raster(6, ColorHint::Rgb { alpha: true }),
         ] {
             assert!(written_bands(&r, 0).len() < r.band_count());
-            let back = read(std::io::Cursor::new(write_all(&r).unwrap()), "r").unwrap();
+            let bytes = write_all(&r).unwrap();
+            let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(decoder.find_tag_unsigned::<u16>(tiff::tags::Tag::Compression).unwrap(), Some(8), "all-band fallback is Deflate");
+            let back = read(std::io::Cursor::new(bytes), "r").unwrap();
             assert_eq!((back.band_count(), &back.color), (r.band_count(), &r.color));
             assert!((0..r.band_count()).all(|b| back.bands[b].data == r.bands[b].data), "{:?}", r.color);
         }
@@ -6170,12 +6286,18 @@ mod tests {
         assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
         // A no-data value no byte can hold stays itself through the colours: no data, not 0.
         let jpeg = sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1]);
-        let r = read_with_nodata(std::io::Cursor::new(&jpeg), "jpeg", Some(-9999.0)).unwrap();
-        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(-9999.0); 3]);
-        // A no-data value its .aux.xml sidecar gives counts too: they hold it, which makes them no
-        // data once the sidecar is applied to the raster.
+        let pam = super::super::pam::Pam {
+            bands: (1..=3).map(|band| super::super::pam::PamBand { band, nodata: Some(-9999.0), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let r = read_with_pam(std::io::Cursor::new(&jpeg), "jpeg", Some(&pam)).unwrap();
+        assert_eq!(r.nodata, Some(-9999.0));
+        assert_eq!((0..3).map(|b| r.bands[b].data[40 * 64 + 10]).collect::<Vec<_>>(), [-9999.0; 3]);
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [None; 3]);
+        // The sidecar's no-data marker is in effect when the sparse strip is decoded.
         let r = read_with_nodata(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[3])), "sidecar", Some(5.0)).unwrap();
-        assert_eq!((r.value(0, 0, 0), r.value(0, 39, 15)), (Some(f32::from(data[0])), Some(5.0)));
+        assert_eq!(r.bands[0].data[15 * 40 + 39], 5.0);
+        assert_eq!((r.value(0, 0, 0), r.value(0, 39, 15)), (Some(f32::from(data[0])), None));
         // Every strip gone: all no-data, still bytes.
         let r = read(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[0, 1, 2, 3])), "none").unwrap();
         assert_eq!((r.data_type.as_str(), r.value(0, 0, 0)), ("UInt8", Some(0.0)));
@@ -6564,5 +6686,561 @@ mod tests {
         assert_eq!((r.width, r.height, r.data_type.as_str()), (11_862_272, 8, "UInt32"));
         assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min, r.bands[0].stats.max), (94_898_176, 0.0, 0.0));
         assert_eq!(r.bands[0].stats.categories.as_deref(), Some(&[0.0][..]));
+    }
+
+    /// A 2 × 2 Int16 GeoTIFF of `values`, no-data -9999, with `xml` in its GDAL metadata tag.
+    fn int16_tiff(values: &[i16; 4], xml: Option<&str>) -> Vec<u8> {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            let mut img = enc.new_image::<colortype::GrayI16>(2, 2).unwrap();
+            let e = img.encoder();
+            e.write_tag(Tag::ModelPixelScaleTag, &[0.5f64, 0.5, 0.0][..]).unwrap();
+            e.write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 10.0, 50.0, 0.0][..]).unwrap();
+            e.write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326][..]).unwrap();
+            e.write_tag(Tag::Unknown(42113), "-9999").unwrap();
+            if let Some(xml) = xml {
+                e.write_tag(Tag::Unknown(42112), xml).unwrap();
+            }
+            img.write_data(values).unwrap();
+        }
+        out.into_inner()
+    }
+
+    #[test]
+    fn pam_georeference_override_is_reported_in_whole_and_overview_reads() {
+        use super::super::cog::{Parse, describe_overview, layout_with_pam};
+        use crate::loss::Note;
+
+        let file = int16_tiff(&[2, 4, 6, 8], None);
+        let header = Sparse::default().with(0, file.clone());
+        let matching =
+            super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
+        let different =
+            super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS><GeoTransform>100,10,0,200,0,-10</GeoTransform></PAMDataset>");
+        let grid_only = super::super::pam::parse("<PAMDataset><GeoTransform>11,0.5,0,51,0,-0.5</GeoTransform></PAMDataset>");
+        let crs_only = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        for (pam, note, crs, origin) in [
+            (None, None, Crs::LonLat, (10., 50.)),
+            (matching.as_ref(), None, Crs::LonLat, (10., 50.)),
+            (
+                different.as_ref(),
+                Some(Note::loss(
+                    LossCode::DroppedGeoreference,
+                    "its .aux.xml sidecar's transform and coordinate system override the GeoTIFF's embedded georeferencing",
+                )),
+                Crs::WebMercator,
+                (100., 200.),
+            ),
+            (
+                grid_only.as_ref(),
+                Some(Note::loss(
+                    LossCode::DroppedGeoreference,
+                    "its .aux.xml sidecar's transform overrides the GeoTIFF's embedded transform",
+                )),
+                Crs::LonLat,
+                (11., 51.),
+            ),
+            (
+                crs_only.as_ref(),
+                Some(Note::loss(
+                    LossCode::DroppedGeoreference,
+                    "its .aux.xml sidecar's coordinate system overrides the GeoTIFF's embedded coordinate system",
+                )),
+                Crs::WebMercator,
+                (10., 50.),
+            ),
+        ] {
+            let mut raster = read_with_pam(std::io::Cursor::new(&file), "image", pam).unwrap();
+            assert_eq!((raster.crs, raster.transform.origin_x, raster.transform.origin_y), (crs, origin.0, origin.1));
+            assert_eq!(raster.lost.iter().collect::<Vec<_>>(), note.iter().collect::<Vec<_>>());
+            let Parse::Done(layout) = layout_with_pam(&header, pam).unwrap() else { panic!("expected the TIFF layout") };
+            assert_eq!((layout.crs, layout.transform), (raster.crs, raster.transform));
+            assert!(layout.lost.is_empty(), "a reported override does not prevent in-place admission");
+            describe_overview(&mut raster, "image", &layout, 0, Vec::new());
+            assert_eq!(raster.lost.iter().collect::<Vec<_>>(), note.iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn pam_srs_alone_cannot_georeference_an_untagged_tiff() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut file = std::io::Cursor::new(Vec::new());
+        TiffEncoder::new(&mut file).unwrap().write_image::<colortype::Gray16>(2, 2, &[2, 4, 6, 8]).unwrap();
+        let bytes = file.into_inner();
+        let srs = super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&bytes), "image", srs.as_ref()).unwrap();
+        assert!(!raster.georeferenced);
+        let error = read_image_grid_with_pam(std::io::Cursor::new(&bytes), srs.as_ref()).unwrap_err().to_string();
+        assert!(error.contains("requires embedded GeoTIFF georeferencing"), "{error}");
+
+        let referenced =
+            super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&bytes), referenced.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::LonLat, [10., 0.5, 0., 50., 0., -0.5]));
+    }
+
+    #[test]
+    fn pam_srs_cannot_supply_a_transform_that_fails_to_read_again() {
+        use std::io::{Cursor, SeekFrom};
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        struct ReadOnce {
+            file: Cursor<Vec<u8>>,
+            matrix_offset: u64,
+            sought_matrix: bool,
+        }
+        impl Read for ReadOnce {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.file.read(bytes)
+            }
+        }
+        impl Seek for ReadOnce {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                if position == SeekFrom::Start(self.matrix_offset) && std::mem::replace(&mut self.sought_matrix, true) {
+                    return Err(std::io::Error::other("the transform became unreadable"));
+                }
+                self.file.seek(position)
+            }
+        }
+        let matrix = [1.125_f64, 0., 0., 10., 0., -0.5, 0., 50., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let mut file = Cursor::new(Vec::new());
+        {
+            let mut tiff = TiffEncoder::new(&mut file).unwrap();
+            let mut image = tiff.new_image::<colortype::Gray16>(2, 2).unwrap();
+            image.encoder().write_tag(Tag::Unknown(34264), &matrix[..]).unwrap();
+            image.write_data(&[2, 4, 6, 8]).unwrap();
+        }
+        let bytes = file.into_inner();
+        let srs = super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>");
+        let grid = read_image_grid_with_pam(Cursor::new(&bytes), srs.as_ref()).unwrap();
+        assert_eq!(grid.affine(), [10., 1.125, 0., 50., 0., -0.5]);
+        let offset = bytes.windows(8).position(|bytes| bytes == 1.125_f64.to_ne_bytes()).unwrap() as u64;
+        let input = ReadOnce { file: Cursor::new(bytes), matrix_offset: offset, sought_matrix: false };
+        let error = read_image_grid_with_pam(input, srs.as_ref()).unwrap_err().to_string();
+        assert!(error.contains("requires a pixel transform"), "{error}");
+    }
+
+    #[test]
+    fn pam_crs_can_place_an_image_with_a_malformed_embedded_key_directory() {
+        let file = placed_tiff((100., 200.), 2., Some(&[1, 1, 0]));
+        let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
+        assert_eq!(raster.crs, Crs::WebMercator);
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+        let error = read_image_grid(std::io::Cursor::new(&file)).unwrap_err().to_string();
+        assert!(error.contains("incomplete GeoKey directory"), "{error}");
+    }
+
+    #[test]
+    fn pam_crs_can_replace_a_user_defined_model_for_the_original_grid() {
+        let keys = [1, 1, 0, 3, 1024, 0, 1, 32767, 1025, 0, 1, 2, 3072, 0, 1, 32633];
+        let file = placed_tiff((100., 200.), 2., Some(&keys));
+        let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        assert_eq!((raster.crs, grid.crs(), grid.affine()), (Crs::WebMercator, Crs::WebMercator, [99., 2., 0., 201., 0., -2.]));
+        assert!(read_image_grid(std::io::Cursor::new(&file)).unwrap_err().to_string().contains("GTModelTypeGeoKey"));
+    }
+
+    #[test]
+    fn pam_crs_can_replace_an_unsupported_embedded_planetary_crs() {
+        use std::io::Cursor;
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut file = Cursor::new(Vec::new());
+        {
+            let mut tiff = TiffEncoder::new(&mut file).unwrap();
+            let mut image = tiff.new_image::<colortype::Gray16>(2, 2).unwrap();
+            let citation = "Mars (2015) / Ographic|";
+            let keys = [
+                1u16,
+                1,
+                0,
+                5,
+                1024,
+                0,
+                1,
+                32767,
+                1025,
+                0,
+                1,
+                1,
+                2057,
+                34736,
+                1,
+                0,
+                2058,
+                34736,
+                1,
+                1,
+                3073,
+                34737,
+                u16::try_from(citation.len()).unwrap(),
+                0,
+            ];
+            let tags = image.encoder();
+            tags.write_tag(Tag::GeoKeyDirectoryTag, &keys[..]).unwrap();
+            tags.write_tag(Tag::Unknown(34736), &[3_396_190.0_f64, 3_376_200.0][..]).unwrap();
+            tags.write_tag(Tag::Unknown(34737), citation).unwrap();
+            tags.write_tag(Tag::ModelPixelScaleTag, &[2., 2., 0.][..]).unwrap();
+            tags.write_tag(Tag::ModelTiepointTag, &[0., 0., 0., 100., 200., 0.][..]).unwrap();
+            image.write_data(&[2, 4, 6, 8]).unwrap();
+        }
+        let bytes = file.into_inner();
+        let error = read(Cursor::new(&bytes), "image").unwrap_err().to_string();
+        assert!(error.contains("planetographic projection"), "{error}");
+
+        let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
+        let raster = read_with_pam(Cursor::new(&bytes), "image", pam.as_ref()).unwrap();
+        assert_eq!(raster.crs, Crs::WebMercator);
+        assert_eq!(raster.lost[0].loss, Some(LossCode::DroppedGeoreference));
+        let grid = read_image_grid_with_pam(Cursor::new(&bytes), pam.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+        let header = Sparse::default().with(0, bytes);
+        let super::super::cog::Parse::Done(layout) = super::super::cog::layout_with_pam(&header, pam.as_ref()).unwrap() else {
+            panic!("expected the PAM grid");
+        };
+        assert_eq!((layout.crs, layout.transform), (raster.crs, raster.transform));
+    }
+
+    #[test]
+    fn pam_transform_can_complete_embedded_georeferencing() {
+        use super::super::cog::{Parse, layout_with_pam};
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut file = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut file).unwrap();
+            let mut image = encoder.new_image::<colortype::Gray16>(2, 2).unwrap();
+            image.encoder().write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 1, 2048, 0, 1, 4326][..]).unwrap();
+            image.write_data(&[2, 4, 6, 8]).unwrap();
+        }
+        let file = file.into_inner();
+        let pam = super::super::pam::parse("<PAMDataset><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
+        let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        assert_eq!((grid.crs(), grid.affine()), (Crs::LonLat, [10., 0.5, 0., 50., 0., -0.5]));
+        let header = Sparse::default().with(0, file);
+        let Parse::Done(layout) = layout_with_pam(&header, pam.as_ref()).unwrap() else { panic!("expected the TIFF layout") };
+        assert!(raster.georeferenced && raster.lost.is_empty());
+        assert_eq!((raster.crs, raster.transform.origin_x, raster.transform.origin_y), (Crs::LonLat, 10., 50.));
+        assert_eq!((layout.crs, layout.transform), (raster.crs, raster.transform));
+    }
+
+    /// A band's scale and offset in the file's GDAL metadata (WaPOR's 0.1) are kept, said as not
+    /// applied, and applied by `to_physical`: 28 is 2.8, no-data stays -9999, and the raster is
+    /// Float32 with its statistics in those units. A file without one says nothing and changes
+    /// nothing.
+    #[test]
+    fn a_bands_scale_puts_its_values_in_physical_units() {
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="OFFSET" sample="0" role="offset">0</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[28, -9999, 46, 3], Some(xml))), "aeti").unwrap();
+        assert_eq!((r.data_type.as_str(), r.bands[0].data.as_slice()), ("Int16", &[28.0, -9999.0, 46.0, 3.0][..]));
+        let scale = crate::loss::LossCode::DroppedScale;
+        assert_eq!(
+            r.lost.iter().map(|l| (l.loss, l.text.as_str())).collect::<Vec<_>>(),
+            [(Some(scale), "its GDAL metadata: 1 scale or offset(s) not applied: the values are as stored")]
+        );
+        let said = r.to_physical();
+        assert_eq!(said, ["band 1 scaled by 0.1 (GDAL metadata), values in physical units, Float32"]);
+        assert!(r.lost.is_empty() && r.rounded.is_empty() && r.pending_scales().is_empty(), "{:?}", r.lost);
+        assert_eq!((r.data_type.as_str(), r.nodata), ("Float32", Some(-9999.0)));
+        assert_eq!(r.bands[0].data, [2.8f32, -9999.0, 4.6, 0.3]);
+        let st = &r.bands[0].stats;
+        assert_eq!((st.count, st.min, st.max), (3, f64::from(0.3f32), f64::from(4.6f32)));
+        // Applied once: a second call changes nothing.
+        assert!(r.to_physical().is_empty());
+        assert_eq!(r.bands[0].data[0], 2.8);
+        let mut plain = read(std::io::Cursor::new(int16_tiff(&[28, -9999, 46, 3], None)), "plain").unwrap();
+        assert!(plain.lost.is_empty() && plain.to_physical().is_empty());
+        assert_eq!((plain.data_type.as_str(), plain.bands[0].data[0]), ("Int16", 28.0));
+    }
+
+    /// A strip decoded in place in physical units holds the values the whole file read and put in
+    /// physical units does, no-data included; asked for stored values, it holds those.
+    #[test]
+    fn a_scaled_tile_agrees_with_the_scaled_read() {
+        use super::super::cog::{Parse, decode_tile_as, layout, tile_scalings};
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="OFFSET" sample="0" role="offset">5</Item></GDALMetadata>"#;
+        let file = int16_tiff(&[28, -9999, 46, 3], Some(xml));
+        let mut r = read(std::io::Cursor::new(file.clone()), "aeti").unwrap();
+        let stored = r.bands[0].data.clone();
+        r.to_physical();
+        let header = Sparse::default().with(0, file.clone());
+        let Ok(Parse::Done(l)) = layout(&header) else { panic!("not read a strip at a time") };
+        let (at, n) = (l.levels[0].offsets[0] as usize, l.levels[0].counts[0] as usize);
+        let scalings = tile_scalings(&l, None);
+        let tile = |scaled: bool| {
+            let scalings = if scaled { &scalings[..] } else { &[] };
+            decode_tile_as(&header, &l, 0, 0, file[at..at + n].to_vec(), scalings).unwrap().bands[0].clone()
+        };
+        // The tile holds no data as NaN where the raster keeps the no-data value.
+        let as_tile = |v: &[f32]| v.iter().map(|v| if *v == -9999.0 { f32::NAN } else { *v }).map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(tile(true).iter().take(4).map(|v| v.to_bits()).collect::<Vec<_>>(), as_tile(&r.bands[0].data));
+        assert_eq!(tile(false).iter().take(4).map(|v| v.to_bits()).collect::<Vec<_>>(), as_tile(&stored));
+    }
+
+    /// The pair in a `.aux.xml` sidecar is read as the tag's, and replaces the tag's for its band; one
+    /// for a band the raster hasn't is said.
+    #[test]
+    fn a_sidecars_scale_is_applied_as_the_files_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("twi.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[524, -9999, 2230, 0], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("twi.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.01</Scale></PAMRasterBand><PAMRasterBand band="2"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        // The tag's pair was replaced, so only the sidecar's is said as not applied.
+        let texts = |r: &Raster| r.lost.iter().map(|l| (l.loss, l.text.clone())).collect::<Vec<_>>();
+        let scale = Some(crate::loss::LossCode::DroppedScale);
+        let beyond = "its .aux.xml sidecar: a scale or offset for 1 band(s) it doesn't have (it has 1) left out".to_string();
+        assert_eq!(
+            texts(&r),
+            [(scale, beyond.clone()), (scale, "its .aux.xml sidecar: 1 scale or offset(s) not applied: the values are as stored".into())]
+        );
+        assert_eq!(r.to_physical(), ["band 1 scaled by 0.01 (.aux.xml sidecar), values in physical units, Float32"]);
+        // A band the raster hasn't has nowhere to take its scale, and that stays said.
+        assert_eq!(texts(&r), [(scale, beyond)]);
+        assert_eq!(r.bands[0].data, [5.24f32, -9999.0, 22.3, 0.0]);
+    }
+
+    /// A band whose values are classes, and a scale of 0 or that isn't finite, stay as stored, and
+    /// say which band and why; a valid value scaled onto the no-data value is no-data, counted with
+    /// its code, and one `f32` doesn't hold once scaled is counted as rounded.
+    #[test]
+    fn a_scale_that_cant_apply_is_said_and_one_that_loses_values_counts_them() {
+        let classes =
+            r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="CLASS_3">Forest</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[3, 3, 3, 3], Some(classes))), "classes").unwrap();
+        assert!(r.to_physical().is_empty());
+        assert_eq!(
+            r.lost.iter().map(|l| (l.loss, l.text.as_str())).collect::<Vec<_>>(),
+            [(
+                Some(crate::loss::LossCode::DroppedScale),
+                "its GDAL metadata: band 1 isn't scaled (scaled by 0.1), as its values are classes, which are named: its values are as stored"
+            )]
+        );
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("Int16", 3.0));
+        for (scale, why) in [("0", "its scale is 0"), ("NaN", "isn't a finite number")] {
+            let xml = format!(r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">{scale}</Item></GDALMetadata>"#);
+            let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], Some(&xml))), "odd").unwrap();
+            assert!(r.to_physical().is_empty());
+            assert!(r.lost.len() == 1 && r.lost[0].text.contains("band 1 isn't scaled") && r.lost[0].text.contains(why), "{:?}", r.lost);
+            assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedScale));
+            assert_eq!(r.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
+        }
+        // 1 - 10000 lands on -9999.
+        let onto = r#"<GDALMetadata><Item name="OFFSET" sample="0" role="offset">-10000</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, -9999, 4], Some(onto))), "onto").unwrap();
+        assert_eq!(r.to_physical().len(), 1);
+        assert_eq!(r.bands[0].data, [-9999.0, -9998.0, -9999.0, -9996.0]);
+        assert_eq!(r.bands[0].stats.count, 2);
+        assert!(r.lost.iter().any(|l| l.loss == Some(crate::loss::LossCode::DroppedValue) && l.text.starts_with("1 value(s) scaled onto")));
+        // A scale past f32's range: the values that overflow are counted.
+        // A scale past f32's range: the values that overflow have no value (NaN), and are said as
+        // dropped, not as rounded.
+        let huge = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">1e300</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 0, -9999, 2], Some(huge))), "huge").unwrap();
+        r.to_physical();
+        assert!(r.rounded.is_empty(), "{:?}", r.rounded);
+        let d = &r.bands[0].data;
+        assert!(d[0].is_nan() && d[1] == 0.0 && d[2] == -9999.0 && d[3].is_nan(), "{d:?}");
+        assert_eq!(r.bands[0].stats.count, 1);
+        assert!(
+            r.lost.iter().any(|l| l.loss == Some(crate::loss::LossCode::DroppedValue) && l.text.starts_with("2 value(s) scaled past")),
+            "{:?}",
+            r.lost
+        );
+        // A scale so small that nonzero values become 0: said as rounded to 0, apart from the
+        // rounded count.
+        let tiny = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">1e-50</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 0, -9999, 2], Some(tiny))), "tiny").unwrap();
+        r.to_physical();
+        assert!(r.rounded.is_empty(), "{:?}", r.rounded);
+        assert_eq!(r.bands[0].data, [0.0, 0.0, -9999.0, 0.0]);
+        assert!(
+            r.lost
+                .iter()
+                .any(|l| l.loss == Some(crate::loss::LossCode::ChangedRounded) && l.text.starts_with("2 nonzero value(s) scaled to 0")),
+            "{:?}",
+            r.lost
+        );
+    }
+
+    /// A sidecar's scale of 1 and offset of 0 replace the file's own pair: the values are as
+    /// stored, and nothing is said as not applied.
+    #[test]
+    fn a_sidecars_identity_pair_cancels_the_files_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[10, -9999, 20, 30], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("plain.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>1</Scale><Offset>0</Offset></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        assert!(r.lost.is_empty() && r.pending_scales().is_empty(), "{:?}", r.lost);
+        assert!(r.to_physical().is_empty());
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("Int16", 10.0));
+    }
+
+    /// A sidecar whose pair for a band isn't a number cancels the file's own scale for that band:
+    /// the band keeps its stored values, as the sidecar's notice says.
+    #[test]
+    fn a_sidecars_pair_that_isnt_a_number_cancels_the_files_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.tif");
+        let tag = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.5</Item></GDALMetadata>"#;
+        std::fs::write(&path, int16_tiff(&[10, -9999, 20, 30], Some(tag))).unwrap();
+        std::fs::write(
+            dir.path().join("plain.tif.aux.xml"),
+            r#"<PAMDataset><PAMRasterBand band="1"><Scale>2oops</Scale></PAMRasterBand></PAMDataset>"#,
+        )
+        .unwrap();
+        let mut r = super::super::read_path(&path).unwrap();
+        assert!(r.pending_scales().is_empty(), "{:?}", r.pending_scales());
+        assert!(r.lost.iter().any(|l| l.text.contains("keep their stored values")), "{:?}", r.lost);
+        assert!(r.to_physical().is_empty());
+        assert_eq!(r.bands[0].data[0], 10.0);
+    }
+
+    /// A raster with an alpha band isn't scaled: its alpha's range follows the stored type, which
+    /// `Float32` would change. Each band given a pair says so, with its code.
+    #[test]
+    fn a_raster_with_alpha_is_not_scaled() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new(
+            "ga",
+            2,
+            1,
+            vec![vec![100.0, 200.0], vec![65535.0, 32768.0]],
+            gt,
+            Crs::LonLat,
+            None,
+            ColorHint::GrayAlpha,
+            "UInt16",
+        )
+        .unwrap();
+        r.apply_pam(
+            &Pam { bands: vec![PamBand { band: 1, scale: Some(0.01), ..PamBand::default() }], ..Pam::default() },
+            "its GDAL metadata",
+        );
+        assert!(r.to_physical().is_empty());
+        assert_eq!((r.data_type.as_str(), r.bands[0].data[0]), ("UInt16", 100.0));
+        assert!(
+            r.lost.len() == 1
+                && r.lost[0].loss == Some(crate::loss::LossCode::DroppedScale)
+                && r.lost[0].text.contains("band 1 isn't scaled")
+                && r.lost[0].text.contains("alpha band"),
+            "{:?}",
+            r.lost
+        );
+    }
+
+    /// A band whose values were rounded as they were read and rounded again by scaling is marked
+    /// as holding some, not counted twice; an overview whose values scaling takes away works out
+    /// its statistics from what is left, not its whole band's scaled.
+    #[test]
+    fn scaling_counts_rounding_once_and_keeps_statistics_true() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        // 16,777,216 × 0.3 doesn't come back from its f32; 1 × 0.3 and 3 × 0.3 do.
+        let third = Pam { bands: vec![PamBand { band: 1, scale: Some(0.3), ..PamBand::default() }], ..Pam::default() };
+        let mut r = Raster::new("ids", 2, 1, vec![vec![16_777_216.0, 1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int32").unwrap();
+        r.rounded = vec![1];
+        r.apply_pam(&third, "its GDAL metadata");
+        r.to_physical();
+        assert!(r.band_rounded(0) && r.rounded.is_empty() && r.rounded_some == [true], "{:?} {:?}", r.rounded, r.rounded_some);
+        // Without rounding on reading, scaling's is counted.
+        let mut r =
+            Raster::new("ids", 2, 1, vec![vec![16_777_216.0, 16_777_214.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int32").unwrap();
+        r.apply_pam(&third, "its GDAL metadata");
+        r.to_physical();
+        assert_eq!((r.rounded.as_slice(), r.rounded_some.as_slice()), (&[2][..], &[][..]));
+        // An overview: 5 + 5 lands on no-data 10, so only 20 + 5 is left.
+        let mut r = Raster::new("ov", 2, 1, vec![vec![5.0, 20.0]], gt, Crs::LonLat, Some(10.0), ColorHint::Gray, "Int16").unwrap();
+        r.overview = Some((4, 2));
+        let offset = Pam { bands: vec![PamBand { band: 1, offset: Some(5.0), ..PamBand::default() }], ..Pam::default() };
+        r.apply_pam(&offset, "its GDAL metadata");
+        r.to_physical();
+        let st = &r.bands[0].stats;
+        assert_eq!((st.count, st.min, st.max, st.mean), (1, 25.0, 25.0, 25.0));
+        // An overview whose own values all stay, but whose whole band holds one (-4999.5) that
+        // scaling by 2 takes onto no-data -9999: the whole band's statistics aren't kept.
+        let mut r = Raster::new("ov", 2, 1, vec![vec![1.0, 5.0]], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        r.overview = Some((4, 2));
+        r.bands[0].stats.min = -4999.5;
+        r.bands[0].stats.mean = -1664.5;
+        let double = Pam { bands: vec![PamBand { band: 1, scale: Some(2.0), ..PamBand::default() }], ..Pam::default() };
+        r.apply_pam(&double, "its GDAL metadata");
+        r.to_physical();
+        let st = &r.bands[0].stats;
+        assert_eq!((st.count, st.min, st.max, st.mean), (2, 2.0, 10.0, 6.0));
+        // One whose range scaling can't take onto no-data keeps them, scaled.
+        let mut r = Raster::new("ov", 2, 1, vec![vec![1.0, 5.0]], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        r.overview = Some((4, 2));
+        r.bands[0].stats.min = 0.5;
+        r.apply_pam(&double, "its GDAL metadata");
+        r.to_physical();
+        assert_eq!(r.bands[0].stats.min, 1.0);
+    }
+
+    /// A raster scaled is no longer a few bits a sample: a 1-bit band isn't drawn black and white.
+    #[test]
+    fn scaling_clears_the_sample_bits() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new("bits", 2, 1, vec![vec![0.0, 1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        r.sample_bits = Some(1);
+        r.apply_pam(
+            &Pam { bands: vec![PamBand { band: 1, scale: Some(3.0), ..PamBand::default() }], ..Pam::default() },
+            "its GDAL metadata",
+        );
+        r.to_physical();
+        assert_eq!((r.sample_bits, r.bands[0].data.as_slice()), (None, &[0.0, 3.0][..]));
+    }
+
+    /// A file turned by its world file keeps its bands' scales, still not applied until asked.
+    #[test]
+    fn a_turned_raster_keeps_its_scales() {
+        use super::super::pam::{Pam, PamBand};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new("t", 2, 2, vec![vec![10.0, 20.0, 30.0, 40.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int16").unwrap();
+        r.georeferenced = false;
+        r.apply_pam(
+            &Pam { bands: vec![PamBand { band: 1, scale: Some(0.5), ..PamBand::default() }], ..Pam::default() },
+            "its GDAL metadata",
+        );
+        let wf = super::super::world::WorldFile::parse("0\n-1\n-1\n0\n11.5\n49.5\n").unwrap();
+        let mut t = r.placed_by_world_file(&wf, Crs::LonLat).map_err(|(_, e)| e).unwrap();
+        assert_eq!(t.pending_scales().iter().flatten().count(), 1);
+        assert!(t.lost.iter().any(|l| l.text.contains("not applied")), "{:?}", t.lost);
+        assert_eq!(t.to_physical().len(), 1);
+        assert!(t.lost.is_empty() && t.bands[0].data.iter().all(|v| [5.0, 10.0, 15.0, 20.0].contains(v)), "{:?}", t.bands[0].data);
+    }
+
+    /// Clean input says nothing about scales; a scaled one's notices all carry their code, and
+    /// putting it in physical units leaves none.
+    #[test]
+    fn scale_notices_carry_their_code_and_clean_input_has_none() {
+        let mut clean = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], None)), "clean").unwrap();
+        assert!(clean.lost.is_empty() && clean.to_physical().is_empty());
+        let xml = r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.1</Item><Item name="SCALE" sample="3" role="scale">x</Item></GDALMetadata>"#;
+        let mut r = read(std::io::Cursor::new(int16_tiff(&[1, 2, 3, 4], Some(xml))), "coded").unwrap();
+        assert!(r.lost.len() == 2 && r.lost.iter().all(|l| l.loss == Some(crate::loss::LossCode::DroppedScale)), "{:?}", r.lost);
+        r.to_physical();
+        // What wasn't a number stays said; the scale applied isn't a loss.
+        assert!(r.lost.len() == 1 && r.lost[0].text.contains("isn't a number"), "{:?}", r.lost);
     }
 }
