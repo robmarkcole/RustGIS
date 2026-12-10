@@ -273,9 +273,10 @@ fn attempt(app: &mut RustGisApp) -> Option<crate::PrefUpdate> {
 pub fn save_prefs_at_exit(app: &mut RustGisApp, wait: std::time::Duration) {
     let deadline = web_time::Instant::now() + wait;
     save_sources_at_exit(app, deadline);
-    if let Some(retry) = &app.services.retry_prefs
-        && let Some(left) = retry(deadline.saturating_duration_since(web_time::Instant::now()))
-    {
+    // The windows of their own: only busy keeps them, as anything else isn't tried again.
+    let windows_left = crate::detach::save_at_exit(app, deadline).then_some(crate::PrefsLeft::Busy);
+    let left = app.services.retry_prefs.as_ref().and_then(|retry| retry(deadline.saturating_duration_since(web_time::Instant::now())));
+    if let Some(left) = left.or(windows_left) {
         let (why, said) = match left {
             crate::PrefsLeft::Busy => {
                 ("another copy of RustGIS kept its preferences busy", crate::tl!("another copy of RustGIS kept its preferences busy"))
@@ -452,6 +453,12 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
                 && let Some(crs) = text(x, "coverageCrs")
             {
                 p["coverageCrs"] = json!(crs);
+            }
+            if let Some(bbox) = text(x, "bbox") {
+                p["bbox"] = serde_json::from_str(bbox).map_err(|_| tl!("The saved area coordinates are invalid").to_string())?;
+                if let Some(filter) = text(x, "where") {
+                    p["where"] = json!(filter);
+                }
             }
             app.run("ui.addUrl", p).map(|_| ())
         }

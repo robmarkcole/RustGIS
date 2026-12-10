@@ -1,6 +1,6 @@
 # Roadmap
 
-_Last reviewed: 2026-11-30 (v0.9.0). Reviewed at each release; if this date is old, trust the
+_Last reviewed: 2026-12-06 (v0.10.0). Reviewed at each release; if this date is old, trust the
 linked issues over this page._
 
 This page lists the work planned for RustGIS and where help is most useful; details of each item
@@ -69,8 +69,8 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses still to cover: DXF unreadable extrusion Z (group 230); XLSB cached formula errors (`BrtFmlaError`) and
-  rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
+- Known silent losses still to cover: DXF unreadable extrusion Z (group 230) on entities other than circles and arcs;
+  XLSB cached formula errors (`BrtFmlaError`) and rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
@@ -122,11 +122,10 @@ features build on.
 Big layers work, or say plainly where they stop
 ([#1111](https://github.com/opengeos/RustGIS/issues/1111),
 [#1227](https://github.com/opengeos/RustGIS/issues/1227)).
-- An adjustable memory budget, and the feature cap (2 million on the desktop, 500,000 in the
-  browser) lifted for the sources that still have it: everything but local or uploaded GeoPackage,
+- Lift the feature cap (2 million on the desktop, 500,000 in the browser) for the sources that
+  still have it: everything but local or uploaded GeoPackage,
   FlatGeobuf, GeoParquet and Shapefiles read in place, which are read a chunk at a time
   (`visits_chunks`). Remote FlatGeobuf and GeoParquet still stop at the cap when read whole.
-- Shapefile, KML, KMZ and GPX exported a chunk at a time, as the other formats are.
 - Faster drawing: layers read in place read and projected once per draw, filtered by extent
   ([#1065](https://github.com/opengeos/RustGIS/issues/1065)) (only the changed layer redrawn
   and a heavy layer drawn on several cores are done).
@@ -201,9 +200,10 @@ On top of the expression language:
 And alongside it:
 - Label placement: candidate positions, conflicts, obstacles and fitting
   ([#995](https://github.com/opengeos/RustGIS/issues/995)) (a weight and clearance per label
-  class, duplicate labels removed, a polygon's label where its text fits best, and line labels
-  that try the other side or stretch along the line are done).
-- Kernel density (heat map) as a renderer; point clustering.
+  class, duplicate labels removed, a polygon's label where its text fits best, line labels that
+  try the other side or stretch along the line, point and polygon labels on two lines, and labels
+  that keep off other layers' points, lines and fills by an obstacle weight are done).
+- Point clustering (heat maps are done).
 - QGIS SVG markers from QGIS's own SVG library, brought in by the style importer (PNG, JPEG and
   SVG marker images are done, an SVG in its style's colours,
   [#2266](https://github.com/opengeos/RustGIS/issues/2266)), image fill patterns and a symbol

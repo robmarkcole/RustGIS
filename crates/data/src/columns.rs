@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// The most rows a part holds: about 100 KB per column of values, small enough that one edit copies
 /// little, large enough that a layer of half a million rows is a hundred-odd parts.
 pub(crate) const PART: usize = 4096;
+const FIRST_READ_ROWS: usize = 4;
 
 /// Up to [`PART`] consecutive rows.
 #[derive(Clone, Debug)]
@@ -83,6 +84,34 @@ impl Part {
         Ok(())
     }
 
+    /// Fills this part from its right neighbor. For compaction we require exclusive access,
+    /// including no weak handles that a reader could upgrade during the move.
+    fn fill_from(&mut self, right: &mut Part) -> bool {
+        let take = PART.saturating_sub(self.len()).min(right.len());
+        if take == 0 || self.cols.len() != right.cols.len() || !self.can_move() || !right.can_move() {
+            return false;
+        }
+        // Give repeated fills room to grow, while keeping capacity within one part.
+        let len = self.len() + take;
+        if self.capacity() < len && self.try_grow(len.max(grown_capacity(self.len()))).is_err() {
+            return false;
+        }
+        move_prefix(&mut self.ids, &mut right.ids, take);
+        move_prefix(&mut self.geoms, &mut right.geoms, take);
+        for (left, right) in self.cols.iter_mut().zip(&mut right.cols) {
+            move_prefix(left, right, take);
+        }
+        true
+    }
+
+    fn can_move(&mut self) -> bool {
+        let len = self.len();
+        Arc::get_mut(&mut self.ids).is_some()
+            && self.geoms.len() == len
+            && Arc::get_mut(&mut self.geoms).is_some()
+            && self.cols.iter_mut().all(|c| c.len() == len && Arc::get_mut(c).is_some())
+    }
+
     /// Row `i` as a [`Feature`].
     pub(crate) fn feature(&self, i: usize) -> Option<Feature> {
         Some(Feature {
@@ -112,6 +141,11 @@ impl Part {
         }
         n
     }
+}
+
+fn column_buffer_bytes(len: usize) -> usize {
+    allocation_block(len.saturating_mul(size_of::<Value>()))
+        .saturating_add(allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>()))
 }
 
 fn row_bytes(width: usize) -> usize {
@@ -182,6 +216,154 @@ impl Default for Table {
             rows: Default::default(),
         }
     }
+}
+
+/// Appends decoded rows to a reader-owned table. Only the tail can grow. Other
+/// parts are installed as they will be kept, with no row batch to transpose.
+pub(crate) struct ReadBuilder {
+    table: Table,
+    /// Bytes already installed, including capacities and the shared buffers' headers.
+    held: usize,
+}
+
+impl ReadBuilder {
+    pub(crate) fn new(fields: &[crate::Field]) -> Self {
+        let table = Table { ncols: fields.len(), ..Table::default() };
+        Self { table, held: Self::empty_bytes() }
+    }
+
+    pub(crate) fn empty_bytes() -> usize {
+        allocation_block(size_of::<Table>() + 2 * size_of::<usize>())
+            .saturating_add(allocation_block(size_of::<usize>()))
+            .saturating_add(allocation_block(2 * size_of::<usize>()))
+    }
+
+    /// The first part and its index, with the old index still live during growth.
+    /// A reader adds the input row and its geometry and text payload to this amount.
+    pub(crate) fn first_part_bytes(width: usize) -> usize {
+        Self::empty_bytes()
+            .saturating_add(Self::row_buffers(FIRST_READ_ROWS, width))
+            .saturating_add(Self::part_metadata(width))
+            .saturating_add(allocation_block(next_index_capacity(0).saturating_mul(size_of::<Part>())))
+            .saturating_add(allocation_block(next_index_capacity(1).saturating_mul(size_of::<usize>())))
+    }
+
+    fn row_buffers(rows: usize, width: usize) -> usize {
+        allocation_block(rows.saturating_mul(size_of::<u64>()))
+            .saturating_add(allocation_block(rows.saturating_mul(size_of::<Option<Geometry>>())))
+            .saturating_add(width.saturating_mul(allocation_block(rows.saturating_mul(size_of::<Value>()))))
+    }
+
+    fn part_metadata(width: usize) -> usize {
+        let arc = allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>());
+        arc.saturating_mul(width.saturating_add(2)).saturating_add(allocation_block(width.saturating_mul(size_of::<Arc<Vec<Value>>>())))
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.held
+    }
+
+    pub(crate) fn push_next(
+        &mut self,
+        geometry: Option<Geometry>,
+        attrs: Vec<Value>,
+        left: usize,
+        too_large: impl FnOnce() -> crate::DataError,
+    ) -> crate::Result<()> {
+        let id = self.table.len().saturating_add(1) as u64;
+        self.push(id, geometry, attrs, left, too_large)
+    }
+
+    /// Appends one row within the bytes left after the reader's other live buffers.
+    /// A caller discards the builder after an allocation failure.
+    pub(crate) fn push(
+        &mut self,
+        id: u64,
+        geometry: Option<Geometry>,
+        attrs: Vec<Value>,
+        left: usize,
+        too_large: impl FnOnce() -> crate::DataError,
+    ) -> crate::Result<()> {
+        let table = &mut self.table;
+        let width = table.ncols;
+        if attrs.len() > width {
+            return Err(crate::DataError::Format("a row has more values than the reader's declared fields".into()));
+        }
+        let tail = table.parts.last().filter(|p| p.len() < PART);
+        // The builder reserves all buffers in a part to the same row count.
+        let old_rows = tail.map_or(0, |p| p.ids.capacity());
+        let rows = tail.map_or(FIRST_READ_ROWS, |p| if p.len() == old_rows { grown_capacity(p.len()) } else { old_rows });
+        let new_part = tail.is_none();
+        let mut added = 0;
+        let mut resizing = 0;
+        if rows > old_rows {
+            added = Self::row_buffers(rows, width).saturating_sub(Self::row_buffers(old_rows, width));
+            // Only one buffer is reallocated at a time. The other old buffers
+            // are already counted in their old or new size.
+            let slot = size_of::<Option<Geometry>>().max(size_of::<Value>()).max(size_of::<u64>());
+            resizing = allocation_block(old_rows.saturating_mul(slot));
+        }
+        let part_capacity = table.parts.capacity();
+        let index_capacity = table.starts.capacity();
+        if new_part {
+            added = added.saturating_add(Self::part_metadata(width));
+            for (len, capacity, slot) in
+                [(table.parts.len(), part_capacity, size_of::<Part>()), (table.starts.len(), index_capacity, size_of::<usize>())]
+            {
+                if len == capacity {
+                    let old = allocation_block(capacity.saturating_mul(slot));
+                    let new = allocation_block(next_index_capacity(capacity).saturating_mul(slot));
+                    added = added.saturating_add(new.saturating_sub(old));
+                    resizing = resizing.max(old);
+                }
+            }
+        }
+        let geometry_bytes = geometry.heap_bytes(&allocation_block);
+        let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
+        let held = self.held.saturating_add(added).saturating_add(payload);
+        let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
+        if held.saturating_add(row).saturating_add(resizing) > left {
+            return Err(too_large());
+        }
+
+        let no_memory = |_| crate::DataError::Format("not enough memory to store the layer's rows".into());
+        if new_part {
+            if table.parts.len() == part_capacity {
+                table.parts.try_reserve_exact(next_index_capacity(part_capacity) - part_capacity).map_err(no_memory)?;
+            }
+            if table.starts.len() == index_capacity {
+                table.starts.try_reserve_exact(next_index_capacity(index_capacity) - index_capacity).map_err(no_memory)?;
+            }
+            table.start_part(Part::try_empty(rows, width).map_err(no_memory)?);
+        }
+        if let Some(part) = table.parts.last_mut() {
+            if !new_part && rows > old_rows {
+                part.try_grow(rows).map_err(no_memory)?;
+            }
+            Arc::make_mut(&mut part.ids).push(id);
+            Arc::make_mut(&mut part.geoms).push(geometry);
+            let mut attrs = attrs.into_iter();
+            for col in &mut part.cols {
+                Arc::make_mut(col).push(attrs.next().unwrap_or(Value::Null));
+            }
+        }
+        if let Some(end) = table.starts.last_mut() {
+            *end += 1;
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> crate::Features {
+        if self.table.len() == 0 {
+            self.table.ncols = 0;
+        }
+        crate::Features { table: Arc::new(self.table), shapes: Default::default(), max_id: None, id_floor: 0 }
+    }
+}
+
+fn next_index_capacity(capacity: usize) -> usize {
+    capacity.saturating_mul(2).max(4)
 }
 
 impl Table {
@@ -534,6 +716,44 @@ impl Table {
         make_mut(&mut p.ids, copy).get_mut(i).map(|v| std::mem::replace(v, id))
     }
 
+    /// Peak index and pointer storage for a schema edit while the original table is shared.
+    pub(crate) fn column_edit_metadata_bytes(&self, added: usize) -> usize {
+        let parts = self.parts.len();
+        let fixed = allocation_block(size_of::<Table>() + 2 * size_of::<usize>())
+            .saturating_add(allocation_block(self.starts.len().saturating_mul(size_of::<usize>())))
+            .saturating_add(allocation_block(parts.saturating_mul(size_of::<Part>())));
+        let pointers = |count: usize| allocation_block(count.saturating_mul(size_of::<Arc<Vec<Value>>>()));
+        self.parts.iter().fold(fixed, |bytes, part| {
+            // During growth the cloned pointer vector and the larger one can overlap.
+            let bytes = bytes.saturating_add(pointers(part.cols.len()));
+            if added == 0 { bytes } else { bytes.saturating_add(pointers(part.cols.len().saturating_add(added))) }
+        })
+    }
+
+    /// The prepared columns' pointer vectors for every part, plus one part's temporary Vec headers.
+    fn column_build_metadata_bytes(&self, added: usize) -> usize {
+        let parts = self.parts.len();
+        if parts == 0 {
+            return 0;
+        }
+        allocation_block(parts.saturating_mul(size_of::<Vec<Arc<Vec<Value>>>>()))
+            .saturating_add(parts.saturating_mul(allocation_block(added.saturating_mul(size_of::<Arc<Vec<Value>>>()))))
+            .saturating_add(allocation_block(added.saturating_mul(size_of::<Vec<Value>>())))
+    }
+
+    pub(crate) fn add_null_column_bytes(&self) -> usize {
+        let metadata = self.column_edit_metadata_bytes(1).saturating_add(self.column_build_metadata_bytes(1));
+        self.parts.iter().fold(metadata, |bytes, part| bytes.saturating_add(column_buffer_bytes(part.len())))
+    }
+
+    pub(crate) fn column_write_bytes(&self, field: usize, mut measure: impl FnMut(crate::Piece) -> usize) -> usize {
+        self.parts.iter().filter_map(|part| part.cols.get(field)).fold(self.column_edit_metadata_bytes(0), |bytes, column| {
+            bytes
+                .saturating_add(measure(crate::Piece::of(column)))
+                .saturating_add(allocation_block(size_of::<Vec<Value>>() + 2 * size_of::<usize>()))
+        })
+    }
+
     /// Adds `n` columns holding `value` in every row: new columns, nothing copied.
     pub(crate) fn add_columns(&mut self, n: usize, value: &Value) {
         self.clear_reservation();
@@ -552,12 +772,15 @@ impl Table {
         value: &Value,
         step: &mut dyn FnMut() -> Result<(), E>,
     ) -> Result<Vec<Vec<Arc<Vec<Value>>>>, E> {
-        let mut built = Vec::with_capacity(self.parts.len());
+        let mut built = Vec::new();
         for p in &self.parts {
             let len = p.len();
             step()?;
-            let bytes = allocation_block(len.saturating_mul(size_of::<Value>()))
-                .saturating_add(len.saturating_mul(value.heap_bytes(&allocation_block)));
+            if built.is_empty() {
+                crate::rows_copy::allocate(self.column_build_metadata_bytes(n));
+                built.reserve_exact(self.parts.len());
+            }
+            let bytes = column_buffer_bytes(len).saturating_add(len.saturating_mul(value.heap_bytes(&allocation_block)));
             crate::rows_copy::allocate(n.saturating_mul(bytes));
             let mut cols: Vec<Vec<Value>> = (0..n).map(|_| Vec::with_capacity(len)).collect();
             for row in 0..len {
@@ -577,6 +800,7 @@ impl Table {
     pub(crate) fn install_columns(&mut self, built: Vec<Vec<Arc<Vec<Value>>>>) {
         let n = built.first().map_or(0, Vec::len);
         for (p, cols) in self.parts.iter_mut().zip(built) {
+            p.cols.reserve_exact(n);
             p.cols.extend(cols);
         }
         self.ncols = self.ncols.saturating_add(n);
@@ -685,57 +909,54 @@ impl Table {
                 make_mut(c, copy).remove(i);
             }
         }
+        // Merge at most one pair next to the edit, and only if it fits. Moving rows to
+        // fill every gap would shift the rest of the layer on each scattered delete.
+        let left = p.saturating_sub(1);
+        if !self.merge_neighbors(left) && left != p {
+            self.merge_neighbors(p);
+        }
         self.restart();
         Some(f)
     }
 
-    /// Packs consecutive changed parts, while leaving untouched parts shared. The pending run
-    /// holds at most the tail of the previous output part plus one input part.
+    fn merge_neighbors(&mut self, at: usize) -> bool {
+        let Some((left, [right, ..])) = self.parts.get_mut(at..).and_then(<[Part]>::split_first_mut) else { return false };
+        left.len() + right.len() <= PART && left.fill_from(right)
+    }
+
+    /// Packs each run of owned parts, leaving shared parts that kept all their rows in place.
     pub(crate) fn retain(&mut self, keep: &[bool], copy: &mut dyn FnMut(usize)) {
         let parts = std::mem::take(&mut self.parts);
-        let mut out = Vec::with_capacity(parts.len());
-        let mut ids = Vec::new();
-        let mut geoms = Vec::new();
-        let mut cols: Vec<Vec<Value>> = (0..self.ncols).map(|_| Vec::new()).collect();
+        let mut out: Vec<Part> = Vec::with_capacity(parts.len());
         let mut row = 0usize;
         for p in parts {
             let n = p.len();
             let k = keep.get(row..row.saturating_add(n)).unwrap_or(&[]);
             row = row.saturating_add(n);
             let count = k.iter().filter(|&&kept| kept).count();
-            if k.is_empty() || count == n {
-                if !ids.is_empty() {
-                    let n = ids.len();
-                    out.push(Part::of(
-                        ids.drain(..n).collect(),
-                        geoms.drain(..n).collect(),
-                        cols.iter_mut().map(|c| c.drain(..n).collect()).collect(),
-                    ));
-                }
-                out.push(p);
+            let mut p = if k.is_empty() || count == n {
+                p
             } else if count > 0 {
                 let (part_ids, part_geoms, part_cols) = p.kept(k, count, copy);
-                ids.extend(part_ids);
-                geoms.extend(part_geoms);
-                for (dst, src) in cols.iter_mut().zip(part_cols) {
-                    dst.extend(src);
-                }
-                if ids.len() >= PART {
-                    out.push(Part::of(
-                        ids.drain(..PART).collect(),
-                        geoms.drain(..PART).collect(),
-                        cols.iter_mut().map(|c| c.drain(..PART).collect()).collect(),
-                    ));
-                }
+                Part::of(part_ids, part_geoms, part_cols)
+            } else {
+                continue;
+            };
+            if let Some(left) = out.last_mut() {
+                left.fill_from(&mut p);
+            }
+            if p.len() > 0 {
+                out.push(p);
             }
         }
-        if !ids.is_empty() {
-            let n = ids.len();
-            out.push(Part::of(
-                ids.drain(..n).collect(),
-                geoms.drain(..n).collect(),
-                cols.iter_mut().map(|c| c.drain(..n).collect()).collect(),
-            ));
+        // A short output part can still hold almost a full part's capacity after
+        // giving its prefix away. Trim the spare capacity in the owned buffers.
+        for p in out.iter_mut().filter(|p| p.len() < PART / 2) {
+            trim_buffer(&mut p.ids);
+            trim_buffer(&mut p.geoms);
+            for c in &mut p.cols {
+                trim_buffer(c);
+            }
         }
         self.parts = out;
         self.restart();
@@ -823,6 +1044,21 @@ impl Table {
     }
 }
 
+// Both buffers passed the length and ownership checks, and the destination has room.
+fn move_prefix<T: Clone>(left: &mut Arc<Vec<T>>, right: &mut Arc<Vec<T>>, take: usize) {
+    Arc::make_mut(left).extend(Arc::make_mut(right).drain(..take));
+}
+
+fn trim_buffer<T>(buffer: &mut Arc<Vec<T>>) {
+    if let Some(values) = Arc::get_mut(buffer)
+        && values.len() < values.capacity() / 2
+        && let Ok(mut smaller) = reserved(values.len())
+    {
+        smaller.append(values);
+        *values = smaller;
+    }
+}
+
 fn reserved<T>(n: usize) -> Result<Vec<T>, TryReserveError> {
     let mut v = Vec::new();
     v.try_reserve_exact(n)?;
@@ -900,13 +1136,19 @@ impl CellBytes for Value {
 
 impl CellBytes for Option<Geometry> {
     fn heap_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
+        self.as_ref().map_or(0, |geometry| geometry.heap_bytes(block))
+    }
+}
+
+impl CellBytes for Geometry {
+    fn heap_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
         let ring = |r: &Vec<Coord>| block(vec_bytes(r));
         let parts = |p: &Vec<Vec<Coord>>| p.iter().fold(block(vec_bytes(p)), |n, r| n.saturating_add(ring(r)));
         match self {
-            None | Some(Geometry::Point(_)) => 0,
-            Some(Geometry::MultiPoint(p)) => ring(p),
-            Some(Geometry::Line(p)) => parts(p),
-            Some(Geometry::Polygon(p)) => p.iter().fold(block(vec_bytes(p)), |n, r| n.saturating_add(parts(r))),
+            Geometry::Point(_) => 0,
+            Geometry::MultiPoint(p) => ring(p),
+            Geometry::Line(p) => parts(p),
+            Geometry::Polygon(p) => p.iter().fold(block(vec_bytes(p)), |n, r| n.saturating_add(parts(r))),
         }
     }
 }
@@ -1142,5 +1384,70 @@ mod tests {
         assert_eq!(t.locate(PART - 1), Some((1, 0)));
         assert_eq!(t.locate(PART * 2 + 1), Some((2, 2)));
         assert_eq!(t.locate(PART * 2 + 2), None);
+    }
+
+    #[test]
+    fn scattered_single_deletes_repack_neighbors() {
+        let mut t = Table::from_rows(rows(4 * PART));
+        for row in (0..t.len()).step_by(2).rev() {
+            assert!(t.remove_row(row, &mut |_| panic!("unshared storage must move")).is_some());
+        }
+        assert_eq!(t.parts().len(), 2);
+        assert!(t.uniform);
+        let expected = rows(4 * PART).into_iter().skip(1).step_by(2);
+        assert!(Rows::new(&t).filter_map(|(p, i)| p.feature(i)).eq(expected));
+    }
+
+    #[test]
+    fn filtered_delete_packs_across_untouched_owned_parts() {
+        let mut t = Table::from_rows(rows(4 * PART));
+        let keep: Vec<_> = (0..t.len()).map(|row| row / PART % 2 == 1 || row % 2 == 1).collect();
+        t.retain(&keep, &mut |_| panic!("unshared storage must move"));
+        assert_eq!(t.parts().len(), 3);
+        assert!(t.uniform);
+        let expected = rows(4 * PART).into_iter().zip(keep).filter_map(|(row, keep)| keep.then_some(row));
+        assert!(Rows::new(&t).filter_map(|(p, i)| p.feature(i)).eq(expected));
+    }
+
+    #[test]
+    fn repacking_leaves_a_shared_short_neighbor_alone() {
+        let mut single = Table::from_rows(rows(PART + 2));
+        single.remove_row(0, &mut |_| {});
+        let snapshot = single.clone();
+        let mut filtered = single.clone();
+        single.remove_row(0, &mut |_| {});
+        let keep: Vec<_> = (0..filtered.len()).map(|row| row != 0).collect();
+        filtered.retain(&keep, &mut |_| {});
+
+        let shared = &snapshot.parts()[1];
+        for table in [single, filtered] {
+            assert_eq!(table.parts().len(), 2);
+            let neighbor = &table.parts()[1];
+            assert!(Arc::ptr_eq(&neighbor.ids, &shared.ids));
+            assert!(Arc::ptr_eq(&neighbor.geoms, &shared.geoms));
+            assert!(neighbor.cols.iter().zip(&shared.cols).all(|(col, shared)| Arc::ptr_eq(col, shared)));
+        }
+    }
+
+    #[test]
+    fn repacking_releases_a_short_remainders_spare_capacity() {
+        let mut t = Table::from_rows(rows(2 * PART));
+        let keep: Vec<_> = (0..t.len()).map(|row| row == 0 || row >= PART).collect();
+        t.retain(&keep, &mut |_| panic!("unshared storage must move"));
+        assert!(t.uniform);
+        let tail = t.parts().last().unwrap();
+        assert_eq!(tail.len(), 1);
+        assert!(tail.ids.capacity() < PART / 2);
+    }
+
+    #[test]
+    fn repacking_skips_a_part_with_a_short_column_before_moving_rows() {
+        let mut left = Part::of_rows(rows(1).into_iter(), 2);
+        let mut right = Part::of_rows(rows(2).into_iter(), 2);
+        right.cols[1] = Arc::new(Vec::new());
+
+        assert!(!left.fill_from(&mut right));
+        assert_eq!(left.ids.as_slice(), &[1]);
+        assert_eq!(right.ids.as_slice(), &[1, 2]);
     }
 }

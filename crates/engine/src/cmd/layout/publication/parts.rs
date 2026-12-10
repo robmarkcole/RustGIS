@@ -48,6 +48,12 @@ pub(super) fn publication_grid(p: &Value, default: Grid) -> Result<Option<Grid>,
         if grid.kind == GridKind::Graticule && grid.step <= 0.0 {
             grid.step = step;
         }
+        // Its sheets fill the page: labels outside the frame would fall on other elements.
+        if grid.label_position == LabelPosition::Outside {
+            return Err(
+                "grid takes no \"labelPosition\": \"outside\" in a publication, whose sheet leaves no room round its map frame".into()
+            );
+        }
         Ok(grid)
     })
 }
@@ -170,6 +176,7 @@ impl PublicationLegend {
                     one_row: false,
                     labels: &labels,
                     class_labels: &rustgis_map::layout::ClassLabels::NONE,
+                    hidden_classes: &rustgis_map::layout::HiddenClasses::NONE,
                     show_counts: false,
                     sizes: Default::default(),
                     patch: (rustgis_map::layout::LEGEND_PATCH_WIDTH_PT, rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT),

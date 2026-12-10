@@ -17,61 +17,21 @@ use rustgis_ui_egui::{FindChords, Inbox, RustGisApp, Services, Slot};
 use crate::parts::Notes;
 use wasm_bindgen::JsCast as _;
 
-const DATA_EXTS: &[&str] = &[
-    "geojson",
-    // A QGIS style, picked together with its data file (#882 piece 15).
-    "qml",
-    // Geotagged photos (points in the Photos layer).
-    "jpg",
-    "jpeg",
-    "json",
-    "csv",
-    "tsv",
-    "txt",
-    "dat",
-    "gz",
-    "xlsx",
-    "xlsm",
-    "xlsb",
-    "xls",
-    "ods",
-    "rss",
-    "atom",
-    "georss",
-    "xml",
-    "landxml",
-    "zip",
-    // A Shapefile's loose files, picked together.
-    "shp",
-    "dbf",
-    "shx",
-    "prj",
-    "cpg",
-    "cst",
-    "kml",
-    "kmz",
-    "gpx",
-    "gpkg",
-    "parquet",
-    "geoparquet",
-    "fgb",
-    "mbtiles",
-    "gml",
-    "dxf",
-    "mif",
-    "pbf",
-    "topojson",
-    "las",
-    "laz",
-    "tif",
-    "tiff",
-    "asc",
-    "grb",
-    "grib",
-    "grb2",
-    "grib2",
-    // SRTM height tiles and DTED are added below (`ELEVATION_EXTENSIONS`).
-];
+fn data_extensions() -> Vec<&'static str> {
+    use rustgis_ui_egui::rustgis_engine::data::{formats::by_extension, io::READ_EXTENSIONS, raster::ELEVATION_EXTENSIONS};
+
+    // Loose Shapefiles can be picked together with their companion files.
+    let parts =
+        by_extension("shp").into_iter().flat_map(|format| format.companions.iter().copied()).filter(|ext| !READ_EXTENSIONS.contains(ext));
+    READ_EXTENSIONS
+        .iter()
+        .copied()
+        .chain(parts)
+        // Styles picked beside their data, geotagged photos, tile packages and rasters.
+        .chain(["qml", "jpg", "jpeg", "mbtiles", "tif", "tiff", "asc", "grb", "grib", "grb2", "grib2"])
+        .chain(ELEVATION_EXTENSIONS)
+        .collect()
+}
 const CANVAS_ID: &str = "rustgis_canvas";
 const LOADING_ID: &str = "rustgis_loading";
 
@@ -503,7 +463,7 @@ impl eframe::App for WebShell {
         if !files.is_empty() {
             let (inbox, notes, ctx) = (self.inbox.clone(), self.notes.clone(), ctx.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                read_together(files, "", &inbox, notes).await;
+                read_together(files, "", true, &inbox, notes).await;
                 ctx.request_repaint();
             });
         }
@@ -529,7 +489,7 @@ impl eframe::App for WebShell {
 
 /// Reads files picked or dropped together into the inbox, all at once, each Shapefile's loose
 /// parts zipped into one (`gather_shapefiles`) so it opens as a layer; `mark` starts each name.
-async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox, notes: Notes) {
+async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: bool, inbox: &Inbox, notes: Notes) {
     let mut read = Vec::new();
     // The assistant's pictures: no more are read than a message takes, and those left out, or
     // too large, are said once each kind.
@@ -543,37 +503,43 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         );
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
+    let metadata: Vec<_> = files.iter().map(|file| (file.name(), file.size())).collect();
     let markers = if mark.is_empty() || mark == rustgis_ui_egui::SHAPEFILE_PICK {
-        crate::picker::cst_markers(files.iter().map(|file| file.name()))
+        crate::picker::cst_markers(metadata.iter().map(|(name, _)| name.clone()))
     } else {
         Default::default()
     };
+    let (refused, errors) =
+        if data_upload { crate::picker::refused_uploads(mark, &metadata, &markers) } else { (vec![false; files.len()], Vec::new()) };
+    notes.lock().unwrap_or_else(|e| e.into_inner()).extend(errors.into_iter().map(|error| (error, true)));
     let mut too_large = Vec::new();
-    for file in files {
-        let name = file.name();
+    for ((file, (name, size)), refused) in files.into_iter().zip(metadata).zip(refused) {
+        if refused {
+            continue;
+        }
         // Data sidecars travel as presence markers; script and tool pickers keep their own reads.
         if markers.contains(&name.to_ascii_lowercase()) {
             read.push((name, Vec::new()));
             continue;
         }
         let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && name.to_ascii_lowercase().ends_with(".rgisshortcuts"));
-        if shortcut && file.size() > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as f64 {
+        if shortcut && size > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as f64 {
             notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((rustgis_ui_egui::tl!("Shortcut file exceeds the size limit.").into(), true));
             continue;
         }
-        if mark == rustgis_ui_egui::SCRIPT_PICK && file.size() > rustgis_ui_egui::SCRIPT_FILE_MAX_BYTES as f64 {
+        if mark == rustgis_ui_egui::SCRIPT_PICK && size > rustgis_ui_egui::SCRIPT_FILE_MAX_BYTES as f64 {
             let text = rustgis_ui_egui::i18n::fmt("{file} is larger than 1 MB", &[("file", &name)]);
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
             continue;
         }
-        if pictures && file.size() > rustgis_ui_egui::ASSISTANT_FILE_MAX_BYTES as f64 {
+        if pictures && size > rustgis_ui_egui::ASSISTANT_FILE_MAX_BYTES as f64 {
             too_large.push(name);
             continue;
         }
-        if mark.starts_with(rustgis_ui_egui::MARKER_PICK) && file.size() > rustgis_ui_egui::MARKER_FILE_MAX_BYTES as f64 {
+        if mark.starts_with(rustgis_ui_egui::MARKER_PICK) && size > rustgis_ui_egui::MARKER_FILE_MAX_BYTES as f64 {
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((rustgis_ui_egui::marker_file_too_large().into(), true));
             continue;
         }
@@ -596,9 +562,12 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         };
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
-    // A request something waits on (Import DXF, a marker's «Image…») with nothing read, its
-    // picker cancelled or its file refused or unread, is answered empty: it stops waiting.
-    if (mark.starts_with(rustgis_ui_egui::DXF_PICK) || mark.starts_with(rustgis_ui_egui::MARKER_PICK)) && read.is_empty() {
+    // Requests with IDs expect an empty answer when cancelled or when their file cannot be read.
+    if read.is_empty()
+        && (mark.starts_with(rustgis_ui_egui::DXF_PICK)
+            || mark.starts_with(rustgis_ui_egui::MARKER_PICK)
+            || mark.starts_with(rustgis_ui_egui::DELIMITED_REQUEST_PICK))
+    {
         inbox.lock().unwrap_or_else(|e| e.into_inner()).push((mark.to_string(), Vec::new()));
     }
     let (read, problems) = rustgis_ui_egui::rustgis_engine::data::io::gather_shapefiles(read);
@@ -714,11 +683,19 @@ fn read_bitmap(bitmap: &web_sys::ImageBitmap, w: u32, h: u32) -> Result<Vec<u8>,
 /// the user asked for have none (`cache::gives_up_when_stalled`).
 const STALL_MS: i32 = 30_000;
 
-/// What a step of a fetch waits for, or `None` once it has gone [`STALL_MS`] with nothing (the
-/// fetch is then aborted through `abort`).
+/// How long NASA's Harmony may take to answer at all, where a fetch gives up when it stalls (a
+/// tile, a part of a file read in place, the probe of an address): it makes the file it is asked
+/// for (a NISAR subset took 45 to 80 seconds) before it sends a byte, then the answer's parts come
+/// as any other's (#3884). A whole download the user named has no limit at all, Harmony's
+/// included (`cache::gives_up_when_stalled`): it waits as long as the browser does.
+const HARMONY_ANSWER_MS: i32 = 180_000;
+
+/// What a step of a fetch waits for, or `None` once it has gone `ms` with nothing (the fetch is
+/// then aborted through `abort`).
 async fn unless_stalled(
     step: js_sys::Promise,
     abort: Option<&web_sys::AbortController>,
+    ms: i32,
 ) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     let Some(abort) = abort else { return Some(wasm_bindgen_futures::JsFuture::from(step).await) };
     let stalled = wasm_bindgen::JsValue::from_str("rustgis-stalled");
@@ -726,7 +703,7 @@ async fn unless_stalled(
     let handle = std::cell::Cell::new(None);
     let timer = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
-            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, STALL_MS, &marker).ok());
+            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, ms, &marker).ok());
         }
     });
     let raced = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&step, &timer))).await;
@@ -780,8 +757,8 @@ async fn fetch_reached(
     let mut diagnostics = RequestDiagnostics::with_capture(url, "GET", capture);
     diagnostics.omit_statuses(omit);
     let answer = async {
-        use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{address, cache, copernicus, logins};
-        let (promise, abort, range, tail, max, url, bound, authenticated) = crate::request::prepare_and_send(
+        use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{address, cache, copernicus, earthdata, logins};
+        let (promise, abort, range, tail, max, url, bound, authenticated, follows, carries) = crate::request::prepare_and_send(
             &still,
             || async {
                 let window = web_sys::window().ok_or("no window")?;
@@ -828,13 +805,19 @@ async fn fetch_reached(
                 // A Copernicus Data Space sign-in's token goes to its data hosts only, as on the
                 // desktop; the request then refuses any redirect, so it never leaves them.
                 let copernicus = crate::request::copernicus_authorization(bare, login.is_some(), url);
+                // An Earthdata Login token goes to its data hosts only, as on the desktop (#3884).
+                // Harmony answers web pages; the DAACs' file servers refuse them, which the error
+                // then says.
+                let earthdata = crate::request::earthdata_authorization(bare, login.is_some(), url);
                 // Only the request carries credentials: messages and cache keys keep the original address.
                 let request = arcgis.as_deref().unwrap_or(login_url);
                 // URL parsing in a browser can normalize a numeric or escaped hostname. Judge
                 // that actual destination against the already checked, prepared address.
                 let normalized = web_sys::Url::new(request).map_err(|_| "not a valid request address")?;
                 address::check_reach(&normalized.href(), ceiling)?;
-                let authenticated = prepared.signed || arcgis.is_some() || login.is_some() || copernicus.is_some();
+                let others = prepared.signed || arcgis.is_some() || login.is_some() || copernicus.is_some();
+                let authenticated = others || earthdata.is_some();
+                let redirects = crate::request::redirects_for(earthdata.is_some(), others, url);
                 let err = |e: wasm_bindgen::JsValue| {
                     if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
                 };
@@ -850,7 +833,8 @@ async fn fetch_reached(
                 if let Some(a) = &abort {
                     init.set_signal(Some(&a.signal()));
                 }
-                if asked.is_some() || !prepared.headers.is_empty() || login_header.is_some() || copernicus.is_some() {
+                let token = copernicus.as_ref().or(earthdata.as_ref());
+                if asked.is_some() || !prepared.headers.is_empty() || login_header.is_some() || token.is_some() {
                     let headers = web_sys::Headers::new().map_err(err)?;
                     if let Some(r) = &asked {
                         headers.set("Range", r).map_err(err)?;
@@ -863,41 +847,50 @@ async fn fetch_reached(
                     if let Some((name, value)) = login_header {
                         headers.set(name, value).map_err(err)?;
                     }
-                    if let Some(auth) = &copernicus {
+                    if let Some(auth) = token {
                         headers.set("Authorization", auth).map_err(err)?;
                     }
                     init.set_headers(&headers);
                 }
                 // Fetch hides a manual redirect's Location, so the app cannot check its next
-                // destination. Refuse it instead of letting the browser follow it unchecked.
-                init.set_redirect(if authenticated { web_sys::RequestRedirect::Error } else { web_sys::RequestRedirect::Manual });
+                // destination: refused unless the Earthdata token is the request's one credential and
+                // it goes to Harmony, whose redirect is followed and its landing address checked
+                // below (`redirects_for`).
+                init.set_redirect(redirect_mode(redirects));
                 // A credential-bearing address goes nowhere else: no referrer from it, no cookies with it.
                 // An anonymous request sends no cookies either.
-                if arcgis.is_some() || login.is_some() || copernicus.is_some() || prepared.anonymous {
+                if arcgis.is_some() || login.is_some() || token.is_some() || prepared.anonymous {
                     init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
-                Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated))
+                let follows = redirects == crate::request::Redirects::Follow;
+                Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
             },
-            |(window, request, init, abort, range, tail, max, url, bound, authenticated)| {
-                (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated)
+            |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows, carries)| {
+                (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows, carries)
             },
         )
         .await?;
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
-        let stalled = || format!("{STALLED} {} seconds", STALL_MS / 1000);
+        // Harmony makes its file before it answers: its answer is waited for longer.
+        let answer_ms = if earthdata::answers_pages(&url) { HARMONY_ANSWER_MS } else { STALL_MS };
+        let stalled = |ms: i32| format!("{STALLED} {} seconds", ms / 1000);
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message
             // only on requests without a login: even a browser's error may repeat credentials.
-            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref())
+            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref(), answer_ms)
                 .await
                 .ok_or_else(|| {
                     diagnostics.timed_out();
-                    stalled()
+                    stalled(answer_ms)
                 })?
                 .map_err(|e| {
+                    // A NASA file server that refuses every web page: where to read it instead.
+                    if let Some(said) = crate::request::page_refused(&url) {
+                        return said;
+                    }
                     let why = if authenticated {
                         "the authenticated request failed".to_string()
                     } else {
@@ -910,10 +903,31 @@ async fn fetch_reached(
                 .dyn_into()
                 .map_err(err)?;
             diagnostics.answered(resp.status());
+            if resp.status() == 0
+                && let Some(said) = crate::request::page_refused(&url)
+            {
+                return Err(said);
+            }
             check_redirect(&resp)?;
+            // A redirect followed (the Earthdata token's, #3884): one to Earthdata Login is the
+            // token refused, as on the desktop; the final address is held to the request's reach
+            // before any of its bytes are used.
+            let reached = if follows && resp.redirected() {
+                let at = resp.url();
+                if earthdata::is_login(&at) {
+                    return Err(earthdata::refused_message(&url));
+                }
+                Some(check_destination(&at, ceiling)?)
+            } else {
+                None
+            };
             // A data host refusing the request (or the token): say what to do.
             if resp.status() == 401 && copernicus::is_data_host(&url) {
                 return Err(copernicus::refused_message(&url));
+            }
+            // As on the desktop, by the address that answered: a presigned hop isn't NASA's.
+            if crate::request::earthdata_refused(resp.status(), carries, reached.as_deref().unwrap_or(&url)) {
+                return Err(earthdata::refused_message(&url));
             }
             if !resp.ok() {
                 return Err(refused(&resp));
@@ -930,13 +944,21 @@ async fn fetch_reached(
             if range.is_some_and(|(a, _)| whole && a > 0) {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
+            // One byte past such a range is read, no further (#3936): a longer file is a server
+            // without ranges, however large. The decoded bytes only: a gzipped answer's header gives
+            // its wire length, which can pass the range while the file fits.
+            let range_cap =
+                range.filter(|_| whole).and_then(|(a, b)| cache::range_len(a, b)).map(|n| n.saturating_add(1)).filter(|&n| n <= max);
+            let read_max = range_cap.unwrap_or(max);
+            let no_ranges = whole_tail.is_some() || range_cap.is_some();
             // Fonts are at most about 10 MB and plugins 64 MB; refuse anything larger than allowed, by
             // header when there is one and by the downloaded size otherwise.
             if let Ok(Some(len)) = resp.headers().get("content-length").map(|v| v.and_then(|s| s.parse::<u64>().ok()))
                 && len > max
             {
-                // The last bytes asked for and a longer file answered: no ranges, so it is downloaded whole.
-                if whole_tail.is_some() {
+                // The last bytes or a range asked for and a longer file answered: no ranges, as on
+                // the desktop, so it is downloaded whole.
+                if no_ranges {
                     return Err(message_with_address(&url, cache::NO_RANGES));
                 }
                 return Err(format!("{len} bytes is too large"));
@@ -945,16 +967,16 @@ async fn fetch_reached(
             // off as soon as it is, never held whole.
             // Sized by the header when there is one (checked above), so the chunks don't reallocate.
             let len = resp.headers().get("content-length").ok().flatten().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let mut bytes: Vec<u8> = Vec::with_capacity(usize::try_from(len.min(max)).unwrap_or(0));
+            let mut bytes: Vec<u8> = Vec::with_capacity(usize::try_from(len.min(read_max)).unwrap_or(0));
             if let Some(body) = resp.body() {
                 let reader: web_sys::ReadableStreamDefaultReader =
                     body.get_reader().dyn_into().map_err(|_| "the response has no readable body".to_string())?;
                 loop {
                     // Headers came and then the body stalled: given up as a fetch that doesn't answer.
                     // (Aborting the fetch has cancelled its body too.)
-                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref()).await else {
+                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref(), STALL_MS).await else {
                         diagnostics.timed_out();
-                        return Err(stalled());
+                        return Err(stalled(STALL_MS));
                     };
                     let chunk = chunk.map_err(err)?;
                     if js_sys::Reflect::get(&chunk, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(true) {
@@ -962,9 +984,12 @@ async fn fetch_reached(
                     }
                     let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(err)?);
                     let n = value.length() as usize;
-                    if (bytes.len() + n) as u64 > max {
+                    // The byte past a range already shows a longer file: refused now, not after
+                    // waiting for a chunk that may never come.
+                    let limit = range_cap.map_or(read_max, |c| c.saturating_sub(1));
+                    if (bytes.len() + n) as u64 > limit {
                         let _ = reader.cancel();
-                        if whole_tail.is_some() {
+                        if no_ranges {
                             return Err(message_with_address(&url, cache::NO_RANGES));
                         }
                         return Err(format!("{LARGER_THAN} {max} bytes"));
@@ -975,7 +1000,7 @@ async fn fetch_reached(
                 }
             }
             if let Some((a, b)) = range.filter(|_| whole)
-                && bytes.len() as u64 > b - a + 1
+                && cache::range_len(a, b).is_some_and(|len| bytes.len() as u64 > len)
             {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
@@ -986,7 +1011,12 @@ async fn fetch_reached(
                 resp.headers().get("etag").ok().flatten().as_deref(),
                 resp.headers().get("last-modified").ok().flatten().as_deref(),
             );
-            Ok(cache::Fetched { validators, bytes, origin: address::Origin::named(&url).retain_binding(&bound)? })
+            // A followed redirect's file comes from where it was read (no login rode it there).
+            let origin = match &reached {
+                Some(at) => address::Origin::named(at).narrow_reach(ceiling),
+                None => address::Origin::named(&url).retain_binding(&bound)?,
+            };
+            Ok(cache::Fetched { validators, bytes, origin })
         }
         .await;
         cache::check_still(&still)?;
@@ -997,12 +1027,12 @@ async fn fetch_reached(
     diagnostics.record(answer.map_err(|e| Failure::new(url, e))).map_err(|failure| failure.message)
 }
 
-/// POSTs a JSON document and reads the answer (at most the tile cache's `MAX_BYTES`), without
-/// following redirects; an error status is `HTTP <status>`.
-async fn post_json(
+/// POSTs a request body as its content type and reads the answer (at most the request's
+/// `Post::max`), without following redirects; an error status is `HTTP <status>`.
+async fn post_body(
     url: &str,
     ceiling: rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::address::Reach,
-    body: &str,
+    post: &rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Post,
     capture: Capture,
     still: Option<rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Still>,
 ) -> Result<rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Fetched, String> {
@@ -1037,16 +1067,16 @@ async fn post_json(
                 init.set_redirect(web_sys::RequestRedirect::Error);
                 let headers = web_sys::Headers::new().map_err(err)?;
                 let login_header = login.as_ref().and_then(|applied| applied.header.as_ref());
-                for name in ["Content-Type", "Accept"] {
+                for (name, value) in [("Content-Type", post.content_type), ("Accept", post.accept())] {
                     if !login_header.is_some_and(|(login_name, _)| login_name.eq_ignore_ascii_case(name)) {
-                        headers.set(name, "application/json").map_err(err)?;
+                        headers.set(name, value).map_err(err)?;
                     }
                 }
                 if let Some((name, value)) = login_header {
                     headers.set(name, value).map_err(err)?;
                 }
                 init.set_headers(&headers);
-                init.set_body(&wasm_bindgen::JsValue::from_str(body));
+                init.set_body(&wasm_bindgen::JsValue::from_str(&post.body));
                 // No referrer from a credential-bearing address; an anonymous request sends no cookies.
                 if login.is_some() || prepared.anonymous {
                     init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
@@ -1070,15 +1100,34 @@ async fn post_json(
             if !resp.ok() {
                 return Err(refused(&resp));
             }
-            let buf = wasm_bindgen_futures::JsFuture::from(resp.array_buffer().map_err(err)?).await.map_err(err)?;
-            let bytes = js_sys::Uint8Array::new(&buf);
-            if bytes.length() as usize > cache::MAX_BYTES {
-                return Err(format!("{} bytes is too large", bytes.length()));
+            // Too large by its header: refused before it is read. Else read a chunk at a time, so
+            // an answer larger than allowed is cut off as soon as it is, never held whole.
+            if let Ok(Some(len)) = resp.headers().get("content-length").map(|v| v.and_then(|s| s.parse::<u64>().ok()))
+                && len > post.max as u64
+            {
+                return Err(format!("{len} bytes is too large"));
+            }
+            let mut bytes: Vec<u8> = Vec::new();
+            if let Some(body) = resp.body() {
+                let reader: web_sys::ReadableStreamDefaultReader =
+                    body.get_reader().dyn_into().map_err(|_| "the response has no readable body".to_string())?;
+                loop {
+                    let chunk = wasm_bindgen_futures::JsFuture::from(reader.read()).await.map_err(err)?;
+                    if js_sys::Reflect::get(&chunk, &"done".into()).ok().and_then(|d| d.as_bool()).unwrap_or(true) {
+                        break;
+                    }
+                    let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(err)?);
+                    if bytes.len().saturating_add(value.length() as usize) > post.max {
+                        let _ = reader.cancel();
+                        return Err(format!("{LARGER_THAN} {} bytes", post.max));
+                    }
+                    bytes.extend_from_slice(&value.to_vec());
+                }
             }
             let destination = check_destination(&resp.url(), ceiling)?;
             let origin = cache::Fetched {
                 validators: Default::default(),
-                bytes: bytes.to_vec(),
+                bytes,
                 origin: rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::address::Origin::named(&destination)
                     .retain_binding(url)?
                     .narrow_reach(ceiling),
@@ -1106,7 +1155,7 @@ async fn head(
     use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache::RequestDiagnostics, failure::Failure};
     let mut diagnostics = RequestDiagnostics::with_capture(url, "HEAD", capture);
     let answer = async {
-        use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache, logins, s3};
+        use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache, earthdata, logins, s3};
         let sent = crate::request::prepare_and_send(
             &still,
             || async {
@@ -1127,14 +1176,18 @@ async fn head(
                     Some(applied) => check_destination(&applied.url, ceiling)?,
                     None => destination.clone(),
                 };
+                // The Earthdata Login token, as `fetch_reached` sends it (#3884).
+                let earthdata = crate::request::earthdata_authorization(prepared.anonymous, login.is_some(), &destination);
+                let authenticated = login.is_some() || earthdata.is_some();
+                let redirects = crate::request::redirects_for(earthdata.is_some(), login.is_some(), &destination);
                 let err = |e: wasm_bindgen::JsValue| {
-                    if login.is_some() { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
+                    if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
                 };
                 let init = web_sys::RequestInit::new();
                 init.set_method("HEAD");
-                init.set_redirect(if login.is_some() { web_sys::RequestRedirect::Error } else { web_sys::RequestRedirect::Manual });
+                init.set_redirect(redirect_mode(redirects));
                 let login_header = login.as_ref().and_then(|applied| applied.header.as_ref());
-                if !prepared.headers.is_empty() || login_header.is_some() {
+                if !prepared.headers.is_empty() || login_header.is_some() || earthdata.is_some() {
                     let headers = web_sys::Headers::new().map_err(err)?;
                     for (k, v) in &prepared.headers {
                         if !login_header.is_some_and(|(name, _)| name.eq_ignore_ascii_case(k)) {
@@ -1144,34 +1197,62 @@ async fn head(
                     if let Some((name, value)) = login_header {
                         headers.set(name, value).map_err(err)?;
                     }
+                    if let Some(auth) = &earthdata {
+                        headers.set("Authorization", auth).map_err(err)?;
+                    }
                     init.set_headers(&headers);
                 }
                 // No referrer from a credential-bearing address; an anonymous request sends no cookies.
-                if login.is_some() || prepared.anonymous {
+                if authenticated || prepared.anonymous {
                     init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
-                Ok(Some((window, request, init, destination, login.is_some())))
+                let follows = redirects == crate::request::Redirects::Follow;
+                Ok(Some((window, request, init, destination, authenticated, follows, !prepared.anonymous && login.is_none())))
             },
             |request| {
-                request.map(|(window, request, init, url, authenticated)| {
-                    (window.fetch_with_str_and_init(&request, &init), url, authenticated)
+                request.map(|(window, request, init, url, authenticated, follows, carries)| {
+                    (window.fetch_with_str_and_init(&request, &init), url, authenticated, follows, carries)
                 })
             },
         )
         .await?;
-        let Some((promise, reached, authenticated)) = sent else { return Ok(cache::Head::default()) };
+        let Some((promise, reached, authenticated, follows, carries)) = sent else { return Ok(cache::Head::default()) };
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
         let result = async {
             let resp: web_sys::Response = wasm_bindgen_futures::JsFuture::from(promise)
                 .await
-                .map_err(|_| format!("{BROWSER_UNREACHABLE} (offline, or the server doesn't accept requests from web pages)"))?
+                .map_err(|_| {
+                    // A NASA file server that refuses every web page: where to read it instead.
+                    crate::request::page_refused(&reached)
+                        .unwrap_or_else(|| format!("{BROWSER_UNREACHABLE} (offline, or the server doesn't accept requests from web pages)"))
+                })?
                 .dyn_into()
                 .map_err(err)?;
             diagnostics.answered(resp.status());
+            if resp.status() == 0
+                && let Some(said) = crate::request::page_refused(&reached)
+            {
+                return Err(said);
+            }
             check_redirect(&resp)?;
+            // A redirect followed (the Earthdata token's): to Earthdata Login, the token refused;
+            // elsewhere, held to the request's reach before its headers are used.
+            let answered = if follows && resp.redirected() {
+                let at = resp.url();
+                if earthdata::is_login(&at) {
+                    return Err(earthdata::refused_message(&reached));
+                }
+                Some(check_destination(&at, ceiling)?)
+            } else {
+                None
+            };
+            // As the GET does, by the address that answered: a presigned hop isn't NASA's.
+            if crate::request::earthdata_refused(resp.status(), carries, answered.as_deref().unwrap_or(&reached)) {
+                return Err(earthdata::refused_message(&reached));
+            }
             if !resp.ok() {
                 return Err(refused(&resp));
             }
@@ -1197,6 +1278,15 @@ fn check_destination(url: &str, ceiling: rustgis_ui_egui::rustgis_engine::render
     crate::request::destination(url, ceiling, |url| {
         web_sys::Url::new(url).map(|normalized| normalized.href()).map_err(|_| "not a valid request address".into())
     })
+}
+
+/// The Fetch redirect mode of a request's [`crate::request::Redirects`].
+fn redirect_mode(redirects: crate::request::Redirects) -> web_sys::RequestRedirect {
+    match redirects {
+        crate::request::Redirects::Manual => web_sys::RequestRedirect::Manual,
+        crate::request::Redirects::Follow => web_sys::RequestRedirect::Follow,
+        crate::request::Redirects::Refuse => web_sys::RequestRedirect::Error,
+    }
 }
 
 /// A manual redirect is an opaque, zero-status response: Fetch exposes no Location to check.
@@ -1328,9 +1418,9 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
         ));
     });
     // So are JSON documents POSTed (the NLDI's flowtrace).
-    rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_poster_with_origin(|url, ceiling, body, done| {
+    rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_poster_with_origin(|url, ceiling, post, done| {
         wasm_bindgen_futures::spawn_local(crate::request::handoff(
-            move |capture, still| async move { post_json(&url, ceiling, &body, capture, still).await },
+            move |capture, still| async move { post_body(&url, ceiling, &post, capture, still).await },
             done,
         ));
     });
@@ -1424,16 +1514,18 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             // So does a file picked for a tool's file parameter, which goes to the Tools pane.
             let tool_exts = purpose.strip_prefix(rustgis_ui_egui::TOOL_FILE_PURPOSE);
             let dxf = purpose.strip_prefix("dxf:");
+            let delimited = purpose.strip_prefix("text:");
             let marker = purpose.strip_prefix("marker:");
             let mark = if let Some(id) = dxf {
                 format!("{}{id}:", rustgis_ui_egui::DXF_PICK)
+            } else if let Some(id) = delimited {
+                format!("{}{id}:", rustgis_ui_egui::DELIMITED_REQUEST_PICK)
             } else if let Some(id) = marker {
                 format!("{}{id}:", rustgis_ui_egui::MARKER_PICK)
             } else {
                 match (purpose, tool_exts) {
                     ("shortcuts", _) => rustgis_ui_egui::SHORTCUT_PICK,
                     ("script", _) => rustgis_ui_egui::SCRIPT_PICK,
-                    ("text", _) => rustgis_ui_egui::DELIMITED_PICK,
                     ("shapefile", _) => rustgis_ui_egui::SHAPEFILE_PICK,
                     ("assistantPicture", _) => rustgis_ui_egui::ASSISTANT_PICK,
                     (_, Some(_)) => rustgis_ui_egui::TOOL_FILE_PICK,
@@ -1467,7 +1559,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
                 rfd::AsyncFileDialog::new().add_filter("RustGIS layout", &["rgislayout"])
             } else if purpose == "plugin" {
                 rfd::AsyncFileDialog::new().add_filter("RustGIS plugin", &["rgplugin"])
-            } else if purpose == "text" {
+            } else if delimited.is_some() {
                 rfd::AsyncFileDialog::new().add_filter(
                     "Delimited text and spreadsheets",
                     &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"],
@@ -1482,18 +1574,16 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             } else if purpose == "picture" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Pictures"), &["png", "jpg", "jpeg"])
             } else {
-                rfd::AsyncFileDialog::new().add_filter(
-                    "Vector and raster data",
-                    &[DATA_EXTS, &rustgis_ui_egui::rustgis_engine::data::raster::ELEVATION_EXTENSIONS[..]].concat(),
-                )
+                rfd::AsyncFileDialog::new().add_filter("Vector and raster data", &data_extensions())
             };
             // Data may come several files at once (photos gather in one layer), as may the
             // assistant's pictures.
             let many = matches!(purpose, "data" | "shapefile" | "assistantPicture");
+            let data_upload = matches!(purpose, "data" | "shapefile" | "project") || dxf.is_some() || delimited.is_some();
             wasm_bindgen_futures::spawn_local(async move {
                 let files: Vec<rfd::FileHandle> =
                     if many { dialog.pick_files().await.unwrap_or_default() } else { dialog.pick_file().await.into_iter().collect() };
-                read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, &inbox, notes).await;
+                read_together(files.iter().map(|f| f.inner().clone()).collect(), &mark, data_upload, &inbox, notes).await;
                 ctx.request_repaint();
             });
         })),

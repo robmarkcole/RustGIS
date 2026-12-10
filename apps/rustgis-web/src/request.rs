@@ -61,6 +61,71 @@ pub(crate) fn copernicus_authorization(bare: bool, has_login: bool, url: &str) -
     if bare || has_login { None } else { rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::copernicus::authorization(url) }
 }
 
+/// Returns the Earthdata Login token's header for an Earthdata data host, under the same rules
+/// as Copernicus's: none for a bare request (signed S3, explicitly anonymous, a plugin's
+/// `host.fetch`) or one already carrying a service login (#3884).
+pub(crate) fn earthdata_authorization(bare: bool, has_login: bool, url: &str) -> Option<String> {
+    if bare || has_login { None } else { rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::authorization(url) }
+}
+
+/// What a browser's refusal of `url` says when it is a NASA file server that refuses every web
+/// page, in the interface's language: where to read the file instead (#3884).
+pub(crate) fn page_refused(url: &str) -> Option<String> {
+    let host = rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::refusing_pages(url)?;
+    Some(rustgis_ui_egui::i18n::fmt(
+        "NASA's data server {host} doesn't accept requests from web pages: read these files in the desktop app or the command line",
+        &[("host", &host)],
+    ))
+}
+
+/// A request's redirect mode from the credentials it carries: the Earthdata token's own
+/// (`earthdata`), any other (`others`), and its address. Only Harmony, the one Earthdata host that
+/// answers web pages, has its redirect followed ([`redirects`]); a request with the token to any
+/// other host refuses redirects as any credential does. A followed redirect's hops are made by the
+/// browser without the token (Fetch drops `Authorization` on a hop to another origin), and only
+/// the address it lands on is checked (#3884).
+pub(crate) fn redirects_for(earthdata: bool, others: bool, url: &str) -> Redirects {
+    let pages = rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::answers_pages(url);
+    redirects(earthdata || others, earthdata && !others && pages)
+}
+
+/// Whether a `status` answer from `answered` is Earthdata Login asking for the token, or refusing
+/// it: a 401 from an Earthdata data host to a request the token goes with (`carries`: neither bare
+/// nor carrying a connection's login), with a token kept or not. A bare request (a plugin's
+/// `host.fetch`) or one with a login never takes the token here, so its 401 stays the server's.
+/// The desktop differs: it blames the token for a 401 to any request that isn't anonymous
+/// (`!prepared.anonymous` in `cache.rs`), one with a login (it sends the token alongside) or
+/// signed for S3 included; the web app sends the token with neither (#3884).
+pub(crate) fn earthdata_refused(status: u16, carries: bool, answered: &str) -> bool {
+    status == 401 && carries && rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata::is_data_host(answered)
+}
+
+/// How a request treats a redirect, given whether it carries credentials and whether the Earthdata
+/// token is the only one it carries.
+/// - Anonymous: `manual`. Fetch hides the redirect's `Location`, so the opaque answer is refused
+///   rather than followed unchecked.
+/// - The Earthdata token alone, to Harmony ([`redirects_for`]): `follow` (#3884). Harmony answers a synchronous request with a
+///   `303` to its result, a presigned address on another host. Fetch drops `Authorization` on a
+///   hop to another origin, the request sends no cookies or referrer, and the final address is
+///   checked against the request's reach before its bytes are used.
+/// - Any other credential (a login, a signature, an ArcGIS or Copernicus token): `error`, so it
+///   never leaves its server.
+fn redirects(authenticated: bool, earthdata_only: bool) -> Redirects {
+    match (authenticated, earthdata_only) {
+        (_, true) => Redirects::Follow,
+        (true, false) => Redirects::Refuse,
+        (false, false) => Redirects::Manual,
+    }
+}
+
+/// A request's redirect mode ([`redirects`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Redirects {
+    Manual,
+    Follow,
+    Refuse,
+}
+
 /// Formats a disallowed AI provider URL error with any address credentials redacted.
 pub(crate) fn disallowed_assistant_url_error(url: &str) -> String {
     rustgis_ui_egui::rustgis_engine::data::diagnostics::message_with_address(
@@ -128,6 +193,80 @@ mod tests {
         assert_eq!(copernicus_authorization(true, false, data), None);
         assert_eq!(copernicus_authorization(false, true, data), None);
         copernicus::logout();
+    }
+
+    /// The Earthdata token goes to its data hosts, not with another login, nor on a bare request,
+    /// and only a request whose one credential it is follows a redirect (#3884).
+    #[test]
+    fn earthdata_authorization_goes_to_data_hosts_and_follows_redirects_alone() {
+        use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::earthdata;
+        let _ = earthdata::logout();
+        earthdata::set_token(Some("synthetic-earthdata-web")).unwrap();
+        let harmony = "https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/collections/v/coverage/rangeset";
+        let daac = "https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/a.tif";
+        for url in [harmony, daac] {
+            assert_eq!(earthdata_authorization(false, false, url).as_deref(), Some("Bearer synthetic-earthdata-web"), "{url}");
+            assert_eq!(earthdata_authorization(true, false, url), None, "a bare request: {url}");
+            assert_eq!(earthdata_authorization(false, true, url), None, "with a login: {url}");
+        }
+        for url in [
+            "https://urs.earthdata.nasa.gov/oauth/authorize",
+            "https://cmr.earthdata.nasa.gov/search/granules.json",
+            "https://example.org/a.tif",
+            "http://harmony.earthdata.nasa.gov/x",
+        ] {
+            assert_eq!(earthdata_authorization(false, false, url), None, "{url}");
+        }
+        let _ = earthdata::logout();
+        assert_eq!(earthdata_authorization(false, false, harmony), None, "no token kept");
+        assert_eq!(redirects(true, true), Redirects::Follow);
+        assert_eq!(redirects(true, false), Redirects::Refuse);
+        assert_eq!(redirects(false, false), Redirects::Manual);
+    }
+
+    /// A DAAC file server's refusal says which server, and where to read the file (#3884).
+    #[test]
+    fn a_daac_refusal_names_its_server_and_harmony_gives_none() {
+        assert_eq!(
+            page_refused("https://data.ornldaac.earthdata.nasa.gov/protected/gedi/a.h5").as_deref(),
+            Some(
+                "NASA's data server data.ornldaac.earthdata.nasa.gov doesn't accept requests from web pages: read these files in the desktop app or the command line"
+            )
+        );
+        assert_eq!(page_refused("https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/x"), None);
+        assert_eq!(page_refused("https://example.org/a.tif"), None);
+    }
+
+    /// The redirect mode of a request by what it carries and where it goes (#3884).
+    #[test]
+    fn only_harmony_with_the_token_alone_has_its_redirect_followed() {
+        let harmony = "https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/collections/v/coverage/rangeset";
+        let daac = "https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/a.tif";
+        let other = "https://data.ornldaac.earthdata.nasa.gov/protected/a.h5";
+        assert_eq!(redirects_for(true, false, harmony), Redirects::Follow);
+        // Another data host with the token: refused, never followed unchecked.
+        assert_eq!(redirects_for(true, false, daac), Redirects::Refuse);
+        assert_eq!(redirects_for(true, false, other), Redirects::Refuse);
+        // Any other credential, with the token or alone, at Harmony or elsewhere.
+        assert_eq!(redirects_for(true, true, harmony), Redirects::Refuse);
+        assert_eq!(redirects_for(false, true, harmony), Redirects::Refuse);
+        assert_eq!(redirects_for(false, true, daac), Redirects::Refuse);
+        // No credential (a bare request, or no token kept): manual, as before.
+        assert_eq!(redirects_for(false, false, harmony), Redirects::Manual);
+        assert_eq!(redirects_for(false, false, "https://example.org/a.tif"), Redirects::Manual);
+    }
+
+    /// A 401 speaks of the token only for a request the token goes with (#3884).
+    #[test]
+    fn a_401_speaks_of_the_token_only_where_it_goes() {
+        let harmony = "https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/x";
+        let bucket = "https://harmony-prod-staging.s3.us-west-2.amazonaws.com/public/a.tif";
+        assert!(earthdata_refused(401, true, harmony));
+        // A bare request (a plugin's `host.fetch`) or one with a login never takes the token.
+        assert!(!earthdata_refused(401, false, harmony));
+        // The presigned hop isn't NASA's: its 401 stays generic.
+        assert!(!earthdata_refused(401, true, bucket));
+        assert!(!earthdata_refused(403, true, harmony));
     }
 
     #[test]

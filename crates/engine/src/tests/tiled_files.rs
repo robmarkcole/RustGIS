@@ -30,10 +30,10 @@ fn dir(name: &str) -> Dir {
 }
 
 /// Holds files whole up to `max` samples on this thread while it lives, then as before.
-struct HeldWhole;
+pub(super) struct HeldWhole;
 
 impl HeldWhole {
-    fn at(max: usize) -> HeldWhole {
+    pub(super) fn at(max: usize) -> HeldWhole {
         HELD_WHOLE.with(|c| c.set(Some(max)));
         HeldWhole
     }
@@ -48,7 +48,7 @@ impl Drop for HeldWhole {
 /// A 1024-pixel RGB cloud-optimised GeoTIFF over 10°–11° E, 45°–46° N in tiles of 512, with its
 /// 512 overview: 3.1 million samples. Its red band is a checkerboard of single pixels (200 and
 /// 20), which an overview averages away; green and blue climb across and down it.
-fn checkerboard(dir: &std::path::Path) -> String {
+pub(super) fn checkerboard(dir: &std::path::Path) -> String {
     const N: u32 = 1024;
     let at = |f: fn(u32, u32) -> f32| (0..N * N).map(|i| f(i % N, i / N)).collect::<Vec<f32>>();
     let bands = vec![at(|x, y| if (x + y) % 2 == 0 { 200.0 } else { 20.0 }), at(|x, _| (x / 4) as f32), at(|_, y| (y / 4) as f32)];
@@ -199,6 +199,59 @@ fn read_ahead_does_not_land_a_retired_tiff_header() {
     assert!(raster(&s, "grid").tiled);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_data_does_not_fall_back_after_the_tiff_or_pam_changes_during_the_hold() {
+    use rustgis_data::progress::{self, Probe};
+    use std::io::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct ChangeSource {
+        image: std::path::PathBuf,
+        sidecar: bool,
+        changed: AtomicBool,
+    }
+    impl Probe for ChangeSource {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {
+            if !self.changed.swap(true, Ordering::Relaxed) {
+                if self.sidecar {
+                    std::fs::write(self.image.with_extension("tif.aux.xml"), "<PAMDataset/>").unwrap();
+                } else {
+                    std::fs::OpenOptions::new().append(true).open(&self.image).unwrap().write_all(&[0]).unwrap();
+                }
+            }
+        }
+    }
+
+    let folder = dir("change-during-hold");
+    let _held = HeldWhole::at(1);
+    for (name, sidecar) in [("pam", true), ("tiff", false)] {
+        let image = folder.join(format!("{name}.tif"));
+        std::fs::write(&image, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        let probe = Arc::new(ChangeSource { image: image.clone(), sidecar, changed: AtomicBool::new(false) });
+        let mut session = Session::new(Project::default());
+        let params = json!({"path":image});
+        let result = {
+            let _probe = progress::install(Some(probe.clone()));
+            session.run("layer.addData", &params)
+        };
+        assert!(probe.changed.load(Ordering::Relaxed));
+        let error = result.unwrap_err();
+        assert!(error.contains("Use Reload Data, then retry"), "{error}");
+        assert!(session.map().layers.is_empty());
+        session.run("layer.addData", &params).unwrap();
+        assert!(raster(&session, name).tiled);
+        crate::render::rustgis_tiles::cog::forget_local_file(image.to_str().unwrap());
+    }
+}
+
 /// A project keeps the file as a file (nothing says it is read in place), and reads it in place
 /// again as it opens, as long as it is still too large to hold whole.
 #[test]
@@ -249,10 +302,9 @@ fn a_tool_reads_a_tiled_file_at_its_full_size() {
     assert_eq!(out.value(0, count), &rustgis_data::Value::Int(1024 * 1024), "every pixel of the file, not of its overview: {names:?}");
 }
 
-/// Held whole as before: a file that fits, and one too large with an `.aux.xml` beside it, which
-/// the in-place reader wouldn't apply.
+/// A file that fits is held whole. A larger file can read its PAM metadata in place.
 #[test]
-fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
+fn a_file_that_fits_is_held_whole_and_a_larger_file_can_use_pam_in_place() {
     let d = dir("whole");
     let path = checkerboard(&d);
     let mut s = Session::new(Project::default());
@@ -260,11 +312,17 @@ fn a_file_that_fits_or_has_a_sidecar_is_held_whole() {
     s.run("layer.addData", &json!({"path": path})).unwrap();
     assert!(!raster(&s, "checks").tiled);
     assert!(!said(&s, mark).iter().any(|n| n.contains("read in place")), "{:?}", said(&s, mark));
-    std::fs::write(format!("{path}.aux.xml"), "<PAMDataset></PAMDataset>").unwrap();
+    std::fs::write(
+        format!("{path}.aux.xml"),
+        r#"<PAMDataset><PAMRasterBand band="1"><Description>Checks</Description></PAMRasterBand></PAMDataset>"#,
+    )
+    .unwrap();
     let _held = HeldWhole::at(1_000_000);
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": path})).unwrap();
-    assert!(!raster(&s, "checks").tiled, "a sidecar keeps it whole");
+    let layer = raster(&s, "checks");
+    assert!(layer.tiled);
+    assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Checks");
 }
 
 /// A large tiled file whose header reports a loss (here a geographic system without an EPSG
@@ -286,10 +344,70 @@ fn a_large_tiled_file_with_a_lossy_header_is_held_whole_and_says_so() {
     assert!(said.iter().any(|n| n.contains("read as longitude/latitude on WGS 84")), "{said:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_band_records_are_reported_before_admission() {
+    let folder = dir("unsupported-pam-band");
+    let _held = HeldWhole::at(512);
+    let code = rustgis_data::loss::LossCode::DroppedValue;
+    for (name, interpretation, tiled, expected_loss) in [
+        ("unsupported", "Unrecognized", false, Some("unsupported PAM band record")),
+        ("supported", "Gray", true, None),
+        ("mismatch", "Alpha", true, Some("colour interpretation")),
+    ] {
+        let path = folder.join(format!("{name}.tif"));
+        std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        std::fs::write(
+            path.with_extension("tif.aux.xml"),
+            format!(
+                "<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description><ColorInterp>{interpretation}</ColorInterp></PAMRasterBand></PAMDataset>"
+            ),
+        )
+        .unwrap();
+        let mut session = Session::new(Project::default());
+        let mark = session.notice_mark();
+        session.run("layer.addData", &json!({"path":path})).unwrap();
+        let layer = raster(&session, name);
+        assert_eq!(layer.tiled, tiled, "{name}");
+        assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(expected_loss.is_some()), "{name}");
+        if let Some(text) = expected_loss {
+            assert!(notices.iter().any(|n| n.loss() == Some(code) && n.text.contains(text)), "{notices:?}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cog_window_applies_the_local_sidecar() {
+    use crate::cmd::layer::{WindowAsked, read_window_raster};
+    use rustgis_data::raster::{
+        RgbChannel,
+        cog::{Example, example_with},
+    };
+    let folder = dir("window-pam");
+    let path = folder.join("scene.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, wavelengths: true, ..Example::default() })).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), r#"<PAMDataset>
+        <PAMRasterBand band="1"><Description>Near infrared</Description><Metadata domain="IMAGERY"><MDI key="CENTRAL_WAVELENGTH_UM">0.81</MDI></Metadata></PAMRasterBand>
+        <PAMRasterBand band="2"><ColorInterp>Blue</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="3"><ColorInterp>Red</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="4"><ColorInterp>Green</ColorInterp></PAMRasterBand>
+    </PAMDataset>"#).unwrap();
+    let read =
+        read_window_raster(&WindowAsked::of(path.to_str().unwrap(), [10.0, 45.0, 10.5, 45.5], None, 4), &Default::default()).unwrap();
+    let whole = rustgis_data::raster::read_path(&path).unwrap();
+    let band_metadata = |r: &Raster| r.bands.iter().map(|b| (b.name.clone(), b.wavelength, b.rgb_channel)).collect::<Vec<_>>();
+    assert_eq!(band_metadata(&read.raster), band_metadata(&whole), "window uses the same band metadata as the whole file");
+    assert_eq!(read.raster.bands[0].name, "Near infrared");
+    assert_eq!(read.raster.bands[0].wavelength, Some(810.0));
+    assert_eq!(read.raster.bands[1].rgb_channel, Some(RgbChannel::Blue));
+}
+
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
-/// reads the file, a plugin's reads the overview the layer holds and says so, and a suite tool
-/// (which stages the file by its path) neither reads nor says anything. A layer held whole is
-/// read as it is, with nothing said.
+/// reads the file, and a plugin's reads the overview the layer holds and says so. A layer held
+/// whole is read as it is, with nothing said. A suite tool's: below.
 #[test]
 fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
     use crate::cmd::gp::{Tiled, tiled_inputs};
@@ -299,7 +417,7 @@ fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
     let params = json!({"raster": "checks", "polygons": "zone"});
     let read = |s: &Session, tiled: Tiled| {
         let mut messages = Vec::new();
-        let read = tiled_inputs(s.map(), Some(spec), &params, tiled, &mut messages, &mut Vec::new()).unwrap();
+        let read = tiled_inputs(s.map(), Some(spec), &params, tiled, &mut messages, &mut Vec::new(), &mut Vec::new()).unwrap();
         (read.get("checks").map(|r| (r.width, r.overview)), messages)
     };
     let mut s = Session::new(Project::default());
@@ -316,17 +434,49 @@ fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
             "read as the layer holds it, as plugin tools don't read a raster read in place from its file: checks at the 512 × 512 overview of the 1024 × 1024 raster it holds"
         ]
     );
-    assert_eq!(read(&s, Tiled::ByPath), (None, Vec::new()));
-    // A suite tool would stage the held overview of a file no longer there: refused.
-    let moved = d.join("moved.tif");
-    std::fs::rename(&path, &moved).unwrap();
-    let e = tiled_inputs(s.map(), Some(spec), &params, Tiled::ByPath, &mut Vec::new(), &mut Vec::new()).unwrap_err();
-    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
-    std::fs::rename(&moved, &path).unwrap();
     // Held whole: nothing read again, nothing said.
     let mut whole = Session::new(Project::default());
     whole.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(read(&whole, Tiled::Overview), (None, Vec::new()));
+}
+
+/// A suite tool (`geolibre`), which stages a raster layer read in place by its file's path,
+/// neither reads it nor says anything; it would stage the held overview of a file no longer
+/// there, so that is refused.
+#[cfg(feature = "geolibre")]
+#[test]
+fn a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there() {
+    use crate::cmd::gp::{Tiled, tiled_inputs};
+    // The suite's tools are global: loaded in a process of its own.
+    if isolate_process_test("tests::tiled_files::a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there") {
+        return;
+    }
+    let d = dir("suite");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    crate::cmd::gp::external_load_manifests(
+        &json!([{"id": "staging", "display_name": "Staging", "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster"},
+            {"name": "output", "io_role": "output", "data_kind": "raster"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    let spec = rustgis_analysis::tool("geolibre:staging").unwrap();
+    let staged = |s: &Session, messages: &mut Vec<String>| {
+        tiled_inputs(s.map(), Some(spec), &json!({"raster": "checks"}), Tiled::ByPath, messages, &mut Vec::new(), &mut Vec::new())
+    };
+    let mut said = Vec::new();
+    assert!(staged(&s, &mut said).unwrap().is_empty() && said.is_empty(), "{said:?}");
+    let moved = d.join("moved.tif");
+    std::fs::rename(&path, &moved).unwrap();
+    let e = staged(&s, &mut Vec::new()).unwrap_err();
+    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
+    std::fs::rename(&moved, &path).unwrap();
 }
 
 /// A batch reads a raster file read in place once for its items (kept only while it runs), and
@@ -466,8 +616,7 @@ fn thousandths(dir: &std::path::Path) -> String {
 
 /// Clip by extent of a layer read in place reads only the part of its file under the extent
 /// (#2865): the clip is the one made of the file held whole, to the pixel, and the file isn't
-/// read whole for it. A file replaced since the layer read it is read whole, so the clip is of the
-/// file as it is.
+/// read whole for it. Reloading a replaced file admits its new grid before clipping it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
@@ -517,17 +666,18 @@ fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
     let notes = said(&s, mark);
     let note = "Process: read at the finest level each can hold: checks at its 500 × 500 overview of the 1000 × 1000 raster, a 62 × 177 part of it";
     assert!(notes.iter().any(|n| n == note), "{notes:?}");
-    // The file replaced by one a twentieth of a degree east: read whole, and clipped where it is.
+    // An externally replaced source requires reload before clipping the new file.
     const N: u32 = 1000;
+    let band = (0..N * N).map(|i| (i % 251) as f32).collect::<Vec<_>>();
     let shifted = Raster::new(
         "checks",
         N,
         N,
-        vec![(0..N * N).map(|i| (i % 251) as f32).collect()],
+        vec![band.clone(), band.clone(), band],
         GeoTransform { origin_x: 10.05, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 },
         Crs::LonLat,
         None,
-        ColorHint::Gray,
+        ColorHint::Rgb { alpha: false },
         "UInt8",
     )
     .unwrap();
@@ -535,8 +685,12 @@ fn a_clip_by_extent_reads_only_its_part_of_a_tiled_file() {
     let extent = [10.3, 45.55, 10.42, 45.9];
     s.run("layer.remove", &json!({"layer": "clip"})).ok();
     let before = reads();
+    let error = s.run("raster.process", &clip(extent)).unwrap_err();
+    assert!(error.contains("Reload Data"), "{error}");
+    assert_eq!(reads(), before);
+    assert!(s.map().layer_by_name("clip").is_none());
+    s.run("layer.reloadData", &json!({"layer":"checks"})).unwrap();
     s.run("raster.process", &clip(extent)).unwrap();
-    assert_eq!(reads(), before + 1, "a replaced file is read whole");
     let (got, want) = (raster(&s, "clip").data.clone().unwrap(), whole(extent));
     assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform));
     assert!(got.bands[0].data == want.bands[0].data, "the clip is of the file as it is now");
@@ -848,6 +1002,151 @@ fn chained_band_math_says_cells_past_the_range_once_and_bounds_block_counts() {
     let bounded: Vec<_> = said(&blocked, mark).into_iter().filter(|n| n.contains("32-bit floats")).collect();
     assert_eq!(bounded.len(), 1, "{bounded:?}");
     assert!(bounded[0].contains("at most") && bounded[0].contains("repeated intermediate tile margins"), "{bounded:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_companions_reserve_streamed_output_names_until_installation() {
+    use std::io::Write;
+
+    let folder = dir("streamed-pam-reservation");
+    let prior = "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>";
+    let long = folder.join("streamed.tif.aux.xml");
+    let short = folder.join("streamed 2.aux.xml");
+    std::fs::write(&long, prior).unwrap();
+    std::fs::write(&short, prior).unwrap();
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&folder, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(path, folder.join("streamed 3.tif"));
+    let late = path.with_extension("tif.aux.xml");
+    std::fs::write(&late, prior).unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    let error = crate::cmd::workflows::add_made(&mut session, made).unwrap_err();
+    assert!(error.contains(".aux.xml") && error.contains("retry"), "{error}");
+    assert!(!path.exists());
+    assert!(session.map().layer_by_name("streamed").is_none());
+    for sidecar in [long, short, late] {
+        assert_eq!(std::fs::read_to_string(sidecar).unwrap(), prior);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_companions_prevent_installation_of_non_tiled_outputs() {
+    let folder = dir("non-tiled-pam-reservation");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    for (name, linked) in [("linked", true), ("embedded", false)] {
+        let path = folder.join(format!("{name}.tif"));
+        let stage = || {
+            let data = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), name).unwrap();
+            let layer = if linked {
+                rustgis_map::RasterLayer::from_path(data, path.display().to_string())
+            } else {
+                rustgis_map::RasterLayer::from_written(data, format!("{name}.tif"), bytes.clone())
+            };
+            let file = rustgis_data::io::stage_atomic(&path, &bytes).unwrap();
+            crate::cmd::workflows::made_layer(name.into(), layer, None, None).committing(file, Vec::new())
+        };
+        let made = stage();
+        let companion = path.with_extension("tif.aux.xml");
+        let pam = "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>";
+        std::fs::write(&companion, pam).unwrap();
+        let mut session = Session::new(Project::default());
+        let error = crate::cmd::workflows::add_made(&mut session, made).unwrap_err();
+        assert!(error.contains("an .aux.xml sidecar appeared during writing"), "{error}");
+        assert!(!path.exists());
+        assert!(session.map().layer_by_name(name).is_none());
+        assert_eq!(std::fs::read_to_string(&companion).unwrap(), pam);
+
+        std::fs::remove_file(companion).unwrap();
+        crate::cmd::workflows::add_made(&mut session, stage()).unwrap();
+        let output = raster(&session, name);
+        assert!(path.is_file());
+        if linked {
+            output.data.as_ref().unwrap().check_original_file(&path).unwrap();
+        } else {
+            assert!(output.embedded.is_some());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pam_snapshot_gives_the_same_grid_to_local_overview_original_and_partial_reads() {
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::{Part, read_displayed_tiff, read_path, read_path_part};
+
+    let dir = dir("pam-snapshot");
+    let path = dir.join("pam.tif");
+    std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+    std::fs::write(
+        path.with_extension("tif.aux.xml"),
+        "<PAMDataset><SRS>EPSG:3857</SRS><GeoTransform>100,2,0,200,0,-2</GeoTransform></PAMDataset>",
+    )
+    .unwrap();
+    let address = path.to_str().unwrap();
+    let info = cog::area::info_blocking(address).unwrap();
+    let held = cog::raster::local_overview_blocking(address, info.clone()).unwrap();
+    let whole = read_path(&path).unwrap();
+    let expected = GeoTransform { origin_x: 100., origin_y: 200., pixel_width: 2., pixel_height: -2. };
+    assert_eq!((info.layout.transform, whole.transform), (expected, expected));
+    assert_eq!((info.layout.crs, whole.crs, held.crs), (Crs::WebMercator, Crs::WebMercator, Crs::WebMercator));
+    assert_eq!((held.transform.origin_x, held.transform.origin_y), (100., 200.));
+    let original = held.read_original_image_grid(&std::fs::File::open(&path).unwrap(), &path).unwrap();
+    assert_eq!((original.crs(), original.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
+    let part = Part::pixels((0, 8), (0, 8), (32, 32)).unwrap();
+    let partial = read_path_part(&path, part, 1024, Some(&held)).unwrap().unwrap();
+    assert_eq!((partial.grid.0, partial.raster.crs), (expected, Crs::WebMercator));
+    let reopened = read_displayed_tiff(&path, &held).unwrap();
+    assert_eq!((reopened.transform, reopened.crs), (expected, Crs::WebMercator));
+    let original_pixel = crate::geom::Coord::new(105., 193.);
+    let location = Crs::WebMercator.transformer().unwrap().to_lonlat(original_pixel).unwrap();
+    cog::forget_local_file(address);
+    let identified = cog::point_from_displayed_blocking(address.to_owned(), location, &held).unwrap().unwrap();
+    assert_eq!((identified.col, identified.row, identified.values[0]), (2, 3, whole.value(0, 2, 3)));
+    let mut session = Session::new(Project::default());
+    let id = session.map_mut().add_raster("pam", rustgis_map::RasterLayer::tiled_file(held, address.to_owned()));
+    let frame: crate::box_edit::Frame = serde_json::from_value(session.run("raster.imageGrid", &json!({"layer":id})).unwrap()).unwrap();
+    assert_eq!((frame.epsg, frame.width, frame.height, frame.affine), (3857, 32, 32, [100., 2., 0., 200., 0., -2.]));
+    session.run("raster.function", &json!({"layer":id,"function":"bandMath","expression":"b1","name":"output"})).unwrap();
+    let output = raster(&session, "output").data.as_deref().unwrap();
+    assert_eq!((output.transform, output.crs), (expected, Crs::WebMercator));
+    cog::forget_local_file(address);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn streamed_raster_rejects_an_added_pam_sidecar_until_reopened() {
+    use crate::render::rustgis_tiles::cog;
+    use std::io::Write;
+
+    let dir = dir("streamed-pam");
+    let bytes = rustgis_data::raster::cog::example(32, 16);
+    let overview = rustgis_data::raster::geotiff::read(std::io::Cursor::new(&bytes), "streamed").unwrap();
+    let (path, file, ()) = crate::cmd::in_blocks::write_new(&dir, "streamed", |output| {
+        output.write_all(&bytes)?;
+        Ok(())
+    })
+    .unwrap();
+    let made = crate::cmd::in_blocks::file_layer("streamed".into(), &path, file, Some(overview), "streamed", Vec::new()).unwrap();
+    let mut session = Session::new(Project::default());
+    crate::cmd::workflows::add_made(&mut session, made).unwrap();
+    let layer = raster(&session, "streamed");
+    let held = layer.data.as_deref().unwrap();
+    held.original_file_revision().unwrap().check_file(&path).unwrap();
+    let address = path.to_str().unwrap();
+    let header = cog::area::info_blocking(address).unwrap();
+    header.check_displayed(held).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), "<PAMDataset><GeoTransform>10,0.1,0,45,0,-0.1</GeoTransform></PAMDataset>").unwrap();
+    let changed = cog::area::info_blocking(address).unwrap();
+    assert!(changed.check_displayed(held).unwrap_err().contains(".aux.xml"));
+    cog::forget_local_file(address);
 }
 
 /// The other commands that work cell by cell, or over a cell's neighbours, run a block at a time

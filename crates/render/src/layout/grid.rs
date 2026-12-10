@@ -9,6 +9,11 @@ pub(super) fn grid_label(g: &Grid, v: f64, lon: bool, step: f64) -> String {
     if text::covers(&s, false) { s } else { s.replace('′', "'").replace('″', "\"") }
 }
 
+/// The most lines a graticule draws up, and across (the lines across share the budget with the
+/// lines up unless a step across is set, #4019): a step that would take more is widened.
+const MAX_UP_LINES: usize = 200;
+const MAX_ACROSS_LINES: usize = 400;
+
 /// A graticule's lines over `ext` (longitude/latitude), each with its label.
 pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Vec<(Vec<Coord>, String, bool)>) {
     if ext.is_empty() {
@@ -20,26 +25,52 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
     } else {
         *[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 45.0].iter().find(|s| span / **s <= 8.0).unwrap_or(&60.0)
     };
+    // A step too fine for the frame would be cut off from its bottom and left, leaving the rest bare:
+    // widened to about `WIDENED_LINES` lines, as a measured grid's is, and said (#4068). Only where
+    // the loops below would cut it, counting the lines as they do. With a step across of its own, each
+    // way is counted and widened along its own side; without, one step serves both, which share the
+    // budget, and is widened over the longer side.
+    let own_y = g.step_y.filter(|y| *y > 0.0).map(|y| y.max(0.001));
+    let count = |lo: f64, hi: f64, step: f64| ((hi + step * 1e-9) / step).floor() - (lo / step).floor() + 1.0;
+    let (up, across) = (|s: f64| count(ext.min_x, ext.max_x, s), |s: f64| count(ext.min_y, ext.max_y, s));
+    let wider = |asked: f64, along: f64| if along.is_finite() { nice_step(along * 8.0 / WIDENED_LINES, asked) } else { asked };
+    let asked = step;
+    let step = match own_y {
+        Some(_) if up(asked) > MAX_UP_LINES as f64 => wider(asked, ext.width()),
+        None if up(asked) > MAX_UP_LINES as f64 || up(asked) + across(asked) > MAX_ACROSS_LINES as f64 => wider(asked, span),
+        _ => asked,
+    };
+    // The lines across keep the same step unless a Y step is given.
+    let step_y = own_y.map_or(step, |y| if across(y) > MAX_ACROSS_LINES as f64 { wider(y, ext.height()) } else { y });
+    if step > asked {
+        crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES);
+    }
+    if let Some(y) = own_y.filter(|y| step_y > *y) {
+        crate::approximations::grid_step_widened(y, step_y, MAX_ACROSS_LINES);
+    }
     // Lines run a little past the frame so they cross its edges rather than end on them.
     let pad = span * 0.02;
     let (lat0, lat1) = ((ext.min_y - pad).max(-89.9), (ext.max_y + pad).min(89.9));
     let (lon0, lon1) = (ext.min_x - pad, ext.max_x + pad);
     let mut n = 0;
     let mut lon = (ext.min_x / step).floor() * step;
-    while lon <= ext.max_x + step * 1e-9 && n < 200 {
+    while lon <= ext.max_x + step * 1e-9 && n < MAX_UP_LINES {
         let pts = (0..=48).map(|i| Coord::new(lon, lat0 + (lat1 - lat0) * i as f64 / 48.0)).collect();
         lines.push((pts, decimal(grid_label(g, lon, true, step), comma), true));
         lon += step;
         n += 1;
     }
-    let mut lat = (ext.min_y / step).floor() * step;
-    while lat <= ext.max_y + step * 1e-9 && n < 400 {
+    // (A step across of its own has a count of its own, so the lines up don't cut it short; without
+    // one the lines share the budget, as they always have.)
+    let mut m = if g.step_y.is_some_and(|y| y > 0.0) { 0 } else { n };
+    let mut lat = (ext.min_y / step_y).floor() * step_y;
+    while lat <= ext.max_y + step_y * 1e-9 && m < MAX_ACROSS_LINES {
         if lat.abs() <= 90.0 {
             let pts = (0..=48).map(|i| Coord::new(lon0 + (lon1 - lon0) * i as f64 / 48.0, lat)).collect();
-            lines.push((pts, decimal(grid_label(g, lat, false, step), comma), false));
+            lines.push((pts, decimal(grid_label(g, lat, false, step_y), comma), false));
         }
-        lat += step;
-        n += 1;
+        lat += step_y;
+        m += 1;
     }
 }
 
@@ -76,15 +107,21 @@ pub(crate) fn measured_lines(
         nice_step(span, rustgis_map::layout::MIN_MEASURED_STEP)
     };
     // A step too fine for the frame (a 1 m grid over a country) is widened, not drawn as a blur.
-    let step = if span / step > MAX_MEASURED_LINES { nice_step(span * 8.0 / WIDENED_LINES, step) } else { step };
+    let widen = |step: f64| if span / step > MAX_MEASURED_LINES { nice_step(span * 8.0 / WIDENED_LINES, step) } else { step };
+    let step = widen(step);
+    // The northings keep the same step unless a Y step is given.
+    let step_y = match g.step_y.filter(|_| !g.mgrs).map(|y| y.clamp(0.0, rustgis_map::layout::MAX_MEASURED_STEP)) {
+        Some(y) if y > 0.0 => widen(y.max(rustgis_map::layout::MIN_MEASURED_STEP)),
+        _ => step,
+    };
     let pad = span * 0.02;
     let (x0, x1, y0, y1) = (ext.min_x - pad, ext.max_x + pad, ext.min_y - pad, ext.max_y + pad);
     let back = |x: f64, y: f64| tr.to_lonlat(Coord::new(x, y));
     // Counted too: at coordinates far larger than the step, adding it may not move a line on.
     let most = 2 * MAX_MEASURED_LINES as usize;
-    let first = |min: f64| (min / step).floor() * step;
+    let first = |min: f64, step: f64| (min / step).floor() * step;
     for (i, x) in
-        std::iter::successors(Some(first(ext.min_x)), |x| Some(x + step)).take_while(|x| *x <= ext.max_x + step * 1e-9).enumerate()
+        std::iter::successors(Some(first(ext.min_x, step)), |x| Some(x + step)).take_while(|x| *x <= ext.max_x + step * 1e-9).enumerate()
     {
         if i >= most {
             break;
@@ -93,14 +130,15 @@ pub(crate) fn measured_lines(
         let pts: Vec<Coord> = (0..=48).filter_map(|i| back(x, y0 + (y1 - y0) * f64::from(i) / 48.0)).collect();
         lines.push((pts, decimal(g.measured_label(x, step), comma), true));
     }
-    for (i, y) in
-        std::iter::successors(Some(first(ext.min_y)), |y| Some(y + step)).take_while(|y| *y <= ext.max_y + step * 1e-9).enumerate()
+    for (i, y) in std::iter::successors(Some(first(ext.min_y, step_y)), |y| Some(y + step_y))
+        .take_while(|y| *y <= ext.max_y + step_y * 1e-9)
+        .enumerate()
     {
         if i >= most {
             break;
         }
         let pts: Vec<Coord> = (0..=48).filter_map(|i| back(x0 + (x1 - x0) * f64::from(i) / 48.0, y)).collect();
-        lines.push((pts, decimal(g.measured_label(y, step), comma), false));
+        lines.push((pts, decimal(g.measured_label(y, step_y), comma), false));
     }
 }
 
@@ -198,6 +236,9 @@ pub(super) struct GridPlan {
     label_px: f32,
     vertical: bool,
     labels: Vec<PlannedLabel>,
+    /// Its edge labels are outside the frame (#3847): [`GridPlan::paint_outside`] draws them on
+    /// the page, and nothing in the frame keeps clear of them.
+    outside: bool,
     /// `None` for the usual border. For a halo of the grid's own, what it draws behind its labels
     /// and square names: a colour and a width in points, or `None` when it is off.
     own_halo: Option<Option<(Rgba, f64)>>,
@@ -215,7 +256,8 @@ impl GridPlan {
     /// The labels kept: each one's edge and its box in points (left, top, right, bottom).
     pub(super) fn boxes(&self) -> Vec<(Edge, [f32; 4])> {
         let ppp = self.ppp;
-        let boxes = self.labels.iter().map(|l| {
+        let inside = if self.outside { &[][..] } else { &self.labels[..] };
+        let boxes = inside.iter().map(|l| {
             let ((cx, cy), (hw, hh)) = (l.centre, l.half);
             (l.edge, [(cx - hw) / ppp, (cy - hh) / ppp, (cx + hw) / ppp, (cy + hh) / ppp])
         });
@@ -237,31 +279,90 @@ impl GridPlan {
         covered.into_iter().map(|[l, t, r, b]| [l - reach, t - reach, r + reach, b + reach]).collect()
     }
 
-    /// Draws the lines, the MGRS square names and the labels on `pm`, in that order.
+    /// Draws on `pm` the lines, the MGRS square names and the labels inside the frame, in that
+    /// order.
     pub(super) fn paint(&self, pm: &mut Canvas) {
         if let Some(p) = &self.path {
             let stroke = Stroke { width: self.line_width.max(0.0) * self.ppp, ..Stroke::default() };
             pm.stroke_path(p, &paint(self.line_color, 1.0), &stroke, Transform::identity(), None);
         }
-        // The usual border is drawn with its letters; a halo of the grid's own goes all round
-        // them, every one before any letters, so a wide one covers no neighbour's.
-        let passes = match self.own_halo {
-            None => vec![LabelPass::Usual],
-            Some(own) => own.map(|h| LabelPass::Halo(h, self.ppp)).into_iter().chain([LabelPass::Letters]).collect(),
-        };
-        for pass in passes {
+        for pass in self.passes() {
             for (s, x, y) in &self.squares {
                 grid_text(pm, s, (x * self.ppp, y * self.ppp), self.mgrs_px, true, pass);
             }
-            for l in &self.labels {
-                let (cx, cy) = l.centre;
-                if matches!(l.edge, Edge::Left | Edge::Right) && self.vertical {
-                    rotated_text(pm, &l.text, cx, cy, self.label_px, pass);
-                } else {
-                    grid_text(pm, &l.text, (cx, cy), self.label_px, false, pass);
+            if !self.outside {
+                for l in &self.labels {
+                    self.paint_label(pm, l, l.centre, pass);
                 }
             }
         }
+    }
+
+    /// Draws labels that go outside the frame on the page's canvas, where the frame's top left is
+    /// at `origin`, each `push` pixels further out, past the frame's border.
+    pub(super) fn paint_outside(&self, pm: &mut Canvas, origin: (f32, f32), push: f32) {
+        if !self.outside {
+            return;
+        }
+        for pass in self.passes() {
+            for l in &self.labels {
+                self.paint_label(pm, l, l.placed(origin, push), pass);
+            }
+        }
+    }
+
+    /// The box in pixels round every label [`GridPlan::paint_outside`] draws with these, as left,
+    /// top, right and bottom; `None` when it draws none.
+    pub(super) fn outside_reach(&self, origin: (f32, f32), push: f32) -> Option<[f32; 4]> {
+        if !self.outside {
+            return None;
+        }
+        let boxes = self.labels.iter().map(|l| {
+            let ((cx, cy), (hw, hh)) = (l.placed(origin, push), l.half);
+            let pad = self.own_halo_pad(l.edge);
+            [cx - hw - pad, cy - hh - pad, cx + hw + pad, cy + hh + pad]
+        });
+        boxes.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// How far in pixels a halo of the grid's own reaches past the box of a label on `edge`; the
+    /// usual border is already in it.
+    fn own_halo_pad(&self, edge: Edge) -> f32 {
+        let Some((_, width)) = self.own_halo.flatten() else { return 0.0 };
+        let reach = text::halo_reach_px(width as f32, self.ppp);
+        // As [`rotated_text`] pads a side label run along its edge.
+        if matches!(edge, Edge::Left | Edge::Right) && self.vertical { reach.ceil() + 1.0 } else { reach }
+    }
+
+    /// The usual border is drawn with its letters; a halo of the grid's own goes all round them,
+    /// every one before any letters, so a wide one covers no neighbour's.
+    fn passes(&self) -> Vec<LabelPass> {
+        match self.own_halo {
+            None => vec![LabelPass::Usual],
+            Some(own) => own.map(|h| LabelPass::Halo(h, self.ppp)).into_iter().chain([LabelPass::Letters]).collect(),
+        }
+    }
+
+    fn paint_label(&self, pm: &mut Canvas, l: &PlannedLabel, (cx, cy): (f32, f32), pass: LabelPass) {
+        if matches!(l.edge, Edge::Left | Edge::Right) && self.vertical {
+            rotated_text(pm, &l.text, cx, cy, self.label_px, pass);
+        } else {
+            grid_text(pm, &l.text, (cx, cy), self.label_px, false, pass);
+        }
+    }
+}
+
+impl PlannedLabel {
+    /// Its centre on a canvas where the frame's top left is at `origin`, `push` pixels further out
+    /// from its edge.
+    fn placed(&self, (x, y): (f32, f32), push: f32) -> (f32, f32) {
+        let (dx, dy) = match self.edge {
+            Edge::Top => (0.0, -push),
+            Edge::Bottom => (0.0, push),
+            Edge::Left => (-push, 0.0),
+            Edge::Right => (push, 0.0),
+        };
+        (self.centre.0 + x + dx, self.centre.1 + y + dy)
     }
 }
 
@@ -426,7 +527,9 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
         draw_line(&mut pb, pts, label, lon);
     }
     let path = pb.finish();
-    // Labels sit just inside the frame, past the ticks.
+    // Labels sit just inside the frame, past the ticks, or just outside it.
+    let outside = g.labels_outside();
+    let gap = 3.0 * unit;
     let inset = tick + 3.0 * unit;
     let along = |edge: Edge, s: &str| match edge {
         Edge::Left | Edge::Right if !vertical => label_px,
@@ -435,6 +538,10 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
     // How far a label reaches in from its edge: past the inset, its height, or a side's flat
     // label its width.
     let across = |edge: Edge, s: &str| {
+        // Outside, none reaches into the frame, however long.
+        if outside {
+            return 0.0;
+        }
         inset
             + match edge {
                 Edge::Left | Edge::Right if !vertical => text::measure(s, label_px / 1.33, false),
@@ -449,6 +556,12 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
         let halo = (label_px * 0.09).max(1.0);
         let (flat, upright) = ((tw / 2.0 + halo, label_px * 0.6), (label_px * 0.6, tw / 2.0 + halo));
         let (cx, cy, (hw, hh)) = match edge {
+            Edge::Top if outside => (at, -gap - flat.1, flat),
+            Edge::Bottom if outside => (at, ph + gap + flat.1, flat),
+            Edge::Left if outside && vertical => (-gap - upright.0, at, upright),
+            Edge::Right if outside && vertical => (pw + gap + upright.0, at, upright),
+            Edge::Left if outside => (-gap - flat.0, at, flat),
+            Edge::Right if outside => (pw + gap + flat.0, at, flat),
             Edge::Top => (at, inset + label_px * 0.4, flat),
             Edge::Bottom => (at, ph - inset - label_px * 0.4, flat),
             Edge::Left if vertical => (inset + label_px * 0.4, at, upright),
@@ -468,6 +581,7 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
         label_px,
         vertical,
         labels: planned,
+        outside,
         own_halo: g.has_own_halo().then(|| g.halo.drawn(GRID_LABEL_INK)),
     })
 }

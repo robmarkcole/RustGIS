@@ -15,7 +15,12 @@ distance and retained geographic prefilter; its outline and readout are approxim
 features near the outline may be excluded. The radius outline must stay between 85.05°S and
 85.05°N; a radius crossing that limit is refused. A feature reaching beyond 85.05°, where Web
 Mercator stops, is measured on the ground instead, so it may be selected outside the outline or
-left out inside it. The main Select button remains click/rectangle selection.
+left out inside it. On the desktop, Select by Radius measures the features on a thread of its own,
+with progress and **Cancel** in the status bar; Cancel leaves the selection as it was. A result is
+dropped, with a notice, if the project, the map or a searched layer's rows, query or display filters
+changed while it ran (zooming does not drop it, unless the zoom changes which layers or filters apply); Shift and Ctrl/Cmd apply to the selection as it is
+when the result lands. The browser searches in one step. The main Select button remains
+click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or
 a display filter hiding a feature keeps it out, and a click picks the feature drawn on top among the
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
@@ -48,6 +53,22 @@ table is in use the arrow keys don't pan, turn or tilt the map or nudge a layout
 scroll the map or layout and they do again. While you type in a cell or in **Filter rows…**, the
 keys are the text box's. A shortcut you give an arrow key or Enter still runs its command.
 
+**Detach**, at the end of the table's toolbar, moves the table to a window of its own, for a
+second monitor: a system window on the desktop, a window inside the app in the browser. There it
+fills the window rather than a strip under the map, with the same layer or table, sorting, filter,
+current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
+on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
+the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
+of the two without it; with no table open, it only puts the window back). Closing the table (**×**) closes its window too, and the next table opened
+(++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
+Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
+and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
+question or the command search comes up in the main window, which comes forward; the table waits,
+greyed, and says why. Whether the table is in its window, and where the desktop window was and how
+large, are kept in your settings (not the project, as the monitors belong to the computer) and come
+back the next time the app starts; a window whose place is on a monitor no longer there opens over
+the main window. The touch interface has no table window.
+
 Right-click a row for **Zoom To**, **Remove from Selection**, **Copy** (the feature, as
 **Copy** in the ribbon does), **Copy Value** (the text of the cell clicked; a number is copied in
 full and a picture gives its stored data) and **Delete** (Undo brings the rows back; greyed while
@@ -75,7 +96,10 @@ Undo takes the rename back. Scripts and the Assistant rename a column with `edit
 
 **Statistics…** in the same menu shows the count, sum, mean, minimum, maximum and standard
 deviation of a number column in a small window, without making a table. With **Selected only** on
-it covers the selected rows, otherwise every row; the window says which. Empty values are counted
+it covers the selected rows, otherwise every row; the window says which. Rows the layer's
+definition query hides are left out, of the selection too, as the tools read a layer; the window
+and a notice say how many. A query that hides every row gives no numbers rather than an error, and
+a query that no longer reads isn't applied, with a notice. Empty values are counted
 apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
 standard deviation is the population one (divided by n), as in Summary Statistics. A column of
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
@@ -84,10 +108,12 @@ sum or mean too large for a decimal number is left out, with a notice. A text or
 its count, distinct values (up to 100,000 entries or 8 MiB of distinct text; beyond either bound, a notice gives the lower bound), and
 first and last in order. The count runs in the background in the desktop app, with progress and
 Cancel. Scripts run `table.statistics` (`"layer"`, `"field"` or `"index"` (the field's zero-based position in dataset order, for columns of the same name; Move Left/Right does not change it), and `"selected"` for the selected rows only), which
-answers the same numbers as JSON. Headless scripts can call it synchronously. In a desktop
+answers the same numbers as JSON, with `"definitionQuery"` (whether a query was applied) and
+`"hiddenByQuery"` (how many rows it left out). Headless scripts can call it synchronously. In a desktop
 window, use the column menu or a direct attached-MCP command; synchronous script and embedded
 assistant calls are refused rather than holding the window. It changes nothing in the project,
-so there is nothing to undo. Selected-only results close when the selection changes.
+so there is nothing to undo. Selected-only results close when the selection changes, and any
+result closes when the definition query changes.
 
 A text column's menu also has **Convert to Date** and **Convert to Date and Time**
 (`edit.convertField`, `"type"`: `date` or `datetime`). A dialog lists only presets that read
@@ -679,7 +705,8 @@ same for its chosen rows. Spatial Join's Largest overlap refuses affected select
 join features before writing output. Ordinary polar caps and whole-world rectangles remain
 measurable. Measure Area explains the ambiguity and still shows the perimeter.
 Spatial Join's **Largest overlap** ranks overlaps by their area or length on the same ellipsoid.
-The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edit.calculateGeometry`), the
+The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edit.calculateGeometry`,
+unless it is given a projected `epsg`, where it is planar and differs: see [Editing](editing.md)), the
 [expressions](expressions.md#values)' `$area`, `$perimeter` and `$length`, the map's
 **Measure** tools on the Earth, and every network tool's edge and route lengths, so all of these
 read the same number for the same geometry, with one exception. A polygon ring with a full-turn
@@ -822,7 +849,18 @@ before `crs` was there; so does a layer read in a system that can't hold a raste
 geocentric one) or that this version can't project to, with a notice saying which. A script
 written when these tools worked in degrees is told: the notice names the extent, pixel size or range
 it gave, now read in the layer's units, and says when a given extent holds none of the points. Another geographic `crs` is refused, and points the system can't
-hold are left out and counted.
+hold are left out and counted. A raster made in degrees refuses an extent that degrees can't
+hold (a latitude past ±90, a longitude past ±360, or more than 360° across), such as one in
+metres given without `crs`; the error says to set `crs` to the extent's projected system. The
+environment's extent is in longitude and latitude (a layer's or the full extent is converted to
+them) and is held to the same limits: Environments refuses four numbers past them; a view
+showing the world repeated is taken as the whole world's longitudes when it is wider than a turn,
+or cut at ±360 when it is panned past them (the tools compare longitudes without wrapping at
+±180, so a view from 170 to 370 holds the features at 170 to 180, not those at -180 to -170); and the
+Geostatistical Wizard refuses an extent past them however it was set (one saved in an older
+project, for example), asking to set it again. A layer whose coordinates don't match its system,
+such as metres read as degrees, can give one too, and its points land in the wrong place wherever
+they are converted: fix its system with Define Projection, then set the environment's extent again.
 
 **Ordinary Kriging** (`kriging`) estimates both a value and its uncertainty. Set `input` and a
 numeric `field`, then choose a `model`: **Spherical** (default), **Exponential** or **Gaussian**.
@@ -1628,6 +1666,17 @@ fix it (also when another runner is used instead; `gp.geolibre` gives it as `pas
 the tools, or locate a runner in that range. A download that fails or is refused
 leaves an installed runner as it was.
 
+A runner in that range but older than the release this RustGIS was built for (the one **Install**
+fetches) is still used, but fixes made since it don't reach its tools. The Tools pane then says so
+under **GeoLibre**, with an **Update** button that installs that release. It can't be pressed while
+a tool, a model, a script or the Assistant runs, and while it installs, a GeoLibre tool's **Run** in
+the Tools pane waits. `gp.geolibre` gives the note as `outdated`, and the first tool run of that
+runner, finished or failed, normally says it too. The desktop remembers the runner Update, Install
+or **Locate…** picks and uses it again at the next start, while it is still there, ahead of
+`RUSTGIS_GEOLIBRE`. Where no runner is remembered (the command line, Python, MCP),
+`RUSTGIS_GEOLIBRE` comes ahead of the installed runner, so when it names the older runner the note
+says to point it at a newer runner or unset it.
+
 Field-name parameters (`field`, `*_field`, `fields` and `*_fields`) have a **Fields** menu beside
 the text box. Pick an input layer or table first, then choose one of its fields. For tools with
 several inputs, the longest matching input-name prefix selects the source: for example,
@@ -2008,8 +2057,9 @@ window the shortcuts with Ctrl (⌘) work as in the app, keys without it stay in
 search comes up in the main window, which comes forward; the editor waits while one asks, and says
 so. The system is asked to draw attention to that window too, which is all it can do on Wayland,
 where a window can't raise itself. In the system window there is no room beside it, so the help of
-a command's parameters shows by the cursor, short, with **More**. The window isn't remembered the
-next time the app starts.
+a command's parameters shows by the cursor, short, with **More**. Whether the editor is in its
+window, and where the desktop window was and how large, are kept in your settings, not the project,
+for the next time the app starts, as for [the attribute table](#the-attribute-table).
 
 **Collapse long lines**, beside Detach, shows each script line that doesn't fit one row, such as one
 with pasted GeoJSON, as its beginning and `…`. The line with the cursor or the selection shows whole
@@ -2275,8 +2325,10 @@ commands described here aren't on the tab or part of the extension, and run whet
     more than three bands (for example RGBI, whose fourth band is data). Other unlabelled
     whole-number data uses 0. A three-band RGB image without alpha or no-data gains an alpha
     band for its outside cells.
-  - Datums are shifted as everywhere in RustGIS, through each system's transformation to WGS 84
-    (a Helmert step for SAD69 or Córrego Alegre, a few metres from the IBGE's grid shifts).
+  - Datums are shifted through each system's transformation to WGS 84 (a Helmert step for SAD69
+    or Córrego Alegre, a few metres from the IBGE's grid shifts), not the transformation for the
+    pair that drawing and tools in a projected system use ([Coordinate Systems and
+    Accuracy](coordinates.md#transformations-between-systems)).
   - The result has to fit in memory (120 million values, cells times bands, or more on a computer
     with more memory; 32 million in the web app): a grid past that is refused, naming the limit. A raster read from its overview is
     projected at that resolution, and the result says so.

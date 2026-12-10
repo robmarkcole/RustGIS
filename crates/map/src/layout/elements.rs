@@ -202,6 +202,10 @@ pub enum ElementKind {
         /// layer gives it. Left out when empty, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "ClassLabels::is_empty")]
         class_labels: ClassLabels,
+        /// The classes it leaves out though the map draws them (#3735), by the label their layer
+        /// gives them. Left out when empty, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "HiddenClasses::is_empty")]
+        hidden_classes: HiddenClasses,
         /// Whether its rows end in the number of features each stands for (#3237). Left out when
         /// not, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "FeatureCounts::is_hidden")]
@@ -801,6 +805,13 @@ impl ElementKind {
         class_labels.by_layer.values().flat_map(|classes| classes.values()).any(|text| !text.trim().is_empty())
     }
 
+    /// Whether this is a legend that leaves out a class: a layer listed with none, which a load
+    /// drops, isn't one.
+    pub fn legend_hides_classes(&self) -> bool {
+        let ElementKind::Legend { hidden_classes, .. } = self else { return false };
+        hidden_classes.by_layer.values().any(|classes| !classes.is_empty())
+    }
+
     /// Whether this is a legend that shows feature counts: what a layout file needs a newer reader
     /// for.
     pub fn legend_counts_features(&self) -> bool {
@@ -919,6 +930,13 @@ impl ElementKind {
     /// map's bearing, and a line, which has its angle.
     pub fn takes_rotation(&self) -> bool {
         !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. })
+    }
+
+    /// Whether an element of this kind can be anchored to a place on a map frame (#3925): not a
+    /// map frame or a line, which are placed by their own box and points, nor a profile, which
+    /// sits beside its frame.
+    pub fn takes_anchor(&self) -> bool {
+        !matches!(self, ElementKind::MapFrame { .. } | ElementKind::Line { .. } | ElementKind::Profile(_))
     }
 
     /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart or
@@ -1089,6 +1107,18 @@ impl ElementKind {
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
         matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
+    }
+
+    /// Whether this is a frame whose grid has a step across of its own (#4019): an older reader
+    /// would draw one step both ways and save the grid again without it.
+    pub fn grid_has_step_y(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.step_y.is_some())
+    }
+
+    /// Whether this is a frame whose grid's labels are set outside it, drawn or off (#3847): an
+    /// older reader would draw them inside and save it again without.
+    pub fn grid_has_outside_position(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.label_position == LabelPosition::Outside)
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it

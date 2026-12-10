@@ -12,8 +12,29 @@ const MAX_DEPTH: usize = 8;
 
 /// Decodes a WKB geometry. `None` when it is malformed, empty or of an unsupported type.
 pub fn decode(bytes: &[u8]) -> Option<Geometry> {
-    let mut r = Reader { b: bytes, pos: 0 };
-    r.geometry(0).flatten()
+    decode_with_empty(bytes).flatten()
+}
+
+/// Tells an empty geometry from unreadable WKB: `Some(None)` only for a well-formed geometry
+/// with no coordinates at all (an empty point, line, polygon or collection, which has no
+/// location), and `None` for malformed WKB and for a degenerate shape that has coordinates but
+/// can't be used (a one-vertex line, a ring of fewer than three points, a non-finite coordinate,
+/// a collection with no usable member).
+pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
+    match (Reader { b: bytes, pos: 0 }).geometry(0)? {
+        Some(g) => Some(Some(g)),
+        None => Reader { b: bytes, pos: 0 }.empty(0).filter(|empty| *empty).map(|_| None),
+    }
+}
+
+/// Upper bound on a decode's buffers, obtained from the same counts as the decoder without
+/// allocating coordinates. Includes the compound geometry's members and their merge workspace.
+/// A malformed record may allocate the containers it reached before being rejected.
+pub(crate) fn decode_workspace(bytes: &[u8]) -> usize {
+    let mut reader = Reader { b: bytes, pos: 0 };
+    let mut allocated = 0;
+    let _ = reader.measure(0, &mut allocated);
+    allocated
 }
 
 /// Encodes a geometry as ISO WKB (2D, little-endian).
@@ -193,6 +214,60 @@ impl Reader<'_> {
         (n.checked_mul(min_bytes)? <= self.left()).then_some(n)
     }
 
+    fn measure(&mut self, depth: usize, allocated: &mut usize) -> Option<usize> {
+        use crate::memory::allocation_block as block;
+
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let h = self.head()?;
+        let mut add = |bytes| *allocated = allocated.saturating_add(block(bytes));
+        match h.ty {
+            1 => {
+                self.pos = self.pos.checked_add(h.dims * 8)?;
+                (self.pos <= self.b.len()).then_some(1)
+            }
+            2 => {
+                self.measure_coords(h, &mut add)?;
+                add(size_of::<Vec<Coord>>());
+                Some(1)
+            }
+            3 => {
+                let rings = self.count(h, 4)?;
+                add(rings.saturating_mul(size_of::<Vec<Coord>>()));
+                for _ in 0..rings {
+                    self.measure_coords(h, &mut add)?;
+                }
+                add(size_of::<Vec<Vec<Coord>>>());
+                Some(1)
+            }
+            4..=7 => {
+                let n = self.count(h, 5)?;
+                // Geometries that happen to be empty need no merge slots. Plan for all members
+                // being usable and include both allocations if the parts array has to grow.
+                let capacity = if n > 1 << 16 { n.next_power_of_two().saturating_mul(2) } else { n };
+                add(capacity.saturating_mul(size_of::<Geometry>()));
+                let mut slots = 0usize;
+                for _ in 0..n {
+                    slots = slots.saturating_add(self.measure(depth + 1, allocated)?);
+                }
+                // The largest possible slot is a polygon or line's Vec. A geometric resize
+                // may hold the old and new vector at once while the parts are still live.
+                *allocated = allocated.saturating_add(block(slots.saturating_mul(size_of::<Vec<Coord>>()).saturating_mul(3)));
+                Some(slots)
+            }
+            _ => None,
+        }
+    }
+
+    fn measure_coords(&mut self, h: Head, add: &mut impl FnMut(usize)) -> Option<()> {
+        let stride = h.dims * 8;
+        let n = self.count(h, stride)?;
+        self.pos += n * stride;
+        add(n.saturating_mul(size_of::<Coord>()));
+        Some(())
+    }
+
     fn coord(&mut self, h: Head) -> Option<Coord> {
         let x = self.f64(h.little)?;
         let y = self.f64(h.little)?;
@@ -238,6 +313,48 @@ impl Reader<'_> {
             }
         }
         Some((exterior_ok && !rings.is_empty()).then_some(rings))
+    }
+
+    /// Whether the next geometry holds no coordinates: an empty point (NaN, NaN), a line or
+    /// rings without points, or a collection whose members are all empty. `None` when malformed.
+    fn empty(&mut self, depth: usize) -> Option<bool> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let h = self.head()?;
+        match h.ty {
+            1 => {
+                let c = self.coord(h)?;
+                Some(c.x.is_nan() && c.y.is_nan())
+            }
+            2 => Some(self.skip_coords(h)? == 0),
+            3 => {
+                let rings = self.count(h, 4)?;
+                let mut points = 0usize;
+                for _ in 0..rings {
+                    points = points.saturating_add(self.skip_coords(h)?);
+                }
+                Some(points == 0)
+            }
+            4..=7 => {
+                let n = self.count(h, 5)?;
+                let mut all = true;
+                // Every member is read, so a malformed one later still makes it malformed.
+                for _ in 0..n {
+                    all &= self.empty(depth + 1)?;
+                }
+                Some(all)
+            }
+            _ => None,
+        }
+    }
+
+    /// Passes over a coordinate sequence, giving how many coordinates it held.
+    fn skip_coords(&mut self, h: Head) -> Option<usize> {
+        let stride = h.dims * 8;
+        let n = self.count(h, stride)?;
+        self.pos = self.pos.checked_add(n.checked_mul(stride)?)?;
+        (self.pos <= self.b.len()).then_some(n)
     }
 
     /// The next geometry: `None` when malformed (where the bytes after it start is unknown),
@@ -313,6 +430,24 @@ mod tests {
     fn square() -> Geometry {
         let r = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
         Geometry::Polygon(vec![vec![r]])
+    }
+
+    #[test]
+    fn empty_geometry_is_told_from_a_degenerate_one() {
+        let line = |points: &[(f64, f64)]| encode(&Geometry::Line(vec![points.iter().map(|&(x, y)| Coord::new(x, y)).collect()]));
+        let nan = f64::NAN;
+        // No coordinates: no location.
+        assert_eq!(decode_with_empty(&line(&[])), Some(None));
+        assert_eq!(decode_with_empty(&encode(&Geometry::Point(Coord::new(nan, nan)))), Some(None));
+        assert_eq!(decode_with_empty(&encode(&Geometry::Polygon(vec![]))), Some(None));
+        assert_eq!(decode_with_empty(&encode(&Geometry::MultiPoint(vec![]))), Some(None));
+        // Coordinates that make no shape: unreadable.
+        assert_eq!(decode_with_empty(&line(&[(1.0, 1.0)])), None);
+        assert_eq!(decode_with_empty(&line(&[(1.0, 1.0), (nan, 2.0)])), None);
+        assert_eq!(decode_with_empty(&encode(&Geometry::Point(Coord::new(1.0, nan)))), None);
+        let thin = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)];
+        assert_eq!(decode_with_empty(&encode(&Geometry::Polygon(vec![vec![thin]]))), None);
+        assert!(decode_with_empty(&line(&[(1.0, 1.0), (2.0, 2.0)])).is_some_and(|g| g.is_some()));
     }
 
     #[test]

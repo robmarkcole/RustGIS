@@ -36,19 +36,21 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 On the desktop, a command whose work grows with its input (features, cells, tiles, files,
 requests) runs off the UI thread, with progress and Cancel (#1562). The browser has one thread and
 is out of scope.
-- Use an existing background path: tools go through `gp::tool_start`; exports through
-  `exports::runs_in_background`; commands that make a raster through
-  `workflows::runs_in_background`; models and scripts through the copy (`workflows::ahead_on_copy`),
-  with the command on `ON_A_COPY` when running it twice changes nothing outside the session.
+- Use an existing background path: tools go through `gp::tool_start`. Declare a background export
+  with `.export(...)` on its command spec and a background raster command with `.raster(...)`.
+  Models and scripts go through the copy (`workflows::ahead_on_copy`). Declare `.on_a_copy(...)`
+  for a command when replay can take its recorded results or the command only changes state the
+  replay compares by value. Layer edits make their own rows on each run. A standalone table edit
+  can run on the copy because replay takes its recorded rows.
 - The work looks at Cancel between items of its long loops (`control::check`, `Pace`,
   `progress::check`) and counts its progress. Where progress can't be measured, a busy indicator
   without a count is fine; Cancel is not optional.
 - A command that must run on the UI thread says why in its doc comment.
 - A new background raster command or export, or a tool whose work grows with its input, goes in
   the lists in `long_commands` (`crates/engine/src/tests/cancellation.rs`), which both cancel tests
-  run; the raster and export lists must match the background registries. A read-ahead command
-  goes in `reads::IN_BACKGROUND` (a table edit in `edit::TABLE_EDITS`), and `long_commands`
-  fails until it runs every one there or names why not in its exemptions.
+  run; the raster and export lists must match the background registries. Declare a read-ahead
+  command with `.read_ahead(...)` and a background table edit with `.table_edit(...)` on its
+  command spec. `long_commands` fails until it runs each one or gives a reason in its exemptions.
   `long_commands_stop_when_cancelled_while_they_run` fails one that never looks at Cancel;
   `cancelling_at_each_check_leaves_nothing_behind` cancels at every check in turn until the command
   finishes before reaching it, on small fixtures, failing if one needs 256 or more checks. It
@@ -95,8 +97,8 @@ measures.
 | apps | `rustgis`, `rustgis-cli`, `rustgis-web`, `rustgis-python`, `rustgis-mobile` | desktop, command line, browser, Python package, Android and iOS |
 
 - **Everything is a command**: a `CommandSpec` in `crates/engine/src/cmd/*.rs`. UI-only
-  commands (`ui.*`) live in `crates/ui-egui/src/lib.rs`. The ribbon, shortcuts, command search
-  and CLI dispatch by id. Commands never open dialogs.
+  commands (`ui.*`) are declared in `crates/ui-egui/src/uicmds.rs` and handled in `run_ui`.
+  The ribbon, shortcuts, command search and CLI dispatch by id. Commands never open dialogs.
 - **`.view()` leaves the layers as they are**: a command that adds, removes or reorders layers
   mutates, even when it fails part way. Declared `.view()`, it leaves no Undo step when it runs by
   itself. Only Undo, Redo (`Effect::History`) and a project replaced (`Effect::Replaces`) may.
@@ -191,11 +193,13 @@ raise by commenting on the pull request with the line the failure prints for it,
 own (`<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->`), then re-runs the job.
 The test `command_ids_in_hand_kept_lists_are_registered` (`crates/ui-egui/tests/command_ids.rs`) fails when
 non-test source holds a command id that no command has (a dotted literal in a registered namespace, such
-as `layer.add`, or a `ui.*` id with no match arm in `run_ui`, in `crates/ui-egui/src/lib.rs`): a renamed or removed
-command leaves the lists that name it, such as `ON_A_COPY`, the policy tables and Command Search, pointing
+as `layer.add`, or a `ui.*` id missing from the registry in `crates/ui-egui/src/uicmds.rs`): a renamed or removed
+command leaves the lists that name it, such as the policy tables and Command Search, pointing
 at nothing. A literal that isn't a command goes in its `EXEMPT` list with a reason (file and host names
 ending in a `NOT_IDS` word need none), and an `EXEMPT` entry the source no longer
-holds fails it too.
+holds fails it too. The UI dispatch test `ui_commands_handle_hostile_params` runs registry ids through
+`run_ui` with malformed parameters. For a command that touches the machine even with missing parameters,
+stub the effect or explain which cases the test skips and why.
 The tests `every_control_can_be_reached_*` (`crates/ui-egui/src/layout_reach/desktop.rs`, and the phone's in
 `crates/ui-touch/src/layout_reach.rs`; Linux) show each ribbon tab, Workflows section and listed pane, dialog and
 main view, and each of the phone's sheets, with every English word 40% longer (labels that hold a placeholder, and

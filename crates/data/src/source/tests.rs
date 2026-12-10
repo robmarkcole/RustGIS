@@ -64,8 +64,13 @@ fn explicit_method_1028_warns_for_known_geopackage_authorities() {
     let wkt1 = crate::raster::wkt::to_wkt(Crs::from_epsg(4087).unwrap()).unwrap();
     for (definition, code, warned) in [(wkt, 4087, true), (&sphere, 4087, false), (&wkt1, 4087, false), (wkt, 3857, false)] {
         let mut notes = crate::loss::Notes::new();
-        let row =
-            GpkgSrs { organization: Some("EPSG".into()), code: Some(code), definition: Some(definition.into()), definition_12_063: None };
+        let row = GpkgSrs {
+            organization: Some("EPSG".into()),
+            code: Some(code),
+            definition: Some(definition.into()),
+            definition_12_063: None,
+            epoch: None,
+        };
         let read = gpkg_reproject(100001, Some(row), &mut notes).unwrap();
         assert_eq!(notes.iter().filter(|n| n.contains("EPSG method 1028")).count(), usize::from(warned), "{definition}: {notes:?}");
         if warned {
@@ -92,6 +97,7 @@ fn explicit_method_1028_warns_for_known_geopackage_authorities() {
             code: Some(4087),
             definition: Some(wkt.into()),
             definition_12_063: Some(wkt2.into()),
+            epoch: None,
         };
         gpkg_reproject(100001, Some(row), &mut notes).unwrap();
         assert_eq!(notes.iter().filter(|n| n.contains("EPSG method 1028")).count(), usize::from(warned), "{wkt2}: {notes:?}");
@@ -130,9 +136,14 @@ fn a_geopackage_row_read_by_its_code_says_its_definitions_grid() {
             code: Some(23031),
             definition: (!wkt2).then(|| definition.into()),
             definition_12_063: wkt2.then(|| definition.into()),
+            epoch: None,
         };
         let read = gpkg_reproject(100001, Some(row), &mut notes).unwrap();
-        assert_eq!(notes, if notice { vec![said] } else { vec![] }, "{definition}");
+        assert_eq!(
+            notes,
+            if notice { vec![crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)] } else { vec![] },
+            "{definition}"
+        );
         let Geometry::Point(at) = read.to_lonlat_geometry(Geometry::Point(xy)).unwrap() else { panic!("not a point") };
         assert!((at.x - by_code.x).abs() < 1e-9 && (at.y - by_code.y).abs() < 1e-9, "{at:?} {by_code:?}");
     }
@@ -156,6 +167,7 @@ fn a_geopackage_rows_code_gives_way_to_its_definitions_shift() {
         code: Some(code),
         definition: Some(definition.into()),
         definition_12_063: wkt2.map(Into::into),
+        epoch: None,
     };
     let read = |row: GpkgSrs| {
         let mut notes = crate::loss::Notes::new();
@@ -241,6 +253,7 @@ fn a_geopackage_rows_unread_wkt2_is_said_beside_its_code() {
         code,
         definition: Some(definition.into()),
         definition_12_063: Some(wkt2.into()),
+        epoch: None,
     };
     let read = |row: GpkgSrs| {
         let mut notes = crate::loss::Notes::new();
@@ -305,6 +318,7 @@ fn a_geopackage_rows_unread_bound_definition_is_said_beside_its_code() {
         code,
         definition: Some(definition.into()),
         definition_12_063: wkt2.map(Into::into),
+        epoch: None,
     };
     let read = |row: GpkgSrs| {
         let mut notes = crate::loss::Notes::new();
@@ -317,7 +331,7 @@ fn a_geopackage_rows_unread_bound_definition_is_said_beside_its_code() {
     for (definition, wkt2) in [("undefined", Some(unknown.as_str())), (unknown.as_str(), None)] {
         let (r, notes) = read(row(Some(23031), definition, wkt2));
         assert_eq!(r.crs, Crs::Epsg(23031));
-        assert_eq!(notes, [set_aside]);
+        assert_eq!(notes, [crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, set_aside)]);
         let (r, notes) = read(row(None, definition, wkt2));
         assert_eq!(r.crs, Crs::LonLat);
         assert_eq!(
@@ -347,7 +361,10 @@ fn a_geopackage_rows_unread_bound_definition_is_said_beside_its_code() {
 #[test]
 fn a_database_crs_read_by_its_code_says_its_definitions_grid() {
     let said = "crs: the definition's NTv2 transformation to WGS 84 (SPED2ETV2.gsb) isn't applied; EPSG:23031's own shift to WGS 84 is used in its place, so positions may be off by the difference between the two";
-    assert_eq!(given_epsg(&ed50_utm31_bound()).unwrap(), (23031, Some(said.to_string())));
+    assert_eq!(
+        given_epsg(&ed50_utm31_bound()).unwrap(),
+        (23031, Some(crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)))
+    );
     assert_eq!(given_epsg(ED50_UTM31).unwrap(), (23031, None));
     assert_eq!(given_epsg("EPSG:23031").unwrap(), (23031, None));
     for refused in [crate::raster::wkt::tests::BOUND_BY_A_GRID, "Mercator"] {
@@ -831,12 +848,12 @@ fn whole_reads_by_chunk_stay_within_the_memory_budget() {
         let src = open_path(&p, None).unwrap();
         assert!(src.visits_chunks(), "{ext}");
         let once = src.read(&Request::all()).unwrap().features;
-        let (whole, report) = materialize_within(src.as_ref(), MAX_READ_BYTES, None).unwrap();
+        let (whole, report) = materialize(src.as_ref()).unwrap();
         assert_eq!(whole.features.to_vec(), once, "{ext}");
         assert_eq!(report.skipped, 0, "{ext}");
         let half = chunk_memory::features_bytes(&once) as u64 / 2;
-        let error = materialize_within(src.as_ref(), half, None).unwrap_err().to_string();
-        assert!(error.contains("clip or filter it first"), "{ext}: {error}");
+        let error = read_chunks(src.as_ref(), half, None).unwrap_err().to_string();
+        assert!(error.contains("Clip or filter it first"), "{ext}: {error}");
     }
 }
 
@@ -908,6 +925,47 @@ fn a_budgeted_read_of_a_geojson_stops_before_all_its_geometry_is_held() {
     assert_eq!(ds.features.to_vec(), src.inner.read(&Request::all()).unwrap().features);
     assert_eq!(report.skipped, 0);
     assert!(report.messages.is_empty(), "{:?}", report.messages);
+}
+
+#[test]
+fn linked_geojson_budget_counts_the_decoded_tree_beside_serialized_properties() {
+    let nested = format!(r#"["{}"]"#, "x".repeat(768 << 10));
+    let feature = format!(r#"{{"type":"Feature","geometry":null,"properties":{{"nested":{nested}}}}}"#);
+    let path = dir().join("budget-nested.geojson");
+    std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+    let source = open_path(&path, None).unwrap();
+    // The file buffer, feature text and output string fit, but the decoded JSON tree also
+    // holds the nested string until the property has been serialized into the output row.
+    let kept_bytes = (1 << 20) + feature.len() + nested.len();
+    let budget = kept_bytes as u64 + (128 << 10);
+    assert!(matches!(
+        materialize_up_to(source.as_ref(), budget, "over the budget"),
+        Err(DataError::Format(e)) if e == "over the budget"
+    ));
+    let (ds, report) = materialize_up_to(source.as_ref(), budget + (1 << 20), "over the budget").unwrap();
+    assert_eq!(ds.features.value(0, 0), &Value::Text(nested));
+    assert!(report.messages.is_empty());
+}
+
+#[test]
+fn geojson_review_boundary_releases_oversized_linked_record_text() {
+    let metadata = "m".repeat(1280 << 10);
+    let nested = format!(r#"["{}"]"#, "x".repeat(768 << 10));
+    let path = dir().join("budget-buffer.geojson");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"type":"FeatureCollection","features":[{{"geometry":null,"foreign":"{metadata}"}},{{"geometry":null,"properties":{{"nested":{nested}}}}}]}}"#
+        ),
+    )
+    .unwrap();
+    let source = open_path(&path, None).unwrap();
+    // Both rows fit on their own. The larger raw buffer and the second row's decoded
+    // and serialized text together exceed the budget.
+    let budget = (3 << 20) + (640 << 10);
+    let (ds, _) = materialize_up_to(source.as_ref(), budget, "over the budget").unwrap();
+    assert_eq!(ds.features.len(), 2);
+    assert_eq!(ds.features.value(1, 0), &Value::Text(nested));
 }
 
 /// A file read by its web address can only be read at once, and its count doesn't say what its
@@ -1716,6 +1774,38 @@ fn a_flatgeobuf_headers_system_is_read_as_a_geopackage_rows_is() {
     }
 }
 
+/// A GeoPackage row's coordinate epoch (the `epoch` column GeoPackage 1.4's `gpkg_crs_wkt_1_1`
+/// extension adds) isn't kept, which the desktop and browser readers both say, coded
+/// `dropped.epoch`, with the value as it is written: a real, a whole number, or text that isn't a
+/// number. A row without the column, or with a null epoch, says nothing.
+#[test]
+fn a_gpkg_coordinate_epoch_is_said_to_be_dropped() {
+    let p = dir().join("epoch.gpkg");
+    let notes = |p: &Path| -> Vec<Vec<(Option<crate::loss::LossCode>, String)>> {
+        let desktop = open_path(p, None).unwrap();
+        let browser = gpkg_mem::GpkgMemSource::open_shared(Shared(Arc::new(std::fs::read(p).unwrap())), None).unwrap();
+        [desktop.as_ref(), &browser as &dyn FeatureSource]
+            .into_iter()
+            .map(|src| src.info().notes.iter().map(|n| (n.loss, n.text.clone())).collect())
+            .collect()
+    };
+    write_custom_srs_gpkg(&p, "CUSTOM", 0, ORIGEN_NACIONAL);
+    assert_eq!(notes(&p), [vec![], vec![]]);
+    let c = rusqlite::Connection::open(&p).unwrap();
+    // Declared without a type, so each value stays as it is written, as another writer may leave it.
+    c.execute("ALTER TABLE gpkg_spatial_ref_sys ADD COLUMN epoch", []).unwrap();
+    assert_eq!(notes(&p), [vec![], vec![]]);
+    for (value, shown) in [(rusqlite::types::Value::Real(2021.5), "(2021.5)"), (2021i64.into(), "(2021)"), ("x".to_string().into(), "(x)")]
+    {
+        c.execute("UPDATE gpkg_spatial_ref_sys SET epoch = ?1", [value]).unwrap();
+        for said in notes(&p) {
+            let [(code, text)] = said.as_slice() else { panic!("{shown}: {said:?}") };
+            assert_eq!(*code, Some(crate::loss::LossCode::DroppedEpoch));
+            assert!(text.contains("srs_id 300001") && text.contains(shown), "{text}");
+        }
+    }
+}
+
 /// A GeoPackage system defined in WKT2, in `definition_12_063`, is read from it: when
 /// `definition` is `undefined`, empty or missing, and over a WKT1 `definition` too (OGC 12-128r19
 /// F.10). An EPSG code still comes first.
@@ -2482,6 +2572,118 @@ fn big(n: usize, parquet: bool) -> Vec<u8> {
 }
 
 #[test]
+fn flatgeobuf_area_temporal_filter_agrees_with_and_without_ranges() {
+    let mut ds =
+        Dataset::new("ordered", GeometryType::Point, vec![Field::new("issued", FieldType::DateTime), Field::new("raw", FieldType::Text)]);
+    let text = Value::Text("2026-03-05T01:00:00+01:00".into());
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![text.clone(), text]);
+    let bytes = fgb::write(&ds).unwrap();
+    let url = "https://test.example/area-timestamps.fgb";
+    remote::testing::serve(url, bytes.clone());
+    let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
+    let filter = "issued = '2026-03-05T00:00:00Z' AND raw <> '2026-03-05T00:00:00Z'";
+    let (send, receive) = std::sync::mpsc::channel();
+    read_url_extent(url, extent, Some(filter.into()), Box::new(move |result| send.send(result).unwrap()));
+    // test-wait: a range reader that fails to deliver its result should fail the test.
+    let (ranged, _) = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+    let (fallback, _) = read_downloaded_extent(url, bytes, extent, Some(filter)).unwrap();
+    for result in [ranged, fallback] {
+        assert_eq!(result.features.len(), 1);
+        assert_eq!(result.fields[0].ty, FieldType::DateTime);
+        assert_eq!(result.fields[1].ty, FieldType::Text);
+        assert_eq!(result.features.value(0, 1), &Value::Text("2026-03-05T01:00:00+01:00".into()));
+    }
+}
+
+#[test]
+fn vector_area_query_refuses_an_ambiguous_area_as_a_definition_query_does() {
+    let c = Coord::new;
+    let polar = vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)];
+    let square = vec![c(1.0, 1.0), c(2.0, 1.0), c(2.0, 2.0), c(1.0, 2.0), c(1.0, 1.0)];
+    let mut ds = Dataset::new("polar", GeometryType::Polygon, vec![Field::new("kind", FieldType::Integer)]);
+    ds.crs = Some(Crs::LonLat);
+    ds.push(Some(Geometry::Polygon(vec![vec![polar]])), vec![Value::Int(1)]);
+    ds.push(Some(Geometry::Polygon(vec![vec![square]])), vec![Value::Int(2)]);
+    let extent = Extent::new(-180.0, -90.0, 180.0, 90.0);
+    for (ext, bytes) in [("fgb", fgb::write(&ds).unwrap()), ("parquet", parquet::write(&ds).unwrap())] {
+        let url = format!("https://test.example/polar-area.{ext}");
+        remote::testing::serve(&url, bytes.clone());
+        let ranged = |filter: &str| {
+            let (send, receive) = std::sync::mpsc::channel();
+            read_url_extent(&url, extent, Some(filter.into()), Box::new(move |result| send.send(result).unwrap()));
+            // test-wait: a range reader that fails to deliver its result should fail the test.
+            receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        };
+        let fallback = |filter: &str| read_downloaded_extent(&url, bytes.clone(), extent, Some(filter));
+        let (loaded, _) = fallback("kind > 0").unwrap();
+        assert_eq!(loaded.features.len(), 2, "{ext}");
+        // A measure the expression never reaches for a row still counts it, as on the layer.
+        for filter in ["$area > 0", "kind = 2 AND area('km2') > 0"] {
+            let refused = crate::query::parse(filter, &loaded).unwrap_err();
+            assert!(refused.contains("area is ambiguous"), "{ext}: {refused}");
+            for result in [ranged(filter), fallback(filter)] {
+                assert_eq!(result.unwrap_err().to_string(), refused, "{ext}: {filter}");
+            }
+        }
+        // Without an area measure, the same rows are read.
+        for result in [ranged("kind = 2"), fallback("kind = 2")] {
+            assert_eq!(result.unwrap().0.features.len(), 1, "{ext}");
+        }
+    }
+}
+
+#[test]
+fn vector_area_query_refuses_row_numbers_and_unknown_files() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Int(1)]);
+    let bytes = fgb::write(&ds).unwrap();
+    let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
+    let url = "https://test.example/numbered.fgb";
+    // The file's order isn't the layer's, and there is no layer yet to number.
+    let error = read_downloaded_extent(url, bytes.clone(), extent, Some("@row_number = 1")).unwrap_err().to_string();
+    assert!(error.contains("@row_number"), "{error}");
+    assert!(read_downloaded_extent(url, bytes.clone(), extent, Some("kind = 1")).is_ok());
+    let error = read_downloaded_extent("https://test.example/points.csv", bytes, extent, None).unwrap_err().to_string();
+    assert!(error.contains("only FlatGeobuf and GeoParquet"), "{error}");
+}
+
+#[test]
+fn vector_area_query_counts_only_matching_rows() {
+    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("kind", FieldType::Integer)]);
+    for (x, kind) in [(1.0, 1), (2.0, 2), (3.0, 1)] {
+        ds.push(Some(Geometry::Point(Coord::new(x, x))), vec![Value::Int(kind)]);
+    }
+    for (ext, bytes) in [("fgb", fgb::write(&ds).unwrap()), ("parquet", parquet::write(&ds).unwrap())] {
+        let address = format!("https://test.example/where-area.{ext}");
+        remote::testing::serve(&address, bytes.clone());
+        let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
+        let req = Request { extent: Some(extent), limit: 1, own: None };
+        let check = |read: &dyn Fn(Option<&str>) -> Result<Batch>| {
+            let error = read(None).unwrap_err().to_string();
+            assert!(error.contains("1 feature read limit"), "{ext}: {error}");
+            let batch = read(Some("kind = 2")).unwrap();
+            assert!(batch.complete);
+            assert_eq!(batch.features.len(), 1, "{ext}");
+            assert_eq!(batch.features[0].geometry, Some(Geometry::Point(Coord::new(2.0, 2.0))));
+            assert_eq!(batch.features[0].attrs, [Value::Int(2)]);
+        };
+        let src: Arc<dyn FeatureSource> = open_url_blocking(&address).unwrap().into();
+        let remote = src.remote().unwrap();
+        check(&|filter| {
+            let filter = filter.map(|text| AreaQuery::compile(src.as_ref(), text)).transpose()?;
+            let source = src.clone();
+            remote::drive_blocking(remote.clone(), Arc::new(move || source.read_url_area(&req, filter.as_ref())))
+        });
+
+        let local = open_bytes(&format!("points.{ext}"), bytes, None).unwrap();
+        check(&|filter| {
+            let filter = filter.map(|text| AreaQuery::compile(local.as_ref(), text)).transpose()?;
+            local.read_url_area(&req, filter.as_ref())
+        });
+    }
+}
+
+#[test]
 fn flatgeobuf_and_geoparquet_by_address() {
     let d = dir();
     // The same checks as for a file on disk, read by range.
@@ -2617,6 +2819,56 @@ fn points_shapefile(path: &Path) {
 }
 
 #[test]
+fn shapefile_whole_read_budgets_deleted_and_nonfinite_shapes() {
+    let p = dir().join("large.shp");
+    let coords = (0..8192).map(|i| Coord::new(f64::from(i) / 100.0, 1.0)).collect();
+    let mut ds = Dataset::new("large", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::MultiPoint(coords)), vec![Value::Text("row".into())]);
+    write_shapefile(&ds, &p);
+    let dbf = p.with_extension("dbf");
+    let mut rows = std::fs::read(&dbf).unwrap();
+    let start = usize::from(u16::from_le_bytes(rows[8..10].try_into().unwrap()));
+    rows[start] = b'*';
+    std::fs::write(&dbf, &rows).unwrap();
+
+    for deleted in [true, false] {
+        if !deleted {
+            rows[start] = b' ';
+            std::fs::write(&dbf, &rows).unwrap();
+            let mut shp = std::fs::read(&p).unwrap();
+            // File header, record header, then the multipoint prefix before its first XY pair.
+            let x = 100 + 8 + 40;
+            shp[x..x + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+            std::fs::write(&p, shp).unwrap();
+        }
+        let source = shp::ShpSource::open_path(&p, "large").unwrap();
+        let raw = std::cell::Cell::new(0);
+        let calls = std::cell::Cell::new(0);
+        source
+            .visit_whole_rows(
+                &|bytes| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        raw.set(bytes);
+                    }
+                    Ok(())
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        // Leave room for the raw record and one quarter of the decoded coordinates.
+        assert!(raw.get() > 0);
+        let budget = raw.get() + (32 << 10);
+        let check = |bytes| {
+            if bytes > budget { Err(DataError::Format("decoded shape budget".into())) } else { Ok(()) }
+        };
+        let error = source.visit_whole_rows(&check, &mut |_, _| panic!("oversized row was decoded")).unwrap().unwrap_err();
+        assert!(error.to_string().contains("decoded shape budget"));
+    }
+}
+
+#[test]
 fn shapefile_read_in_place() {
     let p = dir().join("grid.shp");
     points_shapefile(&p);
@@ -2689,6 +2941,41 @@ fn shapefile_text_keeps_its_leading_spaces_and_counts_null_markers() {
     let (_, whole_report) = crate::io::read_path(&p).unwrap();
     let (_, report) = materialize(open_path(&p, None).unwrap().as_ref()).unwrap();
     assert!(whole_report.messages.iter().chain(&report.messages).all(|m| !m.contains("written as Null")), "{:?}", report.messages);
+}
+
+#[test]
+fn shapefile_in_place_counts_invalid_encoding_without_counting_literal_replacement() {
+    let mut ds = Dataset::new("codes", GeometryType::Point, vec![Field::new("code", FieldType::Text)]);
+    let bom = "\u{feff}city";
+    let replacement = "\u{fffd}";
+    for (i, text) in [bom, replacement, "broken"].into_iter().enumerate() {
+        ds.push(Some(Geometry::Point(Coord::new(i as f64, 0.0))), vec![Value::Text(text.into())]);
+    }
+    let p = dir().join("shp-character-encoding.shp");
+    write_shapefile(&ds, &p);
+    let (_, clean) = materialize(open_path(&p, None).unwrap().as_ref()).unwrap();
+    let changed = crate::loss::LossCode::ChangedEncoding;
+    assert!(clean.messages.iter().all(|m| m.loss != Some(changed)), "{:?}", clean.messages);
+
+    let dbf = p.with_extension("dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let at = bytes.windows(6).position(|field| field == b"broken").unwrap();
+    // The second invalid byte follows the NUL terminator and isn't part of the value.
+    bytes[at..at + 6].copy_from_slice(b"\xff\0\xff   ");
+    std::fs::write(dbf, bytes).unwrap();
+
+    let source = open_path(&p, None).unwrap();
+    let batch = source.read(&Request::all()).unwrap();
+    assert_eq!(batch.not_utf8, [1]);
+    assert_eq!(batch.features[0].attrs, [Value::Text(bom.into())]);
+    assert_eq!(batch.features[1].attrs, [Value::Text(replacement.into())]);
+    assert_eq!(batch.features[2].attrs, [Value::Text(replacement.into())]);
+
+    let (chunked, report) = materialize(source.as_ref()).unwrap();
+    assert_eq!(chunked.features, batch.features.into());
+    let notes: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(changed)).collect();
+    assert_eq!(notes.len(), 1, "{:?}", report.messages);
+    assert!(notes[0].contains("1 text"), "{notes:?}");
 }
 
 /// A `.dbf` number that isn't finite (nan or inf) is read as empty in place as it is whole, and
@@ -3808,6 +4095,40 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
 }
 
 #[test]
+fn shapefile_draw_chunks_preserve_positions_and_exact_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draw.shp");
+    let mut ds = Dataset::new(
+        "draw",
+        GeometryType::Point,
+        vec![Field::new("unused", FieldType::Text), Field::new("label", FieldType::Text), Field::new("tail", FieldType::Text)],
+    );
+    let values = vec![Value::Text("first".into()), Value::Text("label".into()), Value::Text("last".into())];
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), values.clone());
+    write_shapefile(&ds, &path);
+    let source = shp::ShpSource::open_path(&path, "draw").unwrap();
+    let request = Request::all();
+    let read = |which, fields: &[usize]| {
+        let mut rows = Vec::new();
+        let summary = source
+            .visit_draw_chunks(which, Some(fields), 1024, &mut |chunk| {
+                rows.extend(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.matched, 1);
+        rows.pop().unwrap().into_parts()
+    };
+    let (id, geometry, attrs) = read(DrawRows::Request(&request), &[1]);
+    assert_eq!(id, 1);
+    assert_eq!(geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
+    assert_eq!(attrs, [Value::Null, Value::Text("label".into())]);
+    assert!(read(DrawRows::Ids(&[id]), &[]).2.is_empty());
+    assert_eq!(source.read(&request).unwrap().features.remove(0).into_parts().2, values);
+}
+
+#[test]
 fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chunks.shp");
@@ -3819,6 +4140,11 @@ fn shapefile_complete_chunks_keep_all_rows_order_attributes_and_budget() {
     let source = shp::ShpSource::open_path(&path, "chunks").unwrap();
     let expected = source.read(&Request::all()).unwrap();
     assert!(source.streams_chunks());
+    // The shape and attribute read buffers alone take 2 MiB, before any rows are kept.
+    assert!(matches!(materialize_up_to(&source, 2 << 20, "test budget"), Err(DataError::Format(e)) if e == "test budget"));
+    let (whole, report) = materialize_up_to(&source, 4 << 20, "test budget").unwrap();
+    assert_eq!(whole.features.to_rows(), expected.features);
+    assert!(report.messages.is_empty());
     for budget in [256, 1024, 8192] {
         let mut rows = Vec::new();
         let mut calls = 0;
@@ -3979,6 +4305,9 @@ fn geopackage_flatgeobuf_and_geoparquet_visit_what_a_whole_read_gives() {
         assert!(src.visits_chunks() && !src.streams_chunks(), "{format}");
         let whole = src.read(&Request::all()).unwrap();
         assert!(whole.complete && whole.features.len() == 600, "{format}");
+        let (dataset, report) = materialize(src.as_ref()).unwrap();
+        assert_eq!(dataset.features.to_rows(), whole.features, "{format}");
+        assert_eq!(report.skipped, whole.skipped + src.skipped_at_open(), "{format}");
         for budget in [256, 4096, 1 << 20] {
             let (rows, summary, calls) = visit_all(src.as_ref(), None, budget);
             assert_eq!(rows, whole.features, "{format} at {budget} bytes");
@@ -5913,11 +6242,12 @@ fn parquet_time_text_is_charged_against_the_budget() {
     rg.close().unwrap();
     w.close().unwrap();
     let whole = Request { extent: None, limit: 100, own: None };
-    // Three points of 21 bytes and "00:00:00.000000000Z" of 19.
-    let fits = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(3 * 21 + 19);
+    // Three points of 21 bytes and the allocation for "00:00:00.000000000Z".
+    let budget = 3 * 21 + crate::memory::allocation_block(19) as u64;
+    let fits = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(budget);
     let batch = fits.read(&whole).unwrap();
     assert_eq!(batch.features[0].attrs[0], Value::Text("00:00:00.000000000Z".into()));
-    let short = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(3 * 21 + 18);
+    let short = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(budget - 1);
     let error = short.read(&whole).unwrap_err().to_string();
     assert!(error.contains("decoded-column budget") && error.contains("column 't'"), "{error}");
 }
@@ -5956,7 +6286,8 @@ fn parquet_time_column_over_the_budget_is_refused_while_it_is_read() {
         let source = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(budget);
         let error = source.read(&whole).unwrap_err().to_string();
         assert!(error.contains("decoded-column budget") && error.contains("column 't'"), "{ty}: {error}");
-        let fits = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(budget + text_len as u64);
+        let block = crate::memory::allocation_block(text_len);
+        let fits = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes((rows * (21 + block)) as u64);
         assert_eq!(fits.read(&whole).unwrap().features.len(), rows, "{ty}");
     }
 }
@@ -6032,11 +6363,15 @@ fn parquet_value_over_the_whole_budget_is_not_met_by_smaller_row_groups() {
     let whole = Request { extent: None, limit: 100, own: None };
     let one = parquet::ParquetSource::open_bytes(bytes.clone(), "m").unwrap().with_decoded_bytes(1000);
     let error = one.read(&whole).unwrap_err().to_string();
-    assert!(error.contains("column 'label'") && error.contains("1200") && error.contains("simplify or split"), "{error}");
+    let text_bytes = crate::memory::allocation_block(1200) as u64;
+    assert!(
+        error.contains("column 'label'") && error.contains(&format!("needs {text_bytes} bytes")) && error.contains("simplify or split"),
+        "{error}"
+    );
     assert!(!error.contains("smaller row groups"), "{error}");
     // Fits by itself, not with the geometry before it: the sum is over. Smaller groups help only if
     // each row's values fit together, and here one row's do not, so the advice is qualified.
-    let sum = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(1210);
+    let sum = parquet::ParquetSource::open_bytes(bytes, "m").unwrap().with_decoded_bytes(text_bytes + 10);
     let error = sum.read(&whole).unwrap_err().to_string();
     assert!(
         error.contains("column 'label'")
@@ -6354,9 +6689,9 @@ fn parquet_geometry_and_text_fields_share_one_budget() {
     }
     write_encoded_parquet_fixture(&ds, &p, 100, false, FixturePages::default());
     let geometry = 4 * wkb::encode(&Geometry::Point(Coord::new(0.0, 0.0))).len() as u64;
-    let combined = geometry + 2 * 4 * 1000;
+    let combined = geometry + 2 * 4 * crate::memory::allocation_block(1000) as u64;
     let whole = Request { extent: None, limit: 100, own: None };
-    // Each column alone fits 6,000 bytes (84 and 4,000 and 4,000), the three together do not.
+    // Each column fits in 6,000 bytes on its own. The combined allocations exceed it.
     let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(6000);
     let error = source.read(&whole).unwrap_err().to_string();
     assert!(error.contains("exceeds the 6000 byte decoded-column budget in column 'b'"), "{error}");
@@ -6386,13 +6721,13 @@ fn parquet_delta_length_pages_are_checked_against_what_the_pages_before_left() {
         write_encoded_parquet_fixture(&ds, &p, 5000, false, pages);
         let encodings = text_encodings(&p, "label");
         assert!(encodings.contains(&::parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY), "{encodings:?}");
-        // After the first value 3,000 bytes are left, fewer than the 4,000 the next page's array
-        // takes (4 bytes a value), though all the values together (4,500 bytes) fit what was left
-        // before it.
+        // After charging the first value's allocation, the remainder cannot hold
+        // the next page's length array (four bytes per value).
         let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(geometry + 6000);
         let error = source.read(&whole).unwrap_err().to_string();
         assert!(error.contains("bytes the decoded-column budget has left") && error.contains("column 'label'"), "v2 {v2}: {error}");
-        let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(geometry + 9000);
+        let text_bytes = (crate::memory::allocation_block(3000) + 1500 * crate::memory::allocation_block(1)) as u64;
+        let source = parquet::ParquetSource::open_path(&p, "pts").unwrap().with_decoded_bytes(geometry + text_bytes + 4500);
         let batch = source.read(&whole).unwrap();
         assert_eq!(batch.features.len(), 1501, "v2 {v2}");
     }

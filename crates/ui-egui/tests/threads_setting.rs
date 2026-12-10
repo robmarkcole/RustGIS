@@ -1,9 +1,8 @@
-//! Settings › Performance › Threads (#1562): `ui.threads` sets the shared thread count, keeps it as
-//! a preference, and a start reads it back. A file of its own, so its process holds the setting.
+//! Settings in Performance are held by the process, and a start reads them back.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rustgis_engine::data::threads;
+use rustgis_engine::data::{source::read_budget, threads};
 use rustgis_engine::{Project, Session};
 use rustgis_ui_egui::{RustGisApp, Services};
 use serde_json::{Value, json};
@@ -56,5 +55,37 @@ fn the_thread_setting_is_kept_and_read_at_start() {
         assert_eq!(threads::setting(), if said { None } else { Some(5) }, "{kept}");
         let told = app.session.notices.iter().any(|n| n.text.contains("thread setting"));
         assert_eq!(told, said, "{kept}");
+    }
+}
+
+#[test]
+fn read_budget_restores_known_preferences_and_preserves_newer_ones() {
+    const KEY: &str = "whole_read_budget";
+    let prefs = Arc::new(Mutex::new(HashMap::from([("language".into(), "en".into())])));
+    let mut app = start(&prefs);
+    app.run("ui.readBudget", json!({"mib": 512})).unwrap();
+    assert_eq!(prefs.lock().unwrap()[KEY], "v1:512");
+    read_budget::set(None).unwrap();
+    let mut reopened = start(&prefs);
+    assert_eq!(reopened.run("ui.readBudget", Value::Null).unwrap()["mib"], 512);
+
+    prefs.lock().unwrap().insert(KEY.into(), "v2:adaptive".into());
+    let mut older = start(&prefs);
+    assert_eq!(older.run("ui.readBudget", Value::Null).unwrap()["mib"], Value::Null);
+    assert!(older.session.notices.iter().any(|n| n.text.contains("Using Automatic")));
+    older.run("ui.readBudget", json!({"mib": 512})).unwrap();
+    assert_eq!(prefs.lock().unwrap()[KEY], "v2:adaptive");
+    assert!(older.session.notices.iter().any(|n| n.text.contains("changed for this run")));
+    read_budget::set(None).unwrap();
+
+    // A value of this version that doesn't parse is damaged, not newer: Automatic, and a save replaces it.
+    for damaged in ["v1:0", "v1:abc", "v1:-5"] {
+        prefs.lock().unwrap().insert(KEY.into(), damaged.into());
+        let mut app = start(&prefs);
+        assert_eq!(app.run("ui.readBudget", Value::Null).unwrap()["mib"], Value::Null, "{damaged}");
+        assert!(app.session.notices.iter().any(|n| n.text.contains("couldn't be read")), "{damaged}");
+        app.run("ui.readBudget", json!({"mib": 512})).unwrap();
+        assert_eq!(prefs.lock().unwrap()[KEY], "v1:512", "{damaged}");
+        read_budget::set(None).unwrap();
     }
 }

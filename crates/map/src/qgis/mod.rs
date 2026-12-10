@@ -212,8 +212,9 @@ impl Report {
         self.note(layer, NoteKind::Skipped, text);
     }
 
-    /// Notes a loss of the layer's data (not of how it is drawn) with its code, which a notice
-    /// and `--strict` go by. A coded note never merges with a plain one.
+    /// Notes a loss with its code, which a notice and `--strict` go by: of the layer's data, or of
+    /// how it is drawn where a code says it (`approximated.levels`). A coded note never merges
+    /// with a plain one.
     pub fn lost(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
         self.note_coded(layer, kind, Some(code), text.into());
     }
@@ -286,6 +287,26 @@ pub struct Style {
     /// What a 2.5D layer left flat draws otherwise than QGIS (its farthest-first order), said
     /// only where it lies flat ([`Style::left_flat`]). Import metadata only.
     pub extrusion_flat_notes: Vec<String>,
+    /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.
+    pub heat: Option<crate::effects::HeatMap>,
+    /// The heat map's radius is in the map's units, made metres by [`Style::check_heat`] where
+    /// the layer is added. Import metadata only.
+    pub heat_in_map_units: bool,
+    /// The QGIS project's coordinate system, whose units a heat map radius in map units is in
+    /// (`None` for a style on its own, whose radius is then taken in the layer's units). Import
+    /// metadata only.
+    pub heat_units: Option<String>,
+    /// What the heat map draws otherwise than QGIS, noted where it was read and taken back where
+    /// the layer it goes on draws none ([`Style::not_heated`]). Import metadata only.
+    pub heat_notes: Vec<(NoteKind, String)>,
+    /// Its points drawn as clusters (QGIS's point cluster renderer), applied to a point layer.
+    pub cluster: Option<crate::effects::Cluster>,
+    /// Its points drawn displaced (QGIS's point displacement renderer), applied to a point layer.
+    pub displacement: Option<crate::effects::Displacement>,
+    /// What the clusters or displacement draw otherwise than QGIS, noted where they were read and
+    /// taken back where the layer they go on draws neither ([`Style::not_grouped`]). Import
+    /// metadata only.
+    pub grouping_notes: Vec<(NoteKind, String)>,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -359,7 +380,7 @@ pub fn quoted_expression(expr: &str) -> String {
 /// Renames the Unique Values class `from` of `r` to `to`, with its label, strokes and fills;
 /// `false` (nothing renamed) when there is no such class or another class is already `to`.
 pub fn rename_class(r: &mut Renderer, from: &str, to: &str) -> bool {
-    let Renderer::Unique { classes, class_labels, class_strokes, class_fills, .. } = r else { return false };
+    let Renderer::Unique { classes, class_labels, class_strokes, class_fills, off, .. } = r else { return false };
     if from == to {
         return true;
     }
@@ -376,6 +397,9 @@ pub fn rename_class(r: &mut Renderer, from: &str, to: &str) -> bool {
     }
     if let Some(v) = class_fills.remove(from) {
         class_fills.insert(to.to_string(), v);
+    }
+    if off.remove(from) {
+        off.insert(to.to_string());
     }
     true
 }
@@ -556,7 +580,7 @@ impl Style {
         // layer's parts.
         if let Some(r) = layer.raster.as_mut() {
             if let Some(st) = self.raster.as_ref().filter(|_| self.raster_misfit(r).is_none()) {
-                r.style = st.clone();
+                r.set_explicit_style(st.clone());
             }
             return;
         }
@@ -598,6 +622,227 @@ impl Style {
         if let Some(x) = self.extrusion.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
             layer.extrusion.clone_from(x);
         }
+        // Only a point layer draws a heat map; bins it had are kept for the way back. Another
+        // renderer takes a heat map's place, as in QGIS: the points drawn with its symbols, not
+        // binned (a layer binned without a heat map stays binned).
+        let points = layer.geometry_type() == rustgis_data::GeometryType::Point;
+        if let Some(h) = self.heat.as_ref().filter(|_| points) {
+            let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
+            a.heat = Some(h.clone());
+            // A heat map takes the place of clusters or displacement, keeping none of their
+            // settings, as `layer.aggregation` does.
+            a.cluster = None;
+            a.displacement = None;
+            layer.aggregation = Some(a);
+        } else if points && (self.cluster.is_some() || self.displacement.is_some()) {
+            // Clusters or displacement in place of what the layer had, its bins kept for the
+            // way back, as `layer.aggregation` keeps them.
+            let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
+            a.heat = None;
+            a.cluster.clone_from(&self.cluster);
+            a.displacement.clone_from(&self.displacement);
+            layer.aggregation = Some(a);
+        } else if self.renderer.is_some()
+            && layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some() || a.cluster.is_some() || a.displacement.is_some())
+        {
+            // Clusters and displacement too: in QGIS each is the layer's renderer.
+            layer.aggregation = None;
+        }
+        // Classes switched off are kept only on a layer they leave out of its groups: elsewhere
+        // they change nothing drawn, and needn't be required of an older reader.
+        // (A heat map takes grouping's place, so the layer's own classes too.)
+        let groups = points && self.heat.is_none() && (self.cluster.is_some() || self.displacement.is_some());
+        let heat = points && self.heat.is_some();
+        if (self.renderer.is_some() || heat) && !groups {
+            layer.renderer.clear_off();
+        }
+    }
+
+    /// Checks an applied heat map against the layer it went on: a layer other than points draws
+    /// none; a radius in map units becomes metres by the QGIS project's units (the layer's for a
+    /// style on its own, noted; a degree taken as 111,320 m, the equator's; Web Mercator's metres
+    /// as ground metres at the layer's middle latitude); a radius out of RustGIS's range is held to
+    /// it; and a weight that doesn't read on the layer's fields is left out (each point then
+    /// counts 1, as QGIS counts a point whose weight fails), one that reads is kept, counted as
+    /// QGIS counts it ([`qgis_weight`]). Each change noted.
+    pub fn check_heat(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
+        if self.heat.is_none() {
+            return;
+        }
+        if layer.geometry_type() != rustgis_data::GeometryType::Point {
+            report.skipped(name, "its heat map renderer, which draws only points");
+            return;
+        }
+        // The system its rows are held in, as for an extrusion's height.
+        let crs = match &layer.source {
+            Some(src) if !src.is_open() => None,
+            Some(src) => Some(src.coord_crs()),
+            None => Some(layer.dataset.coord_crs()),
+        };
+        // The system its map units are in: the project's, else the layer's, noted.
+        let units = if !self.heat_in_map_units {
+            None
+        } else {
+            use rustgis_data::raster::crs::Crs;
+            match self.heat_units.as_deref() {
+                Some(text) => match Crs::parse(text) {
+                    Ok(c) => Some(c),
+                    Err(_) => {
+                        report.approximated(
+                            name,
+                            "its heat map radius in map units, taken in the layer's units (the project's coordinate system doesn't read)",
+                        );
+                        crs
+                    }
+                },
+                None => {
+                    report.approximated(
+                        name,
+                        "its heat map radius in map units, taken in the layer's units (QGIS takes them in its project's)",
+                    );
+                    crs
+                }
+            }
+        };
+        // Where its points are, for a radius in a Mercator's units only (a layer held in another
+        // system than lon/lat converts every point for it).
+        let mercator_name = units.and_then(mercator);
+        let middle = mercator_name.map(|_| layer.extent());
+        let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
+        if self.heat_in_map_units {
+            match units {
+                None => report.approximated(
+                    name,
+                    "its heat map radius in map units, taken as metres (the layer's source isn't open to say its units)",
+                ),
+                Some(c) if c.is_geographic() => {
+                    h.radius *= 111_320.0;
+                    report.approximated(name, "its heat map radius in degrees, taken as 111,320 m a degree (the equator's)");
+                }
+                // A Mercator stretches the ground by about 1 / cos(latitude): ground metres where
+                // the layer's points are, measured on the projection there (its unit, scale and
+                // standard parallel all in it).
+                Some(c) if let Some(m) = mercator_name => {
+                    let at = middle.map(|e| ((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0));
+                    match at.and_then(|(lon, lat)| mercator_ground(c, lon, lat).map(|f| (lat, f))) {
+                        Some((lat, f)) => {
+                            h.radius *= f;
+                            report.approximated(
+                                name,
+                                format!("its heat map radius in {m} units, as ground metres at {}° latitude", two_places(lat)),
+                            );
+                        }
+                        None => {
+                            h.radius *= c.metres_per_unit();
+                            report.approximated(
+                                name,
+                                format!("its heat map radius in {m} units, taken as ground metres (the layer has no place inside its latitudes to scale it at)"),
+                            );
+                        }
+                    }
+                }
+                Some(c) => h.radius *= c.metres_per_unit(),
+            }
+        }
+        let (unit, (lo, hi)) =
+            if h.metres { ("m", crate::effects::HEAT_RADIUS_METRES) } else { ("points", crate::effects::HEAT_RADIUS_POINTS) };
+        // A radius too large to hold (overflowing once converted) is held to the most, as any too
+        // large one is.
+        let drawn = if h.radius.is_nan() { h.drawn_radius() } else { h.radius.clamp(lo, hi) };
+        if drawn.to_bits() != h.radius.to_bits() {
+            let was =
+                if h.radius.is_finite() { format!(" of {} {unit},", two_places(h.radius)) } else { ", too large to hold,".to_string() };
+            report.approximated(name, format!("its heat map radius{was} held to RustGIS's {lo} to {hi} {unit}"));
+            h.radius = drawn;
+        }
+        if let Some(w) = h.weight.take() {
+            let said = |e: &str| format!("its heat map weight `{}`, {e}: each point counts 1", quoted_expression(&w));
+            // A field's name on its own QGIS looks up before reading an expression (a field named
+            // `$area` or `@map_scale` too).
+            let field = layer.dataset.field_index(w.trim()).and_then(|i| layer.dataset.fields.get(i));
+            let read = match field {
+                // RustGIS's expressions can't name a field with a double quote in its name.
+                Some(f) if f.name.contains('"') => {
+                    Err("which doesn't read on the layer's fields (its name holds a double quote)".to_string())
+                }
+                Some(_) => Ok(qgis_weight(&w, &layer.dataset)),
+                None if expr::reads_measure(&w) => Err("which measures geometry".to_string()),
+                None => {
+                    let w = expr::rustgis_scales(&w);
+                    rustgis_data::query::parse_fields(&w, &layer.dataset)
+                        .map(|_| qgis_weight(&w, &layer.dataset))
+                        .map_err(|e| format!("which doesn't read on the layer's fields ({e})"))
+                }
+            };
+            // What it became must read too (its wrapping adds depth and length).
+            match read.and_then(|weight| {
+                rustgis_data::query::parse_fields(&weight, &layer.dataset)
+                    .map(|_| weight)
+                    .map_err(|e| format!("which doesn't read once counted as QGIS counts it ({e})"))
+            }) {
+                Ok(weight) => h.weight = Some(weight),
+                Err(e) => report.skipped(name, said(&e)),
+            }
+        }
+    }
+
+    /// What this style draws a point `layer`'s points as beside its renderer, by the name notes
+    /// give it: a heat map, clusters or displacement; `None` on another layer, or for none.
+    pub fn effect_on(&self, layer: &crate::Layer) -> Option<&'static str> {
+        if layer.geometry_type() != rustgis_data::GeometryType::Point {
+            return None;
+        }
+        if self.heat.is_some() {
+            Some("heat map")
+        } else if self.cluster.is_some() {
+            Some("point clusters")
+        } else {
+            self.displacement.as_ref().map(|_| "point displacement")
+        }
+    }
+
+    /// What a style applied to `layer` takes away of how it draws its points, said: its heat map,
+    /// clusters or displacement, which the style's renderer, or its own of another kind, takes
+    /// the place of, as in QGIS, where each is the layer's renderer ([`Style::apply`]). Asked
+    /// before applying, so it can be said; one of the same kind is said after
+    /// ([`Style::own_effect_replaced`]).
+    pub fn replaced_effect(&self, layer: &crate::Layer) -> Option<String> {
+        let had = effect_of(layer)?;
+        match self.effect_on(layer) {
+            Some(own) if own == had => None,
+            Some(own) => {
+                let theirs = if had == "point clusters" { "their" } else { "its" };
+                let take = if own == "point clusters" { "take" } else { "takes" };
+                Some(format!("the layer's {had}, which the style's {own} {take} the place of ({theirs} settings aren't kept)"))
+            }
+            None if self.renderer.is_some() => Some(match had {
+                "heat map" => "the layer's heat map, which its renderer takes the place of: its points drawn with the style's symbols (the bins kept under the heat map aren't kept)".to_string(),
+                "point clusters" => "the layer's point clusters, which its renderer takes the place of: its points drawn one by one with the style's symbols".to_string(),
+                _ => "the layer's point displacement, which its renderer takes the place of: its points drawn where they are with the style's symbols".to_string(),
+            }),
+            None => None,
+        }
+    }
+
+    /// Said after applying, `before` being the layer's aggregation then: its own heat map,
+    /// clusters or displacement settings, which the style's of the same kind replaced with
+    /// others.
+    pub fn own_effect_replaced(&self, before: Option<&crate::effects::Aggregation>, layer: &crate::Layer) -> Option<String> {
+        let kind = self.effect_on(layer)?;
+        let after = layer.aggregation.as_ref()?;
+        let before = before?;
+        let changed = match kind {
+            "heat map" => before.heat.is_some() && before.heat != after.heat,
+            "point clusters" => before.heat.is_none() && before.cluster.is_some() && before.cluster != after.cluster,
+            _ => {
+                before.heat.is_none()
+                    && before.cluster.is_none()
+                    && before.displacement.is_some()
+                    && before.displacement != after.displacement
+            }
+        };
+        let verb = if kind == "point clusters" { "replace" } else { "replaces" };
+        changed.then(|| format!("the layer's own {kind} settings, which the style's {kind} {verb}"))
     }
 
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
@@ -674,13 +919,55 @@ impl Style {
         }
     }
 
+    /// For a layer this style's heat map didn't go on (a raster, tiles, a layer that isn't of
+    /// points, one left out): takes back the notes on how it is drawn.
+    pub fn not_heated(&self, name: &str, report: &mut Report) {
+        for (kind, t) in &self.heat_notes {
+            report.forget(name, *kind, t);
+        }
+    }
+
+    /// For a layer this style's clusters or displacement didn't go on (a raster, tiles, a layer
+    /// that isn't of points, one left out): takes back the notes on how they are drawn.
+    pub fn not_grouped(&self, name: &str, report: &mut Report) {
+        for (kind, t) in &self.grouping_notes {
+            report.forget(name, *kind, t);
+        }
+    }
+
+    /// Says a style's clusters or displacement that the layer they were applied to can't draw:
+    /// a layer that isn't of points, which draws with the renderer inside them.
+    pub fn check_grouping(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
+        if let Some(what) = self.grouping_renderer().filter(|_| layer.geometry_type() != rustgis_data::GeometryType::Point) {
+            report.skipped(name, format!("its {what} renderer, which groups only points: its features drawn ungrouped"));
+        }
+    }
+
+    /// The QGIS renderer its clusters or displacement came from, by name, if either.
+    pub fn grouping_renderer(&self) -> Option<&'static str> {
+        if self.cluster.is_some() { Some("point cluster") } else { self.displacement.as_ref().map(|_| "point displacement") }
+    }
+
     /// Why this style's raster colouring doesn't fit the raster `r` (it reads a band the file
     /// hasn't), or `None` when it fits or there is none.
     pub fn raster_misfit(&self, r: &crate::raster::RasterLayer) -> Option<String> {
         let st = self.raster.as_ref()?;
-        let count = r.data.as_ref()?.band_count();
+        let count = r.drawing_grid()?.band_count();
         let band = st.renderer.bands().into_iter().find(|b| *b >= count)?;
         Some(format!("its raster colouring, which reads band {} of a raster with {count}", band + 1))
+    }
+}
+
+/// How `layer` draws its points beside its renderer, by the name notes give it: a heat map,
+/// clusters or displacement (as drawn: a heat map before clusters before displacement).
+fn effect_of(layer: &crate::Layer) -> Option<&'static str> {
+    let a = layer.aggregation.as_ref()?;
+    if a.heat.is_some() {
+        Some("heat map")
+    } else if a.cluster.is_some() {
+        Some("point clusters")
+    } else {
+        a.displacement.as_ref().map(|_| "point displacement")
     }
 }
 
@@ -928,6 +1215,10 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         );
     }
     project.groups = tree.groups.into_iter().map(|g| g.group).collect();
+    // QGIS measures a heat map radius in map units in the project's system, the map's.
+    for l in &mut project.layers {
+        l.style.heat_units.clone_from(&project.crs);
+    }
     Ok(project)
 }
 
@@ -1608,6 +1899,71 @@ fn parse<'a>(text: &'a str, what: &str) -> Result<Document<'a>, String> {
     }
     let rest = text.get(end..).unwrap_or_default();
     rustgis_data::xml::parse(rest, opts).map_err(|e| format!("not {what}: {e}"))
+}
+
+/// A QGIS heat map weight as RustGIS's heat map reads it, counting each point as QGIS does (which
+/// takes a weight's number as `toDouble` reads it, and 1 where that fails). A field named on its
+/// own (bare, not quoted) QGIS reads straight from the row: empty counts 0, as in RustGIS, of
+/// whatever type; text that isn't a number counts 1; a field of numbers is kept as it is (bare
+/// where its name reads as one, quoted otherwise). Any other expression, a quoted field among
+/// them, counts 1 where it gives no number, empty included.
+fn qgis_weight(w: &str, ds: &rustgis_data::Dataset) -> String {
+    use rustgis_data::FieldType;
+    let Some(f) = ds.field_index(w.trim()).and_then(|i| ds.fields.get(i)).filter(|f| !f.name.contains('"')) else {
+        return format!("coalesce(to_real({w}), 1)");
+    };
+    let n = &f.name;
+    if !matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) {
+        return format!("if(\"{n}\" IS NULL, NULL, coalesce(to_real(\"{n}\"), 1))");
+    }
+    // Bare as the ribbon's Weight list names it, where it reads as that field.
+    let plain =
+        n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain && matches!(rustgis_data::query::parse_fields(n, ds), Ok(rustgis_data::query::Expr::Field(_))) {
+        n.clone()
+    } else {
+        format!("\"{n}\"")
+    }
+}
+
+/// What a Mercator system is called (Web Mercator, by its code, or another Mercator: by a code
+/// or by its PROJ definition, a project's CRS without a code), whose map units stretch the ground
+/// by about 1 / cos(latitude). `None` for any other system.
+fn mercator(crs: rustgis_data::raster::crs::Crs) -> Option<&'static str> {
+    use rustgis_data::raster::crs::Crs;
+    if crs == Crs::WebMercator {
+        return Some("Web Mercator");
+    }
+    let t = crs.transformer().ok()?;
+    t.params().is_some_and(|p| p.method == "merc").then_some("Mercator")
+}
+
+/// Ground metres per unit of the Mercator `crs` along the parallel at `lat` (near `lon`): a
+/// thousandth of a degree east-west on WGS 84's sphere, off its seam, (as Web Mercator's ground is reckoned) over
+/// the units it spans there. `None` outside its latitudes or where it doesn't convert.
+fn mercator_ground(crs: rustgis_data::raster::crs::Crs, lon: f64, lat: f64) -> Option<f64> {
+    if !(lat.is_finite() && lon.is_finite() && lat.abs() < 85.06) {
+        return None;
+    }
+    let t = crs.transformer().ok()?;
+    // Kept off the system's seam, opposite its central meridian, so the step doesn't wrap round.
+    let centre = t.params().map_or(0.0, |p| p.lon_0 + p.prime_meridian);
+    let lon = centre + ((lon - centre + 180.0).rem_euclid(360.0) - 180.0).clamp(-179.99, 179.99);
+    let a = t.from_lonlat(rustgis_geom::Coord::new(lon - 0.0005, lat))?;
+    let b = t.from_lonlat(rustgis_geom::Coord::new(lon + 0.0005, lat))?;
+    let units = (b.x - a.x).hypot(b.y - a.y);
+    let ground = 6_378_137.0 * 0.001_f64.to_radians() * lat.to_radians().cos();
+    Some(ground / units).filter(|f| f.is_finite() && *f > 0.0)
+}
+
+/// `v` to two decimals, without trailing zeros: `12.5`, `70`.
+pub(super) fn two_places(v: f64) -> String {
+    // Too large to round to hundredths (they'd overflow): as it is, in exponent form.
+    if v.is_finite() && v.abs() >= 1e15 {
+        return format!("{v:e}");
+    }
+    let r = (v * 100.0).round() / 100.0;
+    if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }
 }
 
 /// The first child element named `tag`.

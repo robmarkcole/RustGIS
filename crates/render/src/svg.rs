@@ -33,6 +33,8 @@ pub fn layout_svg_within(
     limit: &Limit,
 ) -> Result<(String, Vec<(u32, String)>), String> {
     let _budget = crate::layout::legend_budget();
+    let placed = crate::layout::with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let revisions = crate::layout::archive_revisions(layout, maps);
     let mut source_error = None;
     let result = layout_svg_inner(layout, maps, dpi, info, limit, &mut source_error);
@@ -564,6 +566,7 @@ mod tests {
                 fit: rustgis_map::layout::LegendFit::Manual,
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
+                hidden_classes: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -623,6 +626,7 @@ mod tests {
                 fit: rustgis_map::layout::LegendFit::Manual,
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
+                hidden_classes: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),

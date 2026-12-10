@@ -30,7 +30,7 @@ fn need_layer_or_group(s: &Session) -> Option<&'static str> {
 }
 
 /// The most steps a task takes (`task.new`).
-const MAX_TASK_STEPS: usize = 200;
+pub(crate) const MAX_TASK_STEPS: usize = 200;
 
 /// What an item past [`max_file`] is told.
 fn too_large() -> String {
@@ -242,7 +242,7 @@ pub fn commands() -> Vec<C> {
             super::connections::clear_active();
             // What it names is held within this as it is read, before anything it names is read.
             let reach = s.file_reach(p);
-            let (mut proj, named) = match Project::from_import_json_within(&text, None, reach) {
+            let (mut proj, named) = match Project::from_import_json_within(&text, None, reach, super::project::defer_point_clouds(s)) {
                 Ok(proj) => proj,
                 Err(error) => {
                     super::connections::restore_active(s);
@@ -250,7 +250,7 @@ pub fn commands() -> Vec<C> {
                 }
             };
             proj.name = name;
-            super::project::reset_to(s, proj);
+            super::project::reset_to(s, proj)?;
             named.say(s, "the template");
             s.path = None;
             super::connections::resolve_project(s);
@@ -506,12 +506,13 @@ pub fn package_text_within(bytes: &[u8], budget: usize) -> Result<String, String
 pub(crate) const MAX_EMBED: u64 = rustgis_data::zip::MAX_TOTAL as u64 / 2;
 
 /// A raster layer with its file embedded (so the copy stands alone), within what's left of
-/// `budget`. A file that doesn't fit stays linked by its path.
+/// `budget`. A file that doesn't fit stays linked by its path, as does one the open guard the
+/// layer kept refuses (#4005).
 pub(crate) fn embed_layer(mut l: Layer, budget: &mut u64) -> Layer {
     if let Some(rl) = &mut l.raster
         && rl.embedded.is_none()
         && let Some(path) = rl.path.clone()
-        && let Ok(bytes) = crate::project::read_file(Path::new(&path), *budget)
+        && let Ok(bytes) = rl.open_guard.with(|| crate::project::read_file(Path::new(&path), *budget))
     {
         *budget -= bytes.len() as u64;
         rl.file_name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string());
@@ -608,6 +609,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for notice in crate::project::label_losses::map_notices(&text, &m, true) {
                 s.notify(notice, false);
             }
+            for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
+                s.notify_loss(code, text);
+            }
             for notice in crate::project::picture_notices(&m.layers, []) {
                 s.notify_text(notice, false);
             }
@@ -688,7 +692,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     super::connections::restore_active(s);
     super::connections::resolve_project(s);
     crate::s3_connections::resolve_project_s3(s);
-    s.wait_in_place_reads();
+    s.wait_in_place_reads()?;
     super::project::say_conversion_fallbacks(s);
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
@@ -784,7 +788,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         // A project parse opens sources even though this import only takes their styles: held
         // within where the file came from first ([`Session::file_reach`]).
         super::connections::clear_active();
-        let project = Project::from_import_json_within(&text, None, s.file_reach(p));
+        let project = Project::from_import_json_within(&text, None, s.file_reach(p), false);
         super::connections::restore_active(s);
         let (mut project, named) = project.map_err(|e| not_a(e, "layer file, map file or project"))?;
         named.say(s, "the style file");
@@ -1227,16 +1231,8 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
 /// and tool classifier, including network, reserved and plugin actions, while retaining the
 /// conservative legacy prefix, verb and parameter checks. Undo/redo keep their existing behavior.
 pub(crate) fn touches_files(s: &Session, command: &str, params: &Value) -> bool {
-    use crate::policy::Effect;
     let e = s.registry.get(command).map(|spec| crate::policy::command_effects(spec, params)).unwrap_or(crate::policy::Effects::UNREVIEWED);
-    e.contains(Effect::Files)
-        || e.contains(Effect::Network)
-        || e.contains(Effect::Plugin)
-        || e.contains(Effect::Automation)
-        || e.contains(Effect::Reserved)
-        || e.contains(Effect::Replaces)
-        || e.contains(Effect::Unreviewed)
-        || crate::policy::imported_heuristic(command, params)
+    e.reaches_outside_project() || crate::policy::imported_heuristic(command, params)
 }
 
 /// Parameters without a built-in tool's output layer name, which stays in the session, so a task

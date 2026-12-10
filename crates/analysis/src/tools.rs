@@ -12,6 +12,7 @@ mod texture_shading;
 use geo::{
     Contains, ConvexHull, CoordsIter, InteriorPoint, Intersects, MultiPolygon, Orient, Relate, indexed::PreparedGeometry, orient::Direction,
 };
+use rustgis_data::loss::Note;
 use rustgis_data::overlay::{Overlay as _, union_all};
 use rustgis_data::raster::{Crs, Transformer};
 use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Measure, Value};
@@ -4706,9 +4707,20 @@ pub fn holds_coordinates(ds: &Dataset, field: usize) -> bool {
 
 /// Typed WKT retains its explicit method warning, and says a shift it gives that isn't applied; a
 /// code alone follows the compatibility policy.
-fn crs_with_compatibility_note(text: &str) -> Result<(Crs, Option<String>), String> {
+fn crs_with_compatibility_note(text: &str) -> Result<(Crs, Option<Note>), String> {
     let crs = Crs::parse(text)?;
     Ok((crs, rustgis_data::raster::wkt::typed_crs_note(text, crs)))
+}
+
+/// A note's words for a tool's `messages`, when it reports no loss ([`note_loss`] gives the one that
+/// does).
+fn note_message(note: Option<Note>) -> Option<String> {
+    note.filter(|n| n.loss.is_none()).map(|n| n.text)
+}
+
+/// A note for a tool's `losses`, when it reports a loss, with its code.
+fn note_loss(note: &Option<Note>) -> Option<rustgis_data::loss::LossMessage> {
+    note.as_ref().and_then(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text.clone() }))
 }
 
 /// Places points from X/Y fields in the requested system, or longitude/latitude when empty.
@@ -4772,7 +4784,9 @@ fn xy_table_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             text: "XY Table To Point: WGS 84 (EPSG:4326) was assumed because no coordinate system was given".into(),
         });
     }
-    messages.extend(crs_note.map(|note| format!("XY Table To Point: its coordinate system: {note}")));
+    let crs_note = crs_note.map(|note| note.prefixed("XY Table To Point: its coordinate system"));
+    losses.extend(note_loss(&crs_note));
+    messages.extend(note_message(crs_note));
     // A row without numbers had no place to lose; one whose numbers have no place in the system
     // has lost it.
     if read < total {
@@ -5422,7 +5436,10 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let (pts, beyond_note) = points_from(inp.work_crs(), crs, pts)?;
     // Too few points to go on: the error says what was left out of them.
     if pts.len() < 2 {
-        return Err(with_note(with_note("interpolation needs at least two points with values".into(), &beyond_note), &why));
+        return Err(with_note(
+            with_note("interpolation needs at least two points with values".into(), beyond_note.as_deref()),
+            why.as_deref(),
+        ));
     }
     let extent = match s(p, "extent").trim() {
         "" => {
@@ -5431,14 +5448,7 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             // Points in a row span no area: give the grid some.
             if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
         }
-        t => {
-            // Every component must parse: dropping a bad one would shift the rest.
-            let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
-            let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
-                return Err("the extent is xmin,ymin,xmax,ymax".into());
-            };
-            Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
-        }
+        t => interpolation_extent(t, crs)?,
     };
     // Defaults only when a value is not given: a bad one is refused, not replaced.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
@@ -5454,8 +5464,8 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         None => 2.0,
     };
     let name = out_name(p, format!("{}_{field}_idw", ds.name));
-    let r =
-        crate::rasterops::idw(&pts, &extent, cell, power, 0, &name, crs).map_err(|e| with_note(with_note(e, &beyond_note), &crs_note))?;
+    let r = crate::rasterops::idw(&pts, &extent, cell, power, 0, &name, crs)
+        .map_err(|e| with_note(with_note(e, beyond_note.as_deref()), crs_note.as_ref().map(Note::as_str)))?;
     let bytes = rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| e.to_string())?;
     let msg = format!("IDW Interpolation: {} × {} cells from {} points", r.width, r.height, pts.len());
     Ok(ToolResult {
@@ -5463,16 +5473,46 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .losses("IDW Interpolation", total, field, "a coordinate is not a finite number")
             .into_iter()
             .chain(beyond_note.map(projection_point_loss))
+            .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(crs_note).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
 /// The losses an interpolated raster's notes give, such as cells past the range of 32-bit floats.
 fn raster_losses(r: &rustgis_data::raster::Raster) -> Vec<rustgis_data::loss::LossMessage> {
     r.lost.iter().filter_map(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text.clone() })).collect()
+}
+
+/// Whether `e`, read in degrees, holds what degrees can't: a latitude outside -90..90, a longitude
+/// outside -360..360, or more than 360 of longitude across. Such an extent is in other units, such
+/// as metres (#4071).
+pub fn beyond_degrees(e: &Extent) -> bool {
+    e.min_y < -90.0 || e.max_y > 90.0 || e.min_x < -360.0 || e.max_x > 360.0 || e.width() > 360.0
+}
+
+/// What an extent [`beyond_degrees`] is refused with.
+pub const DEGREES_HOLD: &str = "latitude within -90..90, longitude within -360..360 and at most 360 across";
+
+/// The extent IDW Interpolation and Ordinary Kriging are given, `t` (xmin,ymin,xmax,ymax in the
+/// units of `crs`, the system the raster is made in). Every component must parse: dropping a bad
+/// one would shift the rest. In degrees, an extent [`beyond_degrees`] is refused: it was made into
+/// a grid far past the pole, every cell near the points' mean, without a word (#4071).
+fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
+    let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
+    let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
+        return Err("the extent is xmin,ymin,xmax,ymax".into());
+    };
+    let e = Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    if crs.is_geographic() && beyond_degrees(&e) {
+        return Err(format!(
+            "the extent {t} is not in degrees ({DEGREES_HOLD}), the units of the system the raster is made in ({}); if it is in metres or feet, set crs to the projected system it is in (e.g. EPSG:32618)",
+            crs.label()
+        ));
+    }
+    Ok(e)
 }
 
 /// The automatic IDW cell size: 300 cells across the extent, coarsened until every cell weighing
@@ -5558,7 +5598,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     // Points at the same place as one, so the kriging matrix isn't singular.
     let pts = merge_coincident(raw_pts)?;
     if pts.len() < 2 {
-        return Err(with_note(with_note("kriging needs at least two points with values".into(), &beyond_note), &why));
+        return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
 
     let extent = match s(p, "extent").trim() {
@@ -5567,13 +5607,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             pts.iter().for_each(|(c, _)| e.expand(*c));
             if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
         }
-        t => {
-            let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
-            let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
-                return Err("the extent is xmin,ymin,xmax,ymax".into());
-            };
-            Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
-        }
+        t => interpolation_extent(t, crs)?,
     };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
     let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize", "range"]);
@@ -5614,7 +5648,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
 
     let name = out_name(p, format!("{}_{field}_kriging", ds.name));
     let r = crate::kriging::kriging(&pts, &extent, cell, &params, neighbours, &name, crs)
-        .map_err(|e| with_note(with_note(e, &beyond_note), &crs_note))?;
+        .map_err(|e| with_note(with_note(e, beyond_note.as_deref()), crs_note.as_ref().map(Note::as_str)))?;
     let pred_bytes = rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| e.to_string())?;
     let var_bytes = rustgis_data::raster::geotiff::write(&r, 1).map_err(|e| e.to_string())?;
     let var_name = format!("{name}_variance");
@@ -5624,13 +5658,14 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             .losses("Ordinary Kriging", total, field, "a coordinate (or, for a line or polygon, its centre) is not a finite number")
             .into_iter()
             .chain(beyond_note.map(projection_point_loss))
+            .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![
             OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
             OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
         ]),
-        messages: std::iter::once(msg).chain(crs_note).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
@@ -5815,14 +5850,14 @@ pub fn layer_raster_crs(crs: Option<Crs>) -> Option<Result<Crs, String>> {
 /// longitude/latitude take it so; the interpolations and Kernel Density, in a run in a layer's own
 /// projected system, take that one ([`raster_crs_in`]). The note says what the run used where that
 /// could surprise: the system it took from the layer, or the compatibility note on the one given.
-pub fn raster_crs(ds: &Dataset, p: &Json, tool: &str) -> Result<(Crs, Option<String>), String> {
+pub fn raster_crs(ds: &Dataset, p: &Json, tool: &str) -> Result<(Crs, Option<Note>), String> {
     raster_crs_of(ds.crs, "was read in", &ds.name, p, tool)
 }
 
 /// [`raster_crs`] for a run in `work` ([`Inputs::work_crs`]): a layer held in its own projected
 /// system makes its grid there unless `p` names another; one in degrees, or with no system, makes
 /// it in `project`, the project's system ([`Inputs::project_crs`]), when that is projected.
-pub fn raster_crs_in(ds: &Dataset, work: Crs, project: Option<Crs>, p: &Json, tool: &str) -> Result<(Crs, Option<String>), String> {
+pub fn raster_crs_in(ds: &Dataset, work: Crs, project: Option<Crs>, p: &Json, tool: &str) -> Result<(Crs, Option<Note>), String> {
     if work != Crs::LonLat {
         return raster_crs_of(Some(work), "is held in", &ds.name, p, tool);
     }
@@ -5833,7 +5868,7 @@ pub fn raster_crs_in(ds: &Dataset, work: Crs, project: Option<Crs>, p: &Json, to
             ds.name,
             if ds.crs.is_some() { "is in degrees" } else { "has no coordinate system" },
         );
-        return Ok((c, Some(note)));
+        return Ok((c, Some(Note::plain(note))));
     }
     raster_crs_of(ds.crs, "was read in", &ds.name, p, tool)
 }
@@ -5850,7 +5885,7 @@ fn project_raster_crs(layer_crs: Option<Crs>, project: Option<Crs>, p: &Json) ->
 }
 
 /// [`raster_crs`] for a layer named `name` that `how` ("was read in", "is held in") `layer_crs`.
-fn raster_crs_of(layer_crs: Option<Crs>, how: &str, name: &str, p: &Json, tool: &str) -> Result<(Crs, Option<String>), String> {
+fn raster_crs_of(layer_crs: Option<Crs>, how: &str, name: &str, p: &Json, tool: &str) -> Result<(Crs, Option<Note>), String> {
     if p.get("crs").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return Err("crs must be text".into());
     }
@@ -5860,34 +5895,38 @@ fn raster_crs_of(layer_crs: Option<Crs>, how: &str, name: &str, p: &Json, tool: 
             // project to: degrees, as before, and said why.
             Some(Err(why)) => (
                 Crs::LonLat,
-                Some(format!(
+                Some(Note::plain(format!(
                     "{tool}: made in degrees of longitude and latitude, though {name} {how} {why}; give a projected crs to make it in metres or feet"
-                )),
+                ))),
             ),
             Some(Ok(c)) => (
                 c,
-                Some(format!(
+                Some(Note::plain(format!(
                     "{tool}: made in {}, the coordinate system {name} {how}, with its units for the extent and sizes; set crs to EPSG:4326 to make it in degrees",
                     c.label()
-                )),
+                ))),
             ),
             None => (Crs::LonLat, None),
         }),
-        // Asked for by name: degrees, with nothing to say.
-        text if Crs::parse(text).is_ok_and(|c| c == Crs::LonLat) => Ok((Crs::LonLat, None)),
+        // Asked for: degrees, with what its definition says (a grid it names that isn't applied).
+        text if Crs::parse(text).is_ok_and(|c| c == Crs::LonLat) => Ok((
+            Crs::LonLat,
+            rustgis_data::raster::wkt::typed_crs_note(text, Crs::LonLat)
+                .map(|note| note.prefixed(&format!("{tool}: its coordinate system"))),
+        )),
         text => {
             let (crs, note) = projected_crs(text).map_err(|e| match Crs::parse(text) {
                 Ok(c) if c.is_geographic() => format!("{e}; EPSG:4326 makes it in degrees"),
                 _ => e,
             })?;
-            Ok((crs, note.map(|note| format!("{tool}: its coordinate system: {note}"))))
+            Ok((crs, note.map(|note| note.prefixed(&format!("{tool}: its coordinate system")))))
         }
     }
 }
 
 /// The projected coordinate system `text` names, and its compatibility note, or an error for one
 /// in degrees: a raster's cells are measured in a projected system's units.
-pub fn projected_crs(text: &str) -> Result<(Crs, Option<String>), String> {
+pub fn projected_crs(text: &str) -> Result<(Crs, Option<Note>), String> {
     let (crs, note) = crs_with_compatibility_note(text)?;
     if crs.is_geocentric() {
         return Err("crs must be a projected coordinate system, not a geocentric one (X, Y and Z from the Earth's centre)".into());
@@ -6058,7 +6097,7 @@ impl ToGrid {
 /// degrees is told, not answered in metres without a word (#1743). An `extent` that holds none of
 /// `pts` is said too, with how to ask for degrees; it isn't refused, as one in the system's units
 /// may lie away from the points and still be interpolated.
-pub fn in_its_units(p: &Json, crs: Crs, note: Option<String>, extent: &Extent, pts: &[(Coord, f64)], keys: &[&str]) -> Option<String> {
+pub fn in_its_units(p: &Json, crs: Crs, note: Option<Note>, extent: &Extent, pts: &[(Coord, f64)], keys: &[&str]) -> Option<Note> {
     let note = note?;
     if crs == Crs::LonLat || !s(p, "crs").trim().is_empty() {
         return Some(note);
@@ -6074,11 +6113,11 @@ pub fn in_its_units(p: &Json, crs: Crs, note: Option<String>, extent: &Extent, p
     // With no points left (the system holds none), the run's own error says why.
     let outside = given.contains(&"extent") && !pts.is_empty() && !pts.iter().any(|(c, _)| extent.contains(*c));
     let outside = if outside { "; the extent holds none of the points: if it is in degrees, set crs to EPSG:4326" } else { "" };
-    Some(format!("{note} ({} as given, in its units{outside})", given.join(", ")))
+    Some(note.map_text(|note| format!("{note} ({} as given, in its units{outside})", given.join(", "))))
 }
 
 /// `e` with `note` after it, when there is one: what was left out can be why a run failed.
-fn with_note(e: String, note: &Option<String>) -> String {
+fn with_note(e: String, note: Option<&str>) -> String {
     match note {
         Some(n) => format!("{e} ({n})"),
         None => e,
@@ -6146,7 +6185,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         crs_with_compatibility_note(crs_text)?
     } else if let Some(c) = project_raster_crs(layer_crs, inp.project_crs(), p) {
         let how = if layer_crs.is_some() { "is in degrees" } else { "has no coordinate system" };
-        (c, Some(format!("made in {}, the project's coordinate system, as '{}' {how}", c.label(), ds.name)))
+        (c, Some(Note::plain(format!("made in {}, the project's coordinate system, as '{}' {how}", c.label(), ds.name))))
     } else if let Some(c) = layer_crs {
         (c, None)
     } else {
@@ -6346,14 +6385,16 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         code: rustgis_data::loss::LossCode::DroppedFeature,
         text: format!("Kernel Density: {dropped} feature(s) left out: no point geometry, no finite coordinate, or no weight"),
     });
+    let crs_note = crs_note.map(|note| note.prefixed("Kernel Density: its coordinate system"));
     Ok(ToolResult {
         losses: dropped_loss
             .into_iter()
             .chain(beyond_note.into_iter().chain(non_finite_note).map(projection_point_loss))
+            .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(crs_note.map(|note| format!("Kernel Density: its coordinate system: {note}"))).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
@@ -9579,7 +9620,7 @@ mod tests {
         }
         fn raster(&self, layer: &str) -> Option<crate::RasterInput<'_>> {
             let r = self.rasters.get(layer)?;
-            Some(crate::RasterInput { raster: r, path: None, embedded: None })
+            Some(crate::RasterInput { raster: r, path: None, embedded: None, header_only: false })
         }
     }
 
@@ -13104,6 +13145,40 @@ mod tests {
         assert!(many >= few + 2, "{few} looks over 2 features, {many} over {}", 2 * LOOK_EVERY + 1);
     }
 
+    /// A coordinate system whose definition names a grid that isn't applied (UTM zone 17N on NAD 27,
+    /// bound to WGS 84 by NTv2 `conus`, as PROJ 9.8.1 writes it) is said in the tool's `losses`,
+    /// coded; the same system without the grid says nothing. IDW takes its system through
+    /// `raster_crs_in`, `projected_crs` and `in_its_units` to `note_loss`, as Kriging does, and
+    /// Kernel Density and XY Table To Point take the same note to `note_loss` more directly.
+    #[test]
+    fn a_tools_coordinate_system_with_an_unapplied_grid_is_a_coded_loss() {
+        const BOUND: &str = r#"BOUNDCRS[SOURCECRS[PROJCRS["unknown",BASEGEOGCRS["unknown",DATUM["North American Datum 1927",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]],ID["EPSG",6267]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],CONVERSION["UTM zone 17N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",-81,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]],ID["EPSG",16017]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1,ID["EPSG",9001]]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1,ID["EPSG",9001]]]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["unknown to WGS84",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#;
+        let source = BOUND.split_once("SOURCECRS[").and_then(|(_, rest)| rest.split_once("],TARGETCRS[")).unwrap().0;
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (i, (x, y)) in [(-81.0, 43.0), (-80.99, 43.0), (-81.0, 43.01), (-80.99, 43.01)].into_iter().enumerate() {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(i as f64)]);
+        }
+        let m = Map(HashMap::from([("pts".to_string(), pts)]));
+        let coded = |crs: &str, cell: f64| {
+            let p = serde_json::json!({"input": "pts", "field": "v", "pixelSize": cell, "crs": crs});
+            let r = crate::run("idwInterpolation", &m, &p).unwrap_or_else(|e| panic!("{e}"));
+            r.losses.iter().filter(|l| l.code == rustgis_data::loss::LossCode::ApproximatedTransformation).count()
+        };
+        assert_eq!(coded(BOUND, 100.0), 1);
+        assert_eq!(coded(source, 100.0), 0);
+        // WGS 84 bound by a grid, which makes the grid in degrees: said too; WGS 84 by its code isn't.
+        let (geog_start, geog_end) =
+            (BOUND.find("TARGETCRS[").unwrap() + "TARGETCRS[".len(), BOUND.find("],ABRIDGEDTRANSFORMATION").unwrap());
+        let wgs84 = &BOUND[geog_start..geog_end];
+        let on_wgs84 = format!(
+            "BOUNDCRS[SOURCECRS[{wgs84}],TARGETCRS[{wgs84}],ABRIDGEDTRANSFORMATION{}",
+            &BOUND[geog_end + ",ABRIDGEDTRANSFORMATION".len() + 1..]
+        );
+        assert_eq!(rustgis_data::raster::Crs::parse(&on_wgs84), Ok(Crs::LonLat), "{on_wgs84}");
+        assert_eq!(coded(&on_wgs84, 0.001), 1);
+        assert_eq!(coded("EPSG:4326", 0.001), 0);
+    }
+
     #[test]
     fn idw_interpolation_writes_a_raster() {
         let m = inputs();
@@ -13263,6 +13338,64 @@ mod tests {
                 r.losses
             );
             assert!(!r.messages.iter().any(|m| m.contains("was read in")), "{tool}: {:?}", r.messages);
+        }
+    }
+
+    /// #4071: points in degrees given an extent in metres without `crs` are refused, with the
+    /// system to set, rather than made into a raster on the North Pole holding their mean. The
+    /// same extent with that `crs`, and an extent in degrees, are made.
+    #[test]
+    fn an_extent_past_what_degrees_hold_is_refused_and_names_crs() {
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (x, y, v) in [(-43.94, -19.92, 6.0), (-42.54, -19.47, 9.0), (-46.87, -17.22, 16.0), (-43.62, -19.71, 33.0)] {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(v)]);
+        }
+        pts.crs = Some(Crs::LonLat);
+        let m = Map(HashMap::from([("pts".to_string(), pts)]));
+        let raster = |tool: &str, p: &serde_json::Value| {
+            let r = crate::run(tool, &m, p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
+            let Output::Layers(out) = r.output else { panic!("{tool}: expected layers") };
+            let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{tool}: expected a raster") };
+            rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}"))
+        };
+        for tool in ["idwInterpolation", "kriging"] {
+            // IDW stays within the inputs' values; kriging's weights may reach a little past them.
+            let (least, most) = if tool == "kriging" { (0.0, 40.0) } else { (6.0, 33.0) };
+            let spread = |g: &rustgis_data::raster::Raster| {
+                let d = &g.bands[0].data;
+                let (lo, hi) = d.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+                assert!(lo >= least && hi <= most, "{tool}: {lo}..{hi}");
+                hi - lo
+            };
+            // The issue's run, with 10 km cells to keep the test quick.
+            let metres = serde_json::json!({"input": "pts", "field": "v", "extent": "5303000,7394000,6526000,8424000", "pixelSize": 10000});
+            let refusal = "the extent 5303000,7394000,6526000,8424000 is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across), the units of the system the raster is made in (EPSG:4326); if it is in metres or feet, set crs to the projected system it is in (e.g. EPSG:32618)";
+            assert_eq!(crate::run(tool, &m, &metres).err().as_deref(), Some(refusal), "{tool}");
+            // So is it with degrees asked for.
+            let mut in_degrees = metres.clone();
+            in_degrees["crs"] = "EPSG:4326".into();
+            assert_eq!(crate::run(tool, &m, &in_degrees).err().as_deref(), Some(refusal), "{tool}: EPSG:4326");
+            let mut in_5880 = metres.clone();
+            in_5880["crs"] = "EPSG:5880".into();
+            let g = raster(tool, &in_5880);
+            assert_eq!((g.crs, g.width, g.height), (Crs::Epsg(5880), 123, 103), "{tool}");
+            assert!(spread(&g) > 1.0, "{tool}: the cells differ");
+            // An extent in degrees is made in degrees, as it was.
+            let g = raster(tool, &serde_json::json!({"input": "pts", "field": "v", "extent": "-47,-20.5,-42,-17", "pixelSize": 0.1}));
+            assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 50, 35), "{tool}");
+            assert!(spread(&g) > 1.0, "{tool}: the cells differ");
+            // The edges: the whole world, and a turn of longitude reaching a turn from Greenwich,
+            // are degrees; half a degree past a pole, past a turn from Greenwich, or wider than a
+            // turn is not.
+            for ok in ["-180,-90,180,90", "-360,-20,0,-17", "0,-20,360,-17"] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": ok, "pixelSize": 10});
+                assert_eq!(raster(tool, &p).crs, Crs::LonLat, "{tool}: {ok}");
+            }
+            for bad in ["-47,-20.5,-42,90.5", "-47,-90.5,-42,-17", "-360.5,-20,-42,-17", "-47,-20,360.5,-17", "-180.5,-20,180,-17"] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": bad, "pixelSize": 10});
+                let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+                assert!(e.starts_with(&format!("the extent {bad} is not in degrees")), "{tool}: {bad}: {e}");
+            }
         }
     }
 

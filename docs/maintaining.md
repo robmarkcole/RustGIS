@@ -119,6 +119,8 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `terrain-block-walls-top` (the band along the top of its walls from a second layer),
 `layer-raster-mask` (a layer masked by a raster's values, stored as `raster_mask` or set by a saved
 `layer.mask` step whose `"mask"` is an object),
+`layer-shadow` (a vector layer's drop shadow, stored as `shadow` or set by a saved `layer.shadow` step),
+`layer-glow` (a vector layer's outer glow, stored as `glow` or set by a saved `layer.glow` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
@@ -147,8 +149,13 @@ settings, where 0 and `null` are one light),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
+`raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
+applied, stored as `scaled`, which an older reader would read as stored and save without; or a
+GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
+`shared-item-remote` (a shared item published to a server, such as a GeoLens dataset, whose
+`remote` holds the dataset key every publish of it sends, which an older reader would save without),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -251,6 +258,10 @@ would place and save every label, or run the step without it.
 A label class stacking (`labels.placement` with `"stack": true`) requires `label-stack`, in a layer,
 a saved style or a saved `labels.placement` step: an older reader would keep its labels on one line
 and save the layer again without the setting, or run the step without it.
+
+A label class with a minimum size (`labels.placement` with a `minSize`) requires `label-shrink`, in
+a layer, a saved style or a saved `labels.placement` step: an older reader would leave out the labels
+that don't fit at their size and save the layer again without the setting, or run the step without it.
 
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
@@ -425,6 +436,12 @@ Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 saving it again without (#3722). Saved commands require it as for a scale bar's halo, and a saved
 `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout element anchored to a place on a map frame (`anchor` on the element) require
+`layout-element-anchor`, so an older reader refuses them instead of drawing the element at the box
+it was saved with, which the map no longer shows it at (#3925). Saved commands require it as for a
+scale bar's halo, and a saved `layout.update` that gives an anchor does too (`null` doesn't), as it
+does for a background.
+
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
 saving it again without. Saved commands require it as for a scale bar's halo, and a saved
@@ -435,6 +452,23 @@ then) require `layout-grid-halo`, so an older reader refuses them instead of dra
 white border and saving the grid again without. A saved `layout.addElement` for a grid, and a
 saved `layout.update` or `layout.publication` with a `"grid"` object, require it when they give
 `halo`, `haloColor` or `haloWidth`.
+
+Projects with a map frame whose grid writes its labels outside the frame (`label_position`,
+written only then, and required even with the grid's labels off) require
+`layout-grid-labels-outside`, so an older reader refuses them instead
+of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
+grid (unless it turns the grid off), a saved `layout.update` with a `"grid"` object, and a saved
+script with either, require it when they give `"labelPosition": "outside"`; a saved
+`layout.import` or `report.existingTemplate` requires it when the layout text it carries inline
+holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
+brings in requires the capability once it is in the project.
+
+Projects with a map frame whose grid has a step across of its own (`step_y`, written only then)
+require `layout-grid-step-y`, so an older reader refuses them instead of drawing one step both ways
+and saving the grid again without it (#4019). A saved `layout.addElement` for a grid, and a saved
+`layout.update` or `layout.publication` with a `"grid"` object, require it when they give `stepY`
+(`null` doesn't); a saved `layout.import` or `report.existingTemplate` requires it when the layout
+text it carries inline holds `"step_y"`.
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
@@ -489,6 +523,13 @@ layer's labels and saving the legend again without its own (#3187). Saved `layou
 `layout.update` commands whose `classLabels` give a text require it too; `null`, a blank text and
 an empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that leaves a class out (`hidden_classes` on a legend element) require
+`layout-legend-hidden-classes`, so an older reader refuses them instead of listing every class
+and saving the legend again without them (#3735). Saved `layout.addElement` and `layout.update`
+commands whose `hiddenClasses` name a class require it too; `null`, an empty list and an empty
+object need nothing. A saved `layout.import` whose `text` has such a legend requires it as well,
+and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that has a subtitle (`subtitle` on a legend element) require
 `layout-legend-subtitle`, so an older reader refuses them instead of drawing no subtitle and

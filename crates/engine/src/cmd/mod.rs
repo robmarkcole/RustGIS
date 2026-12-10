@@ -23,7 +23,9 @@ pub mod extensions;
 pub mod field;
 pub(crate) mod field_changes;
 pub mod geocode;
+pub mod geolens;
 pub mod geolibre;
+pub mod given_paths;
 pub mod gp;
 pub mod gpkg;
 pub mod graphics;
@@ -78,6 +80,9 @@ pub mod whole;
 pub mod workflows;
 pub mod workspace;
 pub mod zarr;
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -135,6 +140,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(plugins::commands());
     v.extend(extensions::commands());
     v.extend(sharing::commands());
+    v.extend(geolens::commands());
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
@@ -150,12 +156,27 @@ pub fn all() -> Vec<CommandSpec> {
     v
 }
 
+/// Looks up a built-in command by id without a session.
+pub fn spec(id: &str) -> Option<&'static CommandSpec> {
+    static SPECS: OnceLock<HashMap<&'static str, CommandSpec>> = OnceLock::new();
+    SPECS
+        .get_or_init(|| {
+            let commands = all();
+            let mut by_id = HashMap::with_capacity(commands.len());
+            for command in commands {
+                by_id.entry(command.id).or_insert(command);
+            }
+            by_id
+        })
+        .get(id)
+}
+
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT
 /// gives that isn't applied.
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
     let crs = rustgis_data::raster::Crs::parse(text)?;
     if let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs) {
-        s.warn(format!("crs: {note}"));
+        s.say_warning(note.prefixed("crs"));
     }
     Ok(crs)
 }
@@ -192,7 +213,7 @@ pub(crate) fn say_crs_note(s: &mut Session, text: &str) {
     if let Ok(crs) = rustgis_data::raster::Crs::parse(text)
         && let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs)
     {
-        s.warn(format!("crs: {note}"));
+        s.say_warning(note.prefixed("crs"));
     }
 }
 
@@ -400,6 +421,22 @@ pub fn bool_value(v: &Value) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+/// The true/false keys a download request carries to how it is read: a service's features, a
+/// coverage, and an anonymous read. Each is read with [`read_flag`], and a queued request keeps
+/// them as JSON booleans, so text such as `"true"` means what `true` does all the way through.
+pub const READ_FLAGS: [&str; 3] = ["service", "coverage", "anonymous"];
+
+/// One of [`READ_FLAGS`] in `p`, as [`bool_value`] reads it: `"true"` as text counts as `true` does.
+pub fn read_flag(p: &Value, key: &str) -> bool {
+    p.get(key).and_then(bool_value) == Some(true)
+}
+
+/// Whether parameters ask for an anonymous read ([`read_flag`]). Everything that reads the key
+/// decides with this, so no path attaches a stored login to a read asked anonymously.
+pub fn asks_anonymous(p: &Value) -> bool {
+    read_flag(p, "anonymous")
 }
 
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
@@ -659,6 +696,24 @@ pub(crate) struct Selection {
     pub names_changed: bool,
 }
 
+/// Why a resolver couldn't list the files an operation reads or writes ([`Inputs::file_places`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Unlisted {
+    /// Nothing more is known.
+    #[default]
+    Unknown,
+    /// Add Data may read a QGIS style beside `path`; with `"qgisStyle": false` it reads `files`.
+    Style { path: std::path::PathBuf, files: Option<Vec<std::path::PathBuf>> },
+    /// A save would replace this existing file, which isn't the open project's.
+    Replaces(std::path::PathBuf),
+    /// This file couldn't be checked against the open project's (an error other than not found).
+    Unchecked(std::path::PathBuf),
+    /// The call itself is refused, for this reason.
+    Refused(String),
+    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    LargeFolder(std::path::PathBuf),
+}
+
 /// Pure references selected by an executor, before it loads data or changes the session.
 /// Stored selector state is private equality data; output roles are not consulted here.
 pub(crate) struct Inputs {
@@ -672,6 +727,10 @@ pub(crate) struct Inputs {
     pub review_places: Vec<String>,
     /// Complete local file inputs and outputs for Full access. Unknown or partial bindings are `None`.
     pub file_places: Option<Vec<std::path::PathBuf>>,
+    /// The file the call names, when it names one: Full access checks it whether or not it's there.
+    pub file_given: Option<std::path::PathBuf>,
+    /// Why `file_places` is `None`, when the resolver knows: the policy's refusal says so.
+    pub unlisted: Unlisted,
     /// This owner actually selected the ordinary active/default layer.
     pub uses_default: bool,
 }
@@ -687,6 +746,8 @@ impl Inputs {
             unresolved: false,
             review_places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: Unlisted::Unknown,
             uses_default: false,
         }
     }
@@ -741,6 +802,8 @@ impl Inputs {
             unresolved: false,
             review_places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: Unlisted::Unknown,
             uses_default: !matches!(p.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))),
         })
     }
@@ -765,6 +828,10 @@ impl Inputs {
             ours.extend(theirs);
             ours
         });
+        self.file_given = self.file_given.take().or(other.file_given);
+        if self.unlisted == Unlisted::Unknown {
+            self.unlisted = other.unlisted;
+        }
         self.uses_default |= other.uses_default;
         if !other.state.is_null() {
             self.state = if self.state.is_null() { other.state } else { serde_json::json!([self.state, other.state]) };

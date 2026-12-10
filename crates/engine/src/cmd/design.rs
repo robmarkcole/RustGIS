@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{b, f, need_feature_layer, ps};
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 mod shared_vertex;
 mod sketch;
@@ -88,7 +88,7 @@ pub struct EditCounts {
 }
 
 /// Whether a retained display expression reads area; stale field references do not count.
-fn has_area_display(l: &rustgis_map::Layer) -> bool {
+pub(crate) fn has_area_display(l: &rustgis_map::Layer) -> bool {
     let uses_area =
         |text: &str| rustgis_data::query::parse_fields(text, &l.dataset).is_ok_and(|expr| rustgis_data::query::uses_area(&expr));
     let by = &l.symbol_by;
@@ -170,8 +170,30 @@ pub(crate) fn need_editable_selection_or_table(s: &Session) -> Option<&'static s
     need_editable_selection(s)
 }
 
+/// [`need_editable_selection_or_table`], or only graphics are selected: graphics are annotations,
+/// which `graphics.style` and `graphics.edit` change with editing off, so Delete removes them too.
+/// A selection that holds any other layer's features, or a graphics layer with a data design (an
+/// archive, say), still needs editing.
+pub(crate) fn need_editable_selection_or_graphics(s: &Session) -> Option<&'static str> {
+    // Not for a standalone table's rows, which are no graphics: they keep asking for editing.
+    let only_graphics = s.condition_table.is_none()
+        && s.map().selection_count() > 0
+        && s.map().layers.iter().all(|l| l.selection.is_empty() || deletes_without_editing(l));
+    if only_graphics { None } else { need_editable_selection_or_table(s) }
+}
+
+/// Whether a layer's features are deleted with editing off: a graphics layer with no data design.
+/// [`apply`] keeps a deleted row in the layer's archive and checks its constraints, which a layer
+/// with a design needs editing for.
+pub(crate) fn deletes_without_editing(l: &rustgis_map::Layer) -> bool {
+    l.graphics && l.design.is_empty()
+}
+
 /// Most edits an archive keeps.
 const MAX_ARCHIVE: usize = 100_000;
+
+/// Most combinations a contingent value set holds.
+const MAX_COMBOS: usize = 100_000;
 
 fn now() -> f64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -459,6 +481,9 @@ fn apply_core<B: AsPrior>(
             );
         }
     }
+    if let Some(samples) = &samples {
+        crate::cmd::raster::say_scaled(s, &samples.name, samples.scaled, false);
+    }
     if let Some(samples) = samples
         && samples.rounded > 0
     {
@@ -702,6 +727,7 @@ pub fn commands() -> Vec<C> {
             set.enabled = b(p, "on").unwrap_or(!set.enabled);
             Ok(json!({"enabled": set.enabled}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .params(r#"{"on"?: bool}"#),
         C::new("edit.settings", "Editing Settings", "Edit › Manage Edits", |s, p| {
             let set = &mut s.map_mut().editing.settings;
@@ -890,7 +916,9 @@ pub fn commands() -> Vec<C> {
         C::new("edit.trace", "Trace Edge Path", "Edit › Features", sketch::trace).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
             r#"{"from": [lon, lat], "to": [lon, lat], "layer"?, "row"?: number (else the nearest edge within the tolerance), "tolerancePx"?: number (default: the snapping tolerance); returns fromOffM and toOffM: Web Mercator metres, or metres of the grid of a layer held in a projected system}"#,
         ),
-        C::new("edit.traverse", "Traverse", "Edit › Features › Modify", traverse).inputs(new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable).params(
+        C::new("edit.traverse", "Traverse", "Edit › Features › Modify", traverse).inputs(new_feature_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_editable)
+            .read_ahead("Read Surface Elevation", true, super::reads::surface_ahead)
+            .params(
             r#"{"layer"?, "start": [lon, lat], "units"?: "Meters" (default)|"Feet"|"Kilometers"|"Miles", "legs": [{"distance": number, "bearing": degrees from north}]} (closed in a polygon layer, open in a line layer)"#,
         ),
         C::new("edit.tools", "Editor Tools", "Edit › Tools", |s, _| {
@@ -933,10 +961,15 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"on"?: bool, "scale"?: factor, "rotation"?: degrees}"#),
         // Topology.
-        C::new("topology.rules", "Topology Options", "Edit › Manage Edits", topology_rules).inputs(topology_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
+        C::new("topology.rules", "Topology Options", "Edit › Manage Edits", topology_rules).inputs(topology_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .params(
             r#"{"add"?: {"rule": "mustNotOverlap"|"mustNotHaveGaps"|"mustNotSelfIntersect"|"mustNotHaveDangles"|"mustBeCoveredBy", "layer": layer, "by"?: polygon layer}, "remove"?: index, "clear"?: bool}"#,
         ),
-        C::new("topology.validate", "Error Inspector", "Edit › Manage Edits", topology_validate).inputs(validation_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"toleranceM"?: metres (dangles)}"#),
+        C::new("topology.validate", "Error Inspector", "Edit › Manage Edits", topology_validate).inputs(validation_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .read_ahead("Error Inspector", true, |s, p, _| Ok(topology_ahead(s, p).into()))
+            .params(r#"{"toleranceM"?: metres (dangles)}"#),
     ]
 }
 
@@ -2639,12 +2672,13 @@ fn contingent(s: &mut Session, p: &Json) -> CmdResult {
     if fields.len() < 2 {
         return Err("contingent values relate two or more fields".into());
     }
-    let combos: Vec<Vec<Value>> = p
-        .get("combos")
-        .and_then(Json::as_array)
-        .ok_or("combos is required")?
+    let combos = p.get("combos").and_then(Json::as_array).ok_or("combos is required")?;
+    // Refused rather than cut: a set missing combinations would reject valid edits.
+    if combos.len() > MAX_COMBOS {
+        return Err(format!("contingent values hold at most {MAX_COMBOS} combinations, not {}", combos.len()));
+    }
+    let combos: Vec<Vec<Value>> = combos
         .iter()
-        .take(100_000)
         .map(|c| {
             let vals = c.as_array().filter(|a| a.len() == fields.len()).ok_or("each combination has one value per field")?;
             // A value its field can't hold as given is refused, not cut to another.

@@ -86,6 +86,10 @@ pub(crate) struct Frame {
     pub alone: bool,
     pub map: MapLook,
     pub view: View,
+    /// Source tile detail can differ at the same preview resolution.
+    pub tile_detail: f32,
+    /// A scope fixes source detail even when a reprojection mosaic reduces its pixel density.
+    pub scoped_tile_detail: bool,
     pub style_env: Env,
     pub label_env: Env,
     /// [`rustgis_tiles::cache::generation`]: a tile arrived, on a map with tile layers or terrain
@@ -119,6 +123,8 @@ impl Frame {
             && a.width.to_bits() == b.width.to_bits()
             && a.height.to_bits() == b.height.to_bits()
             && a.pixels_per_point.to_bits() == b.pixels_per_point.to_bits()
+            && self.tile_detail.to_bits() == other.tile_detail.to_bits()
+            && self.scoped_tile_detail == other.scoped_tile_detail
             && a.camera == b.camera
             && a.sky == b.sky
             && self.style_env == other.style_env
@@ -567,6 +573,51 @@ mod tests {
     }
 
     #[test]
+    fn scoped_tile_detail_does_not_reuse_an_unscoped_mosaic() {
+        let (mut map, mut view, _, above) = map();
+        map.set_projection(rustgis_map::Projection::Custom("EPSG:32638".into()));
+        view.camera.center = map.to_map(Coord::new(45.0, 0.0)).unwrap();
+        view.camera.res = 0.75;
+        // Wider than the 2048-pixel mosaic cap, while keeping the regression small.
+        view.width = 1100.0;
+        view.height = 20.0;
+        view.pixels_per_point = 2.0;
+        crate::tiles::tests::serve();
+        let mut tiles = rustgis_map::TileLayer::new("Detail", rustgis_map::TileKind::Raster, "https://mosaic-detail.test/{z}/{x}/{y}.png");
+        tiles.max_zoom = 19;
+        map.tiles.push(tiles);
+        // Complete draws bypass frame checkpoints and load both source levels first.
+        for display in [1.0, 2.0] {
+            rustgis_tiles::template::with_display_scale(display, || {
+                crate::render_complete(&mut map, &view).unwrap();
+            });
+        }
+        let mut started = None;
+        for drag in 0..50u8 {
+            let before = rustgis_tiles::cache::generation();
+            for step in 0..4u8 {
+                let layer = map.layer_mut(above).unwrap();
+                layer.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(drag, 40, 100 + step), ..layer.symbol(0) });
+                started = draw(&mut map, &view);
+            }
+            if rustgis_tiles::cache::generation() == before {
+                break;
+            }
+        }
+        assert_eq!(started, Some(1), "could not establish an unscoped checkpoint while the tile cache was changing");
+        let center = |map: &mut Map| {
+            let output = render(map, &view).unwrap();
+            let p = output.pixmap.pixel(1100, 20).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        assert_eq!(center(&mut map), [220, 20, 20], "the capped local mosaic uses zoom 18");
+        rustgis_tiles::template::with_display_scale(2.0, || {
+            draw(&mut map, &view);
+            assert_eq!(center(&mut map), [20, 20, 220], "the scoped draw must use zoom 19");
+        });
+    }
+
+    #[test]
     fn a_frame_draws_from_its_first_changed_layer() {
         let (mut map, view, below, above) = map();
         assert_eq!(draw(&mut map, &view), Some(0), "the first frame draws everything");
@@ -693,6 +744,178 @@ mod tests {
         set(&mut map, 70.0);
         draw(&mut map, &view);
         assert!(!RECOMBINED.get(), "a layer showing a selection is drawn");
+    }
+
+    /// A layer drawn without its drop shadow, as the pictures the shadow needs couldn't be had,
+    /// isn't kept so: once they can be, the next frame draws the layer again with its shadow
+    /// (#3734).
+    #[test]
+    fn a_layer_drawn_without_its_shadow_is_not_kept_so() {
+        let (mut map, view, squares, _) = map();
+        let set = |map: &mut Map, t: f32| {
+            map.layer_mut(squares).map(|l| {
+                l.transparency = t;
+                l.shadow = Some(rustgis_map::effects::DropShadow::default());
+            })
+        };
+        crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+        for t in [20.0, 30.0] {
+            set(&mut map, t);
+            draw(&mut map, &view);
+        }
+        crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+        let left_out = "squares: its drop shadow isn't drawn, as there isn't memory for the pictures it is cast with; a smaller export or view may draw it";
+        assert_eq!(said, [(Some(rustgis_data::loss::LossCode::DroppedEffect), left_out.to_string())]);
+        // Each frame drawn from a kept picture is checked against one drawn whole.
+        set(&mut map, 40.0);
+        draw(&mut map, &view);
+        assert!(!RECOMBINED.get(), "the layer without its shadow was kept");
+        set(&mut map, 50.0);
+        draw(&mut map, &view);
+        assert!(RECOMBINED.get(), "with its shadow, it is kept");
+        // And the frame shows the shadow.
+        let shadowed = render(&mut map, &view).expect("drawn");
+        let mut plain = map.clone();
+        if let Some(l) = plain.layer_mut(squares) {
+            l.shadow = None;
+        }
+        assert!(shadowed.pixmap.data() != render(&mut plain, &view).expect("drawn").pixmap.data(), "no shadow drawn");
+    }
+
+    /// A heat map drawn without the shadow of its heat past the map's edge, as its grid over the
+    /// pad couldn't be had, isn't kept so: the next frame draws it whole; once the grid fits, it
+    /// is kept (#4047).
+    #[test]
+    fn heat_drawn_without_its_shadow_past_the_edge_is_not_kept_so() {
+        use rustgis_map::effects::{Aggregation, DropShadow, HeatMap};
+        let (mut map, view, _, _) = map();
+        // Three points 15 pixels past the view's right edge, on its middle row.
+        let mut heat = Dataset::new("heat", GeometryType::Point, Vec::new());
+        for _ in 0..3 {
+            heat.push(Some(Geometry::Point(Coord::new(0.04 + 115.0 * 12.0 / 111_319.49, 0.025))), Vec::new());
+        }
+        let points = map.add_dataset(heat);
+        let set = |map: &mut Map, t: f32| {
+            map.layer_mut(points).map(|l| {
+                l.transparency = t;
+                l.aggregation = Some(Aggregation { heat: Some(HeatMap::default()), ..Aggregation::bins(true, 24.0) });
+                l.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, ..DropShadow::default() });
+            })
+        };
+        // Room for the pad's pixels, not for its heat grid's cells.
+        crate::shadow::PAD_LIMIT.with(|l| l.set(Some(10_000)));
+        for t in [20.0, 30.0] {
+            set(&mut map, t);
+            draw(&mut map, &view);
+        }
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+        let short = "heat: its heat just past the map's edge casts no drop shadow, as there isn't memory for it; a smaller export or view may draw it";
+        assert!(said.iter().any(|s| *s == (Some(rustgis_data::loss::LossCode::DroppedEffect), short.to_string())), "{said:?}");
+        set(&mut map, 40.0);
+        draw(&mut map, &view);
+        crate::shadow::PAD_LIMIT.with(|l| l.set(None));
+        assert!(!RECOMBINED.get(), "the heat without its shadow past the edge was kept");
+        crate::approximations::take();
+        // With room for its grid, it is kept: a later frame is drawn from it.
+        for t in [50.0, 60.0, 70.0] {
+            set(&mut map, t);
+            draw(&mut map, &view);
+        }
+        assert!(RECOMBINED.get(), "with room for its grid, it is kept");
+    }
+
+    /// A layer with a line whose marks weren't all drawn, past what a stroke draws, isn't kept
+    /// so: a frame drawn from the kept layer wouldn't say it. With all its marks drawn, it is
+    /// kept (#4079).
+    #[test]
+    fn a_layer_with_marks_left_out_is_not_kept_so() {
+        use rustgis_map::{LineMarkers, LineStroke};
+        let (mut map, view, _, _) = map();
+        // 70 sweeps of 180 pixels across the view: 25,200 marks at a mark every half point.
+        let at = |x: f64, y: f64| Coord::new(0.04 + x * 12.0 / 111_319.49, 0.025 + y * 12.0 / 111_319.49);
+        let mut d = Dataset::new("marked", GeometryType::Polyline, Vec::new());
+        d.push(
+            Some(Geometry::Line(vec![(0..=70).map(|i| at(if i % 2 == 0 { -90.0 } else { 90.0 }, f64::from(i) * 2.0 - 70.0)).collect()])),
+            Vec::new(),
+        );
+        let line = map.add_dataset(d);
+        let set = |map: &mut Map, t: f32, interval: f32| {
+            map.layer_mut(line).map(|l| {
+                l.transparency = t;
+                let markers = LineMarkers { size: 1.0, interval, ..LineMarkers::default() };
+                l.line_strokes = vec![LineStroke {
+                    color: Some(Rgba::rgb(200, 0, 0)),
+                    width: Some(0.0),
+                    markers: Some(markers),
+                    ..LineStroke::default()
+                }];
+            })
+        };
+        for t in [20.0, 30.0, 40.0] {
+            set(&mut map, t, 0.5);
+            draw(&mut map, &view);
+        }
+        assert!(!RECOMBINED.get(), "the layer with marks left out was kept");
+        let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+        let capped = "marked: 1 line(s) have more marks than are drawn, as a stroke draws at most 20,000 marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
+        assert_eq!(said, vec![capped.to_string()]);
+        for t in [50.0, 60.0, 70.0] {
+            set(&mut map, t, 5.0);
+            draw(&mut map, &view);
+        }
+        assert!(RECOMBINED.get(), "with all its marks drawn, it is kept");
+        assert!(crate::approximations::take().is_empty());
+    }
+
+    /// A layer in symbol levels whose displaced points draw their marks a point at a time isn't
+    /// kept so: a frame drawn from the kept layer wouldn't say it. With levels off, it is kept.
+    #[test]
+    fn displaced_marks_out_of_levels_are_not_kept_so() {
+        use rustgis_map::effects::{Aggregation, Displacement};
+        use rustgis_map::{LineMarkers, LineStroke};
+        let (mut map, view, _, points) = map();
+        let set = |map: &mut Map, t: f32, levels: bool| {
+            map.layer_mut(points).map(|l| {
+                l.transparency = t;
+                let d = Displacement { distance: 2_000.0, ..Displacement::default() };
+                l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+                let mark =
+                    |size: f32| LineStroke { markers: Some(LineMarkers { size, ..LineMarkers::default() }), ..LineStroke::default() };
+                l.line_strokes = vec![mark(8.0), mark(4.0)];
+                l.stroke_levels = levels;
+            })
+        };
+        for t in [20.0, 30.0, 40.0] {
+            set(&mut map, t, true);
+            draw(&mut map, &view);
+        }
+        assert!(!RECOMBINED.get(), "the layer with displaced marks out of levels was kept");
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+        assert!(said.iter().any(|t| t.contains("draw their marks a point at a time")), "{said:?}");
+        for t in [50.0, 60.0, 70.0] {
+            set(&mut map, t, false);
+            draw(&mut map, &view);
+        }
+        assert!(RECOMBINED.get(), "with levels off, it is kept");
+    }
+
+    /// A layer at no opacity casts no drop shadow, so its picture isn't placed at another opacity:
+    /// raised from none, it is drawn again with its shadow (#3734).
+    #[test]
+    fn a_shadowed_layer_raised_from_no_opacity_is_drawn_with_its_shadow() {
+        let (mut map, view, squares, _) = map();
+        let set = |map: &mut Map, t: f32| {
+            map.layer_mut(squares).map(|l| {
+                l.transparency = t;
+                l.shadow = Some(rustgis_map::effects::DropShadow::default());
+            })
+        };
+        for t in [100.0, 50.0, 100.0] {
+            set(&mut map, t);
+            // Each frame drawn from a kept picture is checked against one drawn whole.
+            draw(&mut map, &view);
+        }
     }
 
     #[test]

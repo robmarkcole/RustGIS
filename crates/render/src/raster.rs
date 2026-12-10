@@ -19,6 +19,22 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use crate::View;
 use crate::terrain::Water;
 
+thread_local! {
+    /// Only the map's screen render entry points give their tiles eviction priority.
+    static SCREEN_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_screen_tiles<T>(screen: bool, draw: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = SCREEN_TILES.try_with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(SCREEN_TILES.replace(screen));
+    draw()
+}
+
 /// Screen pixels between exactly transformed points.
 const STEP: usize = 8;
 
@@ -325,6 +341,7 @@ fn export_bands(
 /// Screen points a side sampled to find the part of a raster read in place that is in view, and
 /// how finely.
 const WINDOW_GRID: usize = 17;
+const LEVEL_TOLERANCE: f64 = 1.25;
 /// Why a part in view was drawn from a coarser level than it needs.
 const TOO_LARGE: &str = "the view is too large a part of the image to read at the resolution it needs";
 /// Why a generalised relief's part in view was read with less of its reach than it smooths.
@@ -367,6 +384,218 @@ pub(crate) fn draw_in_place(
     draw_in_place_region(pm, address, r, style, stats, view, opacity, full_res, place, light, None)
 }
 
+/// Draws the part of a linked raster visible before its overview lands. Use the ordinary
+/// decoded tile cache and small windows so a zoomed-out frame can draw the tiles it already
+/// has. If tiles are all the layer can draw, extend to the full view at a level the cache can hold.
+#[expect(clippy::too_many_arguments, reason = "the layer's drawing inputs and whether tiles are its only data")]
+pub(crate) fn draw_preview(
+    pm: &mut Pixmap,
+    address: &str,
+    grid: &Raster,
+    style: &RasterStyle,
+    view: &View,
+    opacity: f32,
+    place: Place,
+    tiles_only: bool,
+) -> Result<bool, String> {
+    use rustgis_tiles::cog;
+    // The full raster's rotation and a view-wide DRA stretch need the whole image's look: a turned
+    // layer is left out until its overview lands, and says so rather than drawing nothing.
+    if turned(style.rotation) {
+        return Err(if tiles_only {
+            "its rotation can't be drawn from the file's tiles; use Reload Data to read its overview".into()
+        } else {
+            "its rotation is drawn once its overview has been read".into()
+        });
+    }
+    let Some(want) = in_view(grid, view, place, pm.width(), pm.height(), false) else { return Ok(false) };
+    let Some(info) = cog::info_for_display(address, grid)? else { return Ok(true) };
+    let levels = &info.layout.levels;
+    let needed = visible_level(levels, grid, want);
+    let bands = style.renderer.bands();
+    let stats: Vec<_> = bands.iter().map(|&band| grid.bands.get(band).map(|b| b.stats.clone()).unwrap_or_default()).collect();
+    let (read, color) = tile_draw_bands(grid, &style.renderer, bands);
+    let bilinear = style.resampling == Resampling::Bilinear
+        && !matches!(style.renderer, RasterRenderer::UniqueValues { .. } | RasterRenderer::Colormap);
+    let stride_at = |l: &rustgis_data::raster::cog::Level| {
+        let x_step = want.per_px * f64::from(l.width) / f64::from(grid.width);
+        let y_step = want.vertical_per_px.map_or(1.0, |step| step * f64::from(l.height) / f64::from(grid.height));
+        ((x_step.min(y_step) / 2.0) as u32).max(1)
+    };
+    let margin_at = |l: &rustgis_data::raster::cog::Level| {
+        if bilinear { stride_at(l).min(l.tile_width.max(1)).min(l.tile_height.max(1)) } else { 0 }
+    };
+    let extent = |l: &rustgis_data::raster::cog::Level, limit| {
+        let cols: Vec<_> = std::iter::once(want.cols)
+            .chain(want.cols2)
+            .map(|cols| preview_range(cols, grid.width, l.width, l.tile_width.max(1), limit))
+            .collect();
+        (cols, preview_range(want.rows, grid.height, l.height, l.tile_height.max(1), limit))
+    };
+    let fitting = tiles_only
+        .then(|| {
+            levels.iter().enumerate().skip(needed).find(|&(level, l)| {
+                let (mut cols, rows) = extent(l, None);
+                let margin = margin_at(l);
+                cols.iter_mut().for_each(|cols| *cols = preview_halo(*cols, margin, l.width));
+                let rows = preview_halo(rows, margin, l.height);
+                cog::raster::fits_ranges_with_info(&info, address, level, &cols, rows, &read)
+            })
+        })
+        .flatten();
+    let level = fitting.map_or(needed, |(level, _)| level);
+    let l = levels.get(level).ok_or("the GeoTIFF has no image")?;
+    let (columns, rows) = extent(l, fitting.is_none().then_some(16));
+    let stride = stride_at(l);
+    let margin = margin_at(l);
+    let mut style = style.clone();
+    style.renderer = renumbered(&style.renderer);
+    style.dra = false;
+    // The source may give a range, but never a histogram for this provisional look.
+    if !matches!(style.stretch, rustgis_map::raster::Stretch::Custom { .. } | rustgis_map::raster::Stretch::None) {
+        style.stretch = rustgis_map::raster::Stretch::MinMax;
+    }
+    let (tw, th) = (l.tile_width.max(1), l.tile_height.max(1));
+    let (mut pending, mut failed) = (false, false);
+    let mut halo_cut = false;
+    let mut requests = cog::raster::PREVIEW_REQUESTS;
+    if SCREEN_TILES.get() {
+        let protected: Vec<_> = columns.iter().map(|&cols| preview_halo(cols, margin, l.width)).collect();
+        cog::raster::protect_window(&info, address, level, &protected, preview_halo(rows, margin, l.height), &read);
+    }
+    // Each piece ends on a chunk boundary, so a partially ready screen doesn't redraw
+    // empty buffers or request the same chunk for several pieces.
+    for cols in columns {
+        let x_range = cols.0 / tw..cols.1.div_ceil(tw);
+        let y_range = rows.0 / th..rows.1.div_ceil(th);
+        let (across, down) = (x_range.end.saturating_sub(x_range.start), y_range.end.saturating_sub(y_range.start));
+        let chunks = (across as usize).saturating_mul(down as usize).max(1);
+        let threads = threads_for((pm.width() as usize * pm.height() as usize) / chunks);
+        // Queue a few tiles at the centre first, so the first repaint can show them without
+        // decoding and drawing a screenful of tiles in the same step.
+        let x0 = x_range.start + across.saturating_sub(2) / 2;
+        let y0 = y_range.start + down.saturating_sub(2) / 2;
+        let first = |&(x, y): &(u32, u32)| x >= x0 && x - x0 < 2 && y >= y0 && y - y0 < 2;
+        let tiles = || y_range.clone().flat_map(|y| x_range.clone().map(move |x| (x, y)));
+        let mut ready = false;
+        for (x, y) in tiles().filter(first).chain(tiles().filter(|xy| !first(xy))) {
+            if crate::cancel::requested() {
+                return Err(rustgis_data::DataError::Cancelled.to_string());
+            }
+            if !ready && !first(&(x, y)) {
+                break;
+            }
+            let rows = ((y * th).max(rows.0), y.saturating_add(1).saturating_mul(th).min(rows.1));
+            let cols = ((x * tw).max(cols.0), x.saturating_add(1).saturating_mul(tw).min(cols.1));
+            let mut sampled_cols = preview_halo(cols, margin, l.width);
+            let mut sampled_rows = preview_halo(rows, margin, l.height);
+            if margin > 0 && fitting.is_none() && !cog::raster::fits_with_info(&info, address, level, sampled_cols, sampled_rows, &read) {
+                (sampled_cols, sampled_rows) = (cols, rows);
+                halo_cut = true;
+            }
+            let mut window = cog::raster::preview_window(
+                &info,
+                address,
+                level,
+                sampled_cols,
+                sampled_rows,
+                &read,
+                color.clone(),
+                stride,
+                &mut requests,
+            )?;
+            pending |= window.pending;
+            failed |= window.failed;
+            ready |= window.raster.is_some() || window.failed;
+            if let Some(part) = window.raster.as_mut() {
+                in_overview_units(part, grid, &window.scalings);
+                // The halo supplies samples, but only the original tile footprint paints.
+                let crop = |(lo, hi): (u32, u32), (first, last): (u32, u32), count: u32| {
+                    let scale = f64::from(count) / f64::from(last - first);
+                    f64::from(lo - first) * scale..f64::from(hi - first) * scale
+                };
+                let clip = bilinear
+                    .then(|| SampleClip { cols: crop(cols, sampled_cols, part.width), rows: crop(rows, sampled_rows, part.height) });
+                draw_region(pm, part, &style, Some(&stats), view, opacity, false, place, threads, Lights::default(), None, clip.as_ref());
+            }
+        }
+    }
+    if failed && !pending {
+        return Err("some of its tiles couldn't be read".into());
+    }
+    if !pending && (halo_cut || (tiles_only && (fitting.is_none() || level != needed))) {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(pending)
+}
+
+fn preview_halo((lo, hi): (u32, u32), margin: u32, size: u32) -> (u32, u32) {
+    (lo.saturating_sub(margin), hi.saturating_add(margin).min(size))
+}
+
+fn preview_range(range: (f64, f64), grid: u32, level: u32, chunk: u32, limit: Option<u32>) -> (u32, u32) {
+    // Very large views start near their centre while the hold fills in their full extent.
+    // Keep one preview strip under 256 tile positions so it can't flood the fetch queue.
+    let scale = f64::from(level) / f64::from(grid);
+    let lo = (range.0 * scale).floor() as u32;
+    let hi = (range.1 * scale).ceil().min(f64::from(level)) as u32;
+    let Some(limit) = limit else { return (lo, hi) };
+    let first = lo / chunk;
+    let count = hi.div_ceil(chunk).saturating_sub(first);
+    if count <= limit {
+        return (lo, hi);
+    }
+    let middle = first + (count - limit) / 2;
+    (lo.max(middle.saturating_mul(chunk)), hi.min(middle.saturating_add(limit).saturating_mul(chunk)))
+}
+
+fn visible_level(levels: &[rustgis_data::raster::cog::Level], grid: &Raster, view: InView) -> usize {
+    levels
+        .iter()
+        .rposition(|level| {
+            f64::from(grid.width) / f64::from(level.width.max(1)) <= view.per_px * LEVEL_TOLERANCE
+                && view.vertical_per_px.is_none_or(|step| f64::from(grid.height) / f64::from(level.height.max(1)) <= step * LEVEL_TOLERANCE)
+        })
+        .unwrap_or(0)
+}
+
+fn tile_draw_bands(grid: &Raster, renderer: &RasterRenderer, mut bands: Vec<usize>) -> (Vec<usize>, ColorHint) {
+    let alpha = renderer_alpha(grid, renderer);
+    bands.extend(alpha);
+    let color = match (renderer, &grid.color) {
+        (_, ColorHint::Palette(p)) => ColorHint::Palette(p.clone()),
+        (RasterRenderer::Rgb { .. }, _) => ColorHint::Rgb { alpha: alpha.is_some() },
+        _ if alpha.is_some() => ColorHint::GrayAlpha,
+        _ => ColorHint::Gray,
+    };
+    (bands, color)
+}
+
+/// `part` of a file read in place (a window of its bands, from the stored tiles) in the units of
+/// its overview `r`: when the overview was put in physical units
+/// ([`Raster::applied_scales`](rustgis_data::raster::Raster::applied_scales)), each band scaled
+/// by `scalings`, the scale and offset the header the window was read with gives it (so a file
+/// rewritten since is drawn as it now says), and typed as the overview is, so a stretch, classes
+/// and identify see the values in the same units, and the tile cache keeps one stored copy.
+/// Nothing for an overview left as stored. It runs where the map is drawn, on the UI thread in
+/// the desktop app, as the window is assembled: its work grows with the window, which is the
+/// view's size, not with the file. Values scaled onto the no-data value aren't counted: drawing
+/// isn't a data path, and they are drawn as no-data, as they are read whole.
+fn in_overview_units(part: &mut Raster, r: &Raster, scalings: &[Option<rustgis_data::raster::pam::Scaling>]) {
+    if r.applied_scales.is_empty() {
+        return;
+    }
+    let nd = part.nodata.map(|v| v as f32);
+    let whole = !part.data_type.starts_with("Float");
+    for (band, s) in part.bands.iter_mut().zip(scalings) {
+        if let Some(s) = s {
+            rustgis_data::raster::scale_part(&mut band.data, *s, whole, nd);
+        }
+    }
+    part.data_type.clone_from(&r.data_type);
+    part.sample_bits = r.sample_bits;
+}
+
 fn draw_in_place_region(
     pm: &mut Pixmap,
     address: &str,
@@ -401,10 +630,11 @@ fn draw_in_place_region(
             threads_for(pm.width() as usize * pm.height() as usize),
             light,
             band,
+            None,
         )
     };
     let full = r.overview.unwrap_or((r.width, r.height));
-    if full.0 <= r.width {
+    if full.0 <= r.width && full.1 <= r.height {
         whole(pm);
         return Ok(false);
     }
@@ -413,10 +643,10 @@ fn draw_in_place_region(
     // less than the view needs: said, and refused by exports.
     if turned(style.rotation) {
         whole(pm);
-        let zoomed_in = in_view(r, view, place, pm.width(), pm.height(), full_res).is_some_and(|w| w.per_px < 0.8);
+        let zoomed_in = in_view(r, view, place, pm.width(), pm.height(), full_res).is_some_and(|w| !w.held_resolves_view());
         return if zoomed_in { Err(TURNED.into()) } else { Ok(false) };
     }
-    let info = match rustgis_tiles::cog::info(address) {
+    let info = match rustgis_tiles::cog::info_for_display(address, r) {
         Ok(Some(info)) => info,
         Ok(None) => {
             if band.is_none() {
@@ -435,6 +665,12 @@ fn draw_in_place_region(
         whole(pm);
         return Ok(false);
     };
+    // This is measured in the held grid's own pixels. It can match the view even when
+    // the hold budget made the grid smaller than every stored level.
+    if want.held_resolves_view() {
+        whole(pm);
+        return Ok(false);
+    }
     let whole_view = want;
     // Generalised relief retains the whole read window: its smoothing lattice,
     // block size and read stride depend on that window and the whole sampling grid.
@@ -457,25 +693,16 @@ fn draw_in_place_region(
             }
             whole_view
         };
-        // Pick the level with the whole view; only its read window is clipped.
-        want = InView { per_px: want.per_px, ..clipped };
+        want = clipped;
     }
-    // The coarsest level at least as fine as the view (within a quarter); zoomed in past the full
-    // image, the full image.
+    // Use the whole view to pick the coarsest level within the resolution tolerance.
+    // Zoomed in past the full image, use the full image.
     let levels = &info.layout.levels;
-    let full_px = want.per_px * f64::from(full.0) / f64::from(r.width.max(1));
-    let fine_enough = |l: &rustgis_data::raster::cog::Level| f64::from(full.0) / f64::from(l.width.max(1)) <= full_px * 1.25;
-    let mut level = levels.iter().rposition(fine_enough).unwrap_or(0);
+    let mut level = visible_level(levels, r, whole_view);
     let needed = level;
     // The renderer's bands, then the image's alpha band (again, when a colour draws it too), read
     // as the window's own bands, as `draw` reads a raster held whole.
-    let mut read = bands.clone();
-    let alpha = match (&style.renderer, &r.color) {
-        (RasterRenderer::Rgb { .. }, ColorHint::Rgb { alpha: true }) if r.band_count() >= 4 => Some(3),
-        (RasterRenderer::Stretch { band: 0, .. } | RasterRenderer::ShadedRelief { band: 0, .. }, ColorHint::GrayAlpha) => Some(1),
-        _ => None,
-    };
-    read.extend(alpha);
+    let (read, color) = tile_draw_bands(r, &style.renderer, bands);
     // The strips in view: one, or two across a 0–360° grid's seam.
     let strips: Vec<(f64, f64)> = std::iter::once(want.cols).chain(want.cols2).collect();
     // A pixel past each side for bilinear sampling, or the cells flat ground's detail averages
@@ -498,6 +725,12 @@ fn draw_in_place_region(
     };
     let (mut window, mut cut) = (None, false);
     while let Some(l) = levels.get(level) {
+        // Pixels at this resolution already live in the layer. The tile window's
+        // cache budget only applies to finer levels we would have to read.
+        if l.width <= r.width && l.height <= r.height {
+            whole(pm);
+            return Err(TOO_LARGE.into());
+        }
         // The part in view, in the level's pixels, `pad` past each side, when it fits.
         let (sx, sy) = (f64::from(l.width) / f64::from(r.width.max(1)), f64::from(l.height) / f64::from(r.height.max(1)));
         let edge = |v: f64, k: f64, max: u32| ((v * k).floor() as i64).clamp(0, i64::from(max)) as u32;
@@ -519,7 +752,7 @@ fn draw_in_place_region(
                     *cols = (cols.0.max(whole_cols.0), cols.1.min(whole_cols.1));
                 }
             }
-            cols.iter().all(|cols| rustgis_tiles::cog::raster::fits(address, level, *cols, rows, &read)).then_some((cols, rows))
+            rustgis_tiles::cog::raster::fits_ranges_with_info(&info, address, level, &cols, rows, &read).then_some((cols, rows))
         };
         let full = pad(l);
         if let Some((cols, rows)) = part(full) {
@@ -554,26 +787,19 @@ fn draw_in_place_region(
         }
         return Err(TOO_LARGE.into());
     };
-    // The image at the overview's level is the overview: reached from a finer level the view
-    // needs (too large a part for the tiles kept), it is drawn but refused, as a coarser level is
-    // below.
-    if levels.get(level).is_some_and(|l| l.width <= r.width) {
-        whole(pm);
-        return if level > needed { Err(TOO_LARGE.into()) } else { Ok(false) };
+    if !full_res && SCREEN_TILES.get() {
+        rustgis_tiles::cog::raster::protect_window(&info, address, level, &cols, rows, &read);
     }
-    let color = match (&style.renderer, &r.color) {
-        (_, ColorHint::Palette(p)) => ColorHint::Palette(p.clone()),
-        (RasterRenderer::Rgb { .. }, _) => ColorHint::Rgb { alpha: alpha.is_some() },
-        _ if alpha.is_some() => ColorHint::GrayAlpha,
-        _ => ColorHint::Gray,
-    };
     // Each strip read from the tiles kept, the missing ones asked for.
     let (mut strips, mut pending, mut failed) = (Vec::new(), false, false);
     for cols in cols {
-        match rustgis_tiles::cog::raster::window(address, level, cols, rows, &read, color.clone()) {
-            Ok(w) => {
+        match rustgis_tiles::cog::raster::window_with_info(&info, address, level, cols, rows, &read, color.clone()) {
+            Ok(mut w) => {
                 pending |= w.pending;
                 failed |= w.failed;
+                if let Some(part) = w.raster.as_mut() {
+                    in_overview_units(part, r, &w.scalings);
+                }
                 strips.push(w.raster);
             }
             Err(e) => {
@@ -646,6 +872,7 @@ fn draw_in_place_region(
                 threads_for(pm.width() as usize * pm.height() as usize),
                 Lights::default(),
                 band,
+                None,
             );
         }
     }
@@ -745,6 +972,13 @@ struct InView {
     cols2: Option<(f64, f64)>,
     rows: (f64, f64),
     per_px: f64,
+    vertical_per_px: Option<f64>,
+}
+
+impl InView {
+    fn held_resolves_view(self) -> bool {
+        self.per_px >= 1.0 / LEVEL_TOLERANCE && self.vertical_per_px.is_some_and(|step| step >= 1.0 / LEVEL_TOLERANCE)
+    }
 }
 
 /// [`InView`] of a raster drawn into a `width × height` pixmap, from a grid of screen points;
@@ -793,22 +1027,27 @@ fn in_view_rows(r: &Raster, view: &View, place: Place, width: u32, height: u32, 
     if !(c0 < c1 && r0 < r1) {
         return None;
     }
-    // The raster's pixels a screen pixel spans: the smallest step between neighbouring points,
-    // where the view is finest (a tilted or curved view is finer near its centre).
-    let step = (vw / (n - 1) as f64).max(1.0);
-    let mut per_px = f64::INFINITY;
-    for j in 0..n {
-        for i in 0..n - 1 {
-            if let (Some(Some(a)), Some(Some(b))) = (grid.get(j * n + i), grid.get(j * n + i + 1)) {
-                let d = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / step;
-                if d > 0.0 {
-                    per_px = per_px.min(d);
+    // The smallest step between neighbouring screen samples, where the view is finest.
+    // A work pixel is `k` device pixels.
+    let pixels_per_step = |line_stride: usize, sample_stride: usize, pixels: f64| -> Option<f64> {
+        let step = (pixels / (n - 1) as f64).max(1.0);
+        let mut per_px = f64::INFINITY;
+        for line in 0..n {
+            for sample in 0..n - 1 {
+                let idx = line * line_stride + sample * sample_stride;
+                if let (Some(Some(a)), Some(Some(b))) = (grid.get(idx), grid.get(idx + sample_stride)) {
+                    let d = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / step;
+                    if d > 0.0 {
+                        per_px = per_px.min(d);
+                    }
                 }
             }
         }
-    }
-    // In the pixels drawn (a work pixel is `k` device pixels).
-    per_px.is_finite().then_some(InView { cols: (c0, c1), cols2, rows: (r0, r1), per_px })
+        per_px.is_finite().then_some(per_px)
+    };
+    let per_px = pixels_per_step(n, 1, vw)?;
+    let vertical_per_px = pixels_per_step(1, n, vh);
+    Some(InView { cols: (c0, c1), cols2, rows: (r0, r1), per_px, vertical_per_px })
 }
 
 /// [`draw`], its rows spread over `threads` threads.
@@ -824,7 +1063,7 @@ fn draw_with(
     threads: usize,
     light: Lights,
 ) {
-    draw_region(pm, r, style, stats, view, opacity, full_res, place, threads, light, None);
+    draw_region(pm, r, style, stats, view, opacity, full_res, place, threads, light, None, None);
 }
 
 fn screen_bounds(r: &Raster, view: &View, place: Place, direct: Option<&Reprojection>) -> Option<((f64, f64), (f64, f64))> {
@@ -875,6 +1114,12 @@ fn screen_bounds(r: &Raster, view: &View, place: Place, direct: Option<&Reprojec
     })
 }
 
+/// Fractional bounds in the sampled grid, with the right and bottom edges excluded.
+struct SampleClip {
+    cols: std::ops::Range<f64>,
+    rows: std::ops::Range<f64>,
+}
+
 fn draw_region(
     pm: &mut Pixmap,
     r: &Raster,
@@ -887,6 +1132,7 @@ fn draw_region(
     threads: usize,
     light: Lights,
     band: Option<&OutputBand<'_>>,
+    sample_clip: Option<&SampleClip>,
 ) {
     // On high-density screens, compute at logical-pixel resolution and scale up (unless asked
     // for full resolution, as exports are): a quarter of the work at 2×.
@@ -979,13 +1225,10 @@ fn draw_region(
         _ => style.resampling,
     };
     // RGBA images carry their transparency in band 4.
-    let alpha_band = match (&style.renderer, &r.color) {
-        (RasterRenderer::Rgb { .. }, ColorHint::Rgb { alpha: true }) if r.band_count() >= 4 => Some(3),
-        (RasterRenderer::Stretch { band: 0, .. } | RasterRenderer::ShadedRelief { band: 0, .. }, ColorHint::GrayAlpha) => Some(1),
-        _ => None,
-    };
+    let alpha_band = renderer_alpha(r, &style.renderer);
     let pass1 = Pass1 {
         r,
+        clip: sample_clip,
         view,
         place,
         direct: direct.as_ref(),
@@ -1110,7 +1353,10 @@ fn draw_region(
         crate::blend_over(&mut pm.as_mut(), &lay, x0 as i64, y0 as i64);
         return;
     }
-    let quality = if style.resampling == Resampling::Bilinear { FilterQuality::Bilinear } else { FilterQuality::Nearest };
+    // The preview already interpolated its source values. Upscale clipped pieces without
+    // interpolating their transparent edges into adjacent pieces a second time.
+    let quality =
+        if style.resampling == Resampling::Bilinear && sample_clip.is_none() { FilterQuality::Bilinear } else { FilterQuality::Nearest };
     let at = Transform::from_row(k as f32, 0.0, 0.0, k as f32, (x0 as f64 * k) as f32, (y0 as f64 * k) as f32);
     // The rows it covers on screen.
     let rows = ((y0 as f64 * k).floor().max(0.0) as usize, (((y0 + bh) as f64 * k).ceil() as usize).min(pm.height() as usize));
@@ -1557,6 +1803,7 @@ fn mean_by_cells(r: &Raster, mask: &RasterMask, band: usize, wrap_width: Option<
 /// sample it there.
 struct Pass1<'a> {
     r: &'a Raster,
+    clip: Option<&'a SampleClip>,
     view: &'a View,
     place: Place<'a>,
     /// The direct operation from the map's system to the raster's ([`direct_of`]).
@@ -1682,7 +1929,12 @@ impl Pass1<'_> {
             };
             for dx in 0..bw {
                 let Some((c, row)) = pos_at(dx) else { continue };
-                if c < 0.0 || row < 0.0 || c >= r.width as f64 || row >= r.height as f64 {
+                if c < 0.0
+                    || row < 0.0
+                    || c >= r.width as f64
+                    || row >= r.height as f64
+                    || self.clip.is_some_and(|clip| !clip.cols.contains(&c) || !clip.rows.contains(&row))
+                {
                     continue;
                 }
                 let i = dy * bw + dx;
@@ -1973,6 +2225,18 @@ fn each_chunk<T: Send>(threads: usize, items: impl Iterator<Item = T>, f: impl F
     });
 }
 
+/// Which source band supplies transparency to the selected renderer.
+fn renderer_alpha(r: &Raster, renderer: &RasterRenderer) -> Option<usize> {
+    match (renderer, &r.color) {
+        (RasterRenderer::Rgb { .. }, ColorHint::Rgb { alpha: true }) if r.band_count() >= 4 => Some(3),
+        (
+            RasterRenderer::Rgb { .. } | RasterRenderer::Stretch { band: 0, .. } | RasterRenderer::ShadedRelief { band: 0, .. },
+            ColorHint::GrayAlpha,
+        ) => Some(1),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform};
@@ -1982,6 +2246,144 @@ mod tests {
     use rustgis_map::raster::RasterStyle;
 
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn preview_pixels(path: &std::path::Path, grid: &Raster, style: &RasterStyle, view: &View, opacity: f32) -> Pixmap {
+        let (w, h) = view.pixel_size();
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let deadline = web_time::Instant::now() + web_time::Duration::from_secs(8);
+        loop {
+            let generation = rustgis_tiles::cache::generation();
+            let mut preview = Pixmap::new(w, h).unwrap();
+            if !draw_preview(&mut preview, path.to_str().unwrap(), grid, style, view, opacity, place, true).unwrap() {
+                return preview;
+            }
+            assert!(web_time::Instant::now() < deadline, "preview tiles did not arrive");
+            // test-wait: the cache generation wakes when a tile arrives; bound the retry if nothing arrives.
+            rustgis_tiles::cache::wait_for_news(generation, web_time::Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_bilinear_blends_across_tiles_once() {
+        use rustgis_data::raster::cogwrite::{self, TILE};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("step.tif");
+        let raster = crate::testing::grid(Crs::WebMercator, (0.0, 16.0), 1.0, (TILE as usize * 2, 16), |x, _| {
+            if x < f64::from(TILE) { 0.0 } else { 100.0 }
+        })
+        .unwrap();
+        cogwrite::write_file(&raster, 0, &path).unwrap();
+        let address = path.to_str().unwrap();
+        let info = rustgis_tiles::cog::info_blocking(address).unwrap();
+        let mut grid = rustgis_tiles::cog::raster::display_grid(address, &info, false).unwrap();
+        let view = View {
+            width: 16.0,
+            height: 16.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(Coord::new(f64::from(TILE), 8.0), 0.5),
+            sky: false,
+        };
+        let style =
+            RasterStyle { resampling: Resampling::Bilinear, stretch: rustgis_map::Stretch::MinMax, ..RasterStyle::default_for(&raster) };
+        // Use the same range for the reference and the preview so this checks sampling and opacity.
+        grid.bands[0].stats = raster.bands[0].stats.clone();
+        let got = preview_pixels(&path, &grid, &style, &view, 0.5);
+        let mut whole = Pixmap::new(16, 16).unwrap();
+        draw(&mut whole, &raster, &style, None, &view, 0.5, false, Place::Flat(&Flat::Mercator, "EPSG:3857"), Lights::default());
+        for x in [7, 8] {
+            let reference = whole.pixel(x, 8).unwrap();
+            assert!((1..255).contains(&reference.alpha()), "the reference is translucent");
+            assert!((1..127).contains(&reference.red()), "the reference blends across the boundary");
+            assert_eq!(got.pixel(x, 8).unwrap(), reference, "pixel {x} at the tile boundary");
+        }
+        let high_dpi = View { pixels_per_point: 2.0, ..view };
+        let scaled = preview_pixels(&path, &grid, &style, &high_dpi, 0.5);
+        // Turned, it isn't drawn from tiles, and says why.
+        let turned = RasterStyle { rotation: 30.0, ..style.clone() };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        for tiles_only in [false, true] {
+            let mut pm = Pixmap::new(16, 16).unwrap();
+            let why = draw_preview(&mut pm, address, &grid, &turned, &view, 1.0, place, tiles_only).unwrap_err();
+            assert!(why.contains("rotation"), "{why}");
+        }
+        let alpha = whole.pixel(7, 8).unwrap().alpha();
+        for x in 14..18 {
+            assert_eq!(scaled.pixel(x, 16).unwrap().alpha(), alpha, "opacity at the 2× tile boundary");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_preview_low_bit_grey_reaches_black_and_white() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        for bits in [1u16, 2, 4] {
+            // The example has one uncompressed 16 × 16 tile and a little-endian TIFF directory.
+            // Pack eight black followed by eight white samples in every row and fix its tags.
+            let mut bytes = cog::example_with(&Example { size: 16, tile: 16, no_overviews: true, ..Example::default() });
+            let count = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
+            let mut tile = None;
+            for entry in bytes[10..10 + count * 12].as_chunks_mut::<12>().0 {
+                match u16::from_le_bytes(entry[0..2].try_into().unwrap()) {
+                    258 => entry[8..10].copy_from_slice(&bits.to_le_bytes()),
+                    324 => tile = Some(u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize),
+                    325 => entry[8..12].copy_from_slice(&(32 * u32::from(bits)).to_le_bytes()),
+                    _ => {}
+                }
+            }
+            bytes.truncate(tile.unwrap());
+            let row = [vec![0; bits as usize], vec![255; bits as usize]].concat();
+            bytes.extend(row.repeat(16));
+            let path = dir.path().join(format!("grey-{bits}.tif"));
+            std::fs::write(&path, bytes).unwrap();
+            let address = path.to_str().unwrap();
+            let info = rustgis_tiles::cog::info_blocking(address).unwrap();
+            assert_eq!(info.layout.sample_bits, Some(bits as u8));
+            let grid = rustgis_tiles::cog::raster::display_grid(address, &info, false).unwrap();
+            let style =
+                RasterStyle { resampling: Resampling::Nearest, stretch: rustgis_map::Stretch::MinMax, ..RasterStyle::default_for(&grid) };
+            let extent = extent_to_merc(&grid.extent());
+            let view = View {
+                width: 16.0,
+                height: 16.0,
+                pixels_per_point: 1.0,
+                camera: Camera::new(extent.center(), extent.width() / 16.0),
+                sky: false,
+            };
+            let got = preview_pixels(&path, &grid, &style, &view, 1.0);
+            assert_eq!(got.pixel(3, 8).unwrap().red(), 0, "{bits}-bit black");
+            assert_eq!(got.pixel(12, 8).unwrap().red(), 255, "{bits}-bit white");
+        }
+    }
+
+    #[test]
+    fn multiband_rasters_keep_grey_alpha_in_rgb() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let raster = Raster::new(
+            "grey and alpha",
+            2,
+            1,
+            vec![vec![50.0; 2], vec![0.0, 255.0], vec![125.0; 2], vec![200.0; 2]],
+            gt,
+            Crs::WebMercator,
+            None,
+            ColorHint::GrayAlpha,
+            "UInt8",
+        )
+        .unwrap();
+        let style = RasterStyle {
+            renderer: RasterRenderer::Rgb { red: 0, green: 2, blue: 3 },
+            stretch: rustgis_map::Stretch::None,
+            ..RasterStyle::default_for(&raster)
+        };
+        let view = View { width: 20.0, height: 10.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(10.0, 5.0), 1.0), sky: false };
+        let mut pixmap = Pixmap::new(20, 10).unwrap();
+        draw(&mut pixmap, &raster, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), Lights::default());
+        assert_eq!(pixmap.pixel(15, 5).unwrap().alpha(), 255, "the opaque RGB pixel draws");
+        assert_eq!(pixmap.pixel(5, 5).unwrap().alpha(), 0, "RGB must preserve grey alpha");
+    }
 
     #[test]
     fn output_bands_statistics_match_whole_view_statistics() {
@@ -2120,14 +2522,37 @@ mod tests {
         rustgis_tiles::cog::forget_local_file(address);
     }
 
+    /// Run with a 96 MiB cache in a fresh process. A 48 MiB window holds twelve
+    /// of the tests' 60-band byte tiles, while a sixteen-tile read exceeds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_with_small_tile_cache(name: &str) -> bool {
+        const CHILD: &str = "RUSTGIS_TEST_SMALL_TILE_CACHE";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        false
+    }
+
     /// One halo cell fits twelve tiles; a second crosses into sixteen and forces a coarser level.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn output_bands_do_not_enlarge_the_interactive_relief_window() {
         use rustgis_data::raster::cog::{self, Example};
+        if !test_with_small_tile_cache("raster::tests::output_bands_do_not_enlarge_the_interactive_relief_window") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relief-window.tif");
-        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 33, ..Example::default() })).unwrap();
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 60, ..Example::default() })).unwrap();
         let address = path.to_str().unwrap();
         let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
         assert!(rustgis_tiles::cog::raster::fits(address, 0, (256, 1024), (0, 1024), &[0]));
@@ -2165,15 +2590,169 @@ mod tests {
         rustgis_tiles::cog::forget_local_file(address);
     }
 
-    /// More decoded samples than one window allows, even though the output is
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn already_held_overview_does_not_need_a_tile_window() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.tif");
+        let address = path.to_str().unwrap();
+        // Keep a very small header fixture. Its first two IFDs have the same chunk counts
+        // as 4097 and 2049 square levels in 1024 tiles. No test reads their payloads.
+        let mut tiff = cog::example_with(&Example { size: 65, tile: 16, bands: 4, ..Example::default() });
+        let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut ifd = u32_at(&tiff, 4) as usize;
+        for (level, size) in [(0, 4097u32), (1, 2049)] {
+            let count = u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()) as usize;
+            let end = ifd + 2 + 12 * count;
+            let mut scale = None;
+            let mut bits = None;
+            for tag in tiff[ifd + 2..end].as_chunks_mut::<12>().0 {
+                match u16::from_le_bytes(tag[..2].try_into().unwrap()) {
+                    256 | 257 => tag[8..12].copy_from_slice(&size.to_le_bytes()),
+                    258 => bits = Some(u32_at(tag, 8) as usize),
+                    322 | 323 => tag[8..12].copy_from_slice(&1024u32.to_le_bytes()),
+                    33550 => scale = Some(u32_at(tag, 8) as usize),
+                    _ => {}
+                }
+            }
+            // 32 MiB per 1024-square tile in the stored format forces the same
+            // window refusal on every host. These synthetic tiles must never be read.
+            if let Some(at) = bits {
+                tiff[at..at + 8].copy_from_slice(&[64, 0, 64, 0, 64, 0, 64, 0]);
+            }
+            if let Some(at) = scale {
+                let pixel = (1.0 / f64::from(size)).to_le_bytes();
+                tiff[at..at + 8].copy_from_slice(&pixel);
+                tiff[at + 8..at + 16].copy_from_slice(&pixel);
+            }
+            if level == 1 {
+                tiff[end..end + 4].fill(0);
+            }
+            ifd = u32_at(&tiff, end) as usize;
+        }
+        std::fs::write(&path, tiff).unwrap();
+        let info = rustgis_tiles::cog::area::info_blocking(address).unwrap();
+        let layout = &info.layout;
+        // The exact stored overview and a held grid decimated below it.
+        for width in [2049, 1025] {
+            let held = &layout.levels[1];
+            let mut transform = layout.transform_of(held);
+            let scale = f64::from(held.width) / f64::from(width);
+            transform.pixel_width *= scale;
+            transform.pixel_height *= scale;
+            let mut raster = Raster::new(
+                "held",
+                width,
+                width,
+                vec![vec![23.; width as usize * width as usize]],
+                transform,
+                layout.crs,
+                None,
+                ColorHint::Gray,
+                "UInt8",
+            )
+            .unwrap();
+            raster.overview = Some((4097, 4097));
+            raster.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+            assert!(!rustgis_tiles::cog::raster::fits(address, 1, (0, 2049), (0, 2049), &[0]));
+
+            let nw = lonlat_to_merc(Coord::new(10., 46.));
+            let se = lonlat_to_merc(Coord::new(11., 45.));
+            let res = ((se.x - nw.x) / 2480.).max((nw.y - se.y) / 3508.) * scale * 1.5;
+            let camera = Camera::new(Coord::new((nw.x + se.x) / 2., (nw.y + se.y) / 2.), res);
+            let view = View { width: 2480., height: 3508., pixels_per_point: 1., camera, sky: false };
+            let style = RasterStyle::default_for(&raster);
+            let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+            let mut pm = Pixmap::new(2480, 3508).unwrap();
+            let draw =
+                |pm: &mut Pixmap, view: &View| draw_in_place(pm, address, &raster, &style, None, view, 1., true, place, Lights::default());
+            assert!(!draw(&mut pm, &view).unwrap(), "held {width} pixels");
+            assert!(pm.pixel(1240, 1754).is_some_and(|px| px.alpha() == 255));
+            let held_pixel = pm.pixel(1240, 1754);
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            let band = OutputBand { rows: (1750, 1760), origin: None, samples: None };
+            assert!(
+                !draw_in_place_region(&mut pm, address, &raster, &style, None, &view, 1., true, place, Lights::default(), Some(&band))
+                    .unwrap()
+            );
+            assert_eq!(pm.pixel(1240, 1754), held_pixel);
+            for y in [1749, 1760] {
+                assert!(pm.pixel(1240, y).is_some_and(|px| px.alpha() == 0));
+            }
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            assert!(!export_in_place(&mut pm, address, &raster, &style, None, &view, 1., place, Lights::default()).unwrap());
+            for y in [1749, 1754, 1760] {
+                assert_eq!(pm.pixel(1240, y), held_pixel);
+            }
+            let fine = View { camera: Camera::new(camera.center, res * 0.85), ..view };
+            assert_eq!(draw(&mut pm, &fine).unwrap_err(), TOO_LARGE);
+        }
+        assert_eq!(rustgis_tiles::cog::raster::asked(address, 0) + rustgis_tiles::cog::raster::asked(address, 1), 0);
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_height_only_decimated_hold_reads_finer_tiles() {
+        use rustgis_data::raster::cog::{self, Example};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("held-rows.tif");
+        let address = path.to_str().unwrap();
+        let mut bytes = cog::example_with(&Example { size: 64, tile: 16, no_overviews: true, ..Example::default() });
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
+        let entries = bytes[ifd + 2..ifd + 2 + 12 * count].as_chunks_mut::<12>().0;
+        for entry in entries.iter_mut() {
+            match u16::from_le_bytes(entry[..2].try_into().unwrap()) {
+                256 => entry[8..12].copy_from_slice(&1u32.to_le_bytes()),
+                // The narrower full image covers one tile across and four down.
+                324 | 325 => entry[4..8].copy_from_slice(&4u32.to_le_bytes()),
+                _ => {}
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let info = rustgis_tiles::cog::area::info_blocking(address).unwrap();
+        let full = &info.layout.levels[0];
+        assert_eq!((full.width, full.height), (1, 64));
+        let mut transform = info.layout.transform_of(full);
+        let west = lonlat_to_merc(transform.to_world(0.0, 32.0));
+        let east = lonlat_to_merc(transform.to_world(1.0, 32.0));
+        let center = lonlat_to_merc(transform.to_world(0.5, 32.0));
+        let res = east.x - west.x;
+        transform.pixel_height *= 16.0;
+        let mut raster =
+            Raster::new("held", 1, 4, vec![vec![23.0; 4]], transform, info.layout.crs, None, ColorHint::Gray, "UInt8").unwrap();
+        raster.overview = Some((1, 64));
+        raster.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        let style = RasterStyle::default_for(&raster);
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let view = View { width: 33.0, height: 65.0, pixels_per_point: 1.0, camera: Camera::new(center, res), sky: false };
+        let coarse = View { camera: Camera::new(center, res * 32.0), ..view };
+        let mut pm = Pixmap::new(33, 65).unwrap();
+        let mut draw = |view| draw_in_place(&mut pm, address, &raster, &style, None, view, 1.0, true, place, Lights::default());
+
+        assert_eq!(draw(&coarse), Ok(false));
+        assert_eq!(rustgis_tiles::cog::raster::asked(address, 0), 0);
+        assert!(draw(&view).is_ok());
+        assert!(rustgis_tiles::cog::raster::asked(address, 0) > 0);
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    /// More decoded tile bytes than one window allows, even though the output is
     /// small. Interleaved unused bands count against the same tile budget.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn output_bands_complete_an_image_too_large_for_one_window() {
         use rustgis_data::raster::cog::{self, Example};
+        if !test_with_small_tile_cache("raster::tests::output_bands_complete_an_image_too_large_for_one_window") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("many.tif");
-        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 33, ..Example::default() })).unwrap();
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 60, ..Example::default() })).unwrap();
         let address = path.to_str().unwrap();
         let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
         assert!(r.width < 1024);
@@ -2635,6 +3214,59 @@ mod tests {
         let mut two = east.clone();
         two.bands.push(two.bands[0].clone());
         assert!(joined_at_seam(&west, &two).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_remote_cog_window_checks_both_sides_of_the_seam_before_fetching() {
+        use rustgis_data::raster::cog::{Example, example_with};
+        use rustgis_tiles::cache;
+        use rustgis_tiles::cog::{area, raster};
+
+        if !test_with_small_tile_cache("raster::tests::a_remote_cog_window_checks_both_sides_of_the_seam_before_fetching") {
+            return;
+        }
+        // Inflate the first IFD's four sparse tiles without inflating the fixture. Each
+        // longitude piece needs two decoded 16-band float tiles, or 32 MiB. Together
+        // they need 64 MiB, over the 48 MiB window budget.
+        let mut bytes = example_with(&Example { size: 64, tile: 32, bands: 16, global: Some(0.0), ..Example::default() });
+        let u32_at = |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let ifd = u32_at(&bytes, 4) as usize;
+        let tags = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+        for tag in (ifd + 2..ifd + 2 + tags * 12).step_by(12) {
+            match u16::from_le_bytes(bytes[tag..tag + 2].try_into().unwrap()) {
+                256 | 257 => bytes[tag + 8..tag + 12].copy_from_slice(&1024u32.to_le_bytes()),
+                322 | 323 => bytes[tag + 8..tag + 12].copy_from_slice(&512u32.to_le_bytes()),
+                325 => {
+                    let at = u32_at(&bytes, tag + 8) as usize;
+                    bytes[at..at + 16].fill(0);
+                }
+                33550 => {
+                    let at = u32_at(&bytes, tag + 8) as usize;
+                    bytes[at..at + 8].copy_from_slice(&(360f64 / 1024.).to_le_bytes());
+                    bytes[at + 8..at + 16].copy_from_slice(&(180f64 / 1024.).to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        cache::set_fetcher(move |url, done| {
+            let (start, end) = cache::split_range(&url).1.unwrap();
+            done(Ok(bytes[start as usize..((end + 1) as usize).min(bytes.len())].to_vec()));
+        });
+        let url = "https://seam-window.invalid/world.tif";
+        let info = area::info_blocking(url).unwrap();
+        assert!(raster::fits_with_info(&info, url, 0, (0, 32), (480, 544), &[0]));
+        assert!(raster::fits_with_info(&info, url, 0, (992, 1024), (480, 544), &[0]));
+        let mut held = crate::testing::grid(Crs::LonLat, (0.0, 90.0), 360.0 / 512., (512, 512), |_, _| 1.).unwrap();
+        held.transform.pixel_height = -180.0 / 512.;
+        held.overview = Some((1024, 1024));
+        let view = View { width: 96., height: 96., pixels_per_point: 1., camera: Camera::new(Coord::new(0., 0.), 20_000.), sky: false };
+        let mut pm = Pixmap::new(96, 96).unwrap();
+        let style = RasterStyle::default_for(&held);
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let answer = draw_in_place(&mut pm, url, &held, &style, None, &view, 1., false, place, Lights::default());
+        assert!(answer.is_err_and(|e| e == TOO_LARGE), "the combined seam window must be refused");
+        assert_eq!(raster::asked(url, 0), 0, "the oversized level must not fetch any tiles");
     }
 
     #[test]

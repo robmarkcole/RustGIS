@@ -88,6 +88,8 @@ struct Class {
     stretch: Option<serde_json::Value>,
     #[serde(default)]
     stack: Option<serde_json::Value>,
+    #[serde(default)]
+    min_size: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -119,6 +121,8 @@ struct Labels {
     obstacle_weight: Option<serde_json::Value>,
     #[serde(default)]
     stack: Option<serde_json::Value>,
+    #[serde(default)]
+    min_size: Option<serde_json::Value>,
     #[serde(default)]
     classes: Vec<Class>,
 }
@@ -189,6 +193,12 @@ fn adjusted_duplicates(value: Option<&serde_json::Value>) -> bool {
         !matches!(v, serde_json::Value::Null | serde_json::Value::Bool(false))
             && v.as_f64().is_none_or(|n| !rustgis_map::symbology::LABEL_DUPLICATES.contains(&n))
     })
+}
+
+/// A smallest label size (#3898) that isn't a number from 4 to 72 (held to it, or off when it isn't
+/// a number); null is off.
+fn adjusted_min_size(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|v| !v.is_null() && v.as_f64().is_none_or(|n| !rustgis_map::symbology::LABEL_SIZE.contains(&n)))
 }
 
 /// How much of its line a fitted label is spread over (#2265) that isn't a number (read as the
@@ -286,7 +296,7 @@ fn count<'a>(
     let mut classes = ClassLosses::default();
     let (mut moves, mut callouts, mut offsets, mut flags, mut squares, mut stretches) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut guides, mut weights, mut clearances, mut duplicates) = (0usize, 0usize, 0usize, 0usize);
-    let (mut obstacles, mut stacks) = (0usize, 0usize);
+    let (mut obstacles, mut stacks, mut least) = (0usize, 0usize, 0usize);
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
     for layer in raw {
         diagrams = diagrams.plus(layer.diagram);
@@ -297,6 +307,7 @@ fn count<'a>(
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
         flags = flags.saturating_add(usize::from(damaged_flag(labels.show_all.as_ref())));
         stacks = stacks.saturating_add(usize::from(damaged_flag(labels.stack.as_ref())));
+        least = least.saturating_add(usize::from(adjusted_min_size(labels.min_size.as_ref())));
         weights = weights.saturating_add(usize::from(adjusted_weight(labels.weight.as_ref())));
         // An obstacle weight (#3526) is held to the same whole numbers.
         obstacles = obstacles.saturating_add(usize::from(adjusted_weight(labels.obstacle_weight.as_ref())));
@@ -311,6 +322,7 @@ fn count<'a>(
             offsets = offsets.saturating_add(usize::from(adjusted_line_offset(class.line_offset.as_ref())));
             flags = flags.saturating_add(usize::from(damaged_flag(class.show_all.as_ref())));
             stacks = stacks.saturating_add(usize::from(damaged_flag(class.stack.as_ref())));
+            least = least.saturating_add(usize::from(adjusted_min_size(class.min_size.as_ref())));
             weights = weights.saturating_add(usize::from(adjusted_weight(class.weight.as_ref())));
             clearances = clearances.saturating_add(usize::from(adjusted_clearance(class.clearance.as_ref())));
             duplicates = duplicates.saturating_add(usize::from(adjusted_duplicates(class.remove_duplicates.as_ref())));
@@ -338,6 +350,9 @@ fn count<'a>(
     }
     if stacks > 0 {
         messages.push(format!("{name}: {stacks} label stacking setting(s) that were not true or false read as off while opening {what}"));
+    }
+    if least > 0 {
+        messages.push(format!("{name}: {least} label minimum size(s) not a number from 4 to 72 adjusted while opening {what}"));
     }
     if weights > 0 {
         messages.push(format!("{name}: {weights} label weight(s) not a whole number from 0 to 10 adjusted while opening {what}"));
@@ -477,6 +492,80 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
         .collect()
 }
 
+/// One notice a kind, each a `changed.repaired` loss, for the drawing effects of `layers` not
+/// drawn as saved: a drop shadow or outer glow (#3734), point clusters or displaced points (#882
+/// piece 8c) edited by hand out of range, drawn held to it and kept as saved until next changed,
+/// and a drop shadow or outer glow saved with a raster layer, which casts none.
+pub(crate) fn effect_notices<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+) -> Vec<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
+    let (mut held, mut raster, mut clusters, mut displaced) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut glow_held, mut glow_raster) = (Vec::new(), Vec::new());
+    for l in layers {
+        match l.shadow {
+            Some(_) if l.is_raster() => raster.push(&l.name),
+            Some(sh) if sh.check().is_err() => held.push(&l.name),
+            _ => {}
+        }
+        match l.glow {
+            Some(_) if l.is_raster() => glow_raster.push(&l.name),
+            Some(g) if g.check().is_err() => glow_held.push(&l.name),
+            _ => {}
+        }
+        // Only what is drawn: not under a heat map, nor a displacement under clusters.
+        if l.clusters().is_some_and(|c| c.check().is_err()) {
+            clusters.push(&l.name);
+        }
+        if l.displacement().is_some_and(|d| d.check().is_err()) {
+            displaced.push(&l.name);
+        }
+    }
+    use crate::notice_text::NoticeText;
+    // The count and the names as arguments, so the sentence is translated.
+    let say = |key: &'static str, list: &[&String]| {
+        let text = NoticeText::format(key, [("n", list.len().to_string().into()), ("names", names_text(list))]);
+        (rustgis_data::loss::LossCode::ChangedRepaired, text)
+    };
+    let mut notices = Vec::new();
+    if !held.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): the drop shadow's offset, blur or opacity is out of range, so it is drawn held to its range (the next change to the shadow keeps that)",
+            &held,
+        ));
+    }
+    if !raster.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): a raster layer casts no drop shadow, so the one saved with it isn't drawn (layer.shadow with \"off\": true clears it)",
+            &raster,
+        ));
+    }
+    if !glow_held.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): the outer glow's spread, blur or opacity is out of range, so it is drawn held to its range (the next change to the glow keeps that)",
+            &glow_held,
+        ));
+    }
+    if !glow_raster.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): a raster layer casts no outer glow, so the one saved with it isn't drawn (layer.glow with \"off\": true clears it)",
+            &glow_raster,
+        ));
+    }
+    if !clusters.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): the clusters' distance or symbol size is out of range, so they are drawn with it held to its range (the next change to the clusters keeps that)",
+            &clusters,
+        ));
+    }
+    if !displaced.is_empty() {
+        notices.push(say(
+            "{n} layer(s) ({names}): the displacement's distance, ring width, gap or center size is out of range, so it is drawn with them held to their ranges (the next change to the displacement keeps that)",
+            &displaced,
+        ));
+    }
+    notices
+}
+
 /// The layers a notice names; the rest are counted.
 const MAX_NAMED: usize = 3;
 
@@ -486,6 +575,15 @@ fn names(names: &[&String]) -> String {
     match names.len().saturating_sub(MAX_NAMED) {
         0 => shown.join(", "),
         more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// [`names`] as notice text: the names stay literal, and "and N more" is translated.
+fn names_text(list: &[&String]) -> crate::notice_text::NoticeText {
+    let shown = names(list.get(..MAX_NAMED).unwrap_or(list));
+    match list.len().saturating_sub(MAX_NAMED) {
+        0 => shown.into(),
+        more => crate::notice_text::NoticeText::format("{names} and {n} more", [("names", shown.into()), ("n", more.to_string().into())]),
     }
 }
 

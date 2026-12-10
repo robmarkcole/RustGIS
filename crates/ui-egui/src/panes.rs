@@ -70,10 +70,16 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.workflow.pick = None;
     }
     // A failed renderer switch waits for a field only while the Symbology pane shows its layer.
-    if app.ui.right == Some(RightPane::Symbology) {
+    if app.ui.shows(RightPane::Symbology) {
         let _ = pending_symbology(app, ui.ctx());
     } else {
         clear_pending_symbology(ui.ctx());
+    }
+    // A pane in a window of its own isn't in the right pane too: put in view some other way, its
+    // window comes forward instead.
+    if let Some(right) = app.ui.right.filter(|r| app.ui.pane_out(*r)) {
+        app.ui.right = app.ui.right_open.iter().copied().find(|p| !app.ui.pane_out(*p));
+        app.ui.open_right(right);
     }
     // The pane in view always has its tab, however it was set.
     if let Some(right) = app.ui.right
@@ -119,11 +125,17 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
 /// Only the open panes are looked through (closing one that isn't open does nothing), so a new
 /// right pane needs nothing here.
 pub(crate) fn close_pane_of(app: &mut RustGisApp, id: &str) -> bool {
-    if !id.starts_with("ui.pane.") {
+    if !id.starts_with("ui.pane.") || id == "ui.pane.window" {
         return false;
     }
     // Details is the Layer Properties pane on its Source tab (#1803): closing it closes that pane.
     let id = if id == "ui.pane.details" { "ui.pane.layerProperties" } else { id };
+    // In a window of its own: the window closes, and the pane with it.
+    if let Some(pane) = crate::panewindow::PANES.iter().map(|(p, _)| *p).find(|p| right_title(*p).1 == id)
+        && crate::panewindow::close(app, pane)
+    {
+        return true;
+    }
     if let Some((pane, ..)) = LEFT_PANES.iter().find(|p| p.3 == id) {
         if app.ui.left == Some(*pane) {
             app.ui.left = None;
@@ -135,7 +147,7 @@ pub(crate) fn close_pane_of(app: &mut RustGisApp, id: &str) -> bool {
 }
 
 /// A right pane's title (its tab) and the command that opens, shows or closes it.
-fn right_title(pane: RightPane) -> (&'static str, &'static str) {
+pub(crate) fn right_title(pane: RightPane) -> (&'static str, &'static str) {
     match pane {
         RightPane::Geoprocessing => ("Tools", "ui.pane.geoprocessing"),
         RightPane::Symbology => ("Symbology", "ui.pane.symbology"),
@@ -183,6 +195,12 @@ fn right_name(app: &RustGisApp, pane: RightPane) -> String {
 
 fn right_pane(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     right_header(app, ui, right, t);
+    pane_body(app, ui, right, t);
+}
+
+/// What right pane `right` shows under its tab: in the right pane, or in a window of its own
+/// (`panewindow`).
+pub(crate) fn pane_body(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     // The chat lays out its own scrolling, with the message box kept at the bottom.
     if right == RightPane::Assistant {
         crate::assistantpane::show(app, ui, t);
@@ -292,10 +310,22 @@ fn web_data(app: &mut RustGisApp, ui: &mut Ui) {
     }
 }
 
+/// What Detach runs for right pane `pane`, in its tab's menu and on the header (#4113): the Script
+/// editor's window, or the pane's, where it has one. None for the Script pane while the editor is
+/// in its window already: the pane says so, with the way back.
+fn detach_command(app: &RustGisApp, pane: RightPane) -> Option<(&'static str, Value)> {
+    if pane == RightPane::Script {
+        return (!app.workflow.script_window.out).then(|| ("ui.script.window", json!({"detached": true})));
+    }
+    crate::panewindow::name(pane).map(|key| ("ui.pane.window", json!({"pane": key, "detached": true})))
+}
+
 /// The right side's header (#303): a tab for each pane open, in the order opened, the one in view
 /// underlined. A tab's ✕ closes its pane, a click on another tab shows it, and a right-click
 /// closes it, the others or all. Tabs that don't fit are listed in a » menu, and the pane in view
-/// always keeps its tab on the strip. The ✕ at the end closes every pane.
+/// always keeps its tab on the strip. The ✕ at the end closes every pane, and Detach beside it
+/// sends the pane in view to a window of its own, where the pane has one, outside the touch
+/// interface.
 fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens) {
     let r = header_strip(ui, t);
     let (pad, cross, gap, more_w) = (9.0, 16.0, 2.0, 28.0);
@@ -305,9 +335,12 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
     let widths: Vec<f32> =
         open.iter().zip(&names).map(|(p, n)| pad + crate::widgets::text_w(ui, n, font(*p == right)) + 4.0 + cross + 5.0).collect();
     // Which tabs fit (by index): all, or the first that leave room for the » and the one in view.
-    // Room left of the ✕ that closes them all.
+    // Room left of the ✕ that closes them all, and of Detach for the pane in view where it has a
+    // window (not in the touch interface).
     let all_w = 30.0;
-    let room = r.width() - 6.0 - 4.0 - all_w;
+    let detach = detach_command(app, right).filter(|_| app.chrome.is_none());
+    let detach_w = if detach.is_some() { crate::detach::BUTTON.x + 4.0 } else { 0.0 };
+    let room = r.width() - 6.0 - 4.0 - all_w - detach_w;
     let mut shown: Vec<usize> = (0..open.len()).collect();
     if widths.iter().map(|w| w + gap).sum::<f32>() > room {
         let room = room - more_w;
@@ -326,11 +359,15 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             shown.push(on);
         }
     }
+    // A tab ends before the », Detach and the ✕ that closes all: the one in view, alone and wider
+    // than the room, is cut there, with its own ✕ kept clear of theirs.
+    let end = r.min.x + 6.0 + room - if shown.len() < open.len() { more_w } else { 0.0 };
     let mut x = r.min.x + 6.0;
     for &i in &shown {
         let (Some(pane), Some(name), Some(w)) = (open.get(i).copied(), names.get(i).map(String::as_str), widths.get(i).copied()) else {
             continue;
         };
+        let w = w.min(end - x).max(pad + cross + 5.0);
         let (_, cmd) = right_title(pane);
         let on = pane == right;
         let tr = Rect::from_min_size(pos2(x, r.min.y), vec2(w, r.height()));
@@ -341,7 +378,8 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
             p.rect_filled(tr.shrink2(vec2(1.0, 5.0)), CornerRadius::same(4), t.hover);
         }
         let ink = if on { t.text } else { t.text_dim };
-        p.with_clip_rect(tr).text(pos2(tr.min.x + pad, tr.center().y), Align2::LEFT_CENTER, name, font(on), ink);
+        let label = tr.with_max_x(tr.max.x - 5.0 - cross - 2.0);
+        p.with_clip_rect(label).text(pos2(tr.min.x + pad, tr.center().y), Align2::LEFT_CENTER, name, font(on), ink);
         if on {
             p.line_segment([pos2(tr.min.x + 4.0, r.max.y - 1.5), pos2(tr.max.x - 4.0, r.max.y - 1.5)], Stroke::new(2.0, t.accent));
         }
@@ -373,6 +411,14 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
                 close_right_panes(app, &panes);
                 ui.close();
             }
+            // To a window of its own, for a second monitor (#3930). Not in the touch interface.
+            if app.chrome.is_none()
+                && let Some((cmd, params)) = detach_command(app, pane)
+                && ui.button(tl!("Detach")).on_hover_text(tl!("Show this pane in a window of its own")).clicked()
+            {
+                let _ = app.run(cmd, params);
+                ui.close();
+            }
         });
         x += w + gap;
     }
@@ -387,10 +433,17 @@ fn right_header(app: &mut RustGisApp, ui: &mut Ui, right: RightPane, t: &Tokens)
     if all_resp.on_hover_text(tl!("Close all panes")).clicked() {
         close_right_panes(app, &open);
     }
+    // Detach, left of it: the pane in view to a window of its own, as its tab's menu does.
+    if let Some((cmd, params)) = detach {
+        let at = Rect::from_center_size(pos2(r.max.x - all_w - detach_w / 2.0, r.center().y), crate::detach::BUTTON);
+        if crate::detach::button(ui, Some(at), tl!("Show this pane in a window of its own"), false) {
+            let _ = app.run(cmd, params);
+        }
+    }
     // The rest, in a » menu.
     let hidden: Vec<RightPane> = (0..open.len()).filter(|i| !shown.contains(i)).filter_map(|i| open.get(i).copied()).collect();
     if !hidden.is_empty() {
-        let mr = Rect::from_center_size(pos2(r.max.x - all_w - more_w / 2.0, r.center().y), vec2(more_w - 4.0, 22.0));
+        let mr = Rect::from_center_size(pos2(r.max.x - all_w - detach_w - more_w / 2.0, r.center().y), vec2(more_w - 4.0, 22.0));
         let more = ui.interact(mr, egui::Id::unique("right_pane_more"), Sense::click());
         let tip = crate::i18n::fmt("{n} more panes", &[("n", &hidden.len().to_string())]);
         more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
@@ -597,6 +650,57 @@ impl<'a> Stack<'a> {
     }
 }
 
+/// How far, in points, the Layers pane draws a drop shadow's offset, and a shadow's or glow's
+/// spread and blur, past its patch: the room an 18 × 14 patch leaves in a 20-point row.
+const BENEATH_ROOM: f32 = 3.0;
+
+/// Paints layer `l`'s drop shadow and outer glow (#3734) under its patch `r` of the symbol `s`, the
+/// shadow first and the glow over it, before the patch: each a soft shape round the patch's (a
+/// circle for a point, the patch's box for a polygon, a band along a line's zigzag), not cast from
+/// the symbol's own pixels as the map and the layout's legends cast it. Its offset, spread and blur
+/// are each drawn at most [`BENEATH_ROOM`] points, so that it stays by the patch and shows however
+/// large it is. The shape is about the size [`patch_sized`] draws the symbol at: a size or width
+/// row's at its scale `k`. Nothing for a raster or a layer itself wholly transparent, which the map
+/// draws without them (a group's transparency isn't looked at here).
+pub(crate) fn beneath_patch(p: &egui::Painter, r: Rect, s: &Symbol, l: &Layer, k: Option<f32>) {
+    if l.is_raster() || l.opacity() <= 0.0 {
+        return;
+    }
+    let held = |v: f64| (v as f32).clamp(-BENEATH_ROOM, BENEATH_ROOM);
+    let (shape, round) = match l.geometry_type() {
+        GeometryType::Point => {
+            let d = k.map_or(s.size.clamp(4.0, 14.0), |k| s.size * k).clamp(0.0, r.height());
+            (Rect::from_center_size(r.center(), vec2(d, d)), d / 2.0)
+        }
+        GeometryType::Polyline => {
+            let w = k.map_or(s.stroke_width.clamp(1.0, 4.0), |k| (s.stroke_width * k).clamp(0.0, r.height()));
+            (
+                Rect::from_min_max(pos2(r.min.x + 2.0, r.center().y - 3.0 - w / 2.0), pos2(r.max.x - 2.0, r.center().y + 3.0 + w / 2.0)),
+                3.0 + w / 2.0,
+            )
+        }
+        _ => (r.shrink(2.0), 2.0),
+    };
+    let soft = |at: Rect, spread: f32, blur: f32, color: rustgis_engine::map::Rgba, opacity: f64| {
+        let [cr, cg, cb, ca] = color.0;
+        let alpha = (f64::from(ca) * opacity).round().clamp(0.0, 255.0) as u8;
+        let rect = at.expand(spread);
+        let corner = CornerRadius::same((round + spread).round().clamp(0.0, 255.0) as u8);
+        // The blur spreads either side of the edge, as far as its radius each way.
+        let fill = egui::Color32::from_rgba_unmultiplied(cr, cg, cb, alpha);
+        egui::epaint::RectShape::filled(rect, corner, fill).with_blur_width(2.0 * blur)
+    };
+    let p = p.with_clip_rect(r.expand(BENEATH_ROOM));
+    let mut shapes = Vec::new();
+    if let Some(d) = l.shadow.map(|d| d.drawn()).filter(|d| d.shows()) {
+        shapes.push(soft(shape.translate(vec2(held(d.dx), held(d.dy))), 0.0, held(d.blur), d.color, d.opacity));
+    }
+    if let Some(g) = l.glow.map(|g| g.drawn()).filter(|g| g.shows()) {
+        shapes.push(soft(shape, held(g.spread), held(g.blur), g.color, g.opacity));
+    }
+    p.extend(shapes.into_iter().map(egui::Shape::Rect));
+}
+
 /// Paints a symbol patch for a layer of geometry type `g`, with its stack.
 pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, stack: Stack) {
     patch_sized(p, r, s, g, None, stack);
@@ -641,7 +745,7 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
         GeometryType::Point if !stack.strokes.is_empty() => {
             // The marks as large as the map draws them (a size row's at its scale), smaller only to fit.
             let k = k.unwrap_or(1.0).min(half / marks_reach(stack.strokes, s));
-            marks_preview(&p.with_clip_rect(r), r.center(), stack.strokes, s, k);
+            marks_preview(&p.with_clip_rect(r), r.center(), stack.strokes, s, k, stack.levels);
         }
         GeometryType::Polyline if !stack.strokes.is_empty() => {
             // A width row's at the rows' one scale (#3684), smaller only to fit.
@@ -1859,8 +1963,11 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
     let resp = resp.on_hover_text(hover);
     resp.context_menu(|ui| {
         service_login_menu(app, ui, &tile.connection);
-        // Stored bounds, an archive or GeoTIFF say what the layer covers.
-        if tile.bounds.is_some() || matches!(tile.kind, TileKind::PmTiles | TileKind::Cog) {
+        // Stored bounds, an archive, a GeoTIFF or a TileJSON document say what the layer covers.
+        if tile.bounds.is_some()
+            || matches!(tile.kind, TileKind::PmTiles | TileKind::Cog)
+            || rustgis_engine::cmd::tiles::coverage_in_tilejson(tile)
+        {
             if ui.button(tl!("Zoom To Layer")).clicked() {
                 action = Some(("map.zoomToTiles", json!({"index": i})));
                 ui.close();
@@ -2235,12 +2342,15 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         };
         icons::paint(ui.painter(), pr, icon, t.icon, t.accent);
     } else {
-        patch(ui.painter(), pr, &l.renderer.base_symbol(), l.geometry_type(), Stack::of(l, &[], &[]));
+        let base = l.renderer.base_symbol();
+        beneath_patch(ui.painter(), pr, &base, l, None);
+        patch(ui.painter(), pr, &base, l.geometry_type(), Stack::of(l, &[], &[]));
     }
     x += 24.0;
     let out_of_range = !app.session.map().in_scale_range(l, scale);
     let group_hidden = !app.session.map().shows(l) && l.visible;
-    let missing = l.raster.as_ref().is_some_and(|r| r.data.is_none()) || l.source.as_ref().is_some_and(|s| s.error.is_some());
+    let missing =
+        l.raster.as_ref().is_some_and(|r| r.data.is_none() && !r.is_reading()) || l.source.as_ref().is_some_and(|s| s.error.is_some());
     let color = if missing || disk.as_ref().is_some_and(|(_, _, tint)| *tint == Some(true)) {
         t.red
     } else if disk.as_ref().is_some_and(|(_, _, tint)| *tint == Some(false)) {
@@ -2372,6 +2482,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
             let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
             let pr = Rect::from_center_size(pos2(r.min.x + 84.0, r.center().y), vec2(18.0, 14.0));
+            beneath_patch(ui.painter(), pr, &e.symbol, l, scale);
             patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), scale, Stack::of(l, &e.strokes, &e.fills));
             ui.painter().text(pos2(r.min.x + 100.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
         }
@@ -2928,7 +3039,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                 app.ws.task_step = 0;
                                 // An edit open on another task's step mustn't be saved into this one.
                                 app.ws.task_edit = None;
-                                app.ui.right = Some(RightPane::Tasks);
+                                app.ui.open_right(RightPane::Tasks);
                             }
                             resp.context_menu(|ui| {
                                 if ui.button(tl!("Run All Steps")).clicked() {
@@ -3041,6 +3152,8 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "grib",
                         "grb2",
                         "grib2",
+                        // A GrADS descriptor, read with the data file it names (#3888).
+                        "ctl",
                         // A File Geodatabase's folder, listed as data above.
                         "gdb",
                         // Databases holding several layers, which ask which to add (#934).
@@ -3690,32 +3803,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 None => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if crate::widgets::primary_button(ui, tl!("Install Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
-                        let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
-                        app.gp.install = Some(st.clone());
-                        app.gp.install_error = None;
-                        let ctx = ui.ctx().clone();
-                        let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
-                        let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
-                            let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
-                                &|done, total| {
-                                    if let Ok(mut s) = st.lock() {
-                                        s.done = done;
-                                        s.total = total;
-                                    }
-                                },
-                                &cancel,
-                            );
-                            if let Ok(mut s) = st.lock() {
-                                s.result = Some(result);
-                            }
-                            ctx.request_repaint();
-                        });
-                        if let Err(e) = spawned {
-                            app.gp.install = None;
-                            let error = Session::redacted(&e.to_string());
-                            app.gp.install_error = Some(error.as_str().to_string());
-                            app.session.notify_redacted(error, true);
-                        }
+                        start_geolibre_install(app, ui.ctx());
                     }
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
@@ -3753,6 +3841,78 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         },
     );
+}
+
+/// Starts installing the pinned GeoLibre runner on its own thread, which
+/// [`poll_geolibre_install`] collects: the card's Install button, and Update for a runner older
+/// than the pinned release ([`geolibre_outdated`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
+    let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
+    app.gp.install = Some(st.clone());
+    app.gp.install_error = None;
+    let ctx = ctx.clone();
+    let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
+    let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
+        let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
+            &|done, total| {
+                if let Ok(mut s) = st.lock() {
+                    s.done = done;
+                    s.total = total;
+                }
+            },
+            &cancel,
+        );
+        if let Ok(mut s) = st.lock() {
+            s.result = Some(result);
+        }
+        ctx.request_repaint();
+    });
+    if let Err(e) = spawned {
+        app.gp.install = None;
+        let error = Session::redacted(&e.to_string());
+        app.gp.install_error = Some(error.as_str().to_string());
+        app.session.notify_redacted(error, true);
+    }
+}
+
+/// That the GeoLibre runner in use is older than the release this RustGIS was built for (#4076),
+/// under the tools' heading, with Update, which installs the pinned release (the install's
+/// progress while it runs; a failure is said in a notice, by `poll_geolibre_install`). Update waits while a
+/// tool, a model, a script or the Assistant runs ([`geolibre_runs_under_way`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_outdated(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    // None under the layout tests, as `geolibre_status` says: what a machine has installed differs.
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return;
+    }
+    let Some(note) = rustgis_engine::cmd::gp::geolibre_outdated() else { return };
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(note).size(11.0).color(t.red));
+    match &app.gp.install {
+        Some(install) => geolibre_install_progress(ui, install),
+        None => {
+            if ui.add_enabled(!geolibre_runs_under_way(app), egui::Button::new(tl!("Update")).small()).clicked() {
+                start_geolibre_install(app, ui.ctx());
+            }
+        }
+    }
+}
+
+/// Whether a tool, a model, a script or the Assistant is running (a model or a script runs in the
+/// read queue, with file reads, which Update also waits for): a GeoLibre runner switched under one
+/// stops its next GeoLibre step ("the GeoLibre runner changed…"), so Update waits for them.
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_runs_under_way(app: &RustGisApp) -> bool {
+    app.gp.tool_run.is_some() || app.workflow.job.is_some() || crate::readjob::busy(app) || app.assistant.busy()
+}
+
+/// Whether Run of `spec` waits for the GeoLibre install under way: the install switches the
+/// runner when it ends, which would stop a GeoLibre tool's run started meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+fn waits_for_geolibre_install(app: &RustGisApp, spec: &rustgis_engine::analysis::ToolSpec) -> bool {
+    app.gp.install.is_some() && rustgis_engine::cmd::gp::is_geolibre_tool(spec)
 }
 
 /// Why a GeoLibre runner that was found (or remembered from Locate…) isn't used, its version
@@ -4143,6 +4303,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
                 }
                 geolibre_passed_over(app, ui, t, false);
+                #[cfg(not(target_arch = "wasm32"))]
+                geolibre_outdated(app, ui, t);
                 // As in GeoLibre's Processing menu: category › subcategory › tools
                 // (`GeoLibre › Terrain › Derivatives`; a tool without a subcategory sits
                 // directly in its category).
@@ -4540,7 +4702,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // One browser run at a time, and one background run.
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let idle = idle && app.gp.tool_run.is_none();
+        let idle = idle && app.gp.tool_run.is_none() && !waits_for_geolibre_install(app, spec);
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
@@ -6752,9 +6914,14 @@ fn marks_reach(marks: &[LineStroke], base: &Symbol) -> f32 {
 }
 
 /// A point layer's `marks` round `centre`, bottom first, scaled by `k`, shifted as they are on the
-/// map (their offsets turned with their angles).
-fn marks_preview(p: &egui::Painter, centre: egui::Pos2, marks: &[LineStroke], base: &Symbol, k: f32) {
-    for st in marks {
+/// map (their offsets turned with their angles). In `levels`, a mark shows over the lower levels'
+/// (ties keep their stack order), as the map has it.
+fn marks_preview(p: &egui::Painter, centre: egui::Pos2, marks: &[LineStroke], base: &Symbol, k: f32, levels: bool) {
+    let mut order: Vec<usize> = (0..marks.len()).collect();
+    if levels {
+        order.sort_by_key(|&i| marks[i].level_at(i));
+    }
+    for st in order.into_iter().map(|i| &marks[i]) {
         let Some(m) = st.markers else { continue };
         let (c, w) = st.resolve(base);
         // A mark of no colour of its own takes the symbol's fill.
@@ -6888,6 +7055,7 @@ fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
         let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
         let pr = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0));
+        beneath_patch(ui.painter(), pr, &e.symbol, l, Some(k));
         patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), Some(k), Stack::of(l, &e.strokes, &e.fills));
         ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
     }
@@ -7295,10 +7463,20 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     .labelled_by(input_label.id);
             });
         }
-        if l.has_strokes() && !points {
+        if l.has_strokes() {
             let mut on = l.stroke_levels;
-            let tip = tl!("Draw every feature's strokes of one level before the next, so casings join under the cores where lines meet");
-            if ui.checkbox(&mut on, tl!("Draw strokes in levels")).on_hover_text(tip).changed() {
+            let (label, tip) = if points {
+                (
+                    tl!("Draw marks in levels"),
+                    tl!("Draw every point's marks of one level before the next, so one level's marks stay over another's where points overlap"),
+                )
+            } else {
+                (
+                    tl!("Draw strokes in levels"),
+                    tl!("Draw every feature's strokes of one level before the next, so casings join under the cores where lines meet"),
+                )
+            };
+            if ui.checkbox(&mut on, label).on_hover_text(tip).changed() {
                 let _ = app.run("layer.strokeLevels", json!({"on": on}));
             }
         }
@@ -7307,7 +7485,7 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
         ui.painter().rect_filled(r, CornerRadius::same(4), t.ribbon);
         if points {
             let marks = if strokes.is_empty() { vec![symbol_mark(&base)] } else { strokes.clone() };
-            marks_preview(ui.painter(), r.center(), &marks, &base, (18.0 / marks_reach(&marks, &base)).min(1.0));
+            marks_preview(ui.painter(), r.center(), &marks, &base, (18.0 / marks_reach(&marks, &base)).min(1.0), l.stroke_levels);
         } else {
             let line = if strokes.is_empty() { vec![LineStroke::default()] } else { strokes.clone() };
             let k = (18.0 / strokes_reach(&line, &base)).min(1.0);
@@ -8227,15 +8405,11 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     // so a step past an end sends the end, not a value the command refuses.
                     let x = x.clamp(*range.start(), *range.end());
                     if settled && x != v {
-                        let (a, b, c, d) = match which {
-                            0 => (x, alt, zf, sh),
-                            1 => (az, x, zf, sh),
-                            2 => (az, alt, x, sh),
-                            3 => (az, alt, zf, x),
-                            _ => (az, alt, zf, sh),
-                        };
-                        let mut p = relief(*band, a, b, c, d);
-                        match which {
+                        relief_edit(app, l.id, |p| match which {
+                            0 => p["azimuth"] = json!(x),
+                            1 => p["altitude"] = json!(x),
+                            2 => p["zFactor"] = json!(x),
+                            3 => p["shadow"] = json!(x),
                             4 => p["sky"] = json!(x),
                             5 => p["fill"] = json!(x),
                             6 => p["ambient"] = json!(x),
@@ -8248,8 +8422,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             13 => p["texture"] = json!(x),
                             14 => p["adapt"] = json!(x),
                             _ => {}
-                        }
-                        let _ = app.run("raster.symbology", p);
+                        });
                     }
                     ui.end_row();
                 }
@@ -8260,22 +8433,20 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 .on_hover_text(tl!("Flat ground keeps the ramp's colour and slopes facing the sun brighten"))
                 .changed()
             {
-                let mut p = relief(*band, az, alt, zf, sh);
-                p["balanced"] = json!(on);
-                let _ = app.run("raster.symbology", p);
+                relief_edit(app, l.id, |p| p["balanced"] = json!(on));
             }
-            rock_on_slopes(app, ui, l.id, *rock, relief(*band, az, alt, zf, sh));
-            coloured_light(app, ui, l.id, (*sun_color, *shadow_color), relief(*band, az, alt, zf, sh));
+            rock_on_slopes(app, ui, l.id, *rock);
+            coloured_light(app, ui, l.id, (*sun_color, *shadow_color));
             let mut tint = ramp.is_some();
             if ui.checkbox(&mut tint, tl!("Tint by elevation")).changed() {
-                let mut p = relief(*band, az, alt, zf, sh);
-                if tint {
-                    p["ramp"] = json!("Terrain");
-                    p["grey"] = json!(false);
-                } else {
-                    p["grey"] = json!(true);
-                }
-                let _ = app.run("raster.symbology", p);
+                relief_edit(app, l.id, |p| {
+                    if tint {
+                        p["ramp"] = json!("Terrain");
+                        p["grey"] = json!(false);
+                    } else {
+                        p["grey"] = json!(true);
+                    }
+                });
             }
             if let Some(r) = ramp {
                 ramp_picker(app, ui, r, t);
@@ -8500,15 +8671,41 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
     });
 }
 
-/// Shaded Relief's Rock on steep slopes (#1913): a check box and, when it is on, the slopes in
-/// degrees the rock colour starts and ends at and the colour. `relief` is the layer's Shaded
-/// Relief as `raster.symbology` takes it, to which the rock is added.
-fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Rock>, relief: Value) {
-    let send = |app: &mut RustGisApp, rock: Value| {
-        let mut p = relief.clone();
-        p["rock"] = rock;
-        let _ = app.run("raster.symbology", p);
+/// A Shaded Relief layer's light as `raster.symbology` takes it, read from the layer as it is now,
+/// not as the pane read it at the start of the frame: a control that changes one setting then
+/// doesn't put back a value another applied earlier in the same frame, such as a typed value
+/// committed as the click on a check box takes its field's focus (#3919). The keys are those the
+/// command doesn't keep when they are left out (the band, the sun, the Z factor and the ramp),
+/// with the shadows, sky and fill light. None for a layer that isn't a Shaded Relief now.
+fn relief_now(app: &RustGisApp, layer: u32) -> Option<Value> {
+    let rl = app.session.map().layer(layer)?.raster.as_ref()?;
+    let RasterRenderer::ShadedRelief { band, ramp, azimuth, altitude, z_factor, shadow, sky, fill, .. } = &rl.style.renderer else {
+        return None;
     };
+    let mut p = json!({
+        "type": "shadedRelief", "band": band + 1, "azimuth": azimuth, "altitude": altitude, "zFactor": z_factor, "shadow": shadow, "sky": sky, "fill": fill
+    });
+    match ramp {
+        Some(r) => p["ramp"] = json!(r.name()),
+        None => p["grey"] = json!(true),
+    }
+    Some(p)
+}
+
+/// Runs `raster.symbology` with the layer's light as it is now ([`relief_now`]), changed by
+/// `edit`. Nothing when the layer isn't a Shaded Relief now: another control changed its renderer
+/// earlier in the frame, and a relief sent now would put it back (#3919).
+fn relief_edit(app: &mut RustGisApp, layer: u32, edit: impl FnOnce(&mut Value)) {
+    let Some(mut p) = relief_now(app, layer) else { return };
+    edit(&mut p);
+    let _ = app.run("raster.symbology", p);
+}
+
+/// Shaded Relief's Rock on steep slopes (#1913): a check box and, when it is on, the slopes in
+/// degrees the rock colour starts and ends at and the colour, sent with the layer's light as it is
+/// when a control changes ([`relief_edit`]).
+fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Rock>) {
+    let send = |app: &mut RustGisApp, rock: Value| relief_edit(app, layer, |p| p["rock"] = rock);
     let mut on = rock.is_some();
     if ui
         .checkbox(&mut on, tl!("Rock on steep slopes"))
@@ -8516,6 +8713,11 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
         .changed()
     {
         send(app, if on { json!({}) } else { json!(false) });
+    }
+    // Turned off, its controls aren't drawn even in this frame, where the rock read at its start
+    // is still on: one of them sending the rock now would turn it on again (#3919).
+    if !on {
+        return;
     }
     let Some(rock) = rock else { return };
     egui::Grid::new(("relief_rock", layer)).num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
@@ -8528,7 +8730,15 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
                 .add(egui::DragValue::new(&mut x).update_while_editing(false).range(0.0..=90.0).speed(0.5).max_decimals(1).suffix("°"))
                 .labelled_by(input_label.id);
             if drag.settled(ui, &r, &mut x) && x != v {
-                // The other end moves along rather than cross it.
+                // The other end moves along rather than cross it, from where it is now: the other
+                // field may have changed it earlier in the frame. A rock turned off earlier in the
+                // frame stays off: nothing is sent.
+                let Some(RasterRenderer::ShadedRelief { rock: Some(rock), .. }) =
+                    app.session.map().layer(layer).and_then(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone())
+                else {
+                    ui.end_row();
+                    continue;
+                };
                 let (from, to) =
                     if which == 0 { (x.min(89.0), rock.to.max(x.min(89.0) + 1.0)) } else { (rock.from.min(x.max(1.0) - 1.0), x.max(1.0)) };
                 send(app, json!({"from": from, "to": to}));
@@ -8548,20 +8758,21 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 
 /// Shaded Relief's coloured light (#3772): a check box, on with a warm sun and a cool shadow (the
 /// tones of a hand-finished relief map), and when on a colour for each. On a grey relief the
-/// colours change the light's hue, not its brightness. `relief` is the layer's Shaded Relief as
-/// `raster.symbology` takes it.
+/// colours change the light's hue, not its brightness. Sent with the layer's light as it is when
+/// a control changes ([`relief_edit`]); a picker sends only its own colour, as the command keeps
+/// the other.
 fn coloured_light(
     app: &mut RustGisApp,
     ui: &mut Ui,
     layer: u32,
     (sun, shadow): (Option<rustgis_engine::map::Rgba>, Option<rustgis_engine::map::Rgba>),
-    relief: Value,
 ) {
-    let send = |app: &mut RustGisApp, sun: Value, shadow: Value| {
-        let mut p = relief.clone();
-        p["sunColor"] = sun;
-        p["shadowColor"] = shadow;
-        let _ = app.run("raster.symbology", p);
+    let send = |app: &mut RustGisApp, colours: &[(&str, Value)]| {
+        relief_edit(app, layer, |p| {
+            for (key, colour) in colours {
+                p[*key] = colour.clone();
+            }
+        });
     };
     let mut on = sun.is_some() || shadow.is_some();
     if ui
@@ -8571,13 +8782,13 @@ fn coloured_light(
         ))
         .changed()
     {
-        if on { send(app, json!("#FFFBF3"), json!("#95A7BB")) } else { send(app, Value::Null, Value::Null) }
+        let (sun, shadow) = if on { (json!("#FFFBF3"), json!("#95A7BB")) } else { (Value::Null, Value::Null) };
+        send(app, &[("sunColor", sun), ("shadowColor", shadow)]);
     }
     if !on {
         return;
     }
     let white = rustgis_engine::map::Rgba::rgb(255, 255, 255);
-    let hex = |c: Option<rustgis_engine::map::Rgba>| c.map_or(Value::Null, |c| json!(c.hex()));
     egui::Grid::new(("relief_light_colour", layer)).num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
         for which in [0, 1] {
             // Literals, so the catalogues find them.
@@ -8590,7 +8801,7 @@ fn coloured_light(
             if let Some(picked) = resp.changed().then(|| light_pick(c, now)).flatten() {
                 // A pick dragged across the picker is one Undo step.
                 crate::widgets::one_step_per_press(app, &resp);
-                if which == 0 { send(app, json!(picked.hex()), hex(shadow)) } else { send(app, hex(sun), json!(picked.hex())) }
+                send(app, &[(if which == 0 { "sunColor" } else { "shadowColor" }, json!(picked.hex()))]);
             }
             ui.end_row();
         }
@@ -9149,8 +9360,9 @@ pub(crate) mod tests {
     }
 
     /// A right-click on the map's entry at the top of the layer list opens the map's menu, whose
-    /// Coordinate System… opens that dialog. The menu of a map not in view greys the row, as the
-    /// dialog changes only the map in view.
+    /// Coordinate System… asks for the Coordinate Systems window (`ui.dialog`, which the window takes
+    /// over when it is drawn). The menu of a map not in view greys the row, as the window changes only
+    /// the map in view.
     #[test]
     fn right_clicking_the_map_entry_offers_its_coordinate_system() {
         use egui::{Event, Modifiers, PointerButton, Role};
@@ -9202,6 +9414,65 @@ pub(crate) mod tests {
         assert_eq!(drawn_marker(fine), (fine, false));
         let broken = Marker::Picture(rustgis_engine::map::Picture::new("bm90IGFuIGltYWdl"));
         assert_eq!(drawn_marker(broken), (Marker::Circle, true));
+    }
+
+    /// A layer's drop shadow and outer glow (#3734) paint as soft shapes round its marker under its
+    /// Layers patch: the shadow first, moved by its offset held to 3 points, then the glow widened
+    /// by its spread, each in its colour at its opacity, cut 3 points round the patch; a size row's
+    /// round its marker at the row's scale. Without them, or for a raster, nothing.
+    #[test]
+    fn a_patch_paints_its_layers_shadow_and_glow_under_it() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        // Away from the screen's corner, which the clip is also cut to.
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(18.0, 14.0));
+        let painted = |app: &RustGisApp, name: &str, k: Option<f32>| {
+            let l = app.session.map().layer_by_name(name).unwrap();
+            let s = l.renderer.base_symbol();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| beneath_patch(ui.painter(), r, &s, l, k));
+            // (The font atlas's upload isn't handed to a renderer here.)
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .map(|c| match c.shape {
+                    egui::Shape::Rect(rect) => (c.clip_rect, rect),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(painted(&app, "Cities", None).is_empty());
+        // 10 points across (held to 3), the default 1.5 down, a blur of 2, black at half; a glow of 1
+        // point unblurred, white at 90%.
+        app.run("layer.shadow", json!({"layer": "Cities", "dx": 10})).unwrap();
+        app.run("layer.glow", json!({"layer": "Cities", "spread": 1, "blur": 0})).unwrap();
+        let s = app.session.map().layer_by_name("Cities").unwrap().renderer.base_symbol();
+        // The sample's city marker, at its own size, which the patch holds.
+        assert!((4.0..=14.0).contains(&s.size), "{}", s.size);
+        let d = s.size;
+        let marker = Rect::from_center_size(r.center(), vec2(d, d));
+        let shapes = painted(&app, "Cities", None);
+        let [(clip, shadow), (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert_eq!(*clip, r.expand(3.0));
+        assert_eq!(
+            (shadow.rect, shadow.blur_width, shadow.fill),
+            (marker.translate(vec2(3.0, 1.5)), 4.0, egui::Color32::from_black_alpha(128))
+        );
+        assert_eq!((glow.rect, glow.blur_width, glow.fill), (marker.expand(1.0), 0.0, egui::Color32::from_white_alpha(230)));
+        // A size row's marker drawn at a third of its size: the glow is round that.
+        let small = Rect::from_center_size(r.center(), vec2(s.size / 3.0, s.size / 3.0));
+        let shapes = painted(&app, "Cities", Some(1.0 / 3.0));
+        let [_, (_, glow)] = shapes.as_slice() else { panic!("{shapes:?}") };
+        assert_eq!(glow.rect, small.expand(1.0));
+        // A wholly transparent layer's paint nothing, nor a raster's saved ones, as the map draws none.
+        app.session.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().transparency = 100.0;
+        assert!(painted(&app, "Cities", None).is_empty());
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let grid = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(grid, "dem.tif"));
+        let dem = app.session.map_mut().layer_mut(id).unwrap();
+        (dem.shadow, dem.glow) = (Some(Default::default()), Some(Default::default()));
+        assert!(painted(&app, "dem", None).is_empty());
     }
 
     /// A point layer given an image by `layer.marker` shows it in its patch (the Layers row and the
@@ -9374,7 +9645,7 @@ pub(crate) mod tests {
                 ..LineStroke::default()
             }];
             let mut preview = egui::Context::default()
-                .run_ui(egui::RawInput::default(), |ui| marks_preview(ui.painter(), pos2(50.0, 20.0), &mark, &base, 1.0));
+                .run_ui(egui::RawInput::default(), |ui| marks_preview(ui.painter(), pos2(50.0, 20.0), &mark, &base, 1.0, false));
             preview.textures_delta.clear();
             let shapes: Vec<egui::Shape> = preview.shapes.into_iter().map(|c| c.shape).collect();
             assert_eq!(circles(&shapes), shape == Marker::Circle, "{shape:?}");
@@ -9975,6 +10246,8 @@ pub(crate) mod tests {
             other_fills: Vec::new(),
             expression: None,
             keep_order: false,
+            off: Default::default(),
+            other_off: false,
         };
         let listed = stroke_classes(&r);
         let refs: Vec<&ClassRef> = listed.iter().map(|(c, ..)| c).collect();
@@ -12290,6 +12563,141 @@ pub(crate) mod tests {
         assert!(detail < size && size < generalise, "{detail} {size} {generalise}");
     }
 
+    /// A value applied in the same frame as a Shaded Relief check box is clicked (a typed value
+    /// committed as the pointer moves to the box) is kept: each check box, and a rock field, sends
+    /// the layer's light as it is then, not as it was at the start of the frame (#3919).
+    #[test]
+    fn a_relief_check_box_keeps_a_value_applied_in_the_same_frame() {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("dem", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 1400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                egui::ScrollArea::vertical().show(ui, |ui| raster_symbology(app, ui, &layer, &Tokens::light()));
+            },
+            app,
+        );
+        h.run_steps(3);
+        let relief = |h: &egui_kittest::Harness<'_, RustGisApp>| match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()) {
+            Some(rl) => rl.style.renderer.clone(),
+            None => panic!("no raster"),
+        };
+        let azimuth = |h: &egui_kittest::Harness<'_, RustGisApp>| match relief(h) {
+            RasterRenderer::ShadedRelief { azimuth, .. } => azimuth,
+            other => panic!("{other:?}"),
+        };
+        // The azimuth typed (not committed: the field commits when it loses focus), then a press
+        // and release on the control, both in one frame: the field commits as the press takes its
+        // focus, and the control acts in the same frame.
+        let type_into = |h: &mut egui_kittest::Harness<'_, RustGisApp>, field: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, field).accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target_tree: tree,
+                target_node: node,
+                data: None,
+            }));
+            h.run_steps(2);
+            let all = egui::Modifiers { command: true, ctrl: true, ..egui::Modifiers::NONE };
+            h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all });
+            h.event(egui::Event::Text(format!("{value}")));
+            h.run_steps(2);
+        };
+        let type_azimuth = |h: &mut egui_kittest::Harness<'_, RustGisApp>, az: f64| type_into(h, "Azimuth", az);
+        // What each check box sets, read from the layer.
+        let ticked = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| match relief(h) {
+            RasterRenderer::ShadedRelief { balanced, rock, sun_color, shadow_color, ramp, .. } => match label {
+                "Balanced light" => balanced,
+                "Rock on steep slopes" => rock.is_some(),
+                "Coloured light" => sun_color.is_some() && shadow_color.is_some(),
+                _ => ramp.is_some(),
+            },
+            other => panic!("{other:?}"),
+        };
+        let press_and_release = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            h.step();
+            h.run_steps(3);
+        };
+        // A click on a plain label commits what was typed: the harness types as a user does.
+        type_azimuth(&mut h, 190.0);
+        let at = h.get_by_label("Altitude").rect().center();
+        press_and_release(&mut h, at);
+        assert_eq!(azimuth(&h), 190.0, "a click elsewhere commits the value typed");
+        let mut az = 200.0;
+        for label in ["Balanced light", "Rock on steep slopes", "Coloured light", "Tint by elevation"] {
+            let before = ticked(&h, label);
+            type_azimuth(&mut h, az);
+            assert_ne!(azimuth(&h), az, "{label}: typed, not yet committed");
+            let at = h.get_by_role_and_label(Role::CheckBox, label).rect().center();
+            press_and_release(&mut h, at);
+            assert_eq!(azimuth(&h), az, "{label}: the azimuth typed is kept");
+            assert_eq!(ticked(&h, label), !before, "{label}: the check box's own change applies");
+            az += 10.0;
+        }
+        // Rock is on now: its start typed, then the azimuth committed by a click on it, keeps both.
+        type_azimuth(&mut h, az);
+        let at = h.get_by_role_and_label(Role::SpinButton, "From").rect().center();
+        press_and_release(&mut h, at);
+        assert_eq!(azimuth(&h), az, "the azimuth typed is kept when a rock field takes the focus");
+        // The rock's start typed, then Rock turned off by a click on it in the same frame: the
+        // rock stays off, not turned on again with its old ends by the field committing after it.
+        type_into(&mut h, "From", 33.0);
+        let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
+        press_and_release(&mut h, at);
+        assert!(!ticked(&h, "Rock on steep slopes"), "Rock turned off in the same frame stays off");
+        // Rock turned off: in the very frame of the click, its controls (From, To and its colour)
+        // aren't drawn, so none of them can send the rock, and turn it on again, in that frame.
+        let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
+        press_and_release(&mut h, at);
+        assert!(ticked(&h, "Rock on steep slopes") && h.query_by_label("From").is_some(), "Rock on again, with its controls");
+        let at = h.get_by_role_and_label(Role::CheckBox, "Rock on steep slopes").rect().center();
+        h.event(egui::Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+        assert!(!ticked(&h, "Rock on steep slopes"), "the click turns Rock off");
+        assert!(
+            h.query_by_label("From").is_none() && h.query_by_label("To").is_none() && h.query_by_label("Color").is_none(),
+            "no rock control in the frame Rock is turned off in"
+        );
+        h.run_steps(3);
+        // The azimuth typed, then another renderer picked by a click on its block (the first,
+        // Stretch, right below "Primary symbology") in the same frame: the layer becomes a
+        // Stretch, not a Shaded Relief again by the field committing after it.
+        type_azimuth(&mut h, 300.0);
+        let heading = h.get_by_label("Primary symbology").rect();
+        press_and_release(&mut h, egui::pos2(heading.min.x + 34.0, heading.max.y + 32.0));
+        assert!(matches!(relief(&h), RasterRenderer::Stretch { .. }), "{:?}", relief(&h));
+    }
+
     /// A Shaded Relief's style pane sets its texture (#3146), from 0 to 1, right below Generalise:
     /// a strength turns it on, the field goes no further than the command takes, an arrow key's
     /// step stays within it, Undo gives the strength before back, and 0 turns it off.
@@ -12496,5 +12904,48 @@ mod install_completion_tests {
             h.step();
             assert_eq!(h.state().session.notices_since(mark).len(), 1);
         }
+    }
+
+    /// Update (a runner older than the pinned release, #4076) waits while a tool runs, a script
+    /// (or a model, in the same read queue) runs, or the Assistant has a request out: a runner
+    /// switched under any of them stops its next GeoLibre step. With none of them, it can be
+    /// pressed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn update_waits_for_a_tool_a_script_or_the_assistant() {
+        let mut app = RustGisApp::with_sample();
+        assert!(!geolibre_runs_under_way(&app), "nothing runs");
+        let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "buffer", &json!({"input": "Cities", "distance": 50})).unwrap();
+        let control = rustgis_engine::analysis::control::Control::new();
+        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control });
+        assert!(geolibre_runs_under_way(&app), "a tool runs");
+        app.gp.tool_run = None;
+        // A script the Script pane runs off the frame (a table write), in the read queue.
+        let mut queued = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        queued.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n"})).unwrap();
+        queued.reads_off_frame = true;
+        let script = json!({"script": "edit.addField {\"table\":\"records\",\"name\":\"result\",\"type\":\"long\"}"});
+        assert_eq!(crate::readjob::run(&mut queued, "script.run", script).unwrap()["started"], "Run Script");
+        assert!(geolibre_runs_under_way(&queued), "a script runs");
+        let mut config = rustgis_assistant::Config::from_env("custom");
+        config.base_url = "https://example.test/v1".into();
+        config.model = "test".into();
+        let mut agent = rustgis_assistant::Agent::new(config, &app.session);
+        let _request = agent.ask("Run Slope on the DEM", &app.session);
+        assert!(agent.busy());
+        app.assistant.agent = Some(agent);
+        assert!(geolibre_runs_under_way(&app), "the Assistant has a request out");
+    }
+
+    /// While the GeoLibre install runs, Run of a built-in tool isn't held back (only a GeoLibre
+    /// tool's is, which needs GeoLibre tools registered: process-wide, so not here).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_install_under_way_doesnt_hold_back_built_in_runs() {
+        let mut app = RustGisApp::with_sample();
+        let buffer = rustgis_engine::analysis::tool("buffer").expect("the built-in Buffer tool");
+        assert!(!waits_for_geolibre_install(&app, buffer));
+        app.gp.install = Some(std::sync::Arc::new(std::sync::Mutex::new(Install::default())));
+        assert!(!waits_for_geolibre_install(&app, buffer), "a built-in tool runs while the install does");
     }
 }

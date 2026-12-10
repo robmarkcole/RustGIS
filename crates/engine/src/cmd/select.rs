@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{f, need_layer, need_layers, need_selection, ps};
 use crate::notice_text::NoticeText;
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 #[path = "select_info.rs"]
 mod info;
@@ -18,15 +18,20 @@ mod info;
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
             .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"}"#),
         C::new("select.byRect", "Select (rectangle)", "Home › Selection", by_rect).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"minLon", "minLat", "maxLon", "maxLat", "mode"?: "new"|"add"|"remove"}"#),
         C::new("select.byPolygon", "Select by Polygon", "Home › Selection", by_polygon).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"points": [[lon,lat],...], "mode"?: "new"|"add"|"remove"}"#),
         C::new("select.byRadius", "Select by Radius", "Home › Selection", by_radius).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .read_ahead("Select by Radius", true, |s, p, _| Ok(radius_ahead(s, p).into()))
             .params(r#"{"lon", "lat", "radius": metres (0 < radius <= 5000000), "mode"?: "new"|"add"|"remove"}"#),
-        C::new("select.atPoint", "Select (click)", "Home › Selection", at_point).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"lon", "lat", "tolerancePx"?, "mode"?}"#),
+        C::new("select.atPoint", "Select (click)", "Home › Selection", at_point).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"lon", "lat", "tolerancePx"?, "mode"?}"#),
         C::new("select.rows", "Select Rows", "Attribute Table", |s, p| {
             let id = s.layer_id(p)?;
             let rows: Vec<usize> = p
@@ -37,18 +42,20 @@ pub fn commands() -> Vec<C> {
             set(s, id, rows, mode(p));
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .params(r#"{"layer"?, "rows": [number], "mode"?}"#),
         C::new("select.clear", "Clear", "Home › Selection", |s, _| {
             clear(s);
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
         .when(need_selection),
         C::new("select.all", "Select All", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
             set(s, id, (0..n).collect(), Mode::New);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
         C::new("select.switch", "Switch Selection", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
@@ -56,7 +63,7 @@ pub fn commands() -> Vec<C> {
             let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| !l.selection.contains(r)).collect();
             set(s, id, rows, Mode::New);
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
         C::new("select.zoomTo", "Zoom To Selection", "Home › Selection", |s, _| {
             let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
@@ -88,8 +95,10 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"layer": nid}))
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer, which need not be the layer last selected in)}"#)
         .when(need_selection),
-        C::new("identify", "Identify", "Home › Inspect", identify).inputs(identify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, rounded counts bands rounded to f32; true returns pending candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
+        C::new("identify", "Identify", "Home › Inspect", identify).inputs(identify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            .read_ahead("Read Full-resolution Pixels", true, prepare_identify)
+            .params(
+            r#"{"lon", "lat", "tolerancePx"?, "defer"?: bool (default false: wait for level-zero values of all bands of in-place rasters; pixelState is value, no-data or failed, and rounded counts bands rounded to f32; if the overview is still loading, pixelState is pending and overviewPending is true, with no pixel read; true returns candidates without numbers or file reads, for an admitted asynchronous identify read), "mode"?: "topmost"|"visible"|"selectable"|"selectedInContents"|"none" (the map's pop-up mode when omitted; the mode picks the layers, and every feature under the point in them, up to 100, is in "results"; topmost and visible take each raster's pixel there too (with "raster": true), ranked with the features by the drawing order, so a raster drawn over a polygon answers for it (a pixel found alone answers without "results"), while selectable and selectedInContents give the topmost raster's pixel only when no feature is found; topmost and visible take vector tile layers' features too, with "tileLayer" and "sourceLayer", from the tiles drawn there: one not loaded yet is asked for, and its features come on a later identify; and they list in "featureInfo" the WMS layers drawn there to ask, each {tileLayer, url} (its GetFeatureInfo request) or {tileLayer, capabilities} (its service's, when the layer doesn't know its request): identify.featureInfo reads what they answer; selectedInContents does both for the tile layer picked in the Layers pane (map.selectTiles) alone, whichever it is, a basemap or MapLibre style too)}"#,
         ),
         C::new("map.popupMode", "Pop-up Mode", "Home › Navigate", popup_mode).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"mode": "topmost"|"visible"|"selectable"|"selectedInContents"|"none"}"#),
@@ -155,15 +164,14 @@ fn apply(s: &mut Session, id: u32, rows: Vec<usize>, m: Mode) {
     let rows: Vec<usize> = rows.into_iter().filter(|r| *r < n).collect();
     match m {
         Mode::New => l.selection = rows,
-        Mode::Add => {
-            for r in rows {
-                if !l.selection.contains(&r) {
-                    l.selection.push(r);
-                }
-            }
+        // Kept sorted and without repeats below, so a large set of rows (a cluster, a rectangle)
+        // costs no search of the selection for each.
+        Mode::Add => l.selection.extend(rows),
+        Mode::Remove | Mode::Subset => {
+            let rows: std::collections::HashSet<usize> = rows.into_iter().collect();
+            let keep = m == Mode::Subset;
+            l.selection.retain(|r| rows.contains(r) == keep);
         }
-        Mode::Remove => l.selection.retain(|r| !rows.contains(r)),
-        Mode::Subset => l.selection.retain(|r| rows.contains(r)),
     }
     l.normalize_selection();
 }
@@ -206,10 +214,14 @@ fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
     // that reach into the requested rectangle.
     if !matches!(s.map().flat(), rustgis_map::projection::Flat::Mercator) {
         for (id, rows) in &mut hits {
+            // A cluster's points are selected by its circle, wherever they lie (#882 piece 8c).
+            let clustered = s.map_mut().clustered_rows(*id, scale);
             if let Some(l) = s.map().layer(*id) {
                 // The rectangle in the layer's own coordinates, as its features' boxes are.
                 let own = l.dataset.extent_from_lonlat(&ll);
-                rows.retain(|r| l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own)));
+                rows.retain(|r| {
+                    clustered.binary_search(r).is_ok() || l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own))
+                });
             }
         }
         hits.retain(|(_, rows)| !rows.is_empty());
@@ -258,8 +270,9 @@ fn by_polygon(s: &mut Session, p: &Value) -> CmdResult {
     apply_hits(s, hits, m)
 }
 
-fn by_radius(s: &mut Session, p: &Value) -> CmdResult {
-    let m = area_mode(p)?;
+/// The centre and radius of a radius selection, or why the request can't run: checked before any
+/// feature is looked at, so a refused request prepares no search.
+fn radius_request(s: &Session, p: &Value) -> Result<(Coord, f64), String> {
     let lon = f(p, "lon").ok_or("lon is required")?;
     let lat = f(p, "lat").ok_or("lat is required")?;
     let radius = f(p, "radius").ok_or("radius is required in metres")?;
@@ -278,27 +291,149 @@ fn by_radius(s: &mut Session, p: &Value) -> CmdResult {
             .ok_or("Radius selection crosses a wrap seam or exceeds the supported latitude range.")?;
     }
     flat.validate_selection_path(&boundary)?;
-    let scale = s.scale();
-    let mut hits = Vec::new();
-    let mut bounded = Vec::new();
-    let mut invalid = Vec::new();
-    for layer in s.map_mut().selectable_layers(scale) {
-        let drawn = layer.drawn_rows(scale);
+    Ok((center, radius))
+}
+
+/// What a radius search reads of one selectable layer: its rows shared (no copy), and a light layer
+/// carrying only what decides which rows are drawn, so a thread can build the drawn mask.
+struct RadiusLayer {
+    id: u32,
+    instance: u64,
+    name: String,
+    data: rustgis_data::Dataset,
+    drawn: rustgis_map::Layer,
+    query: Option<String>,
+    filters: Vec<rustgis_map::effects::DisplayFilter>,
+    time: Option<(String, Option<(f64, f64)>)>,
+}
+
+/// The layers and map a radius search read, to refuse its result when they are not the ones it lands on.
+struct RadiusInput {
+    opened: u64,
+    map: u64,
+    /// Used to build the drawn mask only: which layers are selectable at it and which display filters
+    /// apply are compared, so zooming without changing them leaves the result good.
+    scale: f64,
+    layers: Vec<RadiusLayer>,
+    _retained: crate::undo_memory::ReadRows,
+}
+
+impl RadiusInput {
+    fn of(s: &mut Session) -> Self {
+        let (opened, scale) = (s.opened, s.scale());
+        let map = s.map().instance_id();
+        let layers: Vec<RadiusLayer> = s
+            .map_mut()
+            .selectable_layers(scale)
+            .map(|l| {
+                let mut drawn = rustgis_map::Layer::new(l.id, l.dataset.clone());
+                drawn.definition_query = l.definition_query.clone();
+                drawn.time = l.time.clone();
+                drawn.display_filters = l.display_filters.clone();
+                drawn.source = l.source.clone();
+                RadiusLayer {
+                    id: l.id,
+                    instance: l.instance_id(),
+                    name: l.name.clone(),
+                    data: l.dataset.clone(),
+                    drawn,
+                    query: l.definition_query.clone(),
+                    filters: l.display_filters.iter().filter(|f| f.applies(scale)).cloned().collect(),
+                    time: l.time.as_ref().map(|t| (t.field.clone(), t.window)),
+                }
+            })
+            .collect();
+        let pieces = layers.iter().flat_map(|l| l.data.features.pieces()).collect();
+        Self { opened, map, scale, _retained: s.undo_memory.readers().retain(pieces), layers }
+    }
+
+    /// Whether `now` holds the same rows, fields, queries and filters in the same layers of the same
+    /// map and project. Rows compare by allocation, so nothing is visited on the window.
+    fn same(&self, now: &Self) -> bool {
+        self.opened == now.opened
+            && self.map == now.map
+            && self.layers.len() == now.layers.len()
+            && self.layers.iter().zip(&now.layers).all(|(a, b)| {
+                a.id == b.id
+                    && a.instance == b.instance
+                    && a.name == b.name
+                    && a.data.features.shares(&b.data.features)
+                    && a.data.fields == b.data.fields
+                    && a.data.coord_crs() == b.data.coord_crs()
+                    && a.query == b.query
+                    && a.filters == b.filters
+                    && a.time == b.time
+            })
+    }
+}
+
+/// What a radius search found: the rows to select, and what its notices count.
+struct RadiusFound {
+    hits: Vec<(u32, Vec<usize>)>,
+    bounded: Vec<(String, usize)>,
+    invalid: Vec<(String, usize, usize)>,
+}
+
+/// Searches the drawn rows of each layer, looking at Cancel between layers and between shapes
+/// ([`network::within_report`]); the definition-query pass that builds a layer's drawn mask and one
+/// shape's measure have no check of their own. It runs one thread: the polar step budget is shared
+/// in row order, and the answer must be the same as one thread's, bit for bit.
+fn radius_search(input: &RadiusInput, center: Coord, radius: f64) -> Result<RadiusFound, String> {
+    let mut found = RadiusFound { hits: Vec::new(), bounded: Vec::new(), invalid: Vec::new() };
+    for layer in &input.layers {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let drawn = layer.drawn.drawn_rows(input.scale);
         let rows: Vec<usize> = drawn.iter().enumerate().filter_map(|(row, shown)| shown.then_some(row)).collect();
-        let report = network::within_report(&layer.dataset, &rows, center, radius);
-        let (near, n) = (report.rows, report.bounded);
-        invalid.push((layer.name.clone(), report.invalid_latitudes, report.missing_coordinates));
-        if n > 0 {
-            bounded.push((layer.name.clone(), n));
+        let report = network::within_report(&layer.data, &rows, center, radius);
+        // A search cancelled inside the layer gave an empty report: never land half of one.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        found.invalid.push((layer.name.clone(), report.invalid_latitudes, report.missing_coordinates));
+        if report.bounded > 0 {
+            found.bounded.push((layer.name.clone(), report.bounded));
         }
-        let rows: Vec<usize> = near.into_iter().map(|(row, _)| row).collect();
+        let rows: Vec<usize> = report.rows.into_iter().map(|(row, _)| row).collect();
         if !rows.is_empty() {
-            hits.push((layer.id, rows));
+            found.hits.push((layer.id, rows));
         }
     }
-    warn_bounded(s, &bounded);
-    warn_radius_input(s, &invalid);
-    apply_hits(s, hits, m)
+    Ok(found)
+}
+
+/// A radius search made on a thread of its own, with what it read.
+struct RadiusAhead {
+    input: RadiusInput,
+    found: Result<RadiusFound, String>,
+}
+
+/// The search `select.byRadius` makes before it runs in the desktop app (#3241): on a thread of its
+/// own, with progress and Cancel. A request that can't run prepares nothing: the command says why.
+fn radius_ahead(s: &mut Session, p: &Value) -> Option<super::reads::ReadWork> {
+    area_mode(p).ok()?;
+    let (center, radius) = radius_request(s, p).ok()?;
+    let input = RadiusInput::of(s);
+    Some(super::reads::ahead("Select by Radius", "select.byRadius".into(), move || {
+        let found = radius_search(&input, center, radius);
+        RadiusAhead { input, found }
+    }))
+}
+
+/// Selects what lies within a radius. The desktop app searches on a thread of its own and the result
+/// lands here ([`radius_ahead`]); a script, the command line, the Assistant and the browser search
+/// here. The mode applies to the selection as it is when the result lands, as the answer doesn't
+/// depend on the selection.
+fn by_radius(s: &mut Session, p: &Value) -> CmdResult {
+    let m = area_mode(p)?;
+    let (center, radius) = radius_request(s, p)?;
+    let ahead = super::reads::take::<RadiusAhead>(s, "select.byRadius");
+    let now = RadiusInput::of(s);
+    let found = match ahead {
+        Some(a) if a.input.same(&now) => a.found?,
+        Some(_) => return Err("the layers or the map changed while Select by Radius searched: select again".into()),
+        None => radius_search(&now, center, radius)?,
+    };
+    warn_bounded(s, &found.bounded);
+    warn_radius_input(s, &found.invalid);
+    apply_hits(s, found.hits, m)
 }
 
 /// One warning for the features of each layer a radius search ([`network::within_counted`])
@@ -331,21 +466,25 @@ fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResu
     Ok(json!({"selected": total}))
 }
 
-fn hit(s: &mut Session, p: &Value) -> Result<Option<(u32, usize)>, String> {
+fn hit(s: &mut Session, p: &Value) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
     let lon = f(p, "lon").ok_or("lon is required")?;
     let lat = f(p, "lat").ok_or("lat is required")?;
     let tol = f(p, "tolerancePx").unwrap_or(4.0).clamp(0.0, 50.0) * s.map().camera.res;
     let scale = s.scale();
     let Some(p) = s.map().to_map(Coord::new(lon, lat)) else { return Ok(None) };
     // The feature drawn on top among the selectable layers: one in a layer that isn't selectable
-    // doesn't hide those below it.
-    Ok(s.map_mut().hit(p, tol, scale, |l| l.selectable))
+    // doesn't hide those below it. A cluster's circle brings all its points (#882 piece 8c).
+    Ok(s.map_mut().hit_rows(p, tol, scale, |l| l.selectable))
 }
 
 fn at_point(s: &mut Session, p: &Value) -> CmdResult {
     let m = mode(p);
     match hit(s, p)? {
-        Some((id, row)) => {
+        Some((id, row, rows)) if rows.len() > 1 => {
+            set(s, id, rows.clone(), m);
+            Ok(json!({"layer": id, "row": row, "rows": rows}))
+        }
+        Some((id, row, _)) => {
             set(s, id, vec![row], m);
             Ok(json!({"layer": id, "row": row}))
         }
@@ -370,10 +509,7 @@ fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
     Ok(super::Inputs::layers(
         map.layers
             .iter()
-            .filter(|l| {
-                map.draws_at(l, s.scale())
-                    && (!l.is_raster() || l.raster.as_ref().and_then(|r| r.data.as_ref()).is_some_and(|r| r.pixel_at(point).is_some()))
-            })
+            .filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point)))
             .map(|l| (map, l)),
     ))
 }
@@ -396,33 +532,32 @@ fn identify(s: &mut Session, p: &Value) -> CmdResult {
     prepared.land(s)
 }
 
-pub(super) struct IdentifyAhead {
-    pub(super) work: Option<super::reads::ReadWork>,
-    pub(super) info: Option<Value>,
-    pub(super) ready: Option<super::reads::Ready>,
-}
-
-pub(super) fn identify_ahead(s: &mut Session, p: &Value) -> Result<IdentifyAhead, String> {
+fn prepare_identify(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    use super::reads::Preparation;
     if super::b(p, "defer") == Some(true) {
-        return Ok(IdentifyAhead { work: None, info: None, ready: None });
+        return Ok(Preparation::default());
     }
     let plan = point::prepare(s, p)?;
     let info = Some(plan.prepared.info.clone());
     if !plan.needs_read() {
         let ready = super::reads::Ready { key: point::key(p), value: Box::new(Ok::<_, String>(plan.prepared)) };
-        return Ok(IdentifyAhead { work: None, info, ready: Some(ready) });
+        return Ok(Preparation { identify: info, ready: Some(ready), ..Preparation::default() });
     }
     let key = point::key(p);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Ok(IdentifyAhead { work: Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())), info, ready: None })
+        Ok(Preparation {
+            work: Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())),
+            identify: info,
+            ..Preparation::default()
+        })
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Ok(IdentifyAhead {
+        Ok(Preparation {
             work: Some(super::reads::ahead_async("Read Full-resolution Pixels", key, move |done| plan.read_async(done))),
-            info,
-            ready: None,
+            identify: info,
+            ..Preparation::default()
         })
     }
 }
@@ -505,6 +640,11 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     };
     // Said whichever layer is reported: a WMS layer whose request reaches past it is never asked.
     let refused = if web { info::refused(s, lon, lat, picked) } else { None };
+    let mut raster_notices = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+        super::raster::extent_unknown_notices(s, keep, |i| !first_layer || place(rustgis_map::Drawn::Layer(i)) < top.unwrap_or(usize::MAX))
+    } else {
+        Vec::new()
+    };
     let out = (|| -> CmdResult {
         let mut out = match results.first().cloned() {
             Some(first) => first,
@@ -517,12 +657,22 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
                 return Ok(Value::Null);
             }
             // (Topmost and Visible found no pixel either: no raster has one there.)
-            None => match if matches!(mode, PopupMode::Topmost | PopupMode::Visible) { None } else { super::raster::identify(s, lon, lat) }
-            {
-                Some(pixel) => pixel,
-                None if asks.is_empty() => return Ok(Value::Null),
-                None => json!({}),
-            },
+            None => {
+                let hit = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
+                    None
+                } else {
+                    let found = super::raster::pixels_at(s, lon, lat, |_| true, true).into_iter().next();
+                    let top_raster = found.as_ref().map_or(usize::MAX, |(i, _)| place(rustgis_map::Drawn::Layer(*i)));
+                    raster_notices =
+                        super::raster::extent_unknown_notices(s, |_| true, |i| place(rustgis_map::Drawn::Layer(i)) < top_raster);
+                    found.map(|(_, pixel)| pixel)
+                };
+                match hit {
+                    Some(pixel) => pixel,
+                    None if asks.is_empty() => return Ok(Value::Null),
+                    None => json!({}),
+                }
+            }
         };
         if let Value::Object(o) = &mut out {
             // A raster's pixel found alone answers as before, without a list.
@@ -537,6 +687,9 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     })();
     // A WMS layer whose request reaches past it isn't asked, and says so.
     if let Some(notice) = refused {
+        s.notify(notice, false);
+    }
+    for notice in raster_notices {
         s.notify(notice, false);
     }
     out
@@ -882,6 +1035,60 @@ mod tests {
         let id = s.map_mut().add_dataset(ds);
         assert_eq!(s.run("select.byRadius", &json!({"lon": 0, "lat": 60, "radius": 100000})).unwrap(), json!({"selected": 0}));
         assert!(selected(&s, id).is_empty());
+    }
+
+    /// Select by Radius prepares its search for the desktop's read queue (#3241): Cancel stops it and
+    /// leaves the selection, a changed layer refuses its result, and the mode applies as it lands.
+    #[test]
+    fn radius_selection_is_a_background_read_that_cancel_leaves_alone() {
+        use crate::cmd::reads::{read_ahead, read_land};
+        use rustgis_analysis::control::Control;
+        let near = json!({"lon": 0.5, "lat": 0.5, "radius": 100000});
+        // Prepared, run and landed: the answer and the selection of running it here.
+        let (mut s, id, _) = fixture();
+        s.run("select.rows", &json!({"layer": id, "rows": [3]})).unwrap();
+        let read = read_ahead(&mut s, "select.byRadius", &near).unwrap();
+        assert!(read.reads(), "select.byRadius should prepare background work");
+        let done = read.run(&Control::stoppable()).unwrap();
+        assert_eq!(selected(&s, id), [3], "nothing is selected before it lands");
+        assert_eq!(read_land(&mut s, done).unwrap(), json!({"selected": 1}));
+        assert_eq!(selected(&s, id), [0]);
+        // Cancelled: stopped by its checks, the selection as it was.
+        s.run("select.rows", &json!({"layer": id, "rows": [3]})).unwrap();
+        let before = serde_json::to_value(&s.project).unwrap();
+        let control = Control::cancelled_once_started();
+        let read = read_ahead(&mut s, "select.byRadius", &near).unwrap();
+        let cancelled = read.run(&control).and_then(|done| read_land(&mut s, done));
+        assert!(cancelled.as_ref().is_err_and(|e| e.contains("cancelled")), "{cancelled:?}");
+        assert!(control.looked() > 0, "the radius search never looks at Cancel");
+        assert_eq!(selected(&s, id), [3]);
+        assert!(serde_json::to_value(&s.project).unwrap() == before, "a cancelled search changed the project");
+        // The mode applies to the selection as it is when the result lands.
+        let read = read_ahead(&mut s, "select.byRadius", &json!({"lon": 0.5, "lat": 0.5, "radius": 100000, "mode": "add"})).unwrap();
+        let done = read.run(&Control::stoppable()).unwrap();
+        s.run("select.rows", &json!({"layer": id, "rows": [1]})).unwrap();
+        assert_eq!(read_land(&mut s, done).unwrap(), json!({"selected": 1}));
+        assert_eq!(selected(&s, id), [0, 1]);
+        // A layer that changed while it ran: refused, nothing selected.
+        let read = read_ahead(&mut s, "select.byRadius", &near).unwrap();
+        let done = read.run(&Control::stoppable()).unwrap();
+        s.run("edit.addFeature", &json!({"layer": id, "geometry": {"type": "Point", "coordinates": [0.5, 0.5]}})).unwrap();
+        let kept = selected(&s, id);
+        let refused = read_land(&mut s, done).unwrap_err();
+        assert!(refused.contains("changed while Select by Radius searched"), "{refused}");
+        assert_eq!(selected(&s, id), kept);
+        // A request that can't run prepares nothing: the command says why, with no scan.
+        let mut refused = vec![json!({"lon": 181, "lat": 0.5, "radius": 100000}), json!({"lon": 0.5, "lat": 86, "radius": 100000})];
+        refused.push(json!({"lon": 0.5, "lat": 0.5, "radius": 100000, "mode": "bogus"}));
+        for radius in [json!(0), json!(-1), json!("1e400"), json!("NaN"), json!(5_000_001)] {
+            refused.push(json!({"lon": 0.5, "lat": 0.5, "radius": radius}));
+        }
+        for p in refused {
+            let read = read_ahead(&mut s, "select.byRadius", &p).unwrap();
+            assert!(!read.reads(), "{p}");
+            assert!(read_land(&mut s, read.run(&Control::stoppable()).unwrap()).is_err(), "{p}");
+        }
+        assert_eq!(selected(&s, id), kept);
     }
 
     #[test]

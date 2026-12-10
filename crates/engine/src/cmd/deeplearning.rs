@@ -71,7 +71,9 @@ pub fn commands() -> Vec<C> {
         }).inputs(training_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
         .params(r#"{"layer": raster name|id, "training": polygon layer, "classField": field naming each polygon's class, "bands"?: [1-based], "hidden"?: [units per hidden layer] (default [32, 16]), "epochs"?: 1..500 (default 60), "model"?: name}"#),
-        C::new("dl.classify", "Deep Learning Tools", "Imagery › Image Classification", classify).inputs(classify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_raster).params(
+        C::new("dl.classify", "Deep Learning Tools", "Imagery › Image Classification", classify).inputs(classify_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_raster)
+            .raster("Deep Learning", classify_work)
+            .params(
             r#"{"layer": raster name|id, "model"?: a trained model's name, "training"?: polygon layer, "classField"?: field, "bands"?: [1-based], "hidden"?: [units], "epochs"?: 1..500 (without a model: train one first, as dl.train), "name"?: output, "ran"?: (internal: classes the app has worked out)}"#,
         ),
         C::new("dl.package", "Deep Learning Package", "Publish › Package", |s, p| {
@@ -330,7 +332,8 @@ fn classify(s: &mut Session, p: &Value) -> CmdResult {
 /// The model a classification uses: one of the project's, or one it trains first.
 enum Model {
     Saved(DlModel),
-    Train(Training),
+    /// Boxed: what trains a model holds its rasters' inputs, far larger than a saved model.
+    Train(Box<Training>),
 }
 
 /// What a deep learning classification reads of the session (the raster, and the model or what
@@ -340,7 +343,7 @@ pub(crate) fn classify_work(s: &Session, p: &Value) -> Result<super::workflows::
     let r = super::imagery::input(s, p)?;
     r.held().require_coordinates()?;
     let model = if p.get("training").is_some() {
-        Model::Train(training(s, p)?)
+        Model::Train(Box::new(training(s, p)?))
     } else {
         let i = model_index(s, p)?;
         Model::Saved(s.project.dl_models.get(i).cloned().ok_or("no model")?)
@@ -351,6 +354,7 @@ pub(crate) fn classify_work(s: &Session, p: &Value) -> Result<super::workflows::
         let (m, trained) = match model {
             Model::Saved(m) => (m, None),
             Model::Train(t) => {
+                let t = *t;
                 let auto = t.auto.clone();
                 let (m, unread) = t.fit()?;
                 (m, Some((auto, unread)))
@@ -513,7 +517,7 @@ pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Out
             pitch: 0.0,
         };
         let view = rustgis_render::View { width: f64::from(TILE), height: f64::from(TILE), pixels_per_point: 1.0, camera, sky: false };
-        let Some(mut img) = rustgis_render::render(&mut map, &view).map(|r| r.pixmap) else { continue };
+        let Some(mut img) = rustgis_render::render_offscreen(&mut map, &view).map(|r| r.pixmap) else { continue };
         // Transparent where the raster has no data.
         let mut any = false;
         for (k, px) in img.pixels_mut().iter_mut().enumerate() {

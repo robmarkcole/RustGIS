@@ -19,6 +19,7 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, 
 
 use crate::{View, paint, point_marks, text};
 
+mod anchor;
 mod chart;
 mod colorbar;
 mod coverage;
@@ -37,6 +38,8 @@ mod swatch;
 mod table;
 mod textbox;
 
+pub use anchor::{Anchored, anchored_at, anchored_hidden, anchored_hidden_notice};
+pub use anchor::{anchor_at_page, anchored_page, with_anchors};
 pub use chart::*;
 pub use colorbar::*;
 pub use coverage::*;
@@ -171,11 +174,28 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
     let mut part = layout.clone();
     for e in &mut part.elements {
         // With room for its border and grid labels.
-        if matches!(e.kind, ElementKind::MapFrame { .. }) && !read.contains(&e.id) && !meets(e, region, 10.0) {
+        if matches!(e.kind, ElementKind::MapFrame { .. }) && !read.contains(&e.id) && !meets(e, region, frame_reach(e)) {
             e.visible = false;
         }
     }
     render_page(&part, maps, dpi, info, true, Some(region)).map(|(pm, _)| pm)
+}
+
+/// Whether element `e` is a map frame whose grid writes its labels outside it (#3847).
+fn has_outside_labels(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, ElementKind::MapFrame { grid: Some(g), .. } if g.labels_outside())
+}
+
+/// How far past a map frame's box, in millimetres, its border and grid labels may reach.
+fn frame_reach(e: &rustgis_map::layout::Element) -> f64 {
+    match &e.kind {
+        // Outside, as far as 16 ems of its labels' size, wider than any label a real coordinate
+        // system gives (#3847).
+        ElementKind::MapFrame { grid: Some(g), border_width, .. } if g.labels_outside() => {
+            10.0 + (g.label_size * 16.0 + border_width.max(0.0)) / PT_PER_MM
+        }
+        _ => 10.0,
+    }
 }
 
 /// Whether element `e`'s box, as it is turned, grown by `margin` millimetres, meets `region`
@@ -229,6 +249,8 @@ fn render_page(
     region: Option<[f64; 4]>,
 ) -> Result<(Pixmap, PagePending), String> {
     let _budget = legend_budget();
+    let placed = with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let revisions = archive_revisions(layout, maps);
     let mut source_error = None;
     let result = if wait_shadows {
@@ -284,6 +306,8 @@ pub fn render_drawing(
     info: &PageInfo,
 ) -> Result<(crate::vector::Drawing, Vec<(u32, String)>), String> {
     let _budget = legend_budget();
+    let placed = with_anchors(layout, maps);
+    let layout = placed.as_ref().unwrap_or(layout);
     let revisions = archive_revisions(layout, maps);
     let mut source_error = None;
     let result = render_drawing_inner(layout, maps, dpi, info, &mut source_error);
@@ -368,8 +392,17 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
 /// draws past that box does (an outline, a background). A scale bar's labels reach past its box by
 /// what only drawing it tells, so one within its picture's first margin of the page counts.
 pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
+    // An anchored element's box isn't where it is drawn (#3925): on a page placed by `with_anchors`
+    // its box is, and carries no anchor; on another it is taken to ink the page, as its frame decides.
+    if e.anchor.is_some() {
+        return true;
+    }
     let (w, h) = (layout.width, layout.height);
-    let reach = if matches!(e.kind, ElementKind::ScaleBar { .. }) { f64::from(picture_margin(e, 1.0)) } else { 0.0 };
+    let reach = match e.kind {
+        ElementKind::ScaleBar { .. } => f64::from(picture_margin(e, 1.0)),
+        _ if has_outside_labels(e) => frame_reach(e),
+        _ => 0.0,
+    };
     meets(e, [0.0, 0.0, w, h], reach) || losses::drawn_box(e).is_some_and(|(x0, y0, x1, y1)| x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0)
 }
 
@@ -655,10 +688,13 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
         let mm = [f64::from(b.x()) / k, f64::from(b.y()) / k, f64::from(b.width()) / k, f64::from(b.height()) / k];
         return Some(Some((b, k, mm)));
     }
-    let x0 = (e.x * k).floor().clamp(0.0, f64::from(w));
-    let y0 = (e.y * k).floor().clamp(0.0, f64::from(h));
-    let x1 = ((e.x + e.w) * k).ceil().clamp(0.0, f64::from(w));
-    let y1 = ((e.y + e.h) * k).ceil().clamp(0.0, f64::from(h));
+    // A frame's outside labels may reach onto the page past its box, whether the frame is on it or
+    // off it, so its picture holds them (#3847).
+    let grow = if has_outside_labels(e) { frame_reach(e) } else { 0.0 };
+    let x0 = ((e.x - grow) * k).floor().clamp(0.0, f64::from(w));
+    let y0 = ((e.y - grow) * k).floor().clamp(0.0, f64::from(h));
+    let x1 = ((e.x + e.w + grow) * k).ceil().clamp(0.0, f64::from(w));
+    let y1 = ((e.y + e.h + grow) * k).ceil().clamp(0.0, f64::from(h));
     let bounds = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
     Some(bounds.map(|b| (b, k, [x0 / k, y0 / k, (x1 - x0) / k, (y1 - y0) / k])))
 }
@@ -955,6 +991,28 @@ fn draw_page(
                         None,
                     );
                 }
+                // Grid labels outside the frame go on the page, past its border (#3847).
+                if let Some((g, comma)) = grid.filter(|(g, _)| g.labels_outside())
+                    && let Some(map) = maps.get(mi)
+                    && let size = ((fw * ppp) as f32, (fh * ppp) as f32)
+                    && let Some(plan) = plan_grid(size, map, &View { pixels_per_point: ppp, ..view }, g, comma)
+                {
+                    let push = if border_color.0[3] > 0 { (border_width.max(0.0) * ppp / 2.0) as f32 } else { 0.0 };
+                    // The frame's top left on the page's pixels (`x0` and `y0` are on this canvas,
+                    // which holds a part of the page that starts at `bounds`).
+                    let at = (x0 + bounds.x() as f32, y0 + bounds.y() as f32);
+                    let page = ((layout.width * k) as f32, (layout.height * k) as f32);
+                    if plan.outside_reach(at, push).is_some_and(|[l, t, r, b]| l < -0.5 || t < -0.5 || r > page.0 + 0.5 || b > page.1 + 0.5)
+                    {
+                        crate::approximations::grid_labels_cut(format!(
+                            "\"{}\" ({}) in \"{}\"",
+                            notice_cut(&e.name),
+                            e.id,
+                            notice_cut(&layout.name)
+                        ));
+                    }
+                    plan.paint_outside(&mut pm, (x0, y0), push);
+                }
             }
             ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
                 // Turned with its frame's map.
@@ -987,6 +1045,7 @@ fn draw_page(
                 fit,
                 show_layer_names,
                 class_labels,
+                hidden_classes,
                 show_counts,
                 subtitle,
                 sizes,
@@ -1032,6 +1091,7 @@ fn draw_page(
                         one_row: *one_row,
                         labels,
                         class_labels,
+                        hidden_classes,
                         counts: show_counts.shown().then(|| Counts {
                             env,
                             streamed: counted.iter().find(|(id, _)| *id == e.id).map_or(&[][..], |(_, c)| c.as_slice()),
@@ -1439,6 +1499,8 @@ fn legend_pin_map() -> Map {
         other_fills: Vec::new(),
         expression: None,
         keep_order: false,
+        off: Default::default(),
+        other_off: false,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
@@ -1534,6 +1596,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            hidden_classes: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -1721,6 +1784,10 @@ pub(crate) fn pin_mismatches(what: &str, got: &[(String, u64)], pinned: &[u64]) 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "layout/anchor_tests.rs"]
+mod anchor_tests;
 
 #[cfg(test)]
 #[path = "layout/extent_tests.rs"]

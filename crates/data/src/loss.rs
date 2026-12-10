@@ -95,11 +95,35 @@ loss_codes! {
         "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic, or a credit was left out of a map's credit line.",
         "Keep the source credits and include the required attribution when sharing the raster or map; shorten long layer credits (`layer.credit`) so the credit line holds them all."
     ),
+    DroppedGeoreference => (
+        "dropped.georeference",
+        Dropped,
+        "A GeoTIFF's embedded transform or coordinate system was set aside in favor of the corresponding value in its .aux.xml sidecar.",
+        "Check which georeference is correct. To use the embedded values, add a copy without the sidecar or correct the conflicting fields in the sidecar.",
+    ),
+    DroppedTileBandMetadata => (
+        "dropped.tile-band-metadata",
+        Dropped,
+        "A GeoTIFF drawn as a tile layer leaves out its band names, class names, wavelengths or RGB colour interpretations.",
+        "Add the GeoTIFF with a bounding box to read a window with its band metadata."
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
+    ),
+    DroppedScale => (
+        "dropped.scale",
+        Dropped,
+        "A raster band's scale or offset was not applied, so its values are as stored rather than in the units the file says they mean. Examples are a band read with its stored values, a band whose values are indexes or classes, and a scale or offset that is not a usable number.",
+        "Multiply the values by the band's scale and add its offset (Raster Calculator), or fix the scale in the file's metadata or its .aux.xml sidecar.",
+    ),
+    DroppedRecoveryCommands => (
+        "dropped.recovery-commands",
+        Dropped,
+        "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
+        "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
     DroppedSourceDetails => (
         "dropped.source-details",
@@ -158,7 +182,7 @@ loss_codes! {
     DroppedFeature => (
         "dropped.feature",
         Dropped,
-        "Whole features, rows or items were left out because they could not be read or are not supported.",
+        "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
     ),
     DroppedGeometry => (
@@ -197,11 +221,29 @@ loss_codes! {
         "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
         "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
     ),
+    DroppedEffect => (
+        "dropped.effect",
+        Dropped,
+        "A layer's drop shadow or outer glow was left out of a drawing, in whole or in part, because there wasn't memory for it, because a tilted view's extrusions cast none of it, or because a shadow's offset moved it mostly outside the layer's legend rows.",
+        "Export a smaller map or page, or draw a smaller view, which may leave memory for it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded layer. In a legend, a taller legend patch or a smaller shadow offset may show it.",
+    ),
     DroppedOffPage => (
         "dropped.off-page",
         Dropped,
         "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
         "Move or resize the element so it lies inside the page, or make the page larger.",
+    ),
+    DroppedAnchored => (
+        "dropped.anchored",
+        Dropped,
+        "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
+        "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
+    ),
+    DroppedAnchorUnlinked => (
+        "dropped.anchor-unlinked",
+        Dropped,
+        "A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.",
+        "Anchor the element to another map frame, or move it to where it should be.",
     ),
     DroppedChartShape => (
         "dropped.chart-shape",
@@ -221,11 +263,23 @@ loss_codes! {
         "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
         "Correct the file so it holds the item referred to, or add what was left out again.",
     ),
+    DroppedSymbolLayers => (
+        "dropped.symbol-layers",
+        Dropped,
+        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones.",
+        "Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it.",
+    ),
     DroppedPresetSetting => (
         "dropped.preset-setting",
         Dropped,
         "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
+    ),
+    DroppedLegendSetting => (
+        "dropped.legend-setting",
+        Dropped,
+        "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
+        "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
     ),
     ChangedRepaired => (
         "changed.repaired",
@@ -275,6 +329,12 @@ loss_codes! {
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
     ),
+    ChangedGridStep => (
+        "changed.grid-step",
+        Changed,
+        "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
+        "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
+    ),
     ChangedPosition => (
         "changed.position",
         Changed,
@@ -287,6 +347,12 @@ loss_codes! {
         "A datum RustGIS does not shift was treated as WGS 84, so places may be a little off.",
         "On reading, give the coordinate system with a known transformation to WGS 84; on export, export in the layer's own coordinate system."
     ),
+    ApproximatedTransformation => (
+        "approximated.transformation",
+        Approximated,
+        "A more accurate datum transformation, usually a grid shift, wasn't available or wasn't applied, so a less accurate one, or none, was used; places may be off by up to the difference.",
+        "For a datum's grid, turn on Settings › Datum Grids › Download Datum Grids, or put the grid in the `datum-grids` folder in RustGIS's app data on a computer. A grid the file's own definition names isn't applied: give the layer its EPSG code, or a definition with a shift RustGIS applies."
+    ),
     ApproximatedCurve => (
         "approximated.curve",
         Approximated,
@@ -298,6 +364,24 @@ loss_codes! {
         Approximated,
         "A raster's overview values were used instead of full-resolution samples.",
         "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
+    ),
+    ApproximatedFeatureSample => (
+        "approximated.feature-sample",
+        Approximated,
+        "The map drew a sample of the features in view.",
+        "Zoom in to see all features.",
+    ),
+    ApproximatedGrouping => (
+        "approximated.grouping",
+        Approximated,
+        "Some points of a clustered or displaced layer were drawn alone at their own place, because a view groups only as many points as memory allows.",
+        "Filter or clip the layer to fewer points, or turn on the map's View Clipping so that only points near the view are grouped."
+    ),
+    ApproximatedLevels => (
+        "approximated.levels",
+        Approximated,
+        "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, levels of polygon fills not kept, a lone marker drawn at level 0), so where features overlap, one feature's lower marks may cover another's upper ones.",
+        "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest."
     ),
     ApproximatedResolution => (
         "approximated.resolution",
@@ -323,11 +407,23 @@ loss_codes! {
         "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
         "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
     ),
+    AssumedBandColours => (
+        "assumed.band-colours",
+        Assumed,
+        "RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.",
+        "Choose the intended red, green and blue bands in the Symbology pane or with the Band Combination command."
+    ),
     AssumedEncoding => (
         "assumed.encoding",
         Assumed,
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
         "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
+    ),
+    AssumedExtrusionDirection => (
+        "assumed.extrusion-direction",
+        Assumed,
+        "A DXF entity was placed using a fallback extrusion direction because the supplied Z component (group 230) could not be read.",
+        "Correct the extrusion direction in the source drawing and import it again."
     ),
 }
 

@@ -22,6 +22,7 @@ pub mod esripbf;
 pub mod export;
 pub mod filegdb;
 mod footprint;
+pub mod formats;
 pub mod geometry;
 pub mod georss;
 pub mod gml;
@@ -40,12 +41,15 @@ pub mod mapinfo;
 pub mod mbtiles;
 pub mod memory;
 pub mod ogc;
+pub mod open_guard;
 pub mod osm;
 pub mod overlay;
 pub mod photo;
 pub mod png;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
+mod process_setting;
+pub use process_setting::SettingWrite;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,9 +134,14 @@ impl DataError {
 }
 
 /// An I/O error in words: what the computer ran into and what to do, for a failure of the computer
-/// rather than the data, then the system's own words; `i/o: …` for any other.
+/// rather than the data, then the system's own words; a file a run's guard refused, as it says it;
+/// `i/o: …` for any other.
 pub fn io_text(e: &std::io::Error) -> String {
     use std::io::ErrorKind as K;
+    // A file a run's guard refused says why in its own words ([`open_guard::check`]).
+    if let Some(refused) = e.get_ref().and_then(|inner| inner.downcast_ref::<open_guard::Refused>()) {
+        return refused.to_string();
+    }
     let plain = match e.kind() {
         K::StorageFull => "the disk is full: free some space, or save somewhere else",
         K::QuotaExceeded => "the storage quota on this disk is used up: free some space, or save somewhere else",
@@ -349,6 +358,11 @@ pub fn before_rows_copy_past<R>(room: u64, hook: Box<dyn FnOnce()>, f: impl FnOn
     rows_copy::with(Some(room), hook, f)
 }
 
+/// Counts scratch storage toward the active edit's allocation allowance, before allocating it.
+pub fn charge_edit_allocation(bytes: usize) {
+    rows_copy::allocate(bytes);
+}
+
 /// A dataset's features, shared until changed: cloning them (an undo snapshot, a copy of the
 /// project) copies a pointer, and a change through one of the copies copies only the parts of it
 /// that change (#2431): one value set copies one part of one column ([`columns`]). A large layer is
@@ -506,10 +520,14 @@ impl std::ops::Deref for Features {
     }
 }
 
-/// For tests only (`row-slice`): the rows as a list to change as tests did before they became
-/// columns, stored again as columns afterwards (each row given as many values as the longest).
+/// Storage helpers for tests only (`row-slice`).
 #[cfg(any(test, feature = "row-slice"))]
 impl Features {
+    /// Maximum rows in a storage part, for fixtures that cross part boundaries.
+    #[doc(hidden)]
+    pub const ROWS_PER_PART: usize = columns::PART;
+
+    /// Changes the rows as a list and stores them again as columns, sizing values to the longest row.
     pub fn edit_rows<R>(&mut self, f: impl FnOnce(&mut Vec<Feature>) -> R) -> R {
         let mut rows = self.to_rows();
         let r = f(&mut rows);
@@ -770,31 +788,17 @@ impl Dataset {
     /// looking at Cancel every 256 features; nothing while its coordinates are longitude/latitude
     /// or its system can't be converted (the map says that).
     pub fn kept_unplaced_notes(&self) -> std::result::Result<Vec<String>, String> {
-        let Ok(to) = self.lonlat_conversion() else { return Ok(Vec::new()) };
+        // A count, none kept: not a missing grid's loss ([`raster::Reprojection::unnoted`]).
+        let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Ok(Vec::new()) };
         if to.is_identity() {
             return Ok(Vec::new());
         }
-        let (mut unplaced, mut placed, mut beyond) = (0usize, 0usize, 0usize);
+        let mut places = ReadPlaces::default();
         for (i, g) in self.features.rows().filter_map(RowRef::geometry).enumerate() {
             stop_when_asked(i)?;
-            let (mut ok, mut e) = (true, Extent::EMPTY);
-            g.for_each_coord(|c| match to.point(c) {
-                Some(l) => e.expand(l),
-                None if !c.is_finite() => {}
-                None => ok = false,
-            });
-            if ok {
-                placed += 1;
-                beyond += usize::from(e.beyond_lonlat());
-            } else {
-                unplaced += 1;
-            }
+            places.count(g, &to);
         }
-        let crs = self.coord_crs();
-        Ok(io::kept_unplaced_note("features", unplaced, placed == 0, crs)
-            .into_iter()
-            .chain(io::beyond_lonlat_note("features", beyond, crs))
-            .collect())
+        Ok(places.notes(self.coord_crs()).collect())
     }
 
     /// [`Dataset::geometry_to_lonlat`] of `g`, feature `id`'s geometry, for an edit of that one
@@ -1287,6 +1291,43 @@ pub fn find_field(fields: &[Field], name: &str) -> std::result::Result<Option<us
     }
 }
 
+/// Places a reader keeps in the source's system, counted across a whole read.
+#[derive(Default)]
+pub(crate) struct ReadPlaces {
+    placed: usize,
+    unplaced: usize,
+    beyond: usize,
+}
+
+impl ReadPlaces {
+    pub(crate) fn count(&mut self, g: &Geometry, to: &raster::Reprojection) {
+        let (mut ok, mut e) = (true, Extent::EMPTY);
+        g.for_each_coord(|c| match to.point(c) {
+            Some(l) => e.expand(l),
+            None if !c.is_finite() => {}
+            None => ok = false,
+        });
+        self.record(e, ok);
+    }
+
+    pub(crate) fn record(&mut self, e: Extent, ok: bool) {
+        if ok {
+            self.placed += 1;
+            self.beyond += usize::from(e.beyond_lonlat());
+        } else {
+            self.unplaced += 1;
+        }
+    }
+
+    pub(crate) fn notes(&self, crs: raster::Crs) -> impl Iterator<Item = String> {
+        io::kept_unplaced_note("features", self.unplaced, self.placed == 0, crs).into_iter().chain(io::beyond_lonlat_note(
+            "features",
+            self.beyond,
+            crs,
+        ))
+    }
+}
+
 impl Dataset {
     /// Marks the dataset as having lost the Z or M values of `features` features (none: nothing)
     /// and says so in `report`.
@@ -1360,8 +1401,9 @@ impl Dataset {
     /// not the converted box of their box (which a projection's grid, turned and curved against
     /// longitude/latitude, makes larger). Their box itself while they are longitude/latitude;
     /// a place that can't be converted is left out; empty when its system can't be converted.
+    /// A measure, not data placed: not a missing grid's loss ([`raster::Reprojection::unnoted`]).
     pub fn lonlat_extent_of<'a>(&self, geometries: impl Iterator<Item = &'a Geometry>) -> Extent {
-        let Ok(to) = self.lonlat_conversion() else { return Extent::EMPTY };
+        let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Extent::EMPTY };
         if to.is_identity() {
             return geometries.fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
         }
@@ -1406,24 +1448,9 @@ impl Dataset {
     /// ring through both poles is one; it also counts those that can't be given there, whose area
     /// can't be measured either.
     pub fn ambiguous_area_message<'a>(&self, geometries: impl Iterator<Item = &'a Geometry>) -> Option<String> {
-        let unplaced = std::cell::Cell::new(0usize);
-        let to = self.lonlat_conversion();
-        let ambiguous = ambiguous_area_message(geometries.filter_map(|g| {
-            match to.as_ref().map_err(String::clone).and_then(|to| Self::geometry_to_lonlat_by(to, g)) {
-                Ok(g) => Some(g),
-                Err(_) => {
-                    unplaced.set(unplaced.get() + 1);
-                    None
-                }
-            }
-        }));
-        let unplaced = (unplaced.get() > 0).then(|| {
-            format!("area can't be measured for {} feature(s) with a place that can't be given in longitude/latitude", unplaced.get())
-        });
-        match (ambiguous, unplaced) {
-            (Some(a), Some(u)) => Some(format!("{a}; {u}")),
-            (a, u) => a.or(u),
-        }
+        let mut tally = AreaAmbiguity::for_dataset(self);
+        geometries.for_each(|g| tally.add(g));
+        tally.message()
     }
 
     /// The dataset in longitude/latitude, the space most analysis tools work in: borrowed while its
@@ -1512,7 +1539,8 @@ impl Dataset {
     /// `extent_from_lonlat`, it isn't refused. Empty when its system can't be converted, which
     /// longitude/latitude never fails to be (see [`Dataset::extent_to_lonlat`]).
     pub fn extent_from_lonlat(&self, e: &Extent) -> Extent {
-        match raster::Crs::LonLat.to(self.coord_crs()) {
+        // A box to ask with, not data placed: not a missing grid's loss.
+        match raster::Crs::LonLat.to(self.coord_crs()).map(raster::Reprojection::unnoted) {
             Ok(to) => to.extent(e),
             Err(_) => Extent::EMPTY,
         }
@@ -1855,6 +1883,49 @@ fn convert_keeping_missing(to: &raster::Reprojection, g: &Geometry, held: &HeldP
     (!lost.get()).then_some(out)
 }
 
+/// The counts behind [`Dataset::ambiguous_area_message`], kept a geometry at a time without
+/// keeping the geometries: rings whose area is ambiguous, the features holding them, and the
+/// features whose place can't be given in longitude/latitude.
+pub(crate) struct AreaAmbiguity {
+    to: std::result::Result<raster::Reprojection, String>,
+    rings: usize,
+    features: usize,
+    unplaced: usize,
+}
+
+impl AreaAmbiguity {
+    /// Counts for geometries of `ds`, read in longitude/latitude.
+    pub(crate) fn for_dataset(ds: &Dataset) -> Self {
+        Self { to: ds.lonlat_conversion(), rings: 0, features: 0, unplaced: 0 }
+    }
+
+    /// Counts one geometry.
+    pub(crate) fn add(&mut self, g: &Geometry) {
+        match self.to.as_ref().map_err(String::clone).and_then(|to| Dataset::geometry_to_lonlat_by(to, g)) {
+            Ok(g) => {
+                let rings = g.ambiguous_area_rings();
+                if rings > 0 {
+                    self.features += 1;
+                    self.rings += rings;
+                }
+            }
+            Err(_) => self.unplaced += 1,
+        }
+    }
+
+    /// The message [`Dataset::ambiguous_area_message`] gives for what was counted, if any.
+    pub(crate) fn message(&self) -> Option<String> {
+        let ambiguous = geometry::ambiguous_area_counted(self.rings, self.features);
+        let unplaced = (self.unplaced > 0).then(|| {
+            format!("area can't be measured for {} feature(s) with a place that can't be given in longitude/latitude", self.unplaced)
+        });
+        match (ambiguous, unplaced) {
+            (Some(a), Some(u)) => Some(format!("{a}; {u}")),
+            (a, u) => a.or(u),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2063,12 +2134,17 @@ mod tests {
     }
 
     #[test]
-    fn building_a_new_column_charges_for_its_cells_before_installing_it() {
-        let mut features = Features::from(vec![Feature::new(1, None, vec![])]);
-        let budget = memory::allocation_block(size_of::<Value>()) as u64;
+    fn adding_a_column_charges_for_its_cells_and_table_metadata() {
+        let input = Features::from(vec![Feature::new(1, None, vec![])]);
+        let budget = input.column_edit_bytes(true) as u64;
+        let mut features = input.clone();
         let ((), fired) = before_rows_copy_past(budget - 1, Box::new(|| {}), || features.add_column(Value::Null));
         assert!(fired);
         assert_eq!(features.value(0, 0), &Value::Null);
+
+        let mut features = input.clone();
+        let ((), fired) = before_rows_copy_past(budget, Box::new(|| {}), || features.add_column(Value::Null));
+        assert!(!fired);
         let ((), fired) = before_rows_copy(Box::new(|| panic!("no existing column was copied")), || features.add_column(Value::Null));
         assert!(!fired);
     }
