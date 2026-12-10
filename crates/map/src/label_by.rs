@@ -42,7 +42,7 @@ impl LabelBy {
 /// Reads one expression leniently: text up to [`query::MAX_LEN`], blank or anything else none.
 fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) if !s.trim().is_empty() && s.len() <= query::MAX_LEN => Some(s),
+        serde_json::Value::String(s) if !s.trim().is_empty() && s.chars().count() <= query::MAX_LEN => Some(s),
         _ => None,
     })
 }
@@ -201,5 +201,18 @@ mod tests {
         }
         let h: Holder = serde_json::from_value(serde_json::json!({"by": {"text": "", "color": "'red'", "angle": 4}})).unwrap();
         assert_eq!(h.by, LabelBy { color: Some("'red'".into()), ..Default::default() });
+    }
+
+    /// The bound counts characters, as the parser's does: 4,000 CJK characters (12,000 bytes)
+    /// read back; one past the bound in characters is still none.
+    #[test]
+    fn the_length_bound_counts_characters_not_bytes() {
+        let cjk = format!("'{}'", "地".repeat(4000));
+        assert!(cjk.len() > query::MAX_LEN);
+        let by = LabelBy { text: Some(cjk), ..Default::default() };
+        let back: LabelBy = serde_json::from_value(serde_json::to_value(&by).unwrap()).unwrap();
+        assert_eq!(back, by);
+        let over: LabelBy = serde_json::from_value(serde_json::json!({"text": "地".repeat(query::MAX_LEN + 1), "angle": "45"})).unwrap();
+        assert_eq!(over, LabelBy { angle: Some("45".into()), ..Default::default() });
     }
 }

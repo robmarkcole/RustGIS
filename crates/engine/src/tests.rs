@@ -7218,6 +7218,122 @@ fn a_limited_map_import_says_a_guide_it_cant_follow() {
     assert!(said.iter().any(|n| n.contains("guide") && n.contains("Nowhere")), "{said:?}");
 }
 
+/// Import Styles takes each layer's labels and guides: a guide its map can't follow is still
+/// said, while a clean project's style import stays quiet.
+#[test]
+fn style_import_says_a_guide_it_cant_follow() {
+    let mut s = world();
+    let clean = serde_json::to_string(&s.project).unwrap();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Lakes").unwrap().labels.default.guide =
+        Some(crate::map::LabelGuide { layer: "Nowhere".into(), field: None });
+    let damaged = serde_json::to_string(&s.project).unwrap();
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("style.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        said.into_iter().filter(|n| n.contains("label guide")).collect::<Vec<_>>()
+    };
+    assert!(said(&clean).is_empty());
+    let notes = said(&damaged);
+    assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
+}
+
+/// Import Styles from a layer file holding a group says a guide it can't follow there, as from a
+/// map file or a project; a guide to a line layer in the group is quiet.
+#[test]
+fn style_import_from_a_group_file_says_a_guide_it_cant_follow() {
+    let s = world();
+    let lakes = s.map().layers.iter().find(|l| l.name == "Lakes").unwrap().clone();
+    let rivers = s.map().layers.iter().find(|l| l.name == "Rivers").unwrap().clone();
+    let group = |guide: &str| {
+        let mut l = lakes.clone();
+        l.labels.default.guide = Some(crate::map::LabelGuide { layer: guide.into(), field: None });
+        let children = [l.id, rivers.id];
+        json!({"format": 2, "requires": ["layer-group"], "groups": [{"id": 1, "name": "G", "children": children}], "layers": [l, rivers]})
+            .to_string()
+    };
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("style.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        said.into_iter().filter(|n| n.contains("label guide")).collect::<Vec<_>>()
+    };
+    let notes = said(&group("Nowhere"));
+    assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
+    let notes = said(&group("Rivers"));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// Import Styles says an over-long label expression it drops from a project, a group file and a
+/// layer file alike, each a counted loss with its code; a clean layer file says nothing, and so
+/// does a raster's file, refused as holding no feature layer to take styles from.
+#[test]
+fn style_import_says_an_over_long_label_expression_from_each_kind_of_file() {
+    let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
+    let s = world();
+    let clean = serde_json::to_value(s.map().layers.iter().find(|l| l.name == "Lakes").unwrap()).unwrap();
+    let mut lakes = clean.clone();
+    lakes["labels"]["by"] = json!({"text": long});
+    let mut project = serde_json::to_value(&s.project).unwrap();
+    let at = project["maps"][0]["layers"].as_array().unwrap().iter().position(|l| l["name"] == "Lakes").unwrap();
+    project["maps"][0]["layers"][at]["labels"]["by"] = json!({"text": long});
+    // A raster with an over-long expression rides along in the project and the group: its labels
+    // aren't imported, so it adds nothing to the count.
+    let r = with_raster();
+    let mut raster = serde_json::to_value(r.map().layers.first().unwrap()).unwrap();
+    raster["labels"]["by"] = json!({"text": long});
+    raster["id"] = json!(9999);
+    project["maps"][0]["layers"].as_array_mut().unwrap().push(raster.clone());
+    let group = json!({"format": 2, "requires": ["layer-group"],
+        "groups": [{"id": 1, "name": "G", "children": [lakes["id"].clone(), 9999]}], "layers": [lakes.clone(), raster.clone()]});
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        let ran = t.run("style.import", &json!({"text": text})).map(|_| ());
+        let notes = t
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.text.contains("label expression"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect::<Vec<_>>();
+        (ran, notes)
+    };
+    for (what, text) in [("project", project.to_string()), ("group file", group.to_string()), ("layer file", lakes.to_string())] {
+        let (ran, notes) = said(&text);
+        assert!(ran.is_ok(), "{what}: {ran:?}");
+        assert!(notes.len() == 1 && notes[0].0.contains("1 label expression(s)"), "{what}: {notes:?}");
+        assert_eq!(notes[0].1, Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{what}");
+    }
+    let (ran, notes) = said(&clean.to_string());
+    assert!(ran.is_ok() && notes.is_empty(), "{ran:?} {notes:?}");
+    let (ran, notes) = said(&raster.to_string());
+    assert!(ran.is_err_and(|e| e.contains("no feature layers")) && notes.is_empty(), "{notes:?}");
+}
+
+/// Import Styles matches each layer of a map file once: two layers that share an id in a
+/// hand-edited file are each audited, so an over-long expression on the second is said.
+#[test]
+fn style_import_audits_each_of_two_layers_sharing_an_id() {
+    let s = world();
+    let mut map: Value = serde_json::to_value(s.map()).unwrap();
+    let layers = map["layers"].as_array_mut().unwrap();
+    let mut first = layers.iter().find(|l| l["name"] == "Lakes").unwrap().clone();
+    let mut second = first.clone();
+    first["name"] = json!("A");
+    second["name"] = json!("B");
+    second["labels"]["by"] = json!({"text": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
+    *layers = vec![first, second];
+    let mut t = Session::new(Project::default());
+    let mark = t.notice_mark();
+    t.run("style.import", &json!({"text": map.to_string()})).unwrap();
+    let said: Vec<_> = t.notices_since(mark).iter().filter(|n| n.text.contains("label expression")).cloned().collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("1 label expression(s)"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+}
+
 #[test]
 fn rivers_are_labelled_along_their_lines_in_italics() {
     let mut s = world();
@@ -12299,6 +12415,61 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
     }
     let notes = said(&damaged);
     assert!(notes.iter().any(|n| n.contains("3 label class(es) past the 64 a layer holds dropped")), "{notes:?}");
+}
+
+/// Opening a project says how many label expressions it dropped for length: a reader keeps none
+/// past the query bound, and the rest of the class still reads. The dropped expressions are a
+/// counted loss, with its code.
+#[test]
+fn opening_says_which_label_expressions_it_dropped() {
+    let project = Project::from_json(include_str!("../../../schema/fixtures/label_expression_length.rgis")).unwrap();
+    let layer = &project.maps[0].layers[0];
+    assert!(layer.labels.default.by.is_empty(), "{:?}", layer.labels.default.by);
+    assert_eq!(layer.labels.classes.len(), 2, "the named classes are kept");
+    assert!(layer.labels.classes[0].by.is_empty(), "{:?}", layer.labels.classes[0].by);
+    // 4,000 characters in 11,996 bytes: past the bound in bytes, not in characters, so kept.
+    let wide = layer.labels.classes[1].by.text.as_deref().unwrap_or_default();
+    assert_eq!((wide.chars().count(), wide.len()), (4000, 11996));
+    let saved = serde_json::to_string(&project).unwrap();
+    let s = Session::new(project);
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("3 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+    // A class the reader drops for another reason (here a repeated name) is said by that notice,
+    // not counted again as an expression dropped for length.
+    let mut repeated: Value = serde_json::from_str(include_str!("../../../schema/fixtures/label_expression_length.rgis")).unwrap();
+    let classes = repeated["maps"][0]["layers"][0]["labels"]["classes"].as_array_mut().unwrap();
+    let mut again = classes[0].clone();
+    again["by"] = json!({"angle": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
+    classes.push(again);
+    let s = Session::new(Project::from_json(&repeated.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("3 label expression(s)"), "{said:?}");
+    // What was kept saves and reopens saying nothing: the expression within the bound is no loss.
+    let s = Session::new(Project::from_json(&saved).unwrap());
+    assert!(!s.notices.iter().any(|n| n.text.contains("label expression")), "{:?}", s.notices);
+    assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
+}
+
+/// A `LabelBy` also reads from a positional array: an over-long expression there is counted
+/// as one, matching the reader's `serde_json::Value` form.
+#[test]
+fn opening_says_an_over_long_expression_in_a_positional_label_by() {
+    let mut project: Value = serde_json::from_str(&serde_json::to_string(&world().project).unwrap()).unwrap();
+    let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null]);
+    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    // A six-element array doesn't read as a class: it must not stop the project opening, and each
+    // over-long expression the reader drops with it is counted, wherever it stands.
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
+    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("2 label expression(s)"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,

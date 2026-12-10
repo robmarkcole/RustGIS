@@ -3850,6 +3850,18 @@ fn a_virtual_layer_on_another_layer_takes_its_filter_too() {
     let v3 = p3.layers.iter().find(|l| l.id == "v").unwrap();
     assert!(matches!(&v3.source, Source::File { subset: None, .. }) && v3.definition_query.is_none(), "{:?}", v3.source);
     assert!(report.notes.iter().any(|n| n.layer == "v" && n.text.contains("too long to read")), "{:?}", report.notes);
+    // The bound counts characters: a filter of fewer characters than that, though more bytes, still
+    // has its table name taken off.
+    let wide = "中".repeat(rustgis_data::query::MAX_LEN / 2);
+    let qgs = format!(
+        "<qgis><projectlayers>{}{}</projectlayers></qgis>",
+        layer("v", "virtual", &format!("?layer_ref=base:b&amp;query=SELECT%20*%20FROM%20b%20WHERE%20b.kind%20=%20'{wide}'")),
+        layer("base", "ogr", "./a.gpkg|layername=a"),
+    );
+    let mut report = Report::default();
+    let p5 = read_project(&qgs, "/d", &mut report).unwrap();
+    let Source::File { subset, .. } = &p5.layers.iter().find(|l| l.id == "v").unwrap().source else { panic!() };
+    assert_eq!(subset.as_deref(), Some(format!("kind = '{wide}'").as_str()));
     // A base layer's filter past any RustGIS reads is left behind, not copied: the virtual
     // layer's own filter is kept, and each layer that selects from it says so.
     let base_long = format!("./a.gpkg|layername=a|subset=value &gt; {}", "9".repeat(rustgis_data::query::MAX_LEN));
