@@ -283,7 +283,10 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
 ### Annotating an image
 
 **Analyze → Annotate** opens the annotation pane. It is also available from **View → Windows**
-and Command Search. Choose an optional GeoTIFF as the **Image**, choose an editable **Target layer**, and enable editing.
+and Command Search. Choose an optional GeoTIFF as the **Image**. Under **Target layer**, choose an
+existing layer or click **Create layer…**. Give the new layer a name (default **Annotations**),
+choose **Polygon** or **Point**, and click **Create**. The new layer becomes the target.
+Turn on **Enable editing** to draw.
 For a point layer, choose **Point** and click to place each feature. For a polygon layer, choose
 **Polygon** and click vertices, then double-click to finish or press Escape to cancel.
 Polygon layers also offer **Circle** and **Rotated Box**. Only these constrained tools use the construction grid.
