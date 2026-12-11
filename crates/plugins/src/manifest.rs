@@ -945,7 +945,7 @@ impl Manifest {
             ItemDecl::Entry(e) => {
                 if self.entry(e).is_none() {
                     return Err(format!(
-                        "plugin.json: the tab names '{e}', which isn't one of the plugin's commands, tools (tool:<id>) or its panel (panel)"
+                        "plugin.json: the tab names '{e}', which isn't one of the plugin's commands, tools (tool: followed by the tool's id) or its panel (panel)"
                     ));
                 }
             }

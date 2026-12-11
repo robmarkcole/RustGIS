@@ -1103,7 +1103,7 @@ pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
         return Err("Class names may contain at most 256 characters.");
     }
     if rustgis_data::Value::is_null_marker(name) {
-        return Err("<Null> is reserved for missing values. Choose another class name.");
+        return Err("The bracketed form of Null is reserved for missing values. Choose another class name.");
     }
     Ok(())
 }
@@ -4279,6 +4279,18 @@ impl Labeling {
 mod tests {
     use super::*;
     use rustgis_data::{Field, Value};
+
+    /// The redactor reads `<Null>` as a body's start and cuts the notice there (#4220), so the
+    /// refusal names the marker without brackets.
+    #[test]
+    fn the_null_class_name_refusal_is_said_whole() {
+        let said = validate_class_name("<Null>").unwrap_err();
+        assert_eq!(said, "The bracketed form of Null is reserved for missing values. Choose another class name.");
+        assert_eq!(rustgis_data::diagnostics::redact(said), said);
+        // Plain Null is an ordinary name; only the bracketed marker is reserved.
+        assert_eq!(validate_class_name("Null"), Ok(()));
+        assert_eq!(validate_class_name("Forest"), Ok(()));
+    }
 
     /// The widest stroke a renderer draws is that of any of its symbols, the one for no class
     /// among them.

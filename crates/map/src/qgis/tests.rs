@@ -5420,3 +5420,16 @@ fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
     read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut report).unwrap();
     assert_eq!(coded(&report), 0, "{:?}", report.notes);
 }
+
+/// The redactor reads `<name>` as the start of a body, so a refusal names the root without brackets (#4220).
+#[test]
+fn a_file_that_is_not_qgis_says_its_root_whole() {
+    let mut report = Report::default();
+    let project = read_project("<Metadata/>", "", &mut report).err().unwrap_or_default();
+    assert_eq!(project, "not a QGIS project (.qgs): its root element isn't qgis");
+    let style = read_style("<Metadata/>", "L", &mut report).err().unwrap_or_default();
+    assert_eq!(style, "not a QGIS layer style (.qml): its root element isn't qgis");
+    for said in [&project, &style] {
+        assert_eq!(&rustgis_data::diagnostics::redact(said), said);
+    }
+}

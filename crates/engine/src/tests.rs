@@ -73076,7 +73076,7 @@ fn a_qgis_style_given_with_a_files_contents_is_applied_to_its_layers() {
     let mark = s.notice_mark();
     let r = s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": points, "qgisStyleText": "<not-qgis/>"})).unwrap();
     assert_eq!(transparency(&s, &r), Some(0.0));
-    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("<qgis>")), "{r}");
+    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("its root element isn't qgis")), "{r}");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("wasn't applied")));
 
     // A file that adds no layer (a table) has nothing to style: said.
@@ -73153,7 +73153,7 @@ fn a_qgis_style_beside_a_file_is_applied_when_it_is_added() {
     let mark = s.notice_mark();
     let r = s.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(added(&s), Some(0.0));
-    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("<qgis>")), "{r}");
+    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("its root element isn't qgis")), "{r}");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("wasn't applied")));
 
     // A RustGIS project keeps the style its layer has there: reopened, linked or copied, the

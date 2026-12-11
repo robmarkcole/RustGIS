@@ -368,8 +368,12 @@ fn a_database_crs_read_by_its_code_says_its_definitions_grid() {
     assert_eq!(given_epsg(ED50_UTM31).unwrap(), (23031, None));
     assert_eq!(given_epsg("EPSG:23031").unwrap(), (23031, None));
     for refused in [crate::raster::wkt::tests::BOUND_BY_A_GRID, "Mercator"] {
-        assert_eq!(given_epsg(refused).unwrap_err().to_string(), format!("'{refused}': give the coordinate system as EPSG:<code>"));
+        let said = format!("'{refused}': give the coordinate system as an EPSG code (EPSG:4326)");
+        assert_eq!(given_epsg(refused).unwrap_err().to_string(), said);
     }
+    // The refusal reaches the user whole (a WKT's own brackets are another matter).
+    let said = given_epsg("Mercator").unwrap_err().to_string();
+    assert_eq!(crate::diagnostics::redact(&said), said);
 }
 
 #[test]

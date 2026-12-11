@@ -650,7 +650,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
     let root = doc.root_element();
     if root.tag_name().name() != "PAMDataset" {
         let name = root.tag_name().name().chars().take(40).collect::<String>();
-        return Err(format!("it is a <{name}> document, not GDAL's <PAMDataset>"));
+        return Err(format!("it is a {name} document, not GDAL's PAMDataset"));
     }
     let mut pam = Pam::default();
     let mut systems = root.children().filter(|n| n.has_tag_name("SRS"));
@@ -855,7 +855,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         let tag = tag.chars().take(40).collect::<String>();
         pam.lost.push(Note::loss(
             LossCode::DroppedValue,
-            format!("{unsupported_band_records} unsupported PAM band record(s) left out, starting with <{tag}> on band {band}"),
+            format!("{unsupported_band_records} unsupported PAM band record(s) left out, starting with {tag} on band {band}"),
         ));
     }
     if odd_bands > 0 {
@@ -1120,7 +1120,7 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
     if root.tag_name().name() != "GDALMetadata" {
         let name = root.tag_name().name().chars().take(40).collect::<String>();
         return Some(Pam::losing(format!(
-            "it is a <{name}> document, not GDAL's <GDALMetadata>: band and class names and wavelengths are left out"
+            "it is a {name} document, not GDAL's GDALMetadata: band and class names and wavelengths are left out"
         )));
     }
     let mut pam = Pam::default();
@@ -1977,13 +1977,45 @@ mod tests {
         );
     }
 
+    /// The redactor reads `<name>` as the start of a body and cuts the notice there (#4220): a
+    /// notice names an element without brackets, and reaches the user whole.
+    #[test]
+    fn a_sidecar_notice_that_names_an_element_survives_redaction() {
+        use crate::diagnostics::redact;
+        let histograms = "<PAMDataset><PAMRasterBand band=\"1\"><Histograms><HistItem><HistMin>-0.5</HistMin><HistMax>255.5</HistMax>\
+            <BucketCount>256</BucketCount></HistItem></Histograms></PAMRasterBand></PAMDataset>";
+        let pam = parse(histograms).unwrap();
+        let said = "1 unsupported PAM band record(s) left out, starting with Histograms on band 1";
+        assert!(pam.lost.iter().any(|l| l.text == said && l.loss == Some(crate::loss::LossCode::DroppedValue)), "{:?}", pam.lost);
+        for note in &pam.lost {
+            assert_eq!(redact(&note.text), note.text.as_str());
+        }
+        let other = parse("<Metadata><Item>x</Item></Metadata>").unwrap();
+        assert_eq!(other.lost.len(), 1, "{other:?}");
+        assert!(other.lost[0].contains("it is a Metadata document, not GDAL's PAMDataset"), "{:?}", other.lost);
+        assert_eq!(redact(other.lost[0].as_str()), other.lost[0].as_str());
+        let tag = parse_gdal_metadata("<Metadata/>").unwrap();
+        let said = "it is a Metadata document, not GDAL's GDALMetadata: band and class names and wavelengths are left out";
+        assert!(tag.lost[0].contains(said), "{:?}", tag.lost);
+        assert_eq!(redact(tag.lost[0].as_str()), tag.lost[0].as_str());
+        // A clean sidecar says none of it.
+        let clean = parse("<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>").unwrap();
+        assert!(clean.lost.iter().all(|l| !l.contains("unsupported PAM")), "{:?}", clean.lost);
+        // A hostile name is cut, and never leaves a bracket or panics.
+        for name in ["a".repeat(100), "Password".to_string(), "token".to_string()] {
+            let pam = parse(&format!("<{name}/>")).unwrap();
+            let shown = redact(pam.lost[0].as_str());
+            assert!(!shown.contains('<') && !shown.contains(&"a".repeat(41)), "{shown}");
+        }
+    }
+
     #[test]
     fn junk_is_not_a_sidecar() {
         // Each names nothing, and says why.
         for (text, said) in [
             ("", "doesn't read as XML"),
             ("not xml", "doesn't read as XML"),
-            ("<GDALMetadata/>", "it is a <GDALMetadata> document, not GDAL's <PAMDataset>"),
+            ("<GDALMetadata/>", "it is a GDALMetadata document, not GDAL's PAMDataset"),
             ("<PAMDataset><PAMRasterBand band=\"x\"/>", "doesn't read as XML"),
             ("<!DOCTYPE x><PAMDataset/>", "doesn't read as XML"),
         ] {
@@ -2094,7 +2126,7 @@ mod tests {
         for (text, said) in [
             ("not xml", "doesn't read as XML"),
             ("<GDALMetadata><Item>", "doesn't read as XML"),
-            ("<PAMDataset/>", "a <PAMDataset> document"),
+            ("<PAMDataset/>", "a PAMDataset document"),
         ] {
             let pam = parse_gdal_metadata(text).unwrap();
             assert!(pam.bands.is_empty() && pam.lost.len() == 1 && pam.lost[0].contains(said), "{text}: {pam:?}");

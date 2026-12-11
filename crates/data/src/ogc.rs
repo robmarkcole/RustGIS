@@ -881,7 +881,10 @@ pub fn parse(url: &str, body: &[u8]) -> Result<Service, String> {
         "ServiceExceptionReport" | "ExceptionReport" => {
             Err(format!("the service answered with an error: {}", text_of(&root).chars().take(300).collect::<String>()))
         }
-        other => Err(format!("not a WMS, WMTS, WFS or WCS capabilities document (<{other}>)")),
+        // The name has no brackets: the redactor reads `<name>` as a body's start and cuts the notice there.
+        other => {
+            Err(format!("not a WMS, WMTS, WFS or WCS capabilities document (root element {})", other.chars().take(40).collect::<String>()))
+        }
     }
 }
 
@@ -2648,7 +2651,7 @@ pub fn parse_records(url: &str, body: &[u8]) -> Result<RecordPage, String> {
         name if is_exception(name) => {
             return Err(format!("the catalogue answered with an error: {}", text_of(&root).chars().take(300).collect::<String>()));
         }
-        other => return Err(format!("not a catalogue's (CSW) answer (<{other}>)")),
+        other => return Err(format!("not a catalogue's (CSW) answer (root element {})", other.chars().take(40).collect::<String>())),
     }
     let mut page = RecordPage::default();
     if let Some(r) = root.descendants().find(|n| n.is_element() && local(n) == "SearchResults") {
@@ -10486,6 +10489,29 @@ mod tests {
         assert_eq!(lonlat_axes(&["a", "b"], "http://www.opengis.net/def/crs/EPSG/0/4326"), Some(("b".into(), "a".into())));
         assert_eq!(lonlat_axes(&["x(1)", "y"], ""), None);
         assert_eq!(lonlat_axes(&["x"], ""), None);
+    }
+
+    /// A document that isn't one RustGIS reads names its root element without brackets, which
+    /// the redactor would read as the start of a body (#4220).
+    #[test]
+    fn a_document_that_is_not_capabilities_names_its_root_whole() {
+        use crate::diagnostics::redact;
+        let body = b"<Metadata><Item>x</Item></Metadata>";
+        let said = "not a WMS, WMTS, WFS or WCS capabilities document (root element Metadata)";
+        assert_eq!(parse("https://example.invalid/ows", body).err().as_deref(), Some(said));
+        assert_eq!(redact(said), said);
+        let said = "not a catalogue's (CSW) answer (root element Metadata)";
+        assert_eq!(parse_records("https://example.invalid/csw", body).err().as_deref(), Some(said));
+        assert_eq!(redact(said), said);
+        // A hostile server's name is cut at 40 characters.
+        let long = format!("<{0}/>", "a".repeat(100));
+        let err = parse("https://example.invalid/ows", long.as_bytes()).err().unwrap_or_default();
+        assert!(err.ends_with(&format!("(root element {})", "a".repeat(40))), "{err}");
+        let err = parse_records("https://example.invalid/csw", long.as_bytes()).err().unwrap_or_default();
+        assert!(err.ends_with(&format!("(root element {})", "a".repeat(40))), "{err}");
+        // A capabilities document still reads.
+        let wms = br#"<WMS_Capabilities version="1.3.0"><Service><Title>T</Title></Service><Capability/></WMS_Capabilities>"#;
+        assert!(parse("https://example.invalid/ows", wms).is_ok());
     }
 
     #[test]
