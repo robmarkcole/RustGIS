@@ -26,7 +26,9 @@ pub(super) fn write_features(
     feed: &mut dyn FnMut(&mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<GpkgWritten> {
     let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    // Never made here: the file must exist, as checked before.
+    // Never made here: the file must exist, as checked before. It and the files SQLite keeps beside
+    // it are checked again under the run's guard as they are opened (#4005).
+    crate::open_guard::check_sqlite(path)?;
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
     // The file may be hostile: what it defines (triggers, views) may not call functions, nor write
     // to SQLite's own records.
