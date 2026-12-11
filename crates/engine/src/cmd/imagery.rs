@@ -84,7 +84,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("raster.process", "Process", "Analyze › Raster", process).inputs(process_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Process", process_work)
-            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: n (resample: n×n pixels become one), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "operation": "clip"|"resample", "extent"?: [minLon, minLat, maxLon, maxLat] (clip; the view when omitted), "polygon"?: polygon layer (clip to its selected or all polygons; cells outside become no-data, or see-through in a raster with alpha or a three-band colour one without no-data), "selectedOnly"?: bool (clip to selected polygons when true, all when false), "factor"?: a whole number from 2 to 64 (resample: factor × factor pixels become one; one above the raster's smaller side in pixels is taken as that side; default 2; for another cell size use raster.project with cellSize), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
@@ -2040,7 +2040,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
             // Never coarser than the raster itself; trailing columns and rows short of a full
             // block are left out.
             r.held().require_coordinates()?;
-            let factor = resample_factor(p);
+            let factor = resample_factor(p)?;
             let out = name(p, format!("{}_resampled", r.held().name))?;
             // A file too large to read whole at its full size: made from the file a block at a
             // time (#2865), held when it can be, else written to the results folder. One this
@@ -2085,9 +2085,16 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
     }
 }
 
-/// The factor a resample is by: `factor`, 2 to 64, 2 when not given.
-pub(crate) fn resample_factor(p: &Value) -> u32 {
-    uint(p, "factor").unwrap_or(2).clamp(2, 64) as u32
+/// The factor a resample is by: `factor`, a whole number from 2 to 64 (as [`uint`] reads it: a
+/// float with no fraction or a numeric string too), 2 when not given or null. Any other value is
+/// refused, not taken as 2 or held to 2 or 64 (#4238).
+pub(crate) fn resample_factor(p: &Value) -> Result<u32, String> {
+    match p.get("factor").filter(|v| !v.is_null()) {
+        None => Ok(2),
+        Some(v) => uint(p, "factor").filter(|k| (2..=64).contains(k)).map(|k| k as u32).ok_or_else(|| {
+            format!("factor {v}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize")
+        }),
+    }
 }
 
 /// What a resample `w` × `h` of `bands` bands made a block at a time holds, planned before it is

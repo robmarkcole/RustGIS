@@ -1335,6 +1335,42 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
     assert!(!d.join("Fallback.rgis.data").exists());
 }
 
+/// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one
+/// that writes its result, as a factor of 2 is: the Assistant is asked for files rather than not.
+/// The run then refuses the factor, naming it, and leaves no layer and no file. A factor of 64,
+/// whose result is held, asks for nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resample_factor_the_run_refuses_is_planned_as_writing() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("resample-refused");
+    let path = thousandths(&d);
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+    let p = |factor: Value| json!({"layer": "checks", "operation": "resample", "factor": factor, "name": "out"});
+    let review = |s: &Session, factor: Value| s.review(&scope, &crate::policy::Call::command("raster.process", p(factor)));
+    assert!(matches!(review(&s, json!(2)), crate::policy::Outcome::NeedsApproval(_)), "factor 2: its result is written");
+    assert!(matches!(review(&s, json!(64)), crate::policy::Outcome::Allowed), "factor 64: its result is held");
+    for factor in [json!(1.25), json!(1), json!(100), json!("abc")] {
+        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::NeedsApproval(_)), "factor {factor}: asked");
+        let e = s.run("raster.process", &p(factor.clone())).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert!(s.map().layer_by_name("out").is_none(), "factor {factor}: no layer");
+    }
+    assert!(!d.join("Survey.rgis.data").exists(), "no file written");
+}
+
 /// A resample's pixel covering no pixel with a value takes the result's no-data value, the
 /// file's, and one covering some averages those alone, whether the file is held whole or read a
 /// block at a time.
