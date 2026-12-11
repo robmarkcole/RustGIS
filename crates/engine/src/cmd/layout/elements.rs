@@ -1,6 +1,7 @@
 //! Adding and duplicating elements, and the style shapes share.
 
 use super::*;
+use rustgis_map::layout::LINE_BOX_MM;
 
 /// Copies an element, offset a little so the copy shows, on top of the others.
 pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> CmdResult {
@@ -162,6 +163,36 @@ pub(in crate::cmd::layout) fn place(p: &Value, l: &Layout, (dx, dy, dw, dh): (f6
         return Err("element sizes are more than 0 and up to 5000 mm".into());
     }
     Ok((x, y, w, h))
+}
+
+/// The shortest and the longest `length` (mm) `layout.addElement` gives a line. The shortest is the
+/// least that keeps a diagonal's box above [`MIN_ELEMENT_MM`] a side (0.0972), so no side is raised
+/// and the line is as long as asked.
+const LINE_LENGTH_MM: (f64, f64) = (0.1, 5000.0);
+
+/// How much shorter or longer than asked (mm) a line drawn at an angle may come out: half the least
+/// an element can show. `line_at_angle` draws a line whose ends are less than 0.25 mm apart across
+/// as level or upright, so a short one at another angle comes out much shorter than asked; a long
+/// one that near-level snap shortens by less than this keeps its length for all purposes (a line
+/// 1.3 mm or longer is always within it, a diagonal one is exact).
+const LINE_LENGTH_SLACK_MM: f64 = MIN_ELEMENT_MM / 2.0;
+
+/// A diagonal line's default box is this much as high as it is wide.
+const DIAGONAL_ASPECT: f64 = 0.6;
+
+/// The box (width, height in mm) of a line `length` mm long along `dir`: a level or upright line's is
+/// [`LINE_BOX_MM`] across, a diagonal's keeps the default shape ([`DIAGONAL_ASPECT`]).
+fn line_box(dir: LineDir, length: f64) -> (f64, f64) {
+    let (w, h) = match dir {
+        LineDir::Horizontal => (length, LINE_BOX_MM),
+        LineDir::Vertical => (LINE_BOX_MM, length),
+        LineDir::Falling | LineDir::Rising => {
+            // The diagonal is the hypotenuse of a box of width w and height w * DIAGONAL_ASPECT.
+            let w = length / DIAGONAL_ASPECT.hypot(1.0);
+            (w, w * DIAGONAL_ASPECT)
+        }
+    };
+    (w.max(MIN_ELEMENT_MM), h.max(MIN_ELEMENT_MM))
 }
 
 /// Said when a map frame is given a background: it draws its map and its paper itself.
@@ -853,6 +884,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let dash = element_dash(p)?.flatten();
             let len = (pw.min(ph) * 0.4).max(10.0);
             let name = if head == LineHead::None { "Line" } else { "Arrow" };
+            // Held to the same range with or without an angle: line_at_angle would change a length
+            // outside it.
+            let given_length = given_num(p, "length", "a number of mm")?;
+            if given_length.is_some_and(|n| n < LINE_LENGTH_MM.0 || n > LINE_LENGTH_MM.1) {
+                return Err("length is 0.1 mm or more and up to 5000 mm".into());
+            }
             // At an angle, centred on the page unless x or y moves it; else the box is the
             // direction's, with room either side of a level or upright line to pick it up by.
             let (rect, dir, head) = match given_num(p, "angle", "a number of degrees")? {
@@ -861,12 +898,13 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     if p.get("dir").is_some_and(|v| !v.is_null()) {
                         return Err("give a line a dir or an angle, not both".into());
                     }
-                    let length = given_num(p, "length", "a number of mm")?.unwrap_or(len);
-                    if length <= 0.0 {
-                        return Err("length is more than 0 mm".into());
-                    }
                     // The box is exact for the angle and length: place() would resize it.
+                    let length = given_length.unwrap_or(len);
                     let ((x, y, w, h), dir, head) = line_at_angle((pw / 2.0, ph / 2.0), length, angle, head);
+                    // A short line at an angle the snap to level or upright changes isn't drawn as asked.
+                    if (line_length((x, y, w, h), dir) - length).abs() > LINE_LENGTH_SLACK_MM {
+                        return Err(format!("length {length} mm at {angle}° is too short to draw at that angle"));
+                    }
                     let (x, y) = (f(p, "x").unwrap_or(x), f(p, "y").unwrap_or(y));
                     if x.abs() > 5000.0 || y.abs() > 5000.0 {
                         return Err("element positions are up to 5000 mm".into());
@@ -875,12 +913,26 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 }
                 None => {
                     let dir = line_dir(p, LineDir::Horizontal)?;
-                    let (w, h) = match dir {
-                        LineDir::Horizontal => (len, 6.0),
-                        LineDir::Vertical => (6.0, len),
-                        LineDir::Falling | LineDir::Rising => (len, len * 0.6),
-                    };
-                    (place(p, l, ((pw - w) / 2.0, (ph - h) / 2.0, w, h))?, dir, head)
+                    if let Some(length) = given_length {
+                        // A length sizes the line itself, so a w or h as well would be overruled.
+                        if ["w", "h"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+                            return Err("give a line a length or a w and h, not both".into());
+                        }
+                        // The box is exact for the length: place() would hold it inside the page.
+                        let (w, h) = line_box(dir, length);
+                        let (x, y) = (f(p, "x").unwrap_or((pw - w) / 2.0), f(p, "y").unwrap_or((ph - h) / 2.0));
+                        if x.abs() > 5000.0 || y.abs() > 5000.0 {
+                            return Err("element positions are up to 5000 mm".into());
+                        }
+                        ((x, y, w, h), dir, head)
+                    } else {
+                        let (w, h) = match dir {
+                            LineDir::Horizontal => (len, LINE_BOX_MM),
+                            LineDir::Vertical => (LINE_BOX_MM, len),
+                            LineDir::Falling | LineDir::Rising => (len, len * DIAGONAL_ASPECT),
+                        };
+                        (place(p, l, ((pw - w) / 2.0, (ph - h) / 2.0, w, h))?, dir, head)
+                    }
                 }
             };
             (name, rect, ElementKind::Line { color, width, dir, head, dash })

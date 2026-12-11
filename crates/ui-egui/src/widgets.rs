@@ -178,6 +178,18 @@ pub(crate) fn one_step_per_press(app: &mut RustGisApp, r: &Response) {
     }
 }
 
+/// Whether a drag begun in window `viewport` is still held: the pointer down in that window and
+/// the window focused (a release outside a window that lost focus may never arrive). Read with that
+/// window's own input, so the main window's pass doesn't end a drag held in a pane's system window
+/// (#4084). A drag in a pane's window that went back (closed mid-drag) counts as let go, so the
+/// main window still ends it.
+pub(crate) fn drag_held(app: &RustGisApp, ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+    if viewport != egui::ViewportId::ROOT && !crate::panewindow::drawn(app, viewport) {
+        return false;
+    }
+    ctx.input_for(viewport, |i| i.pointer.primary_down() && i.focused)
+}
+
 /// Makes a field being typed into let go of its focus, and so set what was typed, when the pointer
 /// is pressed on a panel outside it, not when it is let go: the Layers pane is drawn before the
 /// panes, so a click there would pick another layer before the field set a number typed for the

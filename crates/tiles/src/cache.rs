@@ -1173,6 +1173,7 @@ pub fn clear() {
     crate::mbtiles::forget();
     crate::cog::forget();
     crate::warp::forget();
+    crate::status::clear();
     rustgis_data::source::remote::forget();
     CLEARS.fetch_add(1, Ordering::Relaxed);
     // The map draws again (and the pop-up's pictures are forgotten): the waker wakes an idle app,
@@ -1253,6 +1254,7 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
     // Map tiles made from a service's pictures, kept only while one is missing or on its way,
     // and their plans: all are made again (those kept in the cache stay till `clear`).
     crate::warp::forget();
+    crate::status::retain_urls(|url| !resources.contains(forgotten_as(resource_of(url))) && !bases.contains(canonical_resource(url)));
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -1265,6 +1267,7 @@ pub fn reload_archive(url: &str) {
     let abandoned = crate::pmtiles::reload_archive(url);
     crate::mbtiles::reload_archive(url);
     crate::source::forget_archive(url);
+    crate::status::retain_urls(|u| u != url);
     drop(epochs);
     // Dropping callbacks can complete tile answers and start queued reads: never under locks.
     drop(abandoned);

@@ -168,8 +168,13 @@ the pull request which of these it reaches and why the rest don't apply:
 `#[ignore = "reason"]` on ignored tests, and refuses an `assert_eq!` or `assert_ne!` (or `debug_assert_*`)
 whose two sides are the same tokens; prefer completion or progress signals, and a fixed expected value.
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
-`raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` job installs both and
-sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`, so only then does a missing program fail it.
+`raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
+`Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
+so only then does a missing program fail it. On pull requests and in the merge queue, when
+`rustgis-data` or `rustgis-engine` is selected, it runs every `test_runs()` caller in the selected
+packages (found by `.github/scripts/gdal-duckdb-filter.py`), while pushes to `main` run the full
+`rustgis-data` and `rustgis-engine` suites (including fallback paths reached without calling
+`test_runs()`).
 `clippy.toml` refuses the four sphere measures in `rustgis-geom` (`haversine_m`, `geodesic_length_m`,
 `geodesic_ring_perimeter_m`, `geodesic_ring_area_m2`): the Earth measures on the WGS 84 ellipsoid
 (`wgs84_distance_m`, `wgs84_length_m`, `wgs84_step_m`, `wgs84_ring_perimeter_area_m2`), and a call kept on
@@ -187,7 +192,7 @@ the accessors on `Features` (`row`, `rows`, `value`, `set_value`, …) and `Feat
 It counts only the libraries and programs built for the host, not tests, examples, benches or code
 built only for other targets. Tests may read rows as a slice and change them with `edit_rows`
 through `rustgis-data`'s `row-slice` feature, which only dev-dependencies turn on.
-Both limit files only go down: CI's `Limits only go down` job fails a pull request that raises or
+Both limit files only go down: CI's `Preflight` job (`No limit raised` step) fails a pull request that raises or
 removes a limit against its base (a new memory scenario is fine). A maintainer approves a deliberate
 raise by commenting on the pull request with the line the failure prints for it, on a line of its
 own (`<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->`), then re-runs the job.
@@ -223,14 +228,20 @@ or `ci:full` for every platform and the release build. Label-triggered runs star
 immediately; label-gated build jobs in `ci.yml` start from the next push.
 
 ## Review comments
-- Fix in the pull request what a review finds wrong: bugs, crash paths, silent data loss, a broken
-  rule from this file.
+- Fix in the pull request what a review shows wrong with a failing test or a trace through the
+  code: bugs, crash paths, silent data loss, a broken rule from this file. From the fourth reviewed
+  commit (one that has received a review), push again only for a finding that breaks Never crash,
+  Never silent or security, or produces wrong results, in realistic use; give any other bug a
+  follow-up issue linked in its thread, and send suggested new behaviour to an issue.
+- When fixes to one change keep drawing findings about themselves, that is churn: stop patching,
+  narrow the change or refuse the case with a notice (even from the fourth reviewed commit), and
+  say so in the pull request.
 - A quality point (style, naming, wording, a refactor, an extra test for code that works) may
   wait for the **release quality pass**, where maintainers handle them together before each
   release. Reply that it's left for the release quality pass, end the reply with
   `<!-- quality-sweep -->`, and leave it out of the next push.
 - The Claude review ends each inline finding with its category (a last line such as `Category: bug`).
-  CI's `Review deferrals` job fails, on each push and in the merge queue, when the marker answers
+  CI's `Preflight` job (`No defect left for the release quality pass` step) fails, on each push and in the merge queue, when the marker answers
   a `bug`, `security` or `agents-md` finding, or one edited since it was posted. A maintainer
   overrides it for one finding by ending a reply in its thread with `<!-- deferral-approved -->`.
 

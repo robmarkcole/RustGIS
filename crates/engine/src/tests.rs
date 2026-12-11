@@ -7,8 +7,14 @@ use crate::{Project, Session, sample};
 mod city_model_group;
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
+#[path = "tests/parquet_columns.rs"]
+mod parquet_columns;
 #[path = "tests/raster_palette.rs"]
 mod raster_palette;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/ascii_grid_urls.rs"]
+mod ascii_grid_urls;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/export_own_source.rs"]
@@ -43,12 +49,17 @@ mod services_own;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/sources_own.rs"]
 mod sources_own;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/tool_output_systems.rs"]
+mod tool_output_systems;
 #[path = "tests/unplaced_edits.rs"]
 mod unplaced_edits;
 #[path = "tests/unplaced_gp.rs"]
 mod unplaced_gp;
 #[path = "tests/unplaced_out.rs"]
 mod unplaced_out;
+#[path = "tests/unplaced_read_coded.rs"]
+mod unplaced_read_coded;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/wfs_cut_answers.rs"]
 mod wfs_cut_answers;
@@ -85,6 +96,7 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod label_keys;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_shrink;
@@ -177,6 +189,8 @@ mod layout_sections;
 
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
+#[path = "tests/layout_line_length.rs"]
+mod layout_line_length;
 #[path = "tests/layout_rotation.rs"]
 mod layout_rotation;
 
@@ -210,6 +224,9 @@ mod layout_panel_cut;
 #[path = "tests/layout_chart_notices.rs"]
 mod layout_chart_notices;
 
+#[path = "tests/info_chart.rs"]
+mod info_chart;
+
 #[path = "tests/layer_credit.rs"]
 mod layer_credit;
 #[path = "tests/layout_credits.rs"]
@@ -230,6 +247,9 @@ mod layout_typed_values;
 
 #[path = "tests/tile_json_zoom.rs"]
 mod tile_json_zoom;
+
+#[path = "tests/tile_fetch_error.rs"]
+mod tile_fetch_error;
 
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
@@ -408,6 +428,23 @@ fn world() -> Session {
     let mut s = Session::new(Project::default());
     s.run("project.sample", &Value::Null).unwrap();
     s
+}
+
+/// Adds a `map` template layout whose credits leave out `{date}`: the clock's date, so whole pages
+/// drawn either side of midnight would differ (#4020).
+fn map_layout(s: &mut Session) {
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    let mut dropped = 0;
+    for e in &mut s.project.layouts.last_mut().unwrap().elements {
+        if let rustgis_map::layout::ElementKind::Text { text, .. } = &mut e.kind
+            && text.contains(" · {date}")
+        {
+            *text = text.replace(" · {date}", "");
+            dropped += 1;
+        }
+    }
+    // A changed credit would leave `{date}` in and bring the midnight flake back unnoticed.
+    assert_eq!(dropped, 1, "the `map` template's credit no longer ends ` · {{date}}`");
 }
 
 /// `name` in the temporary folder, in full: an agent's relative path is refused while the
@@ -1590,6 +1627,7 @@ fn simulation_respects_selected_polygons_and_the_definition_query() {
             assert_eq!(notices.len(), usize::from(query == "missing = 1"), "{notices:?}");
             if query == "missing = 1" {
                 assert!(notices[0].text.contains("Polygons {error}") && notices[0].text.contains("missing"), "{notices:?}");
+                assert_eq!(notices[0].loss(), Some(rustgis_data::loss::LossCode::AssumedNoQuery));
                 let translated = notices[0].translated(|key, args| {
                     if key == "{layer}: {error}" {
                         assert_eq!(args.iter().find(|(key, _)| *key == "layer").map(|(_, value)| *value), Some("Polygons {error}"));
@@ -1643,6 +1681,7 @@ fn route_reports_unreadable_query_and_keeps_query_only_network() {
         assert_eq!(notices.len(), usize::from(warns), "{query}: {notices:?}");
         if warns {
             assert!(notices[0].text.contains("Roads {error}") && notices[0].text.contains("missing"));
+            assert_eq!(notices[0].loss(), Some(rustgis_data::loss::LossCode::AssumedNoQuery));
             assert!(
                 notices[0]
                     .translated(|key, args| {
@@ -1743,6 +1782,7 @@ fn six_unreadable_queries_count_one_more_layer() {
     assert_eq!(notices.len(), 1);
     let text = &notices[0].text;
     assert!(text.starts_with("6 layers with unreadable definition queries"), "{text}");
+    assert_eq!(notices[0].loss(), Some(rustgis_data::loss::LossCode::AssumedNoQuery));
     assert!(text.ends_with("; 1 more layer"), "{text}");
     assert!(!text.contains("1 more layers"), "{text}");
 }
@@ -1824,6 +1864,8 @@ fn tools_read_the_features_a_definition_query_keeps() {
         assert_eq!(query_notices.len(), usize::from(!text.is_empty()), "{query_notices:?}");
         if !text.is_empty() {
             assert!(query_notices[0].text.contains("no_such_field"), "{query_notices:?}");
+            // Read without the query: a loss, so --strict, Python and MCP see it.
+            assert_eq!(query_notices[0].loss(), Some(rustgis_data::loss::LossCode::AssumedNoQuery), "{query_notices:?}");
         }
     }
 
@@ -7179,6 +7221,122 @@ fn a_limited_map_import_says_a_guide_it_cant_follow() {
     assert!(said.iter().any(|n| n.contains("guide") && n.contains("Nowhere")), "{said:?}");
 }
 
+/// Import Styles takes each layer's labels and guides: a guide its map can't follow is still
+/// said, while a clean project's style import stays quiet.
+#[test]
+fn style_import_says_a_guide_it_cant_follow() {
+    let mut s = world();
+    let clean = serde_json::to_string(&s.project).unwrap();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Lakes").unwrap().labels.default.guide =
+        Some(crate::map::LabelGuide { layer: "Nowhere".into(), field: None });
+    let damaged = serde_json::to_string(&s.project).unwrap();
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("style.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        said.into_iter().filter(|n| n.contains("label guide")).collect::<Vec<_>>()
+    };
+    assert!(said(&clean).is_empty());
+    let notes = said(&damaged);
+    assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
+}
+
+/// Import Styles from a layer file holding a group says a guide it can't follow there, as from a
+/// map file or a project; a guide to a line layer in the group is quiet.
+#[test]
+fn style_import_from_a_group_file_says_a_guide_it_cant_follow() {
+    let s = world();
+    let lakes = s.map().layers.iter().find(|l| l.name == "Lakes").unwrap().clone();
+    let rivers = s.map().layers.iter().find(|l| l.name == "Rivers").unwrap().clone();
+    let group = |guide: &str| {
+        let mut l = lakes.clone();
+        l.labels.default.guide = Some(crate::map::LabelGuide { layer: guide.into(), field: None });
+        let children = [l.id, rivers.id];
+        json!({"format": 2, "requires": ["layer-group"], "groups": [{"id": 1, "name": "G", "children": children}], "layers": [l, rivers]})
+            .to_string()
+    };
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("style.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        said.into_iter().filter(|n| n.contains("label guide")).collect::<Vec<_>>()
+    };
+    let notes = said(&group("Nowhere"));
+    assert!(notes.len() == 1 && notes[0].contains("'Nowhere'"), "{notes:?}");
+    let notes = said(&group("Rivers"));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// Import Styles says an over-long label expression it drops from a project, a group file and a
+/// layer file alike, each a counted loss with its code; a clean layer file says nothing, and so
+/// does a raster's file, refused as holding no feature layer to take styles from.
+#[test]
+fn style_import_says_an_over_long_label_expression_from_each_kind_of_file() {
+    let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
+    let s = world();
+    let clean = serde_json::to_value(s.map().layers.iter().find(|l| l.name == "Lakes").unwrap()).unwrap();
+    let mut lakes = clean.clone();
+    lakes["labels"]["by"] = json!({"text": long});
+    let mut project = serde_json::to_value(&s.project).unwrap();
+    let at = project["maps"][0]["layers"].as_array().unwrap().iter().position(|l| l["name"] == "Lakes").unwrap();
+    project["maps"][0]["layers"][at]["labels"]["by"] = json!({"text": long});
+    // A raster with an over-long expression rides along in the project and the group: its labels
+    // aren't imported, so it adds nothing to the count.
+    let r = with_raster();
+    let mut raster = serde_json::to_value(r.map().layers.first().unwrap()).unwrap();
+    raster["labels"]["by"] = json!({"text": long});
+    raster["id"] = json!(9999);
+    project["maps"][0]["layers"].as_array_mut().unwrap().push(raster.clone());
+    let group = json!({"format": 2, "requires": ["layer-group"],
+        "groups": [{"id": 1, "name": "G", "children": [lakes["id"].clone(), 9999]}], "layers": [lakes.clone(), raster.clone()]});
+    let said = |text: &str| {
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        let ran = t.run("style.import", &json!({"text": text})).map(|_| ());
+        let notes = t
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.text.contains("label expression"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect::<Vec<_>>();
+        (ran, notes)
+    };
+    for (what, text) in [("project", project.to_string()), ("group file", group.to_string()), ("layer file", lakes.to_string())] {
+        let (ran, notes) = said(&text);
+        assert!(ran.is_ok(), "{what}: {ran:?}");
+        assert!(notes.len() == 1 && notes[0].0.contains("1 label expression(s)"), "{what}: {notes:?}");
+        assert_eq!(notes[0].1, Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{what}");
+    }
+    let (ran, notes) = said(&clean.to_string());
+    assert!(ran.is_ok() && notes.is_empty(), "{ran:?} {notes:?}");
+    let (ran, notes) = said(&raster.to_string());
+    assert!(ran.is_err_and(|e| e.contains("no feature layers")) && notes.is_empty(), "{notes:?}");
+}
+
+/// Import Styles matches each layer of a map file once: two layers that share an id in a
+/// hand-edited file are each audited, so an over-long expression on the second is said.
+#[test]
+fn style_import_audits_each_of_two_layers_sharing_an_id() {
+    let s = world();
+    let mut map: Value = serde_json::to_value(s.map()).unwrap();
+    let layers = map["layers"].as_array_mut().unwrap();
+    let mut first = layers.iter().find(|l| l["name"] == "Lakes").unwrap().clone();
+    let mut second = first.clone();
+    first["name"] = json!("A");
+    second["name"] = json!("B");
+    second["labels"]["by"] = json!({"text": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
+    *layers = vec![first, second];
+    let mut t = Session::new(Project::default());
+    let mark = t.notice_mark();
+    t.run("style.import", &json!({"text": map.to_string()})).unwrap();
+    let said: Vec<_> = t.notices_since(mark).iter().filter(|n| n.text.contains("label expression")).cloned().collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("1 label expression(s)"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+}
+
 #[test]
 fn rivers_are_labelled_along_their_lines_in_italics() {
     let mut s = world();
@@ -12260,6 +12418,61 @@ fn opening_says_which_label_classes_it_cut_or_dropped() {
     }
     let notes = said(&damaged);
     assert!(notes.iter().any(|n| n.contains("3 label class(es) past the 64 a layer holds dropped")), "{notes:?}");
+}
+
+/// Opening a project says how many label expressions it dropped for length: a reader keeps none
+/// past the query bound, and the rest of the class still reads. The dropped expressions are a
+/// counted loss, with its code.
+#[test]
+fn opening_says_which_label_expressions_it_dropped() {
+    let project = Project::from_json(include_str!("../../../schema/fixtures/label_expression_length.rgis")).unwrap();
+    let layer = &project.maps[0].layers[0];
+    assert!(layer.labels.default.by.is_empty(), "{:?}", layer.labels.default.by);
+    assert_eq!(layer.labels.classes.len(), 2, "the named classes are kept");
+    assert!(layer.labels.classes[0].by.is_empty(), "{:?}", layer.labels.classes[0].by);
+    // 4,000 characters in 11,996 bytes: past the bound in bytes, not in characters, so kept.
+    let wide = layer.labels.classes[1].by.text.as_deref().unwrap_or_default();
+    assert_eq!((wide.chars().count(), wide.len()), (4000, 11996));
+    let saved = serde_json::to_string(&project).unwrap();
+    let s = Session::new(project);
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("3 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+    // A class the reader drops for another reason (here a repeated name) is said by that notice,
+    // not counted again as an expression dropped for length.
+    let mut repeated: Value = serde_json::from_str(include_str!("../../../schema/fixtures/label_expression_length.rgis")).unwrap();
+    let classes = repeated["maps"][0]["layers"][0]["labels"]["classes"].as_array_mut().unwrap();
+    let mut again = classes[0].clone();
+    again["by"] = json!({"angle": "x".repeat(rustgis_data::query::MAX_LEN + 1)});
+    classes.push(again);
+    let s = Session::new(Project::from_json(&repeated.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("3 label expression(s)"), "{said:?}");
+    // What was kept saves and reopens saying nothing: the expression within the bound is no loss.
+    let s = Session::new(Project::from_json(&saved).unwrap());
+    assert!(!s.notices.iter().any(|n| n.text.contains("label expression")), "{:?}", s.notices);
+    assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
+}
+
+/// A `LabelBy` also reads from a positional array: an over-long expression there is counted
+/// as one, matching the reader's `serde_json::Value` form.
+#[test]
+fn opening_says_an_over_long_expression_in_a_positional_label_by() {
+    let mut project: Value = serde_json::from_str(&serde_json::to_string(&world().project).unwrap()).unwrap();
+    let long = "x".repeat(rustgis_data::query::MAX_LEN + 1);
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null]);
+    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("1 label expression(s) longer than 10000 characters dropped"), "{said:?}");
+    // A six-element array doesn't read as a class: it must not stop the project opening, and each
+    // over-long expression the reader drops with it is counted, wherever it stands.
+    project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
+    let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
+    assert!(said.len() == 1 && said[0].text.contains("2 label expression(s)"), "{said:?}");
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
@@ -19296,7 +19509,7 @@ fn add_land_cover(s: &mut Session, name: &str, classes: &[(u8, &str)]) {
     r.bands[0].classes = names;
     let bytes = geotiff::write(&r, 0).unwrap();
     let mut rl = rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes);
-    rl.style.renderer = rustgis_map::raster::RasterRenderer::Colormap;
+    rl.style.renderer = rustgis_map::raster::RasterRenderer::colormap();
     crate::cmd::raster::add_raster(s, name, rl).unwrap();
 }
 
@@ -19402,7 +19615,7 @@ fn a_publication_keys_the_raster_under_an_rgb_and_says_an_unlisted_colour_table(
     assert!(many.bands[0].stats.categories.is_none());
     for name in ["Classes", "Mais classes"] {
         let mut rl = rustgis_map::RasterLayer::from_path(many.clone(), "many.tif");
-        rl.style.renderer = rustgis_map::RasterRenderer::Colormap;
+        rl.style.renderer = rustgis_map::RasterRenderer::colormap();
         crate::cmd::raster::add_raster(&mut s, name, rl).unwrap();
     }
     let said = "2 raster(s) drawn by a colour table over more values than a legend can list (over 256, or not whole numbers) have no key in the legend: Mais classes, Classes";
@@ -19551,7 +19764,8 @@ fn a_masked_raster_too_large_to_read_whole_says_its_classes_are_sampled() {
     let r = Raster::new("lc", n as u32, n as u32, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
     let mut rl = rustgis_map::RasterLayer::from_path(r, "lc.tif");
     let values = (1..=4u8).map(|v| (f64::from(v), rustgis_map::Rgba::rgb(v * 50, 120, 200))).collect();
-    rl.style.renderer = RasterRenderer::UniqueValues { band: 0, ramp: rustgis_map::Ramp::Harbour, values };
+    rl.style.renderer =
+        RasterRenderer::UniqueValues { band: 0, ramp: rustgis_map::Ramp::Harbour, values, class_labels: Default::default() };
     rl.style.mask = RasterMask { values: vec![1.0], ..RasterMask::default() };
     let mut s = Session::new(Project::default());
     crate::cmd::raster::add_raster(&mut s, "Classes", rl).unwrap();
@@ -39073,7 +39287,7 @@ fn cog_layers_are_rasters_with_the_same_defaults_as_local_files() {
     let (base, _) = serve_ranges(example_with(&Example { classes: true, ..e }));
     let r = s.run("layer.addUrl", &json!({"url": format!("{base}/classes.tif")})).unwrap();
     let rl = s.map().layer(r["layer"].as_u64().unwrap() as u32).and_then(|l| l.raster.clone()).unwrap();
-    assert_eq!(rl.style.renderer, RasterRenderer::Colormap);
+    assert_eq!(rl.style.renderer, RasterRenderer::colormap());
     // Saved and opened again, it is read in place again, its style kept.
     let text = serde_json::to_string(&s.project).unwrap();
     let mut t = Session::new(Project::default());
@@ -39348,7 +39562,7 @@ fn an_address_look_holds_when_the_pixels_land_later() {
     let mut own = RasterLayer::unread_in_place(format!("{classes}/classes.tif"));
     assert!(read_together(&mut [&mut stretched, &mut own], true).is_empty());
     assert!(matches!(stretched.style.renderer, RasterRenderer::Stretch { band: 0, .. }), "{:?}", stretched.style.renderer);
-    assert_eq!(own.style.renderer, RasterRenderer::Colormap);
+    assert_eq!(own.style.renderer, RasterRenderer::colormap());
     // Saved before its pixels landed (the browser, a read that failed), a layer opens in its look,
     // or its own one, still.
     let mut s = Session::new(Project::default());
@@ -39362,7 +39576,7 @@ fn an_address_look_holds_when_the_pixels_land_later() {
         |name: &str| s.map().layers.iter().find(|l| l.name == name).and_then(|l| l.raster.as_ref()).map(|r| r.style.clone()).unwrap();
     assert_eq!(style("Scene").renderer, RasterRenderer::Rgb { red: 4, green: 2, blue: 1 });
     assert_eq!(style("Scene").stretch, Stretch::custom(10.0, 200.0));
-    assert_eq!(style("Classes").renderer, RasterRenderer::Colormap);
+    assert_eq!(style("Classes").renderer, RasterRenderer::colormap());
 }
 
 /// An in-place address a project keeps is checked as a tile layer's is before anything is asked
@@ -45113,9 +45327,10 @@ fn catalog_files(s: &mut Session, urls: &[String]) -> crate::CmdResult {
         s.registry.commands.push(
             crate::CommandSpec::new("test.catalogFiles", "Local catalog files", "Test", |s, p| {
                 let urls = p["urls"].as_array().unwrap().iter().map(|url| url.as_str().unwrap().to_string()).collect::<Vec<_>>();
-                crate::cmd::catalogs::add_files(s, "building", &urls)
+                let columns = crate::cmd::layer::chosen_columns(p).unwrap().unwrap_or_default();
+                crate::cmd::catalogs::add_files(s, "building", &urls, &columns)
             })
-            .params(r#"{"urls": [text]}"#)
+            .params(r#"{"urls": [text], "columns"?: [text]}"#)
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .roles(&[]),
         );
@@ -61348,7 +61563,7 @@ fn a_pdf_is_added_back_as_a_raster() {
         let (sniffed, ..) = crate::cmd::raster::download_page("https://example.org/download?id=42", &asked, &bytes).unwrap();
         assert!(rustgis_data::raster::is_pdf_name(&sniffed), "{sniffed}");
         let drawn =
-            crate::cmd::raster::read_download_shared_page(&name, std::sync::Arc::new(bytes.clone()), page.as_deref(), place, layers)
+            crate::cmd::raster::read_download_shared_page(&name, std::sync::Arc::new(bytes.clone()), page.as_deref(), place, layers, None)
                 .unwrap();
         let id = s.download_started();
         assert!(s.download_landed_page(id, bytes, drawn));
@@ -61621,9 +61836,15 @@ fn an_uploaded_or_downloaded_pdf_with_layers_is_added_as_a_group_of_them() {
     assert!(place && layers_wanted);
     let (.., one) = crate::cmd::raster::download_page(url, &json!({"url": url, "pdfLayers": false}), &bytes).unwrap();
     assert!(!one);
-    let read =
-        crate::cmd::raster::read_download_shared_page(&name, std::sync::Arc::new(bytes.clone()), page.as_deref(), place, layers_wanted)
-            .unwrap();
+    let read = crate::cmd::raster::read_download_shared_page(
+        &name,
+        std::sync::Arc::new(bytes.clone()),
+        page.as_deref(),
+        place,
+        layers_wanted,
+        None,
+    )
+    .unwrap();
     let mut d = Session::new(Project::default());
     let id = d.download_started();
     assert!(d.download_landed_page(id, bytes.clone(), read));
@@ -66947,16 +67168,34 @@ fn the_thread_setting_is_reserved() {
 /// as soon as the work starts ([`rustgis_analysis::control::Control::cancelled_once_started`]),
 /// so no timing is involved: a run that never looks finishes and is caught by its count of looks.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn long_commands_stop_when_cancelled_while_they_run() {
-    cancellation::long_commands(false);
+const CANCEL_SHARDS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! cancel_shard_tests {
+    ($($idx:literal => ($first:ident, $each:ident)),+ $(,)?) => {
+        $(
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $first() {
+                cancellation::long_commands(false, $idx, CANCEL_SHARDS);
+            }
+
+            /// Cancel at every existing work check, then verify the session, files and immediate retry.
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $each() {
+                cancellation::long_commands(true, $idx, CANCEL_SHARDS);
+            }
+        )+
+    };
 }
 
-/// Cancel at every existing work check, then verify the session, files and immediate retry.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn cancelling_at_each_check_leaves_nothing_behind() {
-    cancellation::long_commands(true);
+cancel_shard_tests! {
+    0 => (long_commands_stop_when_cancelled_while_they_run_0, cancelling_at_each_check_leaves_nothing_behind_0),
+    1 => (long_commands_stop_when_cancelled_while_they_run_1, cancelling_at_each_check_leaves_nothing_behind_1),
+    2 => (long_commands_stop_when_cancelled_while_they_run_2, cancelling_at_each_check_leaves_nothing_behind_2),
+    3 => (long_commands_stop_when_cancelled_while_they_run_3, cancelling_at_each_check_leaves_nothing_behind_3),
 }
 
 /// A GeoLibre step of a model is worked out on the copy and taken by the run here, as a built-in
@@ -71172,6 +71411,7 @@ fn topology_row_contracts_and_unreadable_query_notice() {
     let notices = s.notices_since(mark);
     assert_eq!(notices.len(), 1);
     assert!(notices[0].text.starts_with("1 layer with an unreadable definition query"));
+    assert_eq!(notices[0].loss(), Some(rustgis_data::loss::LossCode::AssumedNoQuery));
     let keys = std::cell::RefCell::new(Vec::new());
     let rendered = notices[0].translated(|key, args| {
         keys.borrow_mut().push(key.to_string());
@@ -73068,7 +73308,7 @@ fn multiband_rasters_choose_an_rgb_default_when_added() {
     });
     let palette = base64::engine::general_purpose::STANDARD.encode(palette);
     s.run("layer.addDataBytes", &json!({"fileName": "Palette.tif", "data": palette})).unwrap();
-    assert_eq!(s.map().layer_by_name("Palette").unwrap().raster.as_ref().unwrap().style.renderer, RasterRenderer::Colormap);
+    assert_eq!(s.map().layer_by_name("Palette").unwrap().raster.as_ref().unwrap().style.renderer, RasterRenderer::colormap());
     let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="4"/></pipe></qgis>"#;
     let result = s
         .run(
@@ -73369,6 +73609,186 @@ fn mosaics_keep_agreed_rgb_interpretations_and_report_differences() {
             }
         }
     }
+}
+
+/// `layer.classStyle` edits raster class colours and legend labels across Unique Values,
+/// Colormap and Classify renderers using exact keys, records Undo/Redo, rejects feature-only
+/// parameters, and gates saved overrides behind the `raster-class-style` capability (#889).
+#[test]
+fn layer_class_style_edits_raster_classes_and_capabilities() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    use rustgis_map::raster::{RasterLayer, RasterLegend, RasterRenderer};
+    use rustgis_map::{Ramp, Rgba};
+
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("Hazard", 4, 1, vec![vec![12000.0, 12345.0, 1.0, 2.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt16").unwrap();
+    let mut s = Session::new(Project::default());
+    let id = s.map_mut().add_raster("Hazard", RasterLayer::from_path(r, "hazard.tif"));
+
+    // Stretch cannot use layer.classStyle.
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch"})).unwrap();
+    let err = s.run("layer.classStyle", &json!({"layer": id, "index": 0, "color": "#FF0000"})).unwrap_err();
+    assert!(err.contains("Unique Values, Colormap and Classify"), "{err}");
+
+    // Unique Values: values that format alike in the legend (12K) edit independently.
+    s.run("raster.symbology", &json!({"layer": id, "type": "unique"})).unwrap();
+    assert!(s.project.required_capabilities().is_empty());
+
+    // Feature-only options are rejected on rasters.
+    for (k, v) in [("create", json!(true)), ("field", json!("x")), ("outline", json!("#000000"))] {
+        let mut p = json!({"layer": id, "value": "12000", "color": "#FF0000"});
+        p[k] = v;
+        assert!(s.run("layer.classStyle", &p).is_err(), "feature-only key {k} must fail");
+    }
+
+    // Colour-only Unique Values edit lives in existing `values`, so no new capability is needed;
+    // the reply preserves the non-opaque alpha channel.
+    let res = s.run("layer.classStyle", &json!({"layer": id, "value": "12345", "color": "#11223380"})).unwrap();
+    assert_eq!(res["color"], "#11223380");
+    assert!(!s.project.required_capabilities().contains(&"raster-class-style"));
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    let RasterRenderer::UniqueValues { values, .. } = &rl.style.renderer else { panic!("expected unique") };
+    assert_eq!(values.iter().find(|(v, _)| *v == 12345.0).unwrap().1, Rgba::new(0x11, 0x22, 0x33, 0x80));
+    assert_ne!(values.iter().find(|(v, _)| *v == 12000.0).unwrap().1, Rgba::new(0x11, 0x22, 0x33, 0x80));
+
+    // Exact keys keep 12000 vs 12345 distinct.
+    s.run("layer.classStyle", &json!({"layer": id, "value": "12000", "label": "Twelve thousand"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": id, "value": "2", "label": "Class two"})).unwrap();
+    assert!(s.project.required_capabilities().contains(&"raster-class-style"));
+
+    // Re-applying Unique Values on the same band & ramp keeps edited colours and labels, prunes
+    // stale label keys, and switching to a new ramp recolours while keeping labels.
+    if let RasterRenderer::UniqueValues { class_labels, .. } =
+        &mut s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().style.renderer
+    {
+        class_labels.insert("99999".into(), "Stale".into());
+    }
+    s.run("raster.symbology", &json!({"layer": id, "type": "unique"})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    let RasterRenderer::UniqueValues { values, class_labels, .. } = &rl.style.renderer else { panic!("expected unique") };
+    assert_eq!(values.iter().find(|(v, _)| *v == 12345.0).unwrap().1, Rgba::new(0x11, 0x22, 0x33, 0x80), "same ramp keeps colour");
+    assert_eq!(rl.style.renderer.class_label_for_value(12000.0), Some("Twelve thousand"));
+    assert!(!class_labels.contains_key("99999"), "stale label keys are pruned on re-apply");
+    s.run("raster.symbology", &json!({"layer": id, "type": "unique", "ramp": Ramp::Viridis.name()})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    let RasterRenderer::UniqueValues { values, .. } = &rl.style.renderer else { panic!("expected unique") };
+    assert_ne!(values.iter().find(|(v, _)| *v == 12345.0).unwrap().1, Rgba::new(0x11, 0x22, 0x33, 0x80), "new ramp recolours");
+    assert_eq!(rl.style.renderer.class_label_for_value(12000.0), Some("Twelve thousand"), "new ramp keeps labels");
+    // Re-applying with no ramp argument keeps the current ramp (Viridis) and newly edited colour.
+    s.run("layer.classStyle", &json!({"layer": id, "value": "12345", "color": "#445566FF"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "unique"})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    let RasterRenderer::UniqueValues { ramp, values, .. } = &rl.style.renderer else { panic!("expected unique") };
+    assert_eq!(*ramp, Ramp::Viridis);
+    assert_eq!(values.iter().find(|(v, _)| *v == 12345.0).unwrap().1, Rgba::rgb(0x44, 0x55, 0x66));
+    // Re-apply Undo/Redo check on a fresh label edit.
+    s.run("layer.classStyle", &json!({"layer": id, "value": "2", "label": "Class two edited"})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().raster.as_ref().unwrap().style.renderer.class_label_for_value(2.0), Some("Class two"));
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().raster.as_ref().unwrap().style.renderer.class_label_for_value(2.0), Some("Class two edited"));
+
+    // JSON save/open round-trips per-variant overrides and `requires`.
+    let saved = serde_json::to_string(&s.project).unwrap();
+    assert!(saved.contains("\"raster-class-style\""), "{saved}");
+    let reopened = Project::from_json(&saved).unwrap();
+    let reopened_rl = reopened.maps[0].layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(reopened_rl.style.renderer.class_label_for_value(12000.0), Some("Twelve thousand"));
+    assert_eq!(reopened_rl.style.renderer.class_label_for_value(12345.0), None);
+    assert_eq!(reopened_rl.style.renderer.class_label_for_value(2.0), Some("Class two edited"));
+
+    // Fractional Unique Values (e.g. from QGIS QML import) also keep 1.234 vs 1.2349 and tiny
+    // numeric JSON values like 0.0000001 vs 0.0 distinct without 6-decimal display rounding.
+    let fr =
+        Raster::new("Frac", 4, 1, vec![vec![0.0, 0.0000001, 1.234, 1.2349]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let mut frl = RasterLayer::from_path(fr, "frac.tif");
+    frl.style.renderer = RasterRenderer::UniqueValues {
+        band: 0,
+        ramp: Ramp::Harbour,
+        values: vec![
+            (0.0, Rgba::rgb(1, 2, 3)),
+            (f64::from(0.0000001f32), Rgba::rgb(4, 5, 6)),
+            (1.234, Rgba::rgb(10, 20, 30)),
+            (1.2349, Rgba::rgb(40, 50, 60)),
+        ],
+        class_labels: Default::default(),
+    };
+    let fid = s.map_mut().add_raster("Frac", frl);
+    s.run("layer.classStyle", &json!({"layer": fid, "value": "1.2349", "label": "High fractional"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": fid, "value": 0.0000001, "label": "Tiny"})).unwrap();
+    let frl = s.map().layer(fid).unwrap().raster.as_ref().unwrap();
+    assert_eq!(frl.style.renderer.class_label_for_value(1.234), None);
+    assert_eq!(frl.style.renderer.class_label_for_value(1.2349), Some("High fractional"));
+    assert_eq!(frl.style.renderer.class_label_for_value(0.0), None);
+    assert_eq!(frl.style.renderer.class_label_for_value(f64::from(0.0000001f32)), Some("Tiny"));
+    s.run("layer.remove", &json!({"layer": fid})).unwrap();
+
+    // Classify: index-based colour and label edits, ramp change clears colour overrides only.
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3})).unwrap();
+    assert!(s.project.required_capabilities().is_empty(), "switching renderer drops old overrides automatically");
+    s.run("layer.classStyle", &json!({"layer": id, "index": 1, "color": "#AA5500", "label": "Mid band"})).unwrap();
+    assert!(s.project.required_capabilities().contains(&"raster-class-style"));
+    let labels: Vec<String> = s
+        .map()
+        .layer(id)
+        .unwrap()
+        .raster
+        .as_ref()
+        .unwrap()
+        .legend()
+        .into_iter()
+        .filter_map(|e| match e {
+            RasterLegend::Class { label, .. } => Some(label),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels[1], "Mid band");
+    // Masking an absent value leaves Classify breaks intact and preserves overrides; masking an
+    // extreme value changes the breaks and clears stale overrides.
+    s.run("raster.mask", &json!({"layer": id, "values": [999]})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rl.style.renderer.class_label_for_index(1), Some("Mid band"));
+    assert_eq!(rl.style.renderer.classify_color(1), Some(Rgba::rgb(0xAA, 0x55, 0x00)));
+    s.run("raster.mask", &json!({"layer": id, "values": [12345]})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rl.style.renderer.class_label_for_index(1), None, "changed breaks drop old overrides");
+    s.run("raster.mask", &json!({"layer": id, "clear": true})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": id, "index": 1, "color": "#AA5500", "label": "Mid band"})).unwrap();
+    // Same ramp keeps colour overrides; changing to a different ramp clears colour overrides only.
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3, "ramp": Ramp::Viridis.name()})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rl.style.renderer.classify_color(1), Some(Rgba::rgb(0xAA, 0x55, 0x00)));
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3, "ramp": Ramp::Ember.name()})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rl.style.renderer.class_label_for_index(1), Some("Mid band"));
+    let RasterRenderer::Classify { class_colors, .. } = &rl.style.renderer else { panic!("expected classify") };
+    assert!(class_colors.is_empty(), "changing ramp clears colour overrides");
+    // Applying it again with no ramp keeps the current one, even a qualitative ramp, and so the
+    // colours set by hand.
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3, "ramp": Ramp::Harbour.name()})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": id, "index": 1, "color": "#AA5500", "label": "Mid band"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "classify", "classes": 3})).unwrap();
+    let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rl.style.renderer.ramp(), Some(Ramp::Harbour));
+    assert_eq!(rl.style.renderer.classify_color(1), Some(Rgba::rgb(0xAA, 0x55, 0x00)));
+
+    // Colormap with an index >= 10,000 works without fmt_num ("12K") mangling.
+    let mut palette = vec![[0, 0, 0, 255]; 12005];
+    palette[12000] = [20, 40, 60, 255];
+    let pr = Raster::new("Pal", 2, 1, vec![vec![0.0, 12000.0]], gt, Crs::LonLat, None, ColorHint::Palette(palette), "UInt16").unwrap();
+    let pid = s.map_mut().add_raster("Pal", RasterLayer::from_path(pr, "pal.tif"));
+    // Unedited Colormap serializes as bare `"Colormap"`.
+    let bare = serde_json::to_value(&s.map().layer(pid).unwrap().raster.as_ref().unwrap().style.renderer).unwrap();
+    assert_eq!(bare, json!("Colormap"));
+    s.run("layer.classStyle", &json!({"layer": pid, "value": "12000", "color": "#00FF88", "label": "High code"})).unwrap();
+    let prl = s.map().layer(pid).unwrap().raster.as_ref().unwrap();
+    assert_eq!(prl.style.renderer.class_label_for_value(12000.0), Some("High code"));
+    assert_eq!(prl.style.renderer.colormap_color(12000, Rgba::rgb(0, 0, 0)), Rgba::rgb(0, 255, 136));
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let reopened = Project::from_json(&saved).unwrap();
+    let rprl = reopened.maps[0].layer(pid).unwrap().raster.as_ref().unwrap();
+    assert_eq!(rprl.style.renderer.class_label_for_value(12000.0), Some("High code"));
+    assert_eq!(rprl.style.renderer.colormap_color(12000, Rgba::rgb(0, 0, 0)), Rgba::rgb(0, 255, 136));
 }
 
 /// `layer.strokeLevels` on a point layer draws its marks in levels (#882 piece 16); a polygon

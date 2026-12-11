@@ -5,7 +5,7 @@ use super::*;
 /// A world layout and its legend.
 fn laid_out() -> (Session, u64) {
     let mut s = world();
-    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    map_layout(&mut s);
     let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id.into();
     (s, legend)
 }

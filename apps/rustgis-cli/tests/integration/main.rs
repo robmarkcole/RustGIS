@@ -3,6 +3,7 @@
 mod flag_values;
 mod mcp;
 mod memory_override;
+mod plugin_paths;
 mod read_budget;
 mod relative_paths;
 mod reproducible_exports;

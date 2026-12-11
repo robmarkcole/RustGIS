@@ -268,8 +268,10 @@ cores), for the whole process, every session in it included; `s.run("gp.threads"
 goes back to the default, the cores up to 16 (see [Environments](user-guide/analysis.md#analysis-workflows)).
 
 `Session(read_budget_mib=512)` caps the memory for complete chunked feature reads across all
-sessions in the process. The memory planner may choose a smaller budget. Omitting the argument
-leaves the current setting in place. Use `s.run("gp.readBudget", mib=None)` to return to Automatic.
+sessions in the process. The cap is given up to three-quarters of the computer's memory less
+what RustGIS holds, and no more than is free; a larger cap is lowered to that, and `s.notices()`
+says so. Omitting the argument leaves the current setting in place. Use
+`s.run("gp.readBudget", mib=None)` to return to Automatic.
 See [Large files](user-guide/data.md#large-files).
 
 ### Saved connections and secrets

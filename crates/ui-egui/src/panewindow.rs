@@ -105,6 +105,10 @@ impl<const I: usize> Part for PaneWindow<I> {
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
             crate::panes::pane_body(app, &mut body, PANES[I].0, &t);
             ui.advance_cursor_after_rect(rect);
+            // In a system window, a colour dragged here ends with this window's input, on the
+            // frame it is let go, as the main window ends one in its panes (#4084). (Inside the
+            // app window, as in the browser, the main window's `panes::show` ends it first.)
+            crate::panes::finish_drags(app, ui);
         });
     }
 
@@ -141,6 +145,16 @@ macro_rules! for_pane {
 
 // Every pane has its arm above.
 const _: () = assert!(COUNT == 18);
+
+/// Whether `viewport` is the system window of a pane that is out and drawn: a colour drag held in
+/// one that went back ends (#4084).
+pub(crate) fn drawn(app: &RustGisApp, viewport: egui::ViewportId) -> bool {
+    (0..COUNT).any(|i| for_pane!(i, drawn_as, app, viewport))
+}
+
+fn drawn_as<P: Part>(app: &RustGisApp, viewport: egui::ViewportId) -> bool {
+    P::state_ref(app).out && P::shown(app) && detach::viewport::<P>() == viewport
+}
 
 /// `ui.pane.window {"pane": …, "detached": …}`; without `"detached"`, the other of the two.
 pub(crate) fn command(app: &mut RustGisApp, params: &Value) -> Result<(), String> {

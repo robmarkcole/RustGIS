@@ -1242,6 +1242,9 @@ fn cli() -> ExitCode {
             eprintln!("rustgis-cli: --read-budget-mib {value}: expected a whole number from 1 to {}", read_budget::MOST_MIB);
             return ExitCode::from(2);
         }
+        if let Some(note) = read_budget::lowered_note() {
+            eprintln!("rustgis-cli: {note}");
+        }
     }
     if !args.iter().any(|a| a == "--no-plugins") {
         for e in rustgis_engine::cmd::plugins::load_installed() {

@@ -84,8 +84,18 @@ its common name (`red`, `nir`, `swir16`…), from a file of its own before a col
 `visual` or `preview` whose bands carry the same names; bands read on a coarser grid are put on the
 finest one by nearest cell, and a cell with no value in one band is no data in all, which is said.
 Where no cell has a value in every band (the item's data doesn't reach this part of the map), it is
-an error and no layer is added. `stac.addBands` (`"item"`, `"combination"` or `"red"`, `"green"`
-and `"blue"`, `"bbox"`, `"cellSize"`, `"name"`) and `stac.addIndex` (`"item"`, `"index"`, `"bbox"`,
+an error and no layer is added.
+
+**Index › Custom formula…** takes a name and your own formula over band names, such as
+`(nir - red) / (nir + red)`: numbers (`1e-4` too), the band names the dialog lists (a common name
+or an asset's key, such as `B8A`), `+ - * /` and brackets, up to 16 bands. It says what is wrong
+as you type (a character it can't use, a bracket left open, a band the item lacks) and adds the
+index as the built-in ones are, drawn red to blue over -1 to 1. A formula added is remembered and
+offered in the Index menu of every item that has its bands; the dialog's **Saved** list loads one,
+and **Delete** forgets it.
+
+`stac.addBands` (`"item"`, `"combination"` or `"red"`, `"green"` and `"blue"`, `"bbox"`,
+`"cellSize"`, `"name"`) and `stac.addIndex` (`"item"`, `"index"` or `"formula"`, `"bbox"`,
 `"cellSize"`, `"name"`) do the same; the web app makes neither yet.
 
 The commands do the same: `stac.collections` (`"url"`), `stac.search` (`"collections"`,
@@ -438,7 +448,9 @@ latest release (or one named with `"release"`). Two ways:
   Some themes' tiles hold their features only when zoomed in (places from zoom 14).
 
 `overture.add` does the same (`"theme"`, `"type"`, `"bbox"` or the view, `"tiles": true` for the
-tiles):
+tiles). Read in place, an address's `address_levels` (its region and town, as JSON text), a road
+segment's and a place's `names.primary` are fields too; `"columns"` names other nested columns to
+read instead (as [`layer.addData`](data-formats.md) takes them), `[]` none:
 
 ```sh
 rustgis-cli run --cmd 'map.zoomToExtent={"extent":[7.40,46.93,7.47,46.97]}' --cmd 'overture.add={"theme":"buildings"}' --cmd 'overture.add={"theme":"transportation"}' --cmd 'share.exportMap={"path":"bern.png"}'

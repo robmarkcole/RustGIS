@@ -472,7 +472,7 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
     // with the copy, as they are with the undo snapshot every edit already takes; only the
     // project's own settings are copied here. Serializing and writing happen on the store's thread.
     if phone {
-        store.checkpoint(app.session.project.clone(), about(app));
+        store.checkpoint(crate::panes::committed_project_snapshot(app), about(app));
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         if forced {
@@ -481,7 +481,7 @@ fn tick_at(app: &mut RustGisApp, ctx: Option<&egui::Context>, now: Instant) {
         let description = about(app);
         #[cfg(not(target_arch = "wasm32"))]
         let description = Recovery { scheduled: true, ..description };
-        store.write(app.session.project.clone(), description);
+        store.write(crate::panes::committed_project_snapshot(app), description);
     }
     app.autosave.written = Some(state);
     app.autosave.failed = false;
@@ -509,7 +509,7 @@ pub(crate) fn finish(app: &mut RustGisApp) {
 pub(crate) fn end(app: &mut RustGisApp) {
     if let Some(store) = &app.services.recovery {
         if app.autosave.minutes > 0 && crate::saveprompt::unanswered(app) {
-            store.write(app.session.project.clone(), Recovery { quit: true, ..about(app) });
+            store.write(crate::panes::committed_project_snapshot(app), Recovery { quit: true, ..about(app) });
         } else {
             store.clear();
         }
@@ -787,7 +787,7 @@ fn finish_replay(app: &mut RustGisApp) {
                 && app.autosave.minutes > 0
                 && let Some(store) = &app.services.recovery
             {
-                store.write(app.session.project.clone(), about(app));
+                store.write(crate::panes::committed_project_snapshot(app), about(app));
             }
         }
         Err(ReplayFailure::Open(error)) => app.autosave.offer_error = Some(error),
@@ -1068,6 +1068,7 @@ mod folder {
     use rustgis_engine::Project;
 
     use super::{Recovery, RecoveryStore, ReplaySource, ResumedFile, journal};
+    use crate::i18n::Lang;
 
     /// This run's copy.
     const LIVE: &str = "autosave.recovery";
@@ -1090,7 +1091,8 @@ mod folder {
         File(Recovery),
     }
 
-    type Pending = Arc<Mutex<Option<Snapshot>>>;
+    /// The waiting checkpoint and the interface language current when it was last replaced.
+    type Pending = Arc<Mutex<Option<(Snapshot, Lang)>>>;
 
     /// What the background thread is asked to do, in order.
     enum Job {
@@ -1107,10 +1109,19 @@ mod folder {
         Flush(Sender<()>),
     }
 
+    /// A job and the interface language current when it was queued: the worker says its errors
+    /// in that language, so a change in Settings reaches the next job.
+    type Work = (Job, Lang);
+
+    /// A job with the language the interface speaks now.
+    fn job_for(job: Job) -> Work {
+        (job, crate::i18n::current())
+    }
+
     /// A phone can update the latest queued checkpoint, until the worker takes it or another
     /// operation is queued. Save, discard, adoption and flush keep their FIFO order.
     struct Queue {
-        jobs: Sender<Job>,
+        jobs: Sender<Work>,
         latest: Option<Pending>,
         gap: bool,
     }
@@ -1136,18 +1147,18 @@ mod folder {
             if let Some(slot) = &self.latest {
                 let mut next = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if next.is_some() {
-                    *next = Some(snapshot);
+                    *next = Some((snapshot, crate::i18n::current()));
                     return;
                 }
             }
-            let slot = Arc::new(Mutex::new(Some(snapshot)));
+            let slot = Arc::new(Mutex::new(Some((snapshot, crate::i18n::current()))));
             self.latest = Some(slot.clone());
             self.enqueue(Job::Checkpoint(slot));
         }
 
         /// A stopped worker cannot keep the copy.
         fn enqueue(&self, job: Job) {
-            if self.jobs.send(job).is_err() {
+            if self.jobs.send(job_for(job)).is_err() {
                 log::warn!("autosave stopped: its thread is gone");
             }
         }
@@ -1256,7 +1267,7 @@ mod folder {
             std::thread::Builder::new()
                 .name("autosave".into())
                 .spawn(move || work_with(&worker_dir, &rx, &worker_error, &worker_wake, &worker_status, write_copy))
-                .map_err(|e| format!("could not start autosave: {e}"))?;
+                .map_err(|e| crate::i18n::fmt_raw("Could not start autosave: {error}", &[("error", &e.to_string())]))?;
             Ok(FolderStore {
                 jobs: Arc::new(Mutex::new(Queue { jobs, latest: None, gap: false })),
                 journal,
@@ -1389,8 +1400,9 @@ mod folder {
     /// thread goes on. A write followed by another is skipped, as only the latest copy matters,
     /// but kept until the next one is done: if that one fails or panics (a project grown past the
     /// size a copy may have), the skipped one is written instead, before any later job, so the
-    /// folder holds the newest copy that could be written.
-    fn work_with(dir: &Path, rx: &Receiver<Job>, error: &Mutex<Option<String>>, wake: &Wake, status: &WriterStatus, write: WriteCopy) {
+    /// folder holds the newest copy that could be written. Each job is done in the language the
+    /// interface had when it was queued (the language is per thread).
+    fn work_with(dir: &Path, rx: &Receiver<Work>, error: &Mutex<Option<String>>, wake: &Wake, status: &WriterStatus, write: WriteCopy) {
         use crate::i18n::fmt;
         let fail = |e: String| {
             log::warn!("autosave: {e}");
@@ -1494,20 +1506,21 @@ mod folder {
         // That snapshot includes them. Entries queued behind it still need to be appended.
         let mut before_base = Vec::new();
         let mut next = rx.recv().ok();
-        let mut skipped: Option<(Box<Project>, Recovery)> = None;
+        let mut skipped: Option<(Box<Project>, Recovery, Lang)> = None;
         // Recovered copies that couldn't become this run's copy: removed once a newer copy is
         // written or the copy is cleared (until then, a crash leaves them to be offered again).
         let mut leftover: Vec<PathBuf> = Vec::new();
-        while let Some(job) = next.take() {
+        while let Some((job, language)) = next.take() {
+            crate::i18n::set_current(language);
             let writing = matches!(job, Job::Write(..));
-            if writing && let Ok(later) = rx.try_recv() {
+            if writing && let Ok((later, later_language)) = rx.try_recv() {
                 match later {
                     // Removed as soon as written (a save, a clean exit): neither copy is made, so
                     // an exit doesn't wait for one.
                     Job::Clear => {
                         copy_finished();
                         skipped = None;
-                        next = Some(later);
+                        next = Some((later, later_language));
                         continue;
                     }
                     // One copy is held back at a time: with one held, this write is done (falling
@@ -1515,12 +1528,12 @@ mod folder {
                     Job::Write(..) if skipped.is_none() => {
                         copy_finished();
                         if let Job::Write(project, about) = job {
-                            skipped = Some((project, about));
+                            skipped = Some((project, about, language));
                         }
-                        next = Some(later);
+                        next = Some((later, later_language));
                         continue;
                     }
-                    other => next = Some(other),
+                    other => next = Some((other, later_language)),
                 }
             }
             // A panic in a job (serializing a hostile project, say) is told like a failure and the
@@ -1543,7 +1556,13 @@ mod folder {
                     let (landed, newest) = match write(*project, about) {
                         Ok(written) => (Some(written), true),
                         Err(e) => {
-                            let fallback = earlier.map(|(project, about)| write(*project, about));
+                            // The held copy is written in the language it was queued in.
+                            let fallback = earlier.map(|(project, about, earlier_language)| {
+                                crate::i18n::set_current(earlier_language);
+                                let written = write(*project, about);
+                                crate::i18n::set_current(language);
+                                written
+                            });
                             if let Some(Err(again)) = &fallback {
                                 log::warn!("autosave: the copy before it failed too: {again}");
                             }
@@ -1583,7 +1602,8 @@ mod folder {
                 }
                 Job::Checkpoint(slot) => {
                     let snapshot = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if let Some((project, about)) = snapshot {
+                    if let Some(((project, about), checkpoint_language)) = snapshot {
+                        crate::i18n::set_current(checkpoint_language);
                         match write(*project, &about) {
                             Ok(()) => leftover.drain(..).for_each(|p| remove_copy(dir, &p)),
                             Err(e) => fail(e),
@@ -2067,6 +2087,7 @@ mod folder {
         use rustgis_engine::{Project, Session};
 
         use super::{FolderStore, JOURNAL_LIVE, Job, LIVE, Queue, Recovery, RecoveryStore, work_with};
+        use crate::i18n::Lang;
 
         /// Writes copies as the store does, except projects named "newer…", which are refused
         /// as too large.
@@ -2082,12 +2103,82 @@ mod folder {
         fn run(dir: &std::path::Path, jobs: Vec<Job>) -> (Option<String>, Option<String>) {
             let (tx, rx) = channel();
             for job in jobs {
-                tx.send(job).unwrap();
+                tx.send((job, Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
             work_with(dir, &rx, &error, &Arc::default(), &Default::default(), newer_fails);
             (std::fs::read_to_string(dir.join(LIVE)).ok(), error.into_inner().unwrap())
+        }
+
+        /// The languages the writer was called in, in order.
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        /// A writer that records the language its thread speaks.
+        fn says_its_language(_: &std::path::Path, _: Project, _: &Recovery) -> Result<(), String> {
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).push(crate::i18n::current().code().to_string());
+            Ok(())
+        }
+
+        /// The worker speaks the language the interface had when each job was queued, so a change
+        /// in Settings › Language after the store opened reaches its next job.
+        #[test]
+        fn the_worker_follows_a_language_change() {
+            let (jobs, rx) = channel();
+            let queue = Queue { jobs, latest: None, gap: false };
+            let german = Lang::from_code("de").unwrap();
+            crate::i18n::set_current(german);
+            queue.enqueue(Job::Write(Box::new(Project::new("a")), Recovery::default()));
+            crate::i18n::set_current(Lang::EN);
+            // A removal between the two copies keeps the first from being skipped for the second.
+            queue.enqueue(Job::Remove(std::path::PathBuf::from("unused")));
+            queue.enqueue(Job::Write(Box::new(Project::new("b")), Recovery::default()));
+            drop(queue);
+            let error = Mutex::new(None);
+            let dir = tempfile::tempdir().unwrap();
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            work_with(dir.path(), &rx, &error, &Arc::default(), &Default::default(), says_its_language);
+            assert_eq!(*SAID.lock().unwrap_or_else(|e| e.into_inner()), ["de", "en"]);
+        }
+
+        /// The languages the failing writer was called in, with the copy's name, in order.
+        static TRIED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+        /// A writer that records the language its thread speaks and fails the copy named "new".
+        fn new_fails_in_its_language(_: &std::path::Path, project: Project, _: &Recovery) -> Result<(), String> {
+            TRIED.lock().unwrap_or_else(|e| e.into_inner()).push((project.name.clone(), crate::i18n::current().code().to_string()));
+            if project.name == "new" { Err("no room".into()) } else { Ok(()) }
+        }
+
+        /// A copy held back for a newer one is written in its own language when the newer fails.
+        #[test]
+        fn a_held_copy_is_written_in_the_language_it_was_queued_in() {
+            let (tx, rx) = channel();
+            let german = Lang::from_code("de").unwrap();
+            tx.send((Job::Write(Box::new(Project::new("old")), Recovery::default()), german)).unwrap();
+            tx.send((Job::Write(Box::new(Project::new("new")), Recovery::default()), Lang::EN)).unwrap();
+            drop(tx);
+            let error = Mutex::new(None);
+            let dir = tempfile::tempdir().unwrap();
+            TRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            work_with(dir.path(), &rx, &error, &Arc::default(), &Default::default(), new_fails_in_its_language);
+            let tried = TRIED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert_eq!(tried, [("new".to_string(), "en".to_string()), ("old".to_string(), "de".to_string())]);
+        }
+
+        /// A waiting phone checkpoint that is replaced takes the language of the one replacing it.
+        #[test]
+        fn a_replaced_checkpoint_takes_the_current_language() {
+            let (jobs, rx) = channel();
+            let mut queue = Queue { jobs, latest: None, gap: false };
+            crate::i18n::set_current(Lang::from_code("de").unwrap());
+            queue.checkpoint((Box::new(Project::new("first")), Recovery::default()));
+            crate::i18n::set_current(Lang::EN);
+            queue.checkpoint((Box::new(Project::new("second")), Recovery::default()));
+            let (Job::Checkpoint(slot), _) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
+            let ((project, _), language) = slot.lock().unwrap().take().unwrap();
+            assert_eq!((project.name.as_str(), language.code()), ("second", "en"));
+            assert!(rx.try_recv().is_err(), "the second checkpoint replaced the first");
         }
 
         /// Writes copies as the store does, except a project named "boom", whose copy panics.
@@ -2109,7 +2200,7 @@ mod folder {
             let (tx, rx) = channel();
             // A removal of another file between keeps the two copies from being merged into one.
             for job in [copy("boom"), Job::Remove(dir.join("unrelated")), copy("after")] {
-                tx.send(job).unwrap();
+                tx.send((job, Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
@@ -2120,7 +2211,7 @@ mod folder {
             std::fs::remove_file(dir.join(LIVE)).unwrap();
             let (tx, rx) = channel();
             for job in [copy("older"), copy("boom")] {
-                tx.send(job).unwrap();
+                tx.send((job, Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
@@ -2160,8 +2251,8 @@ mod folder {
             let mut queue = Queue { jobs, latest: None, gap: false };
             let checkpoint = |name| (Box::new(Project::new(name)), Recovery::default());
             let take = || {
-                let Job::Checkpoint(slot) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
-                slot.lock().unwrap().take().map(|(project, _)| project.name)
+                let (Job::Checkpoint(slot), _) = rx.try_recv().unwrap() else { panic!("expected a checkpoint") };
+                slot.lock().unwrap().take().map(|((project, _), _)| project.name)
             };
 
             queue.checkpoint(checkpoint("first"));
@@ -2175,7 +2266,7 @@ mod folder {
             queue.send(Job::Clear);
             queue.checkpoint(checkpoint("after save"));
             assert!(take().is_none(), "save invalidated the waiting copy");
-            assert!(matches!(rx.try_recv(), Ok(Job::Clear)));
+            assert!(matches!(rx.try_recv(), Ok((Job::Clear, _))));
             assert_eq!(take().as_deref(), Some("after save"));
         }
 
@@ -2316,7 +2407,7 @@ mod folder {
             let (tx, rx) = channel();
             let copy = |name: &str| Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() });
             for job in [Job::EnableJournal, copy("Initial"), Job::Remove(dir.path().join("unused")), copy("Next")] {
-                tx.send(job).unwrap();
+                tx.send((job, Lang::EN)).unwrap();
             }
             drop(tx);
             let error = Mutex::new(None);
@@ -2350,11 +2441,12 @@ mod folder {
                 let (tx, rx) = channel();
                 let (error, wake, status) = (&error, &wake, &status);
                 scope.spawn(move || work_with(dir, &rx, error, wake, status, super::write));
-                tx.send(Job::EnableJournal).unwrap();
+                tx.send((Job::EnableJournal, Lang::EN)).unwrap();
                 let checkpoint = |name: &str| {
-                    tx.send(Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() })).unwrap();
+                    tx.send((Job::Write(Box::new(Project::new(name)), Recovery { name: name.into(), ..Recovery::default() }), Lang::EN))
+                        .unwrap();
                     let (done, wait) = channel();
-                    tx.send(Job::Flush(done)).unwrap();
+                    tx.send((Job::Flush(done), Lang::EN)).unwrap();
                     // test-wait: each checkpoint must finish before inspecting its files.
                     wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
                     let copy = super::describe(&dir.join(JOURNAL_LIVE));

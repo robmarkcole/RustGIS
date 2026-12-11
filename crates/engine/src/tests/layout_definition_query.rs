@@ -26,7 +26,9 @@ fn session(rows: &[(&str, i64, bool)]) -> Session {
         pages.push(point(), vec![Data::Int(p)]);
     }
     s.map_mut().add_dataset(pages);
-    s.run("layout.new", &json!({"name": "Shops page"})).unwrap();
+    // Blank: the `map` template's credits hold `{date}`, which a page drawn after midnight reads
+    // differently (#4020).
+    s.run("layout.new", &json!({"name": "Shops page", "template": "blank"})).unwrap();
     s.run("layout.addFrame", &json!({"x": 5, "y": 5, "w": 80, "h": 50})).unwrap();
     s
 }

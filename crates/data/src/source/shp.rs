@@ -374,6 +374,7 @@ impl ShpSource {
             check(fixed(BUFFER, BUFFER))?;
         }
         self.guard.check(&self.shp)?;
+        self.guard.check(&self.dbf)?;
         let mut shp = Cursor::open(&self.shp)?;
         let mut dbf = Cursor::open(&self.dbf)?;
         let buffered = fixed(shp.f.capacity(), dbf.f.capacity());
@@ -566,6 +567,7 @@ impl FeatureSource for ShpSource {
         }
         let bounds = extent.map(|e| [e.min_x as f32, e.min_y as f32, e.max_x as f32, e.max_y as f32]);
         self.guard.check(&self.shp)?;
+        self.guard.check(&self.dbf)?;
         let mut shp = Cursor::open(&self.shp)?;
         let mut dbf = Cursor::open(&self.dbf)?;
         let mut buf = Vec::new();
@@ -706,6 +708,7 @@ impl FeatureSource for ShpSource {
     /// versions ([`Stamp`]) compared with those at opening.
     fn same_as_opened(&self) -> Result<bool> {
         self.guard.check(&self.shp)?;
+        self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
         let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf)];

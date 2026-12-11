@@ -1100,11 +1100,11 @@ fn listed(names: &BTreeSet<String>) -> String {
 }
 
 /// One notice per kind, with a count.
-pub(crate) fn messages(c: &Counts) -> Vec<String> {
+pub(crate) fn messages(c: &Counts) -> Vec<crate::loss::Note> {
     let mut out = Vec::new();
     let mut say = |n: usize, text: String| {
         if n > 0 {
-            out.push(text);
+            out.push(text.into());
         }
     };
     say(c.skipped, format!("{} city objects couldn't be read and are left out", c.skipped));
@@ -1169,9 +1169,6 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(c.nested_instances, format!("{} implicit geometries inside a prototype aren't placed", c.nested_instances));
     say(c.tin_reliefs, format!("{} TINRelief objects aren't drawn and are left out", c.tin_reliefs));
-    if let Some(note) = c.crs.and_then(|crs| crate::io::kept_unplaced_note("city objects", c.unconverted, c.all_unconverted, crs)) {
-        say(c.unconverted, note);
-    }
     if let Some(note) = c.beyond.clone() {
         say(1, note);
     }
@@ -1207,17 +1204,19 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
             c.unknown_parents
         ),
     );
+    // The one coded note: a loss, as the places are kept but don't draw.
+    out.extend(c.crs.and_then(|crs| crate::io::kept_unplaced_note("city objects", c.unconverted, c.all_unconverted, crs)));
     if !c.unknown.is_empty() {
-        out.push(format!("geometries of unknown types are left out: {}", listed(&c.unknown)));
+        out.push(format!("geometries of unknown types are left out: {}", listed(&c.unknown)).into());
     }
     if !c.renamed.is_empty() {
-        out.push(format!("attributes renamed with a number, as these fields are the reader's own: {}", listed(&c.renamed)));
+        out.push(format!("attributes renamed with a number, as these fields are the reader's own: {}", listed(&c.renamed)).into());
     }
     if !c.cased.is_empty() {
-        out.push(format!(
-            "attributes renamed with a number, as another of their layer has the same name in another case: {}",
-            listed(&c.cased)
-        ));
+        out.push(
+            format!("attributes renamed with a number, as another of their layer has the same name in another case: {}", listed(&c.cased))
+                .into(),
+        );
     }
     out
 }

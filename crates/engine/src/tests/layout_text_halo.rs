@@ -5,7 +5,7 @@ use super::*;
 /// A map layout with a text of its own; the text's element id.
 fn texted(params: Value) -> (Session, u64) {
     let mut s = world();
-    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    map_layout(&mut s);
     let mut p = params;
     p["kind"] = json!("text");
     p["text"] = json!("First line\nSecond line");

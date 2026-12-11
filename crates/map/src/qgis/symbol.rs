@@ -199,7 +199,7 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     {
         let k = (f64::from(out.symbol.size / own)).clamp(1e-3, 1e3);
         let scaled = format!("({text}) * {}", (k * 1e6).round() / 1e6);
-        if scaled.len() <= rustgis_data::query::MAX_LEN {
+        if scaled.chars().count() <= rustgis_data::query::MAX_LEN {
             by.size = Some(scaled);
         } else {
             report.skipped(layer, "a data-defined marker size too long to read");

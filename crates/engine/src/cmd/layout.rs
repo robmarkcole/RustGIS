@@ -263,7 +263,7 @@ pub fn commands() -> Vec<C> {
                 r##""dir"?: "horizontal"|"vertical"|"falling"|"rising" (line), "##,
                 r##""head"?: "none"|"end"|"start"|"both" (line; default "end" for an arrow), "##,
                 r##""angle"?: degrees anticlockwise from pointing right, centred on the page unless x or y is given (line, arrow; it sets the box and the direction, so w, h and dir are not used with it), "##,
-                r##""length"?: mm (line, arrow), "##,
+                r##""length"?: mm (line, arrow: how long it is, 0.1 to 5000; along angle with an angle, else along dir (horizontal by default), and without angle not given with w or h; a length under 1.3 that an angle can't draw within 0.025 mm of it, as it draws lines under 0.25 mm across level or upright, is refused; default, with neither, 40% of the page's shorter side and at least 10 mm, which a falling or rising line takes as its box's width, so the line is about 17% longer), "##,
                 r##""image"?: base64, "##,
                 r##""path"?: picture file (picture: read, and remembered as its file, so a picture whose image goes missing names it and layout.update can read it again; an address is refused, and image and path together; refused in the browser, which has no file paths: give its image; refused for other kinds), "##,
                 r##""layer"?: name|id (table, chart; colorbar: a raster layer, default the top visible raster with a colour scale, not drawn by classes, which a legend lists; profile: a raster layer held whole, not read in place, default the top one shown), "##,

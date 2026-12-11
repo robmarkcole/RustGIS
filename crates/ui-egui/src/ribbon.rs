@@ -4315,7 +4315,7 @@ fn read_budget_menu(app: &mut RustGisApp, ui: &mut Ui) {
         tl!("Whole-Read Memory"),
         setting.map_or_else(|| tl!("Automatic").to_string(), |n| crate::i18n::fmt("{n} MiB", &[("n", &n.to_string())]),)
     );
-    let tip = "Memory cap for reading all features from a source that can be read in chunks.";
+    let tip = "Memory cap for reading all features from a source that can be read in chunks, given up to three-quarters of the memory less what RustGIS holds.";
     big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
         let draft = ui.scope_id().with("whole-read cap");
         if ui.add(egui::Button::selectable(setting.is_none(), tl!("Automatic"))).clicked() {
@@ -6120,7 +6120,7 @@ fn raster_renderer_icon(r: &RasterRenderer) -> &'static str {
         RasterRenderer::Rgb { .. } => "rgb",
         RasterRenderer::Classify { .. } => "classify",
         RasterRenderer::UniqueValues { .. } => "unique",
-        RasterRenderer::Colormap => "raster_layer",
+        RasterRenderer::Colormap { .. } => "raster_layer",
         RasterRenderer::ShadedRelief { .. } => "relief",
     }
 }
@@ -6153,6 +6153,9 @@ fn renderer_icon(r: &Renderer) -> &'static str {
     }
 }
 
+/// Where a ribbon label size being dragged waits.
+const LABEL_SIZE_DRAG: &str = "ribbon_label_size_drag";
+
 /// A ribbon size preview belongs to the layer and label class where the gesture began, even if
 /// selection moves.
 #[derive(Clone, Default)]
@@ -6163,11 +6166,13 @@ struct LabelSizeDrag {
     before: f32,
     // Keep the widget's precision for command recording; layer storage is f32.
     size: f64,
+    /// The window the drag is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 /// Retains the starting size, layer and class while applying each frame's preview.
 fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::Layer, c: &crate::labelpane::Class, size: f64) {
-    let key = egui::Id::unique("ribbon_label_size_drag");
+    let key = egui::Id::unique(LABEL_SIZE_DRAG);
     let pending = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(key));
     let before = match pending {
         Some(drag) if drag.layer == layer.id && drag.class.as_deref() == c.name => drag.before,
@@ -6177,7 +6182,8 @@ fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::L
         }
         None => c.it.size,
     };
-    ui.data_mut(|d| d.insert_temp(key, LabelSizeDrag { layer: layer.id, class: c.name.map(String::from), before, size }));
+    let viewport = ui.ctx().viewport_id();
+    ui.data_mut(|d| d.insert_temp(key, LabelSizeDrag { layer: layer.id, class: c.name.map(String::from), before, size, viewport }));
     if let Some(k) = app.session.map_mut().layer_mut(layer.id).and_then(|l| crate::labelpane::class_mut(&mut l.labels, c.name)) {
         k.size = size as f32;
     }
@@ -6186,10 +6192,12 @@ fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::L
 
 /// Called after the panes even if selection is cleared or the ribbon is hidden mid-gesture.
 pub(crate) fn finish_label_size_drag(app: &mut RustGisApp, ui: &Ui) {
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let key = egui::Id::unique(LABEL_SIZE_DRAG);
+    let Some(viewport) = ui.data(|d| d.get_temp::<LabelSizeDrag>(key)).map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    if let Some(drag) = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(egui::Id::unique("ribbon_label_size_drag"))) {
+    if let Some(drag) = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(key)) {
         apply_label_size_drag(app, drag);
     }
 }

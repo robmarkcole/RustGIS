@@ -849,8 +849,11 @@ impl<'a> Builder<'a> {
         {
             n.effects = n.effects.with(Effect::Files);
             inputs.review_places.push(crate::sources::redact(path));
-            // The destination is known, but tile reads have no complete file binding.
-            if !render.contains(Effect::Files) {
+            // The destination is bound either way (#4005): alone when the render reads no files,
+            // and as the file the call names when its tile reads can't all be listed.
+            if render.contains(Effect::Files) {
+                inputs.file_given = Some(path.into());
+            } else {
                 inputs.file_places = Some(vec![path.into()]);
             }
         }
@@ -1098,6 +1101,17 @@ impl<'a> Builder<'a> {
             if let Some(key) = key {
                 self.capture_source(key)?;
             }
+        }
+        // The file an export writes is bound even where its other files can't all be listed
+        // (#4005). A refusal keeps its reason: the file's place doesn't replace it.
+        if !self.s.downloads_files()
+            && n.file_given.is_none()
+            && !matches!(n.unlisted, crate::cmd::Unlisted::Refused(_))
+            && let Some((key, path)) = crate::cmd::exports::destination(n.id(), params, tool)
+            && !n.wires.iter().any(|w| w.key == key)
+        {
+            self.charge(&path)?;
+            n.file_given = Some(path.into());
         }
         if n.id() == "locator.find" {
             let path = crate::cmd::sharing::locator_path(self.s, params)?;

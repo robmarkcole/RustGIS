@@ -795,7 +795,7 @@ fn virtual_layer(datasource: &str, dir: &str) -> Source {
                 None => Some(VirtualFrom::Missing(format!("the layer `{}` it selects from isn't in the project", cut_said(&table, 100)))),
             };
             // (One longer than RustGIS reads is left as it is, for the project to note.)
-            (from, filter.map(|f| if f.len() > rustgis_data::query::MAX_LEN { f } else { unqualified(&f, &table) }))
+            (from, filter.map(|f| if f.chars().count() > rustgis_data::query::MAX_LEN { f } else { unqualified(&f, &table) }))
         }
         None => (None, None),
     };

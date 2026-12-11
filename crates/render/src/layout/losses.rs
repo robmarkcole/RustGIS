@@ -396,6 +396,17 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     Some(format!("Text is cut off in {} layout element(s): {names}; {advice}", clipped.len()))
 }
 
+/// How many `names` there are, and the first ten of them joined, the rest counted: a notice of
+/// every scale bar a frame carries stays short.
+fn up_to_ten(names: Vec<String>) -> (usize, String) {
+    let n = names.len();
+    let mut joined = names.into_iter().take(10).collect::<Vec<_>>().join(", ");
+    if n > 10 {
+        joined.push_str(&format!(" and {} more", n - 10));
+    }
+    (n, joined)
+}
+
 /// What scale bars whose labels don't fit are told (#2581), from their [`TextLoss`]es: one notice
 /// a kind, with the bars' count and names. Their boxes too small for their labels and bars (a bar
 /// drawn below its box, or an end label past its side), a label off the page, and a unit label
@@ -403,8 +414,7 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
 pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
     let said = |small: bool| {
         let kind = |l: &&TextLoss| if small { l.below_box } else { l.off_page };
-        let names: Vec<String> = losses.iter().filter(kind).map(|l| format!("\"{}\"", l.name)).collect();
-        let (n, names) = (names.len(), names.join(", "));
+        let (n, names) = up_to_ten(losses.iter().filter(kind).map(|l| format!("\"{}\"", l.name)).collect());
         match (n, small) {
             (0, _) => None,
             (1, true) => Some(format!(
@@ -421,8 +431,7 @@ pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
     };
     // A unit label shortened to fit, or left out with no room for it.
     let unit_said = |cut: UnitLabelCut| {
-        let names: Vec<String> = losses.iter().filter(|l| l.unit_label == Some(cut)).map(|l| format!("\"{}\"", l.name)).collect();
-        let (n, names) = (names.len(), names.join(", "));
+        let (n, names) = up_to_ten(losses.iter().filter(|l| l.unit_label == Some(cut)).map(|l| format!("\"{}\"", l.name)).collect());
         match (n, cut) {
             (0, _) => None,
             (1, UnitLabelCut::Shortened) => Some(format!(
@@ -481,6 +490,23 @@ pub fn off_page_notice(loss: &TextLoss) -> Option<String> {
             loss.name, loss.id
         )
     })
+}
+
+/// [`off_page_notice`] for the texts of `losses` whose ink crosses the page's edge, in one notice
+/// (#4013): one text by itself as that says it, several with their count, naming up to ten. `None`
+/// when none does.
+pub fn texts_off_page_notice(losses: &[TextLoss]) -> Option<String> {
+    let off: Vec<&TextLoss> = losses.iter().filter(|l| l.off_page).collect();
+    match off.as_slice() {
+        [] => None,
+        [one] => off_page_notice(one),
+        many => {
+            let (n, names) = up_to_ten(many.iter().map(|l| format!("\"{}\" ({})", l.name, l.id)).collect());
+            Some(format!(
+                "{n} texts run off the page, so part of each isn't drawn: {names}; move them inside the page, resize them or reduce their size"
+            ))
+        }
+    }
 }
 
 /// Millimetres in a point: outline and line widths are in points.
@@ -732,11 +758,7 @@ pub fn named_off_page_notice(named: Vec<String>) -> Option<String> {
     if named.is_empty() {
         return None;
     }
-    let n = named.len();
-    let mut names = named.into_iter().take(10).collect::<Vec<_>>().join(", ");
-    if n > 10 {
-        names.push_str(&format!(" and {} more", n - 10));
-    }
+    let (n, names) = up_to_ten(named);
     let (counted, they) = if n == 1 { ("1 layout element runs".to_string(), "it") } else { (format!("{n} layout elements run"), "them") };
     Some(format!(
         "{counted} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"

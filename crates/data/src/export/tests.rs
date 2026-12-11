@@ -375,7 +375,9 @@ fn shape_and_xml_exports_count_source_notices_and_kept_geometry_separately() {
         for (actual, expected) in [(extent.min_x, 9.0), (extent.min_y, 60.0), (extent.max_x, max_x), (extent.max_y, max_y)] {
             assert!((actual - expected).abs() < 1e-6, "{name}: {extent:?}");
         }
-        assert_eq!(exported.read_notes.texts().collect::<Vec<_>>(), [crate::io::kept_unplaced_note("features", 1, false, held).unwrap()]);
+        let said = crate::io::kept_unplaced_note("features", 1, false, held).unwrap();
+        assert_eq!(said.loss, Some(crate::loss::LossCode::DroppedGeometry));
+        assert_eq!(exported.read_notes, [said]);
     }
 }
 

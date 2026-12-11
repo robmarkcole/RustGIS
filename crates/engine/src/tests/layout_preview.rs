@@ -11,13 +11,20 @@ fn preview(s: &Session, params: Value) -> PublicationPreview {
 /// The preview of `params` over the session `set` leaves, against the layout Create then makes,
 /// drawn as an export draws it.
 fn is_what_create_draws(set: impl Fn(&mut Session), params: Value) {
-    let mut s = world();
-    set(&mut s);
-    let drawn = preview(&s, params.clone()).pixmap;
-    s.run("layout.publication", &params).unwrap();
-    let made = s.project.layouts.len() - 1;
-    let png = layout_png(&mut s, made, PREVIEW_DPI, None).unwrap();
-    let want = tiny_skia::Pixmap::decode_png(&png).unwrap();
+    let day = || web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    // The default credit holds `{date}`: a pair drawn either side of midnight is drawn again (#4020).
+    let (drawn, want) = loop {
+        let today = day();
+        let mut s = world();
+        set(&mut s);
+        let drawn = preview(&s, params.clone()).pixmap;
+        s.run("layout.publication", &params).unwrap();
+        let made = s.project.layouts.len() - 1;
+        let png = layout_png(&mut s, made, PREVIEW_DPI, None).unwrap();
+        if day() == today {
+            break (drawn, tiny_skia::Pixmap::decode_png(&png).unwrap());
+        }
+    };
     assert_eq!((drawn.width(), drawn.height()), (want.width(), want.height()), "{params}");
     assert!(drawn.data() == want.data(), "{params}: the preview differs from the sheet made");
 }

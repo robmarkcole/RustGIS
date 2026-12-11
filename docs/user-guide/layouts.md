@@ -760,8 +760,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     the legend gives that name's classes. If the layer's label for a class changes later, the legend shows the
     new one. A project or layout file with such a legend lists it in its `requires`, so a RustGIS
     that checks that list and doesn't know the capability refuses to open it.
-  - **Hidden classes** (`"hiddenClasses"`): the classes a legend leaves out though the map draws
-    them, a white class on white paper say:
+  - **Hidden classes** (`"hiddenClasses"`, or the box beside each class in the Layers section): the
+    classes a legend leaves out though the map draws them, a white class on white paper say:
     `layout.update {"element": 3, "hiddenClasses": {"Streets": ["Local street"]}}`. A class is named
     as in `"classLabels"`, by the label the layer shows for it, `<all other values>` included; a
     layer with every class left out goes from the legend, its name too. Each layer's list replaces
@@ -826,7 +826,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     shows it followed by the name) and, for a layer drawn by classes, a box for each class it can
     list, beside the label the layer shows for it (also the box's hint while empty). Leaving a box
     sets that text, one undo step, and emptying it shows the original again, as `"labels"` and
-    `"classLabels"` do.
+    `"classLabels"` do. The box before a class's label leaves it out of the legend when unticked,
+    as `"hiddenClasses"` does, one undo step each.
   - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
@@ -918,6 +919,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   90° up), and **Arrowheads** puts heads at its end, its start, both or neither, so any line can
   be an arrow. From a command:
   `layout.addElement={"kind":"arrow","angle":30,"length":60}`, or
+  `layout.addElement={"kind":"line","x":20,"y":120,"length":200}` for a level line 200 mm long (`length`
+  without `angle` follows `dir`, and is not given with `w` or `h`), or
   `layout.update={"element":7,"angle":-90}` to turn one.
 - **Text clipping**: the layout view and PNG, PDF and SVG exports warn when a text element or
   legend title runs off the page or loses lines to its box, or a text element has more lines than

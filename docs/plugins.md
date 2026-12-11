@@ -276,15 +276,15 @@ cargo build --release --target wasm32-unknown-unknown
   command still runs either way, so it should still say what's missing. Any other value refuses
   the plugin; RustGIS versions before it ignore the field.
 - Tool parameter `kind`s: `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `field`,
-  `numericField`, `number`, `text`, `choice` (with 1 to 64 `choices`), `bool` and `file` (see
-  [File parameters](#file-parameters)). Each has `name`, `label`, optional `help`, `required`
-  (default `false`) and an optional JSON `default`. Parameter names start with a lower-case
-  letter and may also contain upper-case letters and underscores after it. In the tool's form, a
-  required layer parameter starts at the active layer, or, when that isn't of the kind it takes (a
-  `vectorLayer`, `polygonLayer` or `pointLayer`), at the first layer that is (empty when none
-  is); an optional one stays empty until it's picked (its picker offers `—` to leave it out
-  again), or shows the layer its `default` names, which a run without one uses; its picker then
-  offers no `—`, which would leave the parameter out and run with that layer too.
+  `numericField`, `number`, `text`, `choice` (with 1 to 64 `choices`), `bool`, `file` and, for
+  a process plugin, `folder` (see [File parameters](#file-parameters)). Each has `name`, `label`,
+  optional `help`, `required` (default `false`) and an optional JSON `default`. Parameter names
+  start with a lower-case letter and may also contain upper-case letters and underscores after it.
+  In the tool's form, a required layer parameter starts at the active layer, or, when that isn't of
+  the kind it takes (a `vectorLayer`, `polygonLayer` or `pointLayer`), at the first layer that is
+  (empty when none is); an optional one stays empty until it's picked (its picker offers `—` to
+  leave it out again), or shows the layer its `default` names, which a run without one uses; its
+  picker then offers no `—`, which would leave the parameter out and run with that layer too.
 - `panel` (optional) gives the plugin a pane of its own, with widgets bound to its commands. See
   [A panel](#a-panel).
 - `i18n` translates the plugin's own text into the interface language, by language code (`de`,
@@ -325,11 +325,43 @@ The plugin needs the `files` permission:
   { "name": "input", "label": "Input LAS file", "kind": "file", "mode": "path", "required": true, "extensions": ["las", "laz"] }
   ```
 
-  `mode` is `"contents"` (the default) or `"path"`; a WebAssembly plugin can't use `path`.
+  `mode` is `"contents"` (the default), `"path"` or `"save"` (below); a WebAssembly plugin
+  can use only `contents`.
   RustGIS versions before `mode` read the file anyway, so set `minRustgisVersion` to the first
   version with it.
 - RustGIS versions before file parameters refuse a plugin that has one, so set
   `minRustgisVersion` to the first version with them.
+
+#### Folders and files to write
+
+A process plugin's tool can also ask for a folder, or for a file it will write. Both need the
+`files` permission, hand the tool only the full path, and add no `files` entry. A WebAssembly
+plugin can't declare them.
+
+```json
+{ "name": "models", "label": "Model folder", "kind": "folder", "required": true },
+{ "name": "output", "label": "Output GeoPackage", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg" }
+```
+
+- `"kind": "folder"` shows a **Browse** button that opens the folder picker. The folder must
+  exist, whether the tool reads from it or writes into it.
+- `"mode": "save"` shows a **Save As** button. The file needn't exist, but its folder must.
+  A run is refused when the file is the open project, one a layer or table is read from or one
+  another parameter hands the tool, and when two `save` parameters name one file.
+  `extensions` filters the picker; RustGIS doesn't check a typed path against it. Here
+  `default` is only the file name the picker starts with: a run that leaves the parameter empty
+  gets no path.
+- The Save As dialog asks before replacing a file, and cancelling it leaves the box as it was.
+  A path typed in, or given on the command line or by a script, may name an existing file, which
+  is passed as it is: whether to replace it is the plugin's decision.
+- `gp.batch` doesn't run a tool with a `save` parameter: every item would write the same file.
+- A tool tells its user which path it expects in `label` and `help`: the AI assistant and MCP
+  clients see `file`, `folder` and `save` parameters alike, as paths.
+- On the command line each is a plain path, as in
+  `rustgis-cli run --plugin ./my-plugin --cmd 'gp.run={"tool":"plugin:my-plugin/convert","params":{"models":"models","output":"result.gpkg"}}'`.
+  A relative path is made full from the working folder.
+- RustGIS versions before these refuse a plugin that declares one, so set `minRustgisVersion`
+  to the first version with them.
 
 ### Translations
 

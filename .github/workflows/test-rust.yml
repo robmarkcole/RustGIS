@@ -24,7 +24,7 @@ on:
       packages:
         description: >-
           Cargo's package arguments for the tests: `--workspace`, or `-p <name>` for each package
-          to test (CI's `select` job). The layering check and the release build don't use it.
+          to test (CI's `preflight` job). The layering check and the release build don't use it.
         required: false
         type: string
         default: --workspace
@@ -48,9 +48,9 @@ jobs:
         ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static'
         || (matrix.os == 'ubuntu-latest' && '-D warnings -C linker=clang -C link-arg=-fuse-ld=mold'
         || '-D warnings') }}
-      # Line tables, not full debug info: backtraces keep their files and lines, and the test
-      # builds compile, link and cache faster (Windows is slow to write the debug info).
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Omit debug info in CI test builds (as lint, wasm, and schema already do): speeds up
+      # codegen and linking of the 48 test binaries and shrinks the cross-platform Rust caches.
+      CARGO_PROFILE_DEV_DEBUG: 0
     strategy:
       fail-fast: false
       matrix:
@@ -173,3 +173,71 @@ jobs:
             cargo build --locked -p rustgis-cli
           fi
           cargo xtask memory --cli target/debug/rustgis-cli
+      # Last in the job so Doctests, overlay comparison, and Peak memory all run without GDAL or
+      # DuckDB on PATH (matching a user without them). Installing them here reuses the exact test
+      # binaries already compiled on disk (0 s recompile, 0 extra runners). Pull requests and the
+      # merge queue run the targeted GDAL/DuckDB filter (~30 s); pushes to main and manual runs run
+      # the full unfiltered rustgis-data + rustgis-engine suite so a misnamed test is still caught.
+      - name: Install GDAL and DuckDB
+        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
+        env:
+          # GDAL comes from the runner's packages (RustGIS needs 3.8 or later; the install step prints
+          # the version). DuckDB's command line program is pinned by checksum.
+          DUCKDB_VERSION: 2.0.1
+          DUCKDB_SHA256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdal-bin
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/duckdb.tar.gz" \
+            "https://github.com/duckdb/duckdb/releases/download/v$DUCKDB_VERSION/duckdb-cli-linux-amd64.tar.gz"
+          echo "$DUCKDB_SHA256  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb" duckdb
+          echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+          # DuckDB Spatial, which every query loads, installed now so a download that fails says so here.
+          "$RUNNER_TEMP/duckdb/duckdb" -c "INSTALL spatial; LOAD spatial;"
+          ogrinfo --version
+          "$RUNNER_TEMP/duckdb/duckdb" --version
+      - name: GDAL and DuckDB
+        id: gdal_duckdb
+        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
+        shell: bash
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          EVENT: ${{ github.event_name }}
+          RUSTGIS_REQUIRE_GDAL: "1"
+          RUSTGIS_REQUIRE_DUCKDB: "1"
+        run: |
+          set -euo pipefail
+          rm -f target/nextest/ci/junit.xml
+          if [ "$EVENT" = pull_request ] || [ "$EVENT" = merge_group ]; then
+            filter="$(python3 .github/scripts/gdal-duckdb-filter.py)"
+          else
+            filter='package(rustgis-data) | package(rustgis-engine)'
+          fi
+          cargo nextest run $PACKAGES --locked --profile ci --no-tests=warn -E "$filter"
+      - name: Flaky tests (GDAL and DuckDB)
+        id: flaky_programs
+        if: ${{ !cancelled() && steps.gdal_duckdb.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > flaky-programs.txt
+          if [ -s flaky-programs.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Tests that passed only on a retry with GDAL and DuckDB: see the job summary."
+            {
+              echo "### Flaky tests (GDAL and DuckDB)"
+              echo
+              echo "These failed and then passed on a retry, so the run did not fail. Each is a bug to fix."
+              echo
+              sed 's/^/- `/; s/$/`/' flaky-programs.txt
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep the GDAL and DuckDB flaky tests' names
+        if: ${{ !cancelled() && steps.flaky_programs.outputs.found == 'true' && github.event_name == 'push' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: flaky-programs
+          path: flaky-programs.txt
+          retention-days: 1

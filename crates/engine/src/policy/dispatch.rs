@@ -138,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -154,6 +154,7 @@ impl Session {
                 | "map.reloadTiles"
                 | "map.repairTiles"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "topology.validate"
                 | "edit.previewShapeConversion"
@@ -161,7 +162,7 @@ impl Session {
                 | "layer.sizeBy"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -207,6 +208,7 @@ impl Session {
                 | "labels.convert"
                 | "source.syncState"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "raster.imageGrid"
                 | "raster.spectral"
@@ -1580,8 +1582,13 @@ impl Session {
         self.policy.nodes.push(c.node.clone());
         let owned = c.clone();
         let still = Arc::new(move || owned.check().is_ok()) as crate::render::rustgis_tiles::cache::Still;
+        // What its admission let through is checked again as it is opened or written, as when it
+        // started (`with_node`, #4005).
+        let guard = c.node.open_guard.0.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || self.in_scope(c.scope.clone(), f))
+            rustgis_data::open_guard::with_guard(guard, || {
+                crate::render::rustgis_tiles::cache::with_still(still, || self.in_scope(c.scope.clone(), f))
+            })
         }));
         self.policy.nodes.truncate(n);
         match r {

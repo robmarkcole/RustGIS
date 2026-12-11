@@ -63,7 +63,8 @@ fn kind(decl: &crate::manifest::ParamDecl) -> ParamKind {
             ParamKind::Choice(Box::leak(choices.into_boxed_slice()))
         }
         "bool" => ParamKind::Bool,
-        "file" => ParamKind::Path,
+        // To the engine all three name something on disk: a run with one needs file access.
+        "file" | "folder" => ParamKind::Path,
         _ => ParamKind::Text,
     }
 }
@@ -86,7 +87,8 @@ fn params_of(sha256: &str, t: &crate::manifest::ToolDecl) -> &'static [ParamSpec
             label: leak(d.label.as_str()),
             kind: kind(d),
             required: d.required,
-            default: d.default.as_ref().map(|v| leak(v.to_string())).unwrap_or(""),
+            // A `save` default only names the picker's file: no run writes a file nobody chose.
+            default: d.default.as_ref().filter(|_| d.mode != crate::manifest::FileMode::Save).map(|v| leak(v.to_string())).unwrap_or(""),
             help: leak(d.help.as_str()),
         })
         .collect();
@@ -286,15 +288,21 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
 }
 
 /// The request running the tool `decl`: its parameters and layers, and its files beside them
-/// (`files`, by parameter), the parameters keeping only the files' names. A `file` parameter in
-/// `path` mode keeps its file's full path instead, and its file isn't read.
+/// (`files`, by parameter), the parameters keeping only the files' names. A `folder` parameter,
+/// and a `file` one in `path` or `save` mode, keeps the full path instead, and nothing is read.
 pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: Map<String, Value>) -> Result<Value, String> {
     let mut params = params.clone();
     let mut files = Map::new();
-    for p in decl.params.iter().filter(|p| p.kind == "file") {
+    for p in decl.params.iter().filter(|p| matches!(p.kind.as_str(), "file" | "folder")) {
         let Some(v) = params.get(&p.name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
-        if p.mode == crate::manifest::FileMode::Path {
-            params[&p.name] = Value::String(file_path(v).map_err(|e| format!("{}: {e}", p.label))?);
+        let want = match p.mode {
+            _ if p.kind == "folder" => Some(Want::Folder),
+            crate::manifest::FileMode::Path => Some(Want::File),
+            crate::manifest::FileMode::Save => Some(Want::NewFile),
+            crate::manifest::FileMode::Contents => None,
+        };
+        if let Some(want) = want {
+            params[&p.name] = Value::String(full_path(v, want).map_err(|e| format!("{}: {e}", p.label))?);
             continue;
         }
         let file = file_input(v).map_err(|e| format!("{}: {e}", p.label))?;
@@ -332,21 +340,47 @@ fn file_input(v: &Value) -> Result<Value, String> {
     Ok(json!({"name": base_name(path), "data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
 }
 
-/// The full path of the file a `path` mode parameter names, checked to be a file but not read.
-/// A relative path is made full here, as the plugin's program runs in its own folder.
+/// What a path parameter must name.
+#[derive(Clone, Copy)]
+enum Want {
+    File,
+    Folder,
+    /// A file to write: its folder must be there, and it needn't be.
+    NewFile,
+}
+
+/// The full path a parameter names, checked against `want`; nothing is read. A relative path is
+/// made full here, as the plugin's program runs in its own folder.
 #[cfg(not(target_arch = "wasm32"))]
-fn file_path(v: &Value) -> Result<String, String> {
-    let path = v.as_str().ok_or("give a file path")?;
+fn full_path(v: &Value, want: Want) -> Result<String, String> {
+    let path = v.as_str().ok_or(match want {
+        Want::Folder => "give a folder path",
+        _ => "give a file path",
+    })?;
     let full = std::path::absolute(path).map_err(|e| format!("{path}: {e}"))?;
-    if !std::fs::metadata(&full).map_err(|e| format!("{path}: {e}"))?.is_file() {
-        return Err(format!("{path} is not a file"));
+    let found = std::fs::metadata(&full);
+    match (want, found) {
+        // An input must be there; why it can't be looked at is said as the system says it.
+        (Want::File | Want::Folder, Err(e)) => return Err(format!("{path}: {e}")),
+        (Want::File, Ok(m)) if !m.is_file() => return Err(format!("{path} is not a file")),
+        (Want::Folder, Ok(m)) if !m.is_dir() => return Err(format!("{path} is not a folder")),
+        (Want::NewFile, found) => {
+            // `absolute` keeps a trailing separator, which names a folder.
+            if path.ends_with(std::path::is_separator) || found.is_ok_and(|m| !m.is_file()) {
+                return Err(format!("{path} is not a file"));
+            }
+            if !full.parent().is_some_and(std::path::Path::is_dir) {
+                return Err(format!("{path}: its folder doesn't exist"));
+            }
+        }
+        _ => {}
     }
     full.into_os_string().into_string().map_err(|_| format!("{path}: the path isn't valid Unicode"))
 }
 
-/// Process plugins, the only ones with `path` mode parameters, don't run in the browser.
+/// Process plugins, the only ones with path parameters, don't run in the browser.
 #[cfg(target_arch = "wasm32")]
-fn file_path(_: &Value) -> Result<String, String> {
+fn full_path(_: &Value, _: Want) -> Result<String, String> {
     Err("the browser has no file paths to give a plugin".into())
 }
 
@@ -387,14 +421,13 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     Err(format!("{path}: the browser can't read a file by its path; pick it with Browse"))
 }
 
-/// The extensions a plugin tool's `file` parameter offers in the file picker (empty for any
-/// file, and for a parameter that isn't a plugin's file).
-pub fn file_extensions(tool: &str, param: &str) -> Vec<String> {
-    let Some((pid, tid)) = split_id(tool) else { return Vec::new() };
-    crate::get(pid)
-        .and_then(|p| p.manifest.tools.iter().find(|t| t.id == tid)?.params.iter().find(|p| p.name == param && p.kind == "file").cloned())
-        .map(|p| p.extensions)
-        .unwrap_or_default()
+/// A plugin tool's `file` or `folder` parameter, which says what picker to open (none for a
+/// parameter that isn't a plugin's).
+pub fn path_param(tool: &str, param: &str) -> Option<crate::manifest::ParamDecl> {
+    let (pid, tid) = split_id(tool)?;
+    let plugin = crate::get(pid)?;
+    let decl = plugin.manifest.tools.iter().find(|t| t.id == tid)?;
+    decl.params.iter().find(|p| p.name == param && matches!(p.kind.as_str(), "file" | "folder")).cloned()
 }
 
 /// Reads a dataset a tool returned: `{"name": "...", "geojson": {FeatureCollection}}`.

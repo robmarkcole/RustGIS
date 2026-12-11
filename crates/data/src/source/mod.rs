@@ -836,6 +836,11 @@ pub trait FeatureSource: Send + Sync {
     fn keep_fields(&mut self, _names: &[String]) -> Result<bool> {
         Ok(false)
     }
+    /// Reads the nested columns `paths` names as fields too, for a source that can (a GeoParquet,
+    /// #3889), saying in its notes the ones it can't: `false` for one that has none to read.
+    fn read_columns(&mut self, _paths: &[String]) -> bool {
+        false
+    }
 }
 
 /// Opens a file through its provider. `layer` names a table in a GeoPackage (default: the first).
@@ -1321,9 +1326,15 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
 /// only be walked by extent, and sources that must be measured after a read at once.
 fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Result<(Dataset, ReadReport)> {
     let (batch, held) = if src.visits_chunks() || (limit.is_some() && src.visits_extent_chunks()) {
+        // Held until the read ends, so a read starting meanwhile plans for what is left.
+        let (reserved, text);
         let (budget, refusal) = match limit {
             Some((budget, refusal)) => (budget, Some(refusal)),
-            None => (read_budget::bytes(), None),
+            None => {
+                reserved = read_budget::reserve();
+                text = whole_read_refusal(src.info(), reserved.bytes(), reserved.cap());
+                (reserved.bytes(), Some(text.as_str()))
+            }
         };
         let (batch, held) = read_chunks(src, budget, refusal)?;
         (batch, Some(held))
@@ -1333,8 +1344,9 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
         if src.visits_extent_chunks() {
             check_read_at_once_count(src.info())?;
             let builder = crate::columns::ReadBuilder::new(&src.info().fields);
-            let budget = usize::try_from(read_budget::bytes()).unwrap_or(usize::MAX);
-            let too_large = || whole_read_budget_error(src.info(), budget as u64, None);
+            let reserved = read_budget::reserve();
+            let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
+            let too_large = || DataError::Format(whole_read_refusal(src.info(), budget as u64, reserved.cap()));
             if let Some(result) = read_whole_rows(src, builder, budget, too_large) {
                 let (batch, held) = result?;
                 check_read_at_once_summary(src.info(), &batch, held.len())?;
@@ -1450,7 +1462,7 @@ fn materialize_batch(src: &dyn FeatureSource, batch: Batch, held: Option<crate::
     // file read whole says them; a source that said them when it was opened isn't counted again.
     if !src.says_unplaced_at_open() {
         let notes = ds.kept_unplaced_notes().map_err(DataError::of_conversion)?;
-        report.messages.extend(notes.into_iter().map(|n| format!("{}: {n}", info.name)));
+        report.messages.extend(notes.into_iter().map(|n| n.prefixed(&info.name)));
     }
     Ok((ds, report))
 }
@@ -1538,19 +1550,24 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
 }
 
 fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>) -> DataError {
-    DataError::Format(match refusal {
-        Some(refusal) => refusal.to_string(),
-        None => {
-            let change = if cfg!(target_arch = "wasm32") {
-                "Settings › Performance › Whole-Read Memory"
-            } else {
-                "Settings › Performance › Whole-Read Memory, CLI --read-budget-mib, or Python Session(read_budget_mib=…)"
-            };
-            let mib = 1 << 20;
-            let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
-            format!("{}: the whole-read budget is {limit}. Clip or filter it first, or change the cap in {change}.", info.name)
-        }
-    })
+    DataError::Format(refusal.map_or_else(|| whole_read_refusal(info, budget, None), str::to_string))
+}
+
+/// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
+/// as the read started (`cap`) was more, that the budget is less.
+fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
+    let change = if cfg!(target_arch = "wasm32") {
+        "Settings › Performance › Whole-Read Memory"
+    } else {
+        "Settings › Performance › Whole-Read Memory, CLI --read-budget-mib, or Python Session(read_budget_mib=…)"
+    };
+    let mib = 1 << 20;
+    let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
+    // A set cap the memory couldn't give in full says so, or the cap would seem ignored.
+    let lowered = cap
+        .filter(|&cap| budget < cap)
+        .map_or_else(String::new, |cap| format!(", less than the {} MiB cap: the most the memory allowed", cap >> 20));
+    format!("{}: the whole-read budget is {limit}{lowered}. Clip or filter it first, or change the cap in {change}.", info.name)
 }
 
 fn read_whole_rows(

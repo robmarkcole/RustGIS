@@ -28,7 +28,7 @@ pub fn commands() -> Vec<C> {
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
             .params(
-                r#"{"target": layer, "join": layer, "match"?: "Intersects" (default) | "Contains" | "Within" | "Have their center in" | "Largest overlap" | "Closest" | "Within a distance", "distance"?: number (Closest: how far to look; Within a distance: required), "units"?: "Kilometers" (default) | "Meters" | "Miles" | "Feet", "distanceField"?: text (a field for the distance, Closest and Within a distance), "operation"?: "Join one to one" (default) | "Join one to many", "keepAll"?: "Keep all" (default) | "Keep only matching", "merge"?: [{"field", "rule": "first" | "last" | "sum" | "mean" | "min" | "max" | "count" | "join", "delimiter"?}] (one to one), "prefix"?: "join_", "output"?: text}"#,
+                r#"{"target": layer, "join": layer, "match"?: "Intersects" (default) | "Contains" | "Within" | "Have their center in" | "Largest overlap" | "Closest" | "Within a distance", "distance"?: number (Closest: how far to look; Within a distance: required), "units"?: "Kilometers" (default) | "Meters" | "Miles" | "Feet", "distanceField"?: text (a field for the distance, Closest and Within a distance), "operation"?: "Join one to one" (default) | "Join one to many", "keepAll"?: "Keep all" (default) | "Keep only matching", "fields"?: [join field names] (default: all), "merge"?: [{"field", "rule": "first" | "last" | "sum" | "mean" | "min" | "max" | "count" | "join", "delimiter"?}] (one to one), "prefix"?: "join_", "output"?: text}"#,
             ),
         C::new("gp.zonalStats", "Zonal Statistics", "Analyze › Raster", zonal_stats).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
@@ -1614,6 +1614,34 @@ fn map_inputs<'a>(
     params: &Value,
     tiled: Tiled,
 ) -> Result<MapInputs<'a>, String> {
+    // A plugin writes its own file, so what RustGIS's writers refuse is refused before it gets
+    // the path.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(spec) = spec {
+        use rustgis_plugins::manifest::FileMode;
+        // The files the run names with this mode.
+        let named = |mode: FileMode| {
+            spec.params
+                .iter()
+                .filter(move |p| rustgis_plugins::tools::path_param(spec.id, p.name).is_some_and(|d| d.kind == "file" && d.mode == mode))
+                .filter_map(|p| params.get(p.name).and_then(Value::as_str))
+                .map(std::path::Path::new)
+        };
+        let mut written = Vec::new();
+        for path in named(FileMode::Save) {
+            refuse_own_source(s, path)?;
+            if let Ok(path) = resolved(path) {
+                if written.contains(&path) {
+                    return Err("two parameters name the same file to write; choose a different output file".into());
+                }
+                written.push(path);
+            }
+            let same = |read: &std::path::Path| resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read));
+            if named(FileMode::Path).any(same) {
+                return Err("destination is a file the run reads; choose a different output file".into());
+            }
+        }
+    }
     inputs_of(Snapshot::of(s), spec, params, tiled).map(|inputs| MapInputs { waits: s.in_place_wait, ..inputs })
 }
 
@@ -1656,7 +1684,7 @@ fn inputs_of<'a>(
     let mut left_out_whole = std::collections::HashSet::new();
     let (work, unread) = work_inputs(&snap.map, &snap.tables, spec, params, &mut full, &mut messages, &mut losses, &mut left_out_whole)?;
     let mut rows = env_inputs(&snap.map, &full, &snap.env, params)?;
-    narrow_to_queries(&snap.map, spec, params, &full, &mut rows, &mut messages)?;
+    narrow_to_queries(&snap.map, spec, params, &full, &mut rows, &mut messages, &mut losses)?;
     check_pending_overviews(&snap.map, spec, params, tiled)?;
     #[cfg(not(target_arch = "wasm32"))]
     let mut held = Vec::new();
@@ -2180,6 +2208,7 @@ fn narrow_to_queries(
     full: &std::collections::HashMap<String, Dataset>,
     rows: &mut std::collections::HashMap<String, Vec<usize>>,
     messages: &mut Vec<String>,
+    losses: &mut Vec<LossMessage>,
 ) -> Result<(), String> {
     let whole: Vec<&str> = spec
         .iter()
@@ -2221,8 +2250,11 @@ fn narrow_to_queries(
     if !query_errors.is_empty() {
         let count = query_errors.len();
         let (layers, queries) = if count == 1 { ("layer", "that query") } else { ("layers", "those queries") };
-        messages
-            .push(format!("{count} {layers} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")));
+        // Read without the query: a loss, coded as the commands that say the same do.
+        losses.push(LossMessage {
+            code: LossCode::AssumedNoQuery,
+            text: format!("{count} {layers} with an unreadable definition query; reading without {queries}: {}", query_errors.join("; ")),
+        });
     }
     let name = spec.map_or("", |t| t.name);
     let mut told = std::collections::HashSet::new();
@@ -3082,6 +3114,12 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
 
     if writes_files(spec) {
         return Err(format!("tool '{tool_id}' writes a file, not a layer; gp.batch runs tools that add layers"));
+    }
+    // A plugin's file to write is one place for every item, each writing over the last.
+    let saves =
+        |name| rustgis_plugins::tools::path_param(spec.id, name).is_some_and(|p| p.mode == rustgis_plugins::manifest::FileMode::Save);
+    if spec.params.iter().any(|p| saves(p.name)) {
+        return Err(format!("tool '{tool_id}' writes a file, which every item of a batch would write over; run it once for each input"));
     }
 
     let pattern_camel = ps(p, "outputPattern");

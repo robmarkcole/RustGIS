@@ -50,8 +50,8 @@ pub(crate) fn holds_group(text: &str) -> bool {
 /// pictures changed said.
 pub(crate) fn layers_for_styles(s: &mut Session, text: &str) -> Result<Vec<Layer>, String> {
     let file = read(text)?;
-    for notice in crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), false) {
-        s.notify(notice, false);
+    for notice in crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), false, true) {
+        s.say_read(notice);
     }
     for notice in crate::project::picture_notices(&file.layers, []) {
         s.notify_text(notice, false);
@@ -65,7 +65,7 @@ pub(crate) fn layers_for_styles(s: &mut Session, text: &str) -> Result<Vec<Layer
 pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -> CmdResult {
     crate::project::check_format(text, "layer file")?;
     let mut file = read(text)?;
-    let label_notices = crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), true);
+    let label_notices = crate::project::label_losses::group_file_notices(text, &file.layers, outermost(&file), true, false);
     let effect_notices = crate::project::label_losses::effect_notices(file.layers.iter());
     let picture_notices = crate::project::picture_notices(&file.layers, []);
     // A binding in a file is no authority to use a login here.
@@ -79,7 +79,7 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     let mi = s.project.active_map;
     let placed = super::layer_copy::place(s, mi, LayerClip { layers: file.layers, groups: file.groups }, p)?;
     for notice in label_notices {
-        s.notify(notice, false);
+        s.say_read(notice);
     }
     for (code, text) in effect_notices {
         s.notify_loss(code, text);

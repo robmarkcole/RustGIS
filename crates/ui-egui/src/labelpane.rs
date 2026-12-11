@@ -1425,6 +1425,8 @@ struct ColorDrag {
     /// (A halo's `None` is its automatic colour; a background's, none.)
     before: Option<Rgba>,
     color: Rgba,
+    /// The window the pick is in, whose input says when it is let go (#4084).
+    viewport: egui::ViewportId,
 }
 
 /// Which of a label class's colours a pick changes.
@@ -1484,24 +1486,25 @@ fn pick_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option<&str>, part
     let Some(now) = class.map_or(Some(&l.labels.default), |n| l.labels.class(n)).map(|k| picked(k, part)) else { return };
     // The colour before the first frame of this pick, kept while it goes on.
     let before = pending.map_or(now, |d| d.before);
-    ui.data_mut(|d| d.insert_temp(key, ColorDrag { layer: l.id, class: class.map(String::from), part, before, color }));
+    let viewport = ui.ctx().viewport_id();
+    ui.data_mut(|d| d.insert_temp(key, ColorDrag { layer: l.id, class: class.map(String::from), part, before, color, viewport }));
     if let Some(k) = app.session.map_mut().layer_mut(l.id).and_then(|l| class_mut(&mut l.labels, class)) {
         set_picked(k, part, Some(color));
     }
     app.session.revision = app.session.revision.wrapping_add(1);
 }
 
-/// Ends a colour pick once the pointer is let go. Called after the panes (from `panes::show`), so
-/// it still ends if the pane closes meanwhile. A change made with no pointer down (typed in the
+/// Ends a colour pick once the pointer is let go. Called after the panes (from `panes::finish_drags`,
+/// in the main window and in a pane's system window), so it still ends if the pane closes
+/// meanwhile. A change made with no pointer down (typed in the
 /// picker's hex field, or with the keyboard) ends on the frame it is made: each is its own undo
 /// step, and none is lost, as in the Symbology pane's class colours.
 pub(crate) fn finish_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    // Still dragging: the pointer is down and the window has focus (a release outside a window
-    // that lost focus may never arrive).
-    if ui.input(|i| i.pointer.primary_down() && i.focused) {
+    let key = egui::Id::unique(COLOR_DRAG);
+    let Some(viewport) = ui.data(|d| d.get_temp::<ColorDrag>(key)).map(|d| d.viewport) else { return };
+    if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    let key = egui::Id::unique(COLOR_DRAG);
     let Some(drag) = ui.data_mut(|d| {
         let drag = d.get_temp::<ColorDrag>(key);
         d.remove::<ColorDrag>(key);
@@ -2421,6 +2424,7 @@ mod tests {
             part: super::Part::Fill,
             before: Some(Rgba::rgb(255, 255, 255)),
             color: Rgba::rgb(1, 2, 3),
+            viewport: egui::ViewportId::ROOT,
         };
         super::apply_color_drag(app, pick);
         assert_eq!(background(&h).and_then(|b| b.fill), Some(Rgba::rgb(1, 2, 3)));

@@ -861,7 +861,7 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
             ));
         }
         if let Some((c, _)) = file_srs {
-            rep.messages.extend(crate::io::kept_unplaced_note("features", unplaced, placed == 0, c).map(|n| format!("{}: {n}", ds.name)));
+            rep.messages.extend(crate::io::kept_unplaced_note("features", unplaced, placed == 0, c).map(|n| n.prefixed(&ds.name)));
         }
         if let Some((c, _)) = file_srs {
             rep.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c).map(|n| format!("{}: {n}", ds.name)));
@@ -1201,7 +1201,7 @@ mod tests {
 
     /// A place a file's system can't give in longitude/latitude is kept as the file holds it, and
     /// said: its feature doesn't draw, and a step in longitude/latitude leaves it out (#2032
-    /// C2f-4b).
+    /// C2f-4b). The data is unchanged but doesn't draw, so it is reported as `dropped.geometry`.
     #[test]
     fn a_place_with_no_longitude_latitude_is_kept_as_the_file_holds_it() {
         let gml = r#"<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml">
@@ -1218,15 +1218,29 @@ mod tests {
         // Projection can set.
         let said = &layers[0].1.messages;
         let all = ": none of the features has a place in longitude/latitude from";
-        assert!(said.iter().any(|m| m.contains(all) && m.contains("Define Projection can set the right one")), "{said:?}");
+        assert!(
+            said.iter().any(|m| m.contains(all)
+                && m.contains("Define Projection can set the right one")
+                && m.loss == Some(crate::loss::LossCode::DroppedGeometry)),
+            "{said:?}"
+        );
         assert_eq!(ds.in_lonlat_leaving_out().unwrap().1, 1);
         // Beside one with a place, it is counted alone.
         let two = gml.replace("</ogr:FeatureCollection>", r#"<gml:featureMember><ogr:roads fid="roads.1"><ogr:geometryProperty><gml:LineString srsName="EPSG:32633"><gml:coordinates>500000,4649776 500100,4649776</gml:coordinates></gml:LineString></ogr:geometryProperty></ogr:roads></gml:featureMember>
 </ogr:FeatureCollection>"#);
         let said = read("r.gml", two.as_bytes()).unwrap()[0].1.messages.clone();
         let one = ": one of the features has a place in";
-        assert!(said.iter().any(|m| m.contains(one) && m.contains("it is kept as the file holds it, but doesn't draw")), "{said:?}");
+        assert!(
+            said.iter().any(|m| m.contains(one)
+                && m.contains("it is kept as the file holds it, but doesn't draw")
+                && m.loss == Some(crate::loss::LossCode::DroppedGeometry)),
+            "{said:?}"
+        );
         assert!(said.iter().all(|m| !m.contains("Define Projection")), "{said:?}");
+        // Every place converts: no such notice.
+        let clean = gml.replace("1e15,", "500100,");
+        let said = read("r.gml", clean.as_bytes()).unwrap()[0].1.messages.clone();
+        assert!(said.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{said:?}");
     }
 
     /// A place a file's system converts to beyond longitude/latitude (Web Mercator a billion

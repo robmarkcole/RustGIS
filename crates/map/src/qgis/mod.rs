@@ -1299,7 +1299,7 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
             }
             let (path, layer, ignored) = (path.clone(), layer.clone(), ignored.clone());
             let (subset, base_too_long) = match subset {
-                Some(q) if q.len() > max => (None, true),
+                Some(q) if q.chars().count() > max => (None, true),
                 q => (q.clone(), false),
             };
             let filter = filter.clone();
@@ -1320,7 +1320,7 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
             }
             // Its own filter likewise; the rest of the filter is kept, noted.
             let filter = match filter {
-                Some(f) if f.len() > max => {
+                Some(f) if f.chars().count() > max => {
                     report.skipped(&l.name, "its filter (from its virtual layer's query), which is too long to read");
                     None
                 }
@@ -1329,7 +1329,7 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
             // What the combined filter holds, each part under its own dialect.
             let mut parts: Vec<(String, expr::Dialect)> = Vec::new();
             let subset = match (subset, filter) {
-                (Some(a), Some(b)) if a.len() + b.len() + 11 > max => {
+                (Some(a), Some(b)) if a.chars().count() + b.chars().count() + 11 > max => {
                     report.skipped(&l.name, "its filter (from its virtual layer's query) with that of the layer it selects from, too long to read together: the latter alone kept");
                     parts.extend(base_parts(&a));
                     Some(a)

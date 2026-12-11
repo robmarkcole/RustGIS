@@ -35,11 +35,56 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
+      - id: scope
+        name: Check if docs or web/UI files changed
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          has_preview_label=false
+          if jq -e 'any(.[]; . == "preview")' <<<"${LABELS:-[]}" >/dev/null; then
+            has_preview_label=true
+          fi
+          build_docs=false
+          build_app=false
+          if [ "$has_preview_label" = true ]; then
+            build_docs=true
+            build_app=true
+          else
+            base="origin/${BASE_REF:-main}"
+            if fork_point="$(git merge-base HEAD "$base" 2>/dev/null)"; then
+              changed_file="$(mktemp)"
+              trap 'rm -f "$changed_file"' EXIT
+              if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
+                if grep -zqE '^(docs/|overrides/|zensical\.toml$|requirements_docs\.txt$|README\.md$|ROADMAP\.md$|CONTRIBUTING\.md$|\.github/workflows/docs-preview\.yml$)' "$changed_file"; then
+                  build_docs=true
+                fi
+                if grep -zqE '^(apps/rustgis-web/|crates/(ui-egui|ui-touch|render|map|tiles)/)' "$changed_file"; then
+                  build_docs=true
+                  build_app=true
+                fi
+              else
+                build_docs=true
+                build_app=true
+              fi
+            else
+              build_docs=true
+              build_app=true
+            fi
+          fi
+          echo "build_docs=$build_docs" >> "$GITHUB_OUTPUT"
+          echo "build_app=$build_app" >> "$GITHUB_OUTPUT"
+          echo "Preview scope: build_docs=$build_docs build_app=$build_app"
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        if: steps.scope.outputs.build_docs == 'true'
         with:
           enable-cache: false
       - name: Build docs with Zensical
+        if: steps.scope.outputs.build_docs == 'true'
         run: |
           uv venv --python 3.12
           uv pip install -r requirements_docs.txt
@@ -47,17 +92,20 @@ jobs:
           # The preview is not the production site.
           rm -f site/CNAME
       # Production serves the app from web.rustgis.app (web-deploy.yml); previews include it
-      # at /app/ so a pull request's web build can be tried before merging.
+      # at /app/ when web/UI files change or the `preview` label is added.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.scope.outputs.build_app == 'true'
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.scope.outputs.build_app == 'true'
         with:
           # main's build of the same app (web-deploy.yml): a preview starts warm, and saves no cache
           # that only its own pull request could restore.
           shared-key: web
           save-if: false
       - name: Build the web app
+        if: steps.scope.outputs.build_app == 'true'
         run: |
           # Pinned Trunk release, checksum-verified, installed outside root-owned directories.
           curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/trunk.tar.gz" https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
@@ -71,16 +119,31 @@ jobs:
           mkdir -p ../../site/app
           cp -r ../../dist/web/. ../../site/app/
 
+      - name: Record the pull request number
+        if: steps.scope.outputs.build_docs == 'true'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p preview-pr
+          printf '%s\n' "$PR" > preview-pr/pr.txt
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.scope.outputs.build_docs == 'true'
+        with:
+          name: preview-pr
+          path: preview-pr
+          retention-days: 3
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.scope.outputs.build_docs == 'true'
         with:
           name: preview-site
           path: site
           retention-days: 3
 
-  # The publishing workflow reads the pull request's number from here and checks it against the
-  # GitHub API (a fork's run can't be trusted to name its own pull request).
+  # On PR close, upload only the PR number so docs-preview-publish.yml removes any published preview.
   pr-number:
-    if: github.event.action != 'labeled' || github.event.label.name == 'preview'
+    if: github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Record the pull request number

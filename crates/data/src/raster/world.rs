@@ -149,6 +149,10 @@ pub fn places(path: &Path) -> bool {
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
+    // Its header is opened by path: checked under the thread's open guard first (#4005).
+    if crate::open_guard::check(path).is_err() {
+        return false;
+    }
     let Some((_, Ok(wf))) = beside(path) else { return false };
     let Ok((Some(crs), _)) = super::sidecar_crs(path) else { return false };
     image::image_dimensions(path).is_ok_and(|(w, h)| super::lands_on_earth(&wf, crs, w, h))

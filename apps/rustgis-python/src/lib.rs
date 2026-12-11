@@ -194,8 +194,15 @@ impl Engine {
             "mib" => "gp.readBudget",
             _ => return Err(RustGISError::new_err("unknown process setting")),
         };
-        with_native(py, || rustgis_engine::cmd::workflows::write_process_setting(command, value, expected))
-            .map_err(|e| RustGISError::new_err(format!("{command}: {e}")))
+        let written = with_native(py, || rustgis_engine::cmd::workflows::write_process_setting(command, value, expected))
+            .map_err(|e| RustGISError::new_err(format!("{command}: {e}")))?;
+        // As `gp.readBudget` itself does, a cap the memory can't give in full goes in the notices.
+        if command == "gp.readBudget"
+            && let Some(note) = rustgis_engine::data::source::read_budget::lowered_note()
+        {
+            self.with_session(py, |session| session.notify(note, false));
+        }
+        Ok(written)
     }
 
     /// The map as a PNG: `width` and `height` in pixels (the view's own size when left out) at

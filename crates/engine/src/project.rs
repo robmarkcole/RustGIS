@@ -107,6 +107,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-on-top",
     "graticule-color",
     "raster-shared-files",
+    "ascii-grid-crs",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -166,6 +167,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-picture-source",
     DBF_ENCODING,
     LIDAR_CRS_OVERRIDE,
+    PARQUET_COLUMNS,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -212,6 +214,7 @@ pub const CAPABILITIES: &[&str] = &[
     POINT_DISPLACEMENT,
     DISPLACEMENT_CENTRE_OUTLINE,
     SHARED_ITEM_REMOTE,
+    "raster-class-style",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -249,6 +252,9 @@ pub(crate) const SHARED_ITEM_REMOTE: &str = "shared-item-remote";
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// A source using an explicit CRS for LAS/LAZ coordinates.
 pub(crate) const LIDAR_CRS_OVERRIDE: &str = "lidar-crs-override";
+/// A GeoParquet layer reading nested columns as fields (`SourceLayer::columns`, #3889): an older
+/// reader would open it without them and save it so.
+pub(crate) const PARQUET_COLUMNS: &str = "parquet-columns";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// Line widths from a numeric field (`Layer::size_by` on a line layer, #3684): an older reader
@@ -2149,26 +2155,26 @@ impl Project {
 
     /// Reads a project from its JSON text (a browser upload).
     pub fn from_json(text: &str) -> Result<Project, String> {
-        Self::read_json(text, true, None, true, None, None, false).map(|(p, _)| p)
+        Self::read_json(text, true, None, true, None, None, false, false).map(|(p, _)| p)
     }
 
     /// [`Project::from_json`] for a file whose addresses reach no wider than `reach`
     /// ([`crate::Session::file_reach`]), held so before anything it names is read.
     pub(crate) fn from_json_within(text: &str, reach: Reach, defer_point_clouds: bool) -> Result<(Project, Named), String> {
-        Self::read_json(text, true, None, true, None, Some(reach), defer_point_clouds)
+        Self::read_json(text, true, None, true, None, Some(reach), defer_point_clouds, false)
     }
 
     /// Reads imported JSON (including package contents) without restoring a saved file's secrets.
     /// A command reads through [`Project::from_import_json_within`], which holds what it names.
     #[cfg(test)]
     pub(crate) fn from_import_json(text: &str, dir: Option<&Path>) -> Result<Project, String> {
-        Self::read_json(text, false, dir, true, None, None, false).map(|(p, _)| p)
+        Self::read_json(text, false, dir, true, None, None, false, false).map(|(p, _)| p)
     }
 
     /// Whether imported JSON reads as a project, refused as [`Project::from_import_json`] refuses
     /// it, without its repair: nothing it names is read.
     pub(crate) fn check_import_json(text: &str, dir: Option<&Path>) -> Result<(), String> {
-        Self::read_json(text, false, dir, false, None, None, false).map(|_| ())
+        Self::read_json(text, false, dir, false, None, None, false, false).map(|_| ())
     }
 
     /// [`Project::from_import_json`] within `reach`, as [`Project::from_json_within`].
@@ -2178,13 +2184,24 @@ impl Project {
         reach: Reach,
         defer_point_clouds: bool,
     ) -> Result<(Project, Named), String> {
-        Self::read_json(text, false, dir, true, None, Some(reach), defer_point_clouds)
+        Self::read_json(text, false, dir, true, None, Some(reach), defer_point_clouds, false)
+    }
+
+    /// [`Project::from_import_json_within`] for Import Styles, which takes label styles from the
+    /// map layers alone: a project's saved styles aren't imported, so their losses aren't said.
+    pub(crate) fn from_import_styles_json_within(
+        text: &str,
+        dir: Option<&Path>,
+        reach: Reach,
+        defer_point_clouds: bool,
+    ) -> Result<(Project, Named), String> {
+        Self::read_json(text, false, dir, true, None, Some(reach), defer_point_clouds, true)
     }
 
     /// Repairs only the maps the import will retain, so excluded maps produce no notices.
     #[cfg(test)]
     pub(crate) fn from_import_maps_json(text: &str, dir: Option<&Path>, limit: usize) -> Result<Project, String> {
-        Self::read_json(text, false, dir, true, Some(limit), None, false).map(|(p, _)| p)
+        Self::read_json(text, false, dir, true, Some(limit), None, false, false).map(|(p, _)| p)
     }
 
     /// Repairs only the maps the import will retain, so excluded maps produce no notices, holding
@@ -2195,13 +2212,13 @@ impl Project {
         limit: usize,
         reach: Reach,
     ) -> Result<(Project, Named), String> {
-        Self::read_json(text, false, dir, true, Some(limit), Some(reach), false)
+        Self::read_json(text, false, dir, true, Some(limit), Some(reach), false, false)
     }
 
     /// Peer census must precede normalization: duplicate ids cannot become proof of a unique
     /// matching slot after the normalizer renumbers or drops them. Saved-text restore is absent.
     pub(crate) fn from_peer_raw(text: &str) -> Result<Project, String> {
-        Self::read_json(text, false, None, false, None, None, false).map(|(p, _)| p)
+        Self::read_json(text, false, None, false, None, None, false, false).map(|(p, _)| p)
     }
 
     /// Validates compatibility before typed decoding. Saved files may restore exact fields;
@@ -2217,6 +2234,7 @@ impl Project {
         map_limit: Option<usize>,
         held: Option<Reach>,
         defer_point_clouds: bool,
+        styles_only: bool,
     ) -> Result<(Project, Named), String> {
         check_format(text, "project")?;
         let refused = |e: serde_json::Error| {
@@ -2280,11 +2298,10 @@ impl Project {
             (true, None) => p.normalize_opened(defer_point_clouds),
             (true, Some(_)) => p.repair(true, "while importing the maps", false),
         };
-        p.read_notices =
-            label_losses::notices_for_maps(text, &p, map_limit.is_some())?.into_iter().map(|(part, text)| (part, text.into())).collect();
+        p.read_notices = label_losses::notices_for_maps(text, &p, map_limit.is_some(), styles_only)?;
         // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
-        // reads them, the offline snapshots' (not when only the maps are imported).
-        let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none()).map(|a| &a.data);
+        // reads them, the offline snapshots' (not when only the maps or styles are imported).
+        let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
         let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
         p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
         p.read_notices.extend(repair_notices);
@@ -2437,7 +2454,7 @@ impl Project {
         let bytes = read(path, max)?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
-        Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds)
+        Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds, false)
     }
 }
 

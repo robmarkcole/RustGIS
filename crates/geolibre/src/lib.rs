@@ -152,6 +152,8 @@ const MAX_OUTPUT_NAME: usize = 200;
 /// The Raster Calculator's tool id: its inputs are bound to the names its expression quotes
 /// ([`calculator_order`]).
 const CALCULATOR: &str = "raster_calculator";
+/// GeoLibre's Define Projection for vector layers, which RustGIS refuses ([`prepare_with`]).
+const ASSIGN_PROJECTION_VECTOR: &str = "assign_projection_vector";
 /// How the Raster Calculator's inputs meet its expression, added to the `inputs` field's help.
 const CALCULATOR_INPUTS_HELP: &str = "Each name quoted in the expression is the name of one of these layers (or a file's path, file name or name without extension), and is read from that input whatever the order here. With only files listed and no quoted name matching any of them, the k-th quoted name is the k-th file.";
 
@@ -245,21 +247,24 @@ fn field_kind(name: &str) -> Option<ParamKind> {
     }
 }
 
-/// What the runner's guess makes of a parameter it has no type for, corrected (#4063).
+/// What the runner's guess makes of a parameter it has no type for, corrected (#4063, #4244).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Misread {
     /// A choice of these values, guessed an output file.
     Choice(&'static [&'static str]),
-    /// A checkbox, guessed an input raster.
+    /// A checkbox, guessed an input raster or an output file.
     Bool,
-    /// One raster layer, guessed text.
+    /// A number, guessed an output file.
+    Number,
+    /// One raster layer, guessed text or an output file.
     Raster,
 }
 
-/// The runner (GeoLibre 1.8.x) guesses the type of a parameter its tool doesn't declare from the
-/// name and description, and gets these wrong (#4063): a name starting with `output` makes an
-/// output file, the word "raster" in a description makes an input raster, and `composite`'s
-/// description has neither word, so it stays text. Each is corrected only while the manifest
+/// The runner guesses the type of a parameter its tool doesn't declare from the name and
+/// description (whitebox-wasm's `infer_param_schema`), and gets these wrong. In 1.8.1's manifests
+/// (#4063), `output_mode` is an output file, `maintain_dimensions` an input raster (its description
+/// says "raster") and `composite` text. In 1.8.3's (#4244), the parameters below are output files:
+/// most are named `destination`, `out_…` or `output_…`. Each is corrected only while the manifest
 /// still gives that guess (`role` and `data` are its `io_role` and `data_kind`), so a runner that
 /// declares another type wins.
 fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Option<Misread> {
@@ -267,6 +272,20 @@ fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Opti
         ("panchromatic_sharpening", "output_mode", Some("output"), _) => Some(Misread::Choice(&["packed", "bands"])),
         ("panchromatic_sharpening", "composite", None, Some("string")) => Some(Misread::Raster),
         ("clip_raster_to_polygon", "maintain_dimensions", Some("input"), Some("raster")) => Some(Misread::Bool),
+        // Parameters #4244 found among the output-role ones of 1.8.3's manifests.
+        ("network_service_area", "output_mode", Some("output"), _) => Some(Misread::Choice(&["nodes", "edges", "polygons"])),
+        ("cost_pathway", "destination", Some("output"), _) => Some(Misread::Raster),
+        ("rescale_value_range", "out_min" | "out_max", Some("output"), _) => Some(Misread::Number),
+        ("find_lowest_or_highest_points", "out_type", Some("output"), _) => Some(Misread::Choice(&["lowest", "highest", "both"])),
+        ("land_surface_temperature_single_channel" | "land_surface_temperature_split_window", "output_units", Some("output"), _) => {
+            Some(Misread::Choice(&["celsius", "kelvin"]))
+        }
+        ("orthorectification", "output_epsg" | "output_resolution", Some("output"), _) => Some(Misread::Number),
+        ("new_raster_from_base_raster" | "new_raster_from_base_vector", "out_val", Some("output"), _) => Some(Misread::Number),
+        ("lidar_elevation_slice", "out_class_value", Some("output"), _) => Some(Misread::Number),
+        ("split_lidar", "min_pts", Some("output"), _) => Some(Misread::Number),
+        // A legacy flag the tool no longer acts on, offered so no file path is passed for it.
+        ("lidar_kappa", "output_class_accuracy", Some("output"), _) => Some(Misread::Bool),
         _ => None,
     }
 }
@@ -296,6 +315,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         let data = match misread {
             Some(Misread::Raster) => Data::Raster,
             Some(Misread::Bool) => Data::Bool,
+            Some(Misread::Number) => Data::Number,
             Some(Misread::Choice(_)) => Data::Other,
             None if composite_inputs => Data::Raster,
             None => Data::of(p.get("data_kind").and_then(Value::as_str).unwrap_or("")),
@@ -807,6 +827,17 @@ pub fn staged_names<'a>(spec: &ToolSpec, params: &'a Value) -> Result<Vec<&'a st
 /// Validates input name lists before choosing a CRS or staging files, preserving their order.
 fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
     let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
+    // It labels the numbers it is given with another system, and a map layer's are never its own:
+    // an external tool is given its layers in longitude/latitude, and they are staged in a working
+    // system (a UTM zone). So it would move the layer, not label it (#4193). Refused before
+    // anything is staged; the built-in Define Projection labels the layer's own numbers. A file
+    // named by its path is passed as it is, so its own numbers are labelled, as before.
+    if id == ASSIGN_PROJECTION_VECTOR && input_names(meta, params)?.into_iter().any(|n| inputs.dataset(n).is_some()) {
+        return Err(format!(
+            "{}: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system",
+            spec.name
+        ));
+    }
     let value_of = |name: &str| value_of(params, name);
     let names = rustgis_analysis::layer_list;
 
@@ -1233,7 +1264,11 @@ fn load(
                                 // In the words every reader uses, with Define Projection's
                                 // advice when none of them has a place.
                                 if let Some(note) = rustgis_data::io::kept_unplaced_note("features", lost, placed == 0, job.crs) {
-                                    messages.push(format!("{layer_name}: {note}"));
+                                    let note = note.prefixed(layer_name);
+                                    match note.loss {
+                                        Some(code) => losses.push(LossMessage { code, text: note.text }),
+                                        None => messages.push(note.text),
+                                    }
                                 }
                             }
                             // Not held in a system it can't be converted from: kept as read, and said.

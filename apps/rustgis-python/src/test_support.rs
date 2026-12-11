@@ -23,7 +23,7 @@ struct State {
 }
 
 #[derive(Clone)]
-#[pyclass(frozen, skip_from_py_object, module = "rustgis._rustgis")]
+#[pyclass(frozen, module = "rustgis._rustgis")]
 pub struct TestStore {
     state: Arc<State>,
 }

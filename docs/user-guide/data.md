@@ -1640,9 +1640,14 @@ and how much memory is free. If total memory is unknown, Automatic uses 4 GiB on
 1 GiB in the web app.
 
 Use **Settings › Performance › Whole-Read Memory** to set a custom cap in MiB for subsequent
-reads. The desktop planner can still use less than the cap. When it can't determine total memory, the
-cap can lower the 4 GiB fallback. The web app allows caps up to
-1,024 MiB to leave space for the rest of the app. The preference is kept with the app's settings.
+reads. On the desktop a custom cap can go past Automatic's quarter: it is given up to
+three-quarters of the computer's memory, less what RustGIS already holds, and no more than is
+free less a margin, so the last quarter stays for drawing and the window. A cap of 256 MiB or
+less is always given in full, and a larger one never gets less than 256 MiB. When the cap is
+more than RustGIS can give, it says so when you set it, and a read it refuses names the smaller
+budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
+caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
+app's settings.
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
 The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
@@ -1712,8 +1717,18 @@ Add a GeoTIFF or an ASCII grid with **Add Data**, by dropping it on the window, 
 by picking it. Local ASCII grids can be up to 1 GiB; ASCII-grid uploads are limited to 256 MiB in the web app.
 A TIFF or PNG without coordinates opens as a scan to place with **Georeference**; see
 [Supported Data Formats](data-formats.md). An ASCII grid takes its coordinate system from a `.prj`
-file next to it (as a Shapefile does); otherwise, and always for uploads, it must be in
-longitude/latitude degrees, and is read as WGS 84 with a notice. On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
+file next to it (as a Shapefile does), or from the `crs` parameter of `layer.addData`,
+`layer.addDataBytes` or `layer.addUrl`. An explicit `crs` takes precedence over a `.prj` and is
+kept when the project reopens. Without either, coordinates must fit longitude/latitude degrees
+and are read as WGS 84 with a notice; coordinates outside those degrees are refused. ASCII-grid URLs can
+omit a file extension: the header identifies the format. For example:
+
+```bash
+rustgis-cli run --cmd 'layer.addUrl={"url":"https://example.org/coverage","crs":"EPSG:2180"}'
+```
+
+Desktop file, upload and download reads use the background read queue and can be cancelled.
+On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
 or `dem.aux.xml`) names its bands from their descriptions, gives the no-data value when the file
 has none, and supplies the band statistics when only an overview of the raster is read. Its
 category names (GDAL's `SetCategoryNames`, one per value) label the classes in the legend of a

@@ -5,7 +5,7 @@ use super::*;
 /// A map layout whose frame has a grid added with `params`; the grid command's element id.
 fn gridded(params: Value) -> (Session, u64) {
     let mut s = world();
-    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    map_layout(&mut s);
     let mut p = params;
     p["kind"] = json!("grid");
     p["step"] = json!(30);

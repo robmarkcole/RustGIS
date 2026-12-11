@@ -3483,8 +3483,8 @@ fn geojson_crs_is_read_only_from_the_feature_collection() {
 fn geojson_features_that_cant_be_converted_are_kept_and_said() {
     // A coordinate the declared system can't convert (UTM 1e9 m east), or converts to beyond
     // longitude/latitude (Web Mercator 1e9 m east is longitude 8983°): the feature is kept as the
-    // file holds it, said, and doesn't draw; nothing was lost, so a projection can still be
-    // defined (#2032 C2f-4b).
+    // file holds it, said, and doesn't draw; the data is unchanged, so a projection can still be
+    // defined, and it is reported as `dropped.geometry` (#2032 C2f-4b, #4200).
     for (crs, good, bad) in [("EPSG:32617", "[500000,4649776]", "[1e9,0,30]"), ("EPSG:3857", "[1000000,6000000]", "[1e9,0,30]")] {
         let text = format!(
             r#"{{"type":"FeatureCollection","crs":{},"features":[
@@ -3504,12 +3504,62 @@ fn geojson_features_that_cant_be_converted_are_kept_and_said() {
         };
         assert!(messages.iter().any(|m| m.contains(&expected)), "{crs}: {messages:?}");
         assert_eq!(info_crs, crs);
-        assert!(!ds.crs_incomplete, "{crs}: nothing was lost");
+        assert!(!ds.crs_incomplete, "{crs}: the coordinate system is kept");
         let Some(Geometry::Point(c)) = ds.features.first().and_then(|f| f.geometry.clone()) else { panic!("a point") };
         assert!(c.x.abs() < 180.0 && c.y.abs() < 90.0, "{crs}: {c:?}");
         if crs == "EPSG:32617" {
             assert!((c.x + 81.0).abs() < 1e-6 && (c.y - 42.0).abs() < 1e-3, "{c:?}");
         }
+    }
+}
+
+/// Features kept as the file holds them though a place of theirs can't be given in
+/// longitude/latitude are a `dropped.geometry` loss, read whole and in place (#4200); features that
+/// all place say nothing, and those that convert beyond longitude/latitude are only a plain note.
+#[test]
+fn geojson_unplaced_features_are_a_coded_loss() {
+    use crate::loss::LossCode::DroppedGeometry;
+    let feature = |at: &str| format!(r#"{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":{at}}}}}"#);
+    let collection = |crs: &str, at: &[&str]| {
+        let features: Vec<String> = at.iter().map(|a| feature(a)).collect();
+        format!(r#"{{"type":"FeatureCollection","crs":{},"features":[{}]}}"#, named(crs), features.join(","))
+    };
+    let d = dir().join("geojson-unplaced-coded");
+    std::fs::create_dir_all(&d).unwrap();
+    let reads = |file: &str, text: &str| {
+        let p = d.join(file);
+        std::fs::write(&p, text).unwrap();
+        let mut all = vec![crate::io::read_geojson(text, "x").unwrap().1];
+        for in_memory in [crate::io::BYTES_FLOOR, 0] {
+            let src = geojson::GeoJsonSource::open_with(&p, "x", in_memory).unwrap();
+            all.push(materialize(&src).unwrap().1);
+        }
+        all
+    };
+    let coded = |report: &crate::ReadReport| report.messages.iter().filter(|m| m.loss == Some(DroppedGeometry)).count();
+    // One feature of three can't be placed: one coded note, saying so.
+    let some = collection("EPSG:32617", &["[500000,4649776]", "[1e9,0,30]", "[500000,4649776]"]);
+    for report in reads("some.geojson", &some) {
+        assert_eq!(coded(&report), 1, "{:?}", report.messages);
+        let note = report.messages.iter().find(|m| m.loss == Some(DroppedGeometry)).unwrap();
+        assert!(note.contains("can't be given in longitude/latitude"), "{note:?}");
+    }
+    // None can: the note that points to Define Projection is coded too.
+    let none = collection("EPSG:32617", &["[1e9,0]", "[2e9,0]"]);
+    for report in reads("none.geojson", &none) {
+        assert_eq!(coded(&report), 1, "{:?}", report.messages);
+        assert!(report.messages.iter().any(|m| m.contains("Define Projection can set the right one")), "{:?}", report.messages);
+    }
+    // All place: no such notice.
+    let clean = collection("EPSG:32617", &["[500000,4649776]", "[500100,4649776]"]);
+    for report in reads("clean.geojson", &clean) {
+        assert_eq!(coded(&report), 0, "{:?}", report.messages);
+    }
+    // Web Mercator 1e9 m east converts to beyond longitude/latitude: a "may draw out of place" note, not a loss.
+    let beyond = collection("EPSG:3857", &["[1000000,6000000]", "[1e9,0]"]);
+    for report in reads("beyond.geojson", &beyond) {
+        assert_eq!(coded(&report), 0, "{:?}", report.messages);
+        assert!(report.messages.iter().any(|m| m.contains("beyond longitude/latitude")), "{:?}", report.messages);
     }
 }
 
@@ -3589,7 +3639,7 @@ fn geojson_a_kept_unplaced_feature_does_not_use_up_a_sample() {
 #[test]
 fn geojson_unreadable_feature_alone_does_not_make_the_layer_incomplete() {
     // A declared system, one feature with geometry that can't be read, and all the others
-    // placed: nothing was lost to the system, so Define Projection stays available, both ways.
+    // placed: the system's data is unchanged, so Define Projection stays available, both ways.
     let bad = r#"{"type":"Feature","properties":{},"geometry":{"type":"Nope"}}"#;
     let (ds, messages, _) = geojson_paths("unreadable.geojson", &merc_collection(&[MERC_OK, bad]));
     assert_eq!(ds.features.len(), 1);

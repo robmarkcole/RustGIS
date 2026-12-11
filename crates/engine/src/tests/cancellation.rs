@@ -3,7 +3,10 @@ use super::*;
 use rustgis_analysis::control::Control;
 
 /// Runs the sample commands under first-check cancellation or successive injected cancellations.
-pub(super) fn long_commands(boundaries: bool) {
+/// Sharded across `shards` parallel test cases (`shard` in `0..shards`) so `cargo-nextest` can
+/// run the command sweeps across all CPU cores while still asserting full list completeness.
+pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
+    assert!(shard < shards);
     // Removed however the test ends.
     struct Dir(std::path::PathBuf);
     impl Drop for Dir {
@@ -11,16 +14,27 @@ pub(super) fn long_commands(boundaries: bool) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let dir = Dir(std::env::temp_dir().join(format!("rustgis-cancel-{boundaries}-{}", std::process::id())));
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-cancel-{boundaries}-{shard}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
     std::fs::create_dir_all(&dir.0).unwrap();
     let out = |f: &str| dir.0.join(f).display().to_string();
+    // Every shard must reach `run_case` in the exact same order so `idx % shards` partitions the
+    // cases cleanly without overlap or gaps; shard-gated special blocks must never call `run_case`
+    // or `read`.
+    let case = std::cell::Cell::new(0usize);
+    let run_case = |fixture: &Session, command: &str, p: &Value, kind: Kind| {
+        let idx = case.get();
+        case.set(idx + 1);
+        if idx % shards == shard {
+            exercise(fixture, command, p, kind, &dir.0, boundaries);
+        }
+    };
     // The reads made ahead that run here, checked at the end against every one there is
     // (declared reads and table edits).
     let covered = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let read = |fixture: &Session, command: &'static str, p: &Value| {
         covered.borrow_mut().insert(command);
-        exercise(fixture, command, p, Kind::Read, &dir.0, boundaries);
+        run_case(fixture, command, p, Kind::Read);
     };
     let mut s = world();
     if boundaries {
@@ -141,7 +155,7 @@ pub(super) fn long_commands(boundaries: bool) {
         // Embeddings and STAC bands read from the network beyond their first check. Keep the
         // first-check coverage, but never run their boundary sweep or retry against the network.
         if !boundaries || !(command.starts_with("embeddings.") || matches!(*command, "stac.addBands" | "stac.addIndex")) {
-            exercise(&s, command, p, Kind::Raster, &dir.0, boundaries);
+            run_case(&s, command, p, Kind::Raster);
         }
     }
 
@@ -197,7 +211,7 @@ pub(super) fn long_commands(boundaries: bool) {
             s.run("map.terrain", &json!({"layer": dem, "block": {}})).unwrap();
         }
         let input = if *command == "offline.package" { &field } else { &s };
-        exercise(input, command, p, Kind::Export, &dir.0, boundaries);
+        run_case(input, command, p, Kind::Export);
         if block {
             s.run("map.terrain", &json!({"off": true})).unwrap();
         }
@@ -209,7 +223,7 @@ pub(super) fn long_commands(boundaries: bool) {
     linked.run("share.exportLayer", &json!({"layer": "Squares", "path": path})).unwrap();
     linked.run("layer.addData", &json!({"path": path, "name": "Linked squares", "stream": true})).unwrap();
     for file in ["streamed.shp", "streamed.kml", "streamed.kmz", "streamed.gpx"] {
-        exercise(&linked, "share.exportLayer", &json!({"layer": "Linked squares", "path": out(file)}), Kind::Export, &dir.0, boundaries);
+        run_case(&linked, "share.exportLayer", &json!({"layer": "Linked squares", "path": out(file)}), Kind::Export);
     }
 
     // Opening a field package from home keeps the rows it gave on a read of its own
@@ -239,6 +253,8 @@ pub(super) fn long_commands(boundaries: bool) {
     // so it keeps first-check coverage.
     if !boundaries {
         covered.borrow_mut().insert("edit.previewShapeConversion");
+    }
+    if !boundaries && shard == 0 {
         let mut shapes = Session::new(Project::default());
         let id = shapes.map_mut().add_dataset(rustgis_data::Dataset::new("Conversion", rustgis_data::GeometryType::Polygon, vec![]));
         shapes.active_layer = Some(id);
@@ -255,7 +271,7 @@ pub(super) fn long_commands(boundaries: bool) {
     // box. It is no read-ahead: the desktop reads it as a download, whose Cancel stops it, and
     // the command line waits for it here under the caller's progress. Network-bound, so it keeps
     // first-check coverage only.
-    if !boundaries {
+    if !boundaries && shard == 0 {
         use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
         let mut rows = Dataset::new("points", GeometryType::Point, Vec::new());
         rows.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
@@ -296,6 +312,12 @@ pub(super) fn long_commands(boundaries: bool) {
         let data = base64::engine::general_purpose::STANDARD.encode(cloud);
         read(&s, "layer.addDataBytes", &json!({"fileName": "survey.las", "data": data, "crs": "EPSG:3857"}));
     }
+    // An ASCII grid's text, read ahead as its bytes are.
+    read(
+        &s,
+        "layer.addDataText",
+        &json!({"fileName": "grid.asc", "text": "ncols 2\nnrows 1\nxllcorner 500000\nyllcorner 4500000\ncellsize 10\n1 2\n", "crs": "EPSG:32630"}),
+    );
     // Past the first few thousand features, the GeoJSON scan looks at Cancel again.
     let many: Vec<Value> = (0..4097)
         .map(|i| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0 + f64::from(i) * 1e-4, 45.0]}}))
@@ -371,6 +393,10 @@ pub(super) fn long_commands(boundaries: bool) {
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
     }
     read(&s, "table.statistics", &json!({"layer": "Cities", "field": "pop_max"}));
+    // Scoped to the view, so it marks its rows (with progress) before it tallies them.
+    read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
+    // The whole layer, with no rows to mark: it looks at Cancel as it tallies them.
+    read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name"}));
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // The topology worker evaluates the primary query before its geometric check.
     {
@@ -385,7 +411,7 @@ pub(super) fn long_commands(boundaries: bool) {
     // A Zarr point series is read on a thread of its own by the Time Series pane (#2282). It isn't
     // one of the queues above (it has no read-ahead), so it is run here: a local store, swept at
     // each of its checks in the boundary mode. It changes nothing in the project.
-    {
+    if shard == 1 % shards {
         // A store per mode: both run in one test process, and each removes its store when done.
         let (store, path) = zarr_store_over_time(if boundaries { "cancel-series-boundaries" } else { "cancel-series-first" });
         let p = json!({"path": path, "variable": "t", "lon": 1.0, "lat": 30.0});
@@ -517,6 +543,7 @@ pub(super) fn long_commands(boundaries: bool) {
         ("kriging", json!({"input": "Cities", "field": "pop_max", "pixelSize": if boundaries { 0.01 } else { 1.0 }})),
         ("tabulateArea", json!({"raster": dem, "zones": "Countries"})),
         ("checkDem", json!({"input": dem})),
+        ("flowpathCharacteristics", json!({"flowpath": "Rivers", "input": dem, "basins": "Countries"})),
         ("textureShading", json!({"input": dem})),
         ("tabulateIntersection", json!({"zones": "Countries", "classes": "Squares", "includeEmptyZones": true})),
         ("serviceArea", json!({"network": "Rivers", "facilities": "Cities", "breaks": "50", "snapDistance": 100000})),
@@ -533,7 +560,7 @@ pub(super) fn long_commands(boundaries: bool) {
         ("unsplitLine", json!({"input": "Rivers"})),
     ];
     for (tool, params) in &tools {
-        exercise(&s, tool, params, Kind::Tool, &dir.0, boundaries);
+        run_case(&s, tool, params, Kind::Tool);
     }
 
     // A layer read in place, loaded whole, converted to annotation and reloaded; one read whole

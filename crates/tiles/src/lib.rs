@@ -40,6 +40,7 @@ pub mod source;
 pub mod sourcecoop;
 pub mod sprite;
 pub mod stac;
+pub mod status;
 pub mod style;
 pub mod symbols;
 pub mod template;
@@ -47,7 +48,8 @@ pub mod usgis;
 pub mod vector_export;
 pub mod warp;
 
-pub use draw::{Drawn, Frame, PlacedTiles, Placement, draw, none_on_the_server, place, place_raster};
+pub use draw::{Drawn, Frame, PlacedTiles, Placement, draw, draw_without_status, none_on_the_server, place, place_raster, prefetch_raster};
 pub use picture::{Pace, Unfinished, lacking, pace, paced, unfinished};
 pub use source::{Kind, Spec};
+pub use status::{FetchOutcome, fetch_error};
 pub use symbols::{Collide, Label, LabelIcon};

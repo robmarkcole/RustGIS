@@ -104,7 +104,17 @@ jobs:
             org.opencontainers.image.description=The RustGIS web app (WebAssembly), served by nginx
             org.opencontainers.image.url=https://rustgis.app
 
+      - name: Sign in to the GitHub Container Registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       # The image for the runner's platform, loaded into Docker to check that it serves the app.
+      # BuildKit cache lives in GHCR (`type=registry`), not GitHub Actions cache (`type=gha`), so
+      # Docker layers don't crowd Rust caches out of the repository's 10 GB Actions cache limit.
       - name: Build for the smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -112,8 +122,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: rustgis:test
-          cache-from: type=gha,scope=web
-          cache-to: type=gha,scope=web,mode=max
+          cache-from: type=registry,ref=${{ env.WEB_IMAGE }}:buildcache
+          cache-to: ${{ env.PUBLISH == 'true' && format('type=registry,ref={0}:buildcache,mode=max', env.WEB_IMAGE) || '' }}
 
       - name: Smoke test
         run: |
@@ -133,14 +143,6 @@ jobs:
         if: failure()
         run: docker logs rustgis || true
 
-      - name: Sign in to the GitHub Container Registry
-        if: env.PUBLISH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       # Both platforms; the build stage is the smoke test's, from the builder's cache.
       - name: Publish
         if: env.PUBLISH == 'true'
@@ -152,7 +154,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          cache-from: type=gha,scope=web
+          cache-from: type=registry,ref=${{ env.WEB_IMAGE }}:buildcache
 
   cli:
     name: Command line image (${{ matrix.arch }})
@@ -191,6 +193,14 @@ jobs:
             org.opencontainers.image.description=The RustGIS command line: run commands and geoprocessing, render maps, inspect data
             org.opencontainers.image.url=https://rustgis.app
 
+      - name: Sign in to the GitHub Container Registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build for the smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -199,8 +209,8 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: rustgis-cli:test
-          cache-from: type=gha,scope=cli-${{ matrix.arch }}
-          cache-to: type=gha,scope=cli-${{ matrix.arch }},mode=max
+          cache-from: type=registry,ref=${{ env.CLI_IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: ${{ env.PUBLISH == 'true' && format('type=registry,ref={0}:buildcache-{1},mode=max', env.CLI_IMAGE, matrix.arch) || '' }}
 
       # Runs the binary as the image runs it; drawing the logo and rendering the built-in sample
       # exercise the renderer, the fonts and the embedded data.
@@ -215,14 +225,6 @@ jobs:
             && test -s /usr/share/doc/rustgis/THIRD-PARTY-LICENSES.txt'
           echo "The image runs the command line."
 
-      - name: Sign in to the GitHub Container Registry
-        if: env.PUBLISH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       # Pushed by digest only; the manifest job tags the two platforms' images together.
       - name: Publish by digest
         id: push
@@ -234,7 +236,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.CLI_IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=cli-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ env.CLI_IMAGE }}:buildcache-${{ matrix.arch }}
 
       - name: Record the digest
         if: env.PUBLISH == 'true'

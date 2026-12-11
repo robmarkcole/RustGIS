@@ -440,6 +440,7 @@ pub(crate) fn draw(pm: &mut Pixmap, req: &Request, t: &TileLayer, view: &View, f
             && let Payload::Image(img) = &*payload
         {
             paint(pm, img, *last_at);
+            rustgis_tiles::status::record_ready(&crate::tiles::spec(t));
             if let Some(side) = refused_side.filter(|_| standard && !was_standard) {
                 remember_standard(&key, side);
             }
@@ -479,6 +480,7 @@ pub(crate) fn draw(pm: &mut Pixmap, req: &Request, t: &TileLayer, view: &View, f
                         remember_standard(&key, side);
                     }
                 }
+                rustgis_tiles::status::record_ready(&crate::tiles::spec(t));
                 return nothing;
             }
             State::Pending => {

@@ -269,8 +269,8 @@ fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
     let (ds, report) = read(&bytes, "t").unwrap();
     assert!(ds.features[0].geometry.is_some());
     // Kept as the answer gives it (#2032 C2f-4b), and said: it converts beyond
-    // longitude/latitude, so it draws out of place. Nothing was lost, so a projection can still be
-    // defined.
+    // longitude/latitude, so it draws out of place. The data is unchanged, so a projection can still
+    // be defined; this note is plain, unlike one for a place that doesn't draw (`dropped.geometry`).
     assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e9, 0.0))));
     assert!(!ds.crs_incomplete);
     assert_eq!(
@@ -279,6 +279,28 @@ fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
             "one feature has coordinates that come out beyond longitude/latitude once converted from the answer's coordinate system: it may not be their coordinate system, and it may draw out of place"
         ]
     );
+}
+
+/// A place its coordinate system can't give in longitude/latitude (UTM a trillion metres east) is
+/// kept as the answer gives it and said as a `dropped.geometry` loss; an answer whose places all
+/// convert says nothing of it (#4200).
+#[test]
+fn places_the_system_cant_give_are_kept_and_a_coded_loss() {
+    let answer_of = |x: i64| {
+        answer(&[
+            message(8, &number(1, 32631)),
+            transform(false, 1.0, 0.0, 0.0),
+            feature(&[geometry(&[], &[500_000, 4_649_776])]),
+            feature(&[geometry(&[], &[x, 0])]),
+        ])
+    };
+    let (ds, report) = read(&answer_of(1_000_000_000_000), "t").unwrap();
+    assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e12, 0.0))), "kept as the answer gives it");
+    let coded: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).collect();
+    assert_eq!(coded.len(), 1, "{:?}", report.messages);
+    assert!(coded[0].contains("1 features have a place that can't be given in longitude/latitude"), "{:?}", coded[0]);
+    let (_, report) = read(&answer_of(500_100), "t").unwrap();
+    assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", report.messages);
 }
 
 #[test]
@@ -476,20 +498,39 @@ fn a_wkt_that_isnt_utf8_is_said() {
     let (_, report) = read(&bytes, "t").unwrap();
     assert_eq!(
         report.messages.first().map(|m| m.as_str()),
-        Some("the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD")
+        Some("the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD")
     );
     assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
+    // Two runs of bytes that can't be read: counted.
+    let two = b"GEOGCS[\"GCS_WGS_1984\xff\",DATUM[\"D_WGS_1984\xfe\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
+    let bytes = answer(&[message(8, &message(5, two)), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[], &[1, 2])])]);
+    let (_, report) = read(&bytes, "t").unwrap();
+    assert_eq!(
+        report.messages.first().map(|m| m.as_str()),
+        Some("the coordinate system's WKT isn't valid UTF-8: 2 characters replaced with U+FFFD")
+    );
     // On a page with no geometry, nothing is placed in the system: said, without a code.
     let rows = answer(&[message(8, &message(5, wkt)), transform(false, 1.0, 0.0, 0.0), feature(&[])]);
     let (_, report) = read(&rows, "t").unwrap();
     assert_eq!(report.messages.first().map(|m| m.loss), Some(None), "{:?}", report.messages);
-    // Unused when a code RustGIS knows names the system: nothing to say.
-    let with_code = answer(&[
-        message(8, &[number(1, 4326), message(5, wkt)].concat()),
-        transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[1, 2])]),
-    ]);
-    let (_, report) = read(&with_code, "t").unwrap();
+    // A code RustGIS knows names the system: the WKT is still read for what the code doesn't
+    // apply, so it's said with the code that placed it.
+    let with_code = |wkt: &[u8]| {
+        answer(&[
+            message(8, &[number(1, 4326), message(5, wkt)].concat()),
+            transform(false, 1.0, 0.0, 0.0),
+            feature(&[geometry(&[], &[1, 2])]),
+        ])
+    };
+    let (_, report) = read(&with_code(wkt), "t").unwrap();
+    assert_eq!(
+        report.messages.texts().collect::<Vec<_>>(),
+        ["the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
+             the layer is placed by its code, and the WKT read only for what the code doesn't apply"]
+    );
+    // The same WKT in UTF-8: nothing to say.
+    let clean = String::from_utf8_lossy(wkt).replace('\u{FFFD}', "");
+    let (_, report) = read(&with_code(clean.as_bytes()), "t").unwrap();
     assert!(report.messages.is_empty(), "{:?}", report.messages);
 }
 
@@ -523,39 +564,46 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     let not_utf8 = [b"PROJCS[\"\xff", other.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     let (_, messages) = at(&page([number(1, 27700), message(5, &not_utf8)].concat()));
     assert!(messages.iter().any(|m| m.contains("isn't valid UTF-8")), "{messages:?}");
-    // The same byte in the code's own WKT gives no other shift: the code is read, nothing to say.
+    // The same byte in the code's own WKT gives no other shift: the code is read, and what the WKT
+    // lost is said with that, as the WKT is still read for what the code doesn't apply.
+    let by_code_note = "the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
+                        the layer is placed by its code, and the WKT read only for what the code doesn't apply";
     let not_utf8 = [b"PROJCS[\"\xff", bng.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     let (p, messages) = at(&page([number(1, 27700), message(5, &not_utf8)].concat()));
     assert!((p.x - by_code.x).abs() < 1e-9 && (p.y - by_code.y).abs() < 1e-9, "{p:?} {by_code:?}");
+    assert_eq!(messages.texts().collect::<Vec<_>>(), [by_code_note]);
+    assert_eq!(messages.clone().into_vec()[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
+    // Clean WKT with the code: nothing said.
+    let (_, messages) = at(&page([number(1, 27700), message(5, bng.as_bytes())].concat()));
     assert!(messages.is_empty(), "{messages:?}");
-    // A byte that breaks the WKT: the code is read, and it's said, as the WKT might have won.
+    // A byte that breaks the WKT: the code is read, and it's said that the WKT, unread, might have
+    // placed it otherwise.
+    let broken_note = "the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
+                       with them the WKT can't be read, so the layer is placed by its code, and the WKT might have placed it otherwise";
     let broken = [b"PROJCS\xff\"", other.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     assert!(!crate::raster::wkt::parses(&String::from_utf8_lossy(&broken)));
     let (p, messages) = at(&page([number(1, 27700), message(5, &broken)].concat()));
     assert!((p.x - by_code.x).abs() < 1e-9 && (p.y - by_code.y).abs() < 1e-9, "{p:?} {by_code:?}");
-    assert_eq!(
-        messages.texts().collect::<Vec<_>>(),
-        ["the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD"]
-    );
-    // A non-EPSG Esri code: its WKT is read only for another body's system, so a byte that
-    // breaks the WKT is said, and a byte in a name is not. The WKT's shift (OSGB 1936's) is set
-    // aside for the code's, which is said.
+    assert_eq!(messages.texts().collect::<Vec<_>>(), [broken_note]);
+    // A non-EPSG Esri code: its WKT is read for another body's system and for the shift it sets
+    // aside, so a byte that breaks the WKT is said, and a byte in a name is said with the code that
+    // placed it. The WKT's shift (OSGB 1936's) is set aside for the code's, which is said.
     assert!(Crs::from_epsg(102033).is_none() && crate::filegdb::crs_of_code(102033).is_some());
     let albers = crate::filegdb::crs_of_code(102033).unwrap().transformer().unwrap().to_lonlat(xy).unwrap();
     let (p, messages) = at(&page([number(1, 102033), message(5, &broken)].concat()));
     assert!((p.x - albers.x).abs() < 1e-9 && (p.y - albers.y).abs() < 1e-9, "{p:?} {albers:?}");
-    assert_eq!(
-        messages.texts().collect::<Vec<_>>(),
-        ["the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD"]
-    );
+    assert_eq!(messages.texts().collect::<Vec<_>>(), [broken_note]);
     let (p, messages) = at(&page([number(1, 102033), message(5, &not_utf8)].concat()));
     assert!((p.x - albers.x).abs() < 1e-9 && (p.y - albers.y).abs() < 1e-9, "{p:?} {albers:?}");
     assert_eq!(
         messages,
-        [crate::loss::Note::loss(
-            crate::loss::LossCode::ApproximatedTransformation,
-            "coordinate system: the file's own shift to WGS 84 is set aside for ESRI:102033's, because ArcGIS keeps transformations apart from the system"
-        )]
+        [
+            crate::loss::Note::loss(crate::loss::LossCode::ChangedEncoding, by_code_note),
+            crate::loss::Note::loss(
+                crate::loss::LossCode::ApproximatedTransformation,
+                "coordinate system: the file's own shift to WGS 84 is set aside for ESRI:102033's, because ArcGIS keeps transformations apart from the system"
+            )
+        ]
     );
     // Without a shift, as ArcGIS writes it, nothing is said.
     let unshifted = bng.replace(",TOWGS84[446.448,-125.157,542.06,0.15,0.247,0.842,-20.489]", "");

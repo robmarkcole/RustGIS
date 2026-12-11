@@ -198,21 +198,44 @@ pub(crate) fn draw(pm: &mut Pixmap, n: &Native, t: &TileLayer, view: &View, flat
         let (x, y) = cam.to_screen(m, w, h);
         Some(((x * k) as f32, (y * k) as f32))
     };
+    let (screen_w, screen_h) = (pm.width() as f32, pm.height() as f32);
+    let on_screen = |tile: [f64; 4]| -> bool {
+        if cam.bearing == 0.0 {
+            return true;
+        }
+        let (Some(tl), Some(tr_pt), Some(br), Some(bl)) = (
+            place(Coord::new(tile[0], tile[3])),
+            place(Coord::new(tile[2], tile[3])),
+            place(Coord::new(tile[2], tile[1])),
+            place(Coord::new(tile[0], tile[1])),
+        ) else {
+            return false;
+        };
+        quad_intersects_screen([tl, tr_pt, br, bl], screen_w, screen_h)
+    };
     let opacity = t.opacity.clamp(0.0, 1.0);
     let quality = sampling(t);
     let (mut pending, mut error) = (false, None);
     let (asked, mut not_there, mut first_status) = (pictures.len(), 0, None);
+    let mut outcome = rustgis_tiles::FetchOutcome::default();
     for p in pictures {
+        let counts = on_screen(p.area);
         // A WMTS tile past the service's coverage is routine; a WMS picture (any area asked) isn't.
         let state = if matches!(n.how, How::Tiles(_)) { cache::get_tile(&p.url, Want::Image) } else { cache::get(&p.url, Want::Image) };
         match state {
             State::Ready(payload) => {
+                if counts {
+                    outcome.ready += 1;
+                }
                 if let Payload::Image(img) = &*payload {
                     paint(pm, img, p.area, p.area, opacity, quality, &place);
                 }
             }
             State::Pending => {
                 pending = true;
+                if counts {
+                    outcome.pending += 1;
+                }
                 // The nearest coarser picture here already, over this one's area (the cache's,
                 // not a copy).
                 let stand_in = stand_ins(&n.base, &n.how, &p.at)
@@ -229,13 +252,83 @@ pub(crate) fn draw(pm: &mut Pixmap, n: &Native, t: &TileLayer, view: &View, flat
             // layer's error.
             State::Failed(e) if matches!(n.how, How::Tiles(_)) && rustgis_tiles::warp::missing(&e) => {
                 not_there += 1;
+                if counts {
+                    outcome.absent += 1;
+                }
                 first_status = first_status.or_else(|| cache::http_status(&e));
             }
-            State::Failed(e) => error = Some(e),
+            State::Failed(e) if e == cache::DROPPED => {
+                if counts {
+                    outcome.pending += 1;
+                }
+                error = Some(e);
+            }
+            State::Failed(e) => {
+                if counts {
+                    outcome.failed += 1;
+                    outcome.first_error.get_or_insert_with(|| e.clone());
+                }
+                error = Some(e);
+            }
         }
     }
+    rustgis_tiles::status::record_outcome(&crate::tiles::spec(t), &outcome);
     let absent = first_status.filter(|_| not_there == asked).map(rustgis_tiles::none_on_the_server);
     Found { pending, error, absent }
+}
+
+/// Clips a polygon to the half-plane `side(p) >= 0.0` (Sutherland-Hodgman).
+fn clip_half_plane(poly: &[(f64, f64)], side: impl Fn((f64, f64)) -> f64) -> Vec<(f64, f64)> {
+    let Some(&first) = poly.first() else { return Vec::new() };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let mut prev = *poly.last().unwrap_or(&first);
+    let mut prev_d = side(prev);
+    for &curr in poly {
+        let curr_d = side(curr);
+        let prev_in = prev_d >= 0.0;
+        let curr_in = curr_d >= 0.0;
+        if prev_in != curr_in {
+            let denom = prev_d - curr_d;
+            if denom != 0.0 {
+                let t = prev_d / denom;
+                out.push((prev.0 + t * (curr.0 - prev.0), prev.1 + t * (curr.1 - prev.1)));
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    out
+}
+
+/// Whether a projected tile quad overlaps the screen rectangle `[0, width] × [0, height]` with
+/// positive area (used to exclude off-screen corner tiles on rotated views from fetch status).
+fn quad_intersects_screen(quad: [(f32, f32); 4], width: f32, height: f32) -> bool {
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return false;
+    }
+    if !quad.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+        return false;
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let poly: Vec<(f64, f64)> = quad.into_iter().map(|(x, y)| (f64::from(x), f64::from(y))).collect();
+    let poly = clip_half_plane(&poly, |(x, _)| x);
+    let poly = clip_half_plane(&poly, |(x, _)| w - x);
+    let poly = clip_half_plane(&poly, |(_, y)| y);
+    let poly = clip_half_plane(&poly, |(_, y)| h - y);
+    if poly.len() < 3 {
+        return false;
+    }
+    let Some(&first) = poly.first() else { return false };
+    let mut prev = *poly.last().unwrap_or(&first);
+    let mut twice_area = 0.0;
+    for &curr in &poly {
+        twice_area += prev.0 * curr.1 - curr.0 * prev.1;
+        prev = curr;
+    }
+    twice_area.abs() > 1e-6
 }
 
 /// A WMS layer's own tiles over `area`: at the power of two of the system's units per pixel at
@@ -410,5 +503,140 @@ mod tests {
         let fine = [m("f", 0.1)];
         let p = matrix_pictures("x/{nm}/{ncol}/{nrow}", &fine, [2_500_000.0, 1_100_000.0, 2_700_000.0, 1_300_000.0], 0.1);
         assert!(!p.is_empty() && p.len() <= MAX_PICTURES, "{}", p.len());
+    }
+
+    #[test]
+    fn quad_intersects_screen_checks_positive_area_overlap() {
+        // Wholly inside screen (both windings).
+        assert!(quad_intersects_screen([(10.0, 10.0), (50.0, 10.0), (50.0, 40.0), (10.0, 40.0)], 100.0, 100.0));
+        assert!(quad_intersects_screen([(10.0, 40.0), (50.0, 40.0), (50.0, 10.0), (10.0, 10.0)], 100.0, 100.0));
+        // Screen wholly inside tile quad.
+        assert!(quad_intersects_screen([(-50.0, -50.0), (150.0, -50.0), (150.0, 150.0), (-50.0, 150.0)], 100.0, 100.0));
+        // Rotated diamond whose AABB overlaps [0, 100]×[0, 100], but the diamond sits off-screen.
+        assert!(!quad_intersects_screen([(-20.0, -45.0), (5.0, -20.0), (-20.0, 5.0), (-45.0, -20.0)], 100.0, 100.0));
+        // Rotated diamond touching only the (0, 0) corner (zero area).
+        assert!(!quad_intersects_screen([(-10.0, -30.0), (10.0, -10.0), (-10.0, 10.0), (-30.0, -10.0)], 100.0, 100.0));
+        // Rotated diamond overlapping the (0, 0) corner with positive area.
+        assert!(quad_intersects_screen([(-10.0, -32.0), (12.0, -10.0), (-10.0, 12.0), (-32.0, -10.0)], 100.0, 100.0));
+        // Edge-touching only (zero area).
+        assert!(!quad_intersects_screen([(-10.0, 10.0), (0.0, 10.0), (0.0, 20.0), (-10.0, 20.0)], 100.0, 100.0));
+        // Degenerate / non-finite / empty screen.
+        assert!(!quad_intersects_screen([(10.0, 10.0), (50.0, 50.0), (30.0, 30.0), (20.0, 20.0)], 100.0, 100.0));
+        assert!(!quad_intersects_screen([(f32::NAN, 10.0), (50.0, 10.0), (50.0, 40.0), (10.0, 40.0)], 100.0, 100.0));
+        assert!(!quad_intersects_screen([(10.0, 10.0), (50.0, 10.0), (50.0, 40.0), (10.0, 40.0)], 0.0, 100.0));
+    }
+
+    #[test]
+    fn rotated_native_wmts_ignores_off_screen_corner_tiles_in_fetch_status() {
+        use rustgis_map::projection::Projector;
+        use rustgis_map::{Camera, TileKind};
+
+        let m =
+            Matrix { id: "m0".into(), left: 2_420_000.0, top: 1_350_000.0, cell: 1.0, tile_w: 256, tile_h: 256, cols: 5000, rows: 5000 };
+        let url = Warp { epsg: 2056, grid: Grid::Tiles(vec![m.clone()]), area: Some([5.9, 45.8, 10.5, 47.8]), systems: Vec::new() }
+            .address("https://rotated-native.test/{nm}/{ncol}/{nrow}.png");
+        let layer = TileLayer::new("RotatedWMTS", TileKind::Raster, url);
+        let native = of(&layer, 2056).expect("native LV95 WMTS");
+        let flat = Flat::Custom(Arc::new(Projector::new("EPSG:2056").expect("EPSG:2056 projector")));
+        let center = flat.forward(Coord::new(7.4474, 46.948)).expect("Bern in LV95");
+        let view = View {
+            width: 800.0,
+            height: 120.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center, res: 1.0, bearing: 45.0, pitch: 0.0 },
+            sky: false,
+        };
+
+        // Determine the tiles `draw` selects over the rotated view's AABB and hold every fetch so
+        // off-screen corner tiles can answer Ready/Pending while all on-screen tiles fail with 500.
+        let cam = view.camera;
+        let to_native = |pt: Coord| flat.inverse(pt).and_then(|ll| native.transformer.from_lonlat(ll));
+        let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let p = to_native(cam.to_map(view.width * f64::from(i) / 4.0, view.height * f64::from(j) / 4.0, view.width, view.height))
+                    .expect("grid point");
+                lo = (lo.0.min(p.x), lo.1.min(p.y));
+                hi = (hi.0.max(p.x), hi.1.max(p.y));
+            }
+        }
+        let a = to_native(cam.to_map(view.width / 2.0, view.height / 2.0, view.width, view.height)).unwrap();
+        let b = to_native(cam.to_map(view.width / 2.0 + 1.0, view.height / 2.0, view.width, view.height)).unwrap();
+        let per_px = (b.x - a.x).hypot(b.y - a.y);
+        let selected = matrix_pictures(&native.base, &[m], [lo.0, lo.1, hi.0, hi.1], per_px);
+
+        let place = |c: Coord| -> Option<(f32, f32)> {
+            let pt = native.transformer.to_lonlat(c).and_then(|ll| flat.forward(ll))?;
+            let (x, y) = cam.to_screen(pt, view.width, view.height);
+            Some((x as f32, y as f32))
+        };
+        let mut holds = Vec::with_capacity(selected.len());
+        let (mut on_screen_n, mut off_screen_n) = (0usize, 0usize);
+        for p in &selected {
+            let quad = [
+                place(Coord::new(p.area[0], p.area[3])).unwrap(),
+                place(Coord::new(p.area[2], p.area[3])).unwrap(),
+                place(Coord::new(p.area[2], p.area[1])).unwrap(),
+                place(Coord::new(p.area[0], p.area[1])).unwrap(),
+            ];
+            let visible = quad_intersects_screen(quad, 800.0, 120.0);
+            if visible {
+                on_screen_n += 1;
+            } else {
+                off_screen_n += 1;
+            }
+            holds.push((visible, crate::tiles::tests::hold_fetch(&p.url)));
+        }
+        assert!(on_screen_n > 0 && off_screen_n >= 2, "expected both on-screen ({on_screen_n}) and off-screen ({off_screen_n}) tiles");
+
+        let mut pm = Pixmap::new(800, 120).unwrap();
+        let _ = draw(&mut pm, &native, &layer, &view, &flat);
+
+        let mut tile_img = Pixmap::new(256, 256).unwrap();
+        tile_img.fill(tiny_skia::Color::from_rgba8(20, 200, 20, 255));
+        let png = tile_img.encode_png().unwrap();
+
+        // Keep one off-screen corner tile Pending, answer the other off-screen corner tiles Ready,
+        // and fail every on-screen tile with HTTP 500 (a native WMTS 4xx is a routine absence).
+        let mut held_off_screen = None;
+        for (visible, rx) in holds {
+            let done = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("tile requested");
+            if visible {
+                done(Err("http status: 500".into()));
+            } else if held_off_screen.is_none() {
+                held_off_screen = Some(done);
+            } else {
+                done(Ok(png.clone()));
+            }
+        }
+        // Let the completed fetches settle in the cache while the held off-screen tile stays Pending.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let _ = draw(&mut pm, &native, &layer, &view, &flat);
+            if crate::tiles::fetch_error(&layer).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: wait for completed tile callbacks to land in cache
+        }
+        let unit = if on_screen_n == 1 { "tile" } else { "tiles" };
+        let expected = format!("every tile in view failed: http status: 500 ({on_screen_n} {unit})");
+        assert_eq!(
+            crate::tiles::fetch_error(&layer).as_deref(),
+            Some(expected.as_str()),
+            "off-screen Ready/Pending corner tiles must neither clear nor block on-screen fetchError"
+        );
+
+        // Complete the remaining off-screen corner tile as Ready too; on-screen failure stays recorded.
+        if let Some(done) = held_off_screen {
+            done(Ok(png));
+        }
+        rustgis_tiles::cache::wait(std::time::Duration::from_secs(5));
+        let _ = draw(&mut pm, &native, &layer, &view, &flat);
+        assert_eq!(
+            crate::tiles::fetch_error(&layer).as_deref(),
+            Some(expected.as_str()),
+            "all off-screen corner tiles Ready must still keep on-screen fetchError"
+        );
+        rustgis_tiles::cache::forget(&layer.url);
     }
 }

@@ -271,7 +271,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"path": "*.rgisgpk"}"#),
         // Layer templates.
         C::new("layer.template", "Layer Template", "Data › Layer Templates", layer_template).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"template": "points"|"lines"|"polygons"|"places"|"routes"|"areas"|"observations", "name"?: string}"#),
+            .params(r#"{"template": "points"|"lines"|"polygons"|"places"|"routes"|"areas"|"observations"|"annotationPoints"|"annotationPolygons", "name"?: string}"#),
         // Tasks.
         C::new("task.new", "New Task", "Analyze › Tasks", |s, p| {
             let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Task");
@@ -606,8 +606,8 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
             super::tiles::cog_tiles_to_rasters(&mut m);
-            for notice in crate::project::label_losses::map_notices(&text, &m, true) {
-                s.notify(notice, false);
+            for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
+                s.say_read(notice);
             }
             for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
                 s.notify_loss(code, text);
@@ -769,16 +769,16 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     let layers: Vec<Layer> = if super::group_file::holds_group(&text) {
         super::group_file::layers_for_styles(s, &text)?
     } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
-        for notice in crate::project::label_losses::layer_notices(&text, &l, false) {
-            s.notify(notice, false);
+        for notice in crate::project::label_losses::layer_notices(&text, &l, false, true) {
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices([&l], []) {
             s.notify_text(notice, false);
         }
         vec![l]
     } else if let Ok(m) = serde_json::from_str::<Map>(&text) {
-        for notice in crate::project::label_losses::map_notices(&text, &m, false) {
-            s.notify(notice, false);
+        for notice in crate::project::label_losses::map_notices(&text, &m, false, true) {
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices(&m.layers, []) {
             s.notify_text(notice, false);
@@ -788,7 +788,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         // A project parse opens sources even though this import only takes their styles: held
         // within where the file came from first ([`Session::file_reach`]).
         super::connections::clear_active();
-        let project = Project::from_import_json_within(&text, None, s.file_reach(p), false);
+        let project = Project::from_import_styles_json_within(&text, None, s.file_reach(p), false);
         super::connections::restore_active(s);
         let (mut project, named) = project.map_err(|e| not_a(e, "layer file, map file or project"))?;
         named.say(s, "the style file");
@@ -1099,10 +1099,13 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
 pub(super) fn layer_template(s: &mut Session, p: &Value) -> CmdResult {
     let t = ps(p, "template").ok_or("template is required")?;
     let text = |n: &str| Field::new(n, FieldType::Text);
+    let annotation_fields = || vec![text("name"), text("notes"), text("class")];
     let (gt, title, fields) = match t {
         "points" => (GeometryType::Point, "Points", vec![text("name"), text("notes")]),
         "lines" => (GeometryType::Polyline, "Lines", vec![text("name"), text("notes")]),
         "polygons" => (GeometryType::Polygon, "Polygons", vec![text("name"), text("notes")]),
+        "annotationPoints" => (GeometryType::Point, "Annotations", annotation_fields()),
+        "annotationPolygons" => (GeometryType::Polygon, "Annotations", annotation_fields()),
         "places" => {
             (GeometryType::Point, "Places", vec![text("name"), text("category"), text("address"), Field::new("rating", FieldType::Double)])
         }

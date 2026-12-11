@@ -644,6 +644,8 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
 /// for reading), its bytes recorded as a source input.
 fn read_one_cpg(cpg: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
+    // Opened by path: checked under the thread's open guard first (#4005).
+    crate::open_guard::check(cpg)?;
     let Some(file) = open_regular_file(cpg)? else { return Ok(None) };
     crate::provenance::opened(cpg, &file);
     let mut bytes = Vec::new();

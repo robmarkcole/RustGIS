@@ -28,6 +28,22 @@ impl Guard {
         let bound = bound.iter().filter_map(|path| std::path::absolute(path).ok()).collect();
         Self { roots: roots.into(), bound, yourself: yourself.into() }
     }
+
+    /// Whether `path` (absolute) is one of its files, or is in the same folder as one and named
+    /// after it, in any case: its name, or its stem and a dot (a raster's sidecars, a Shapefile's
+    /// other parts). Those are opened under the spelling their reader makes, which needn't be the
+    /// one bound, and may be made after the admission: they are checked as the file is.
+    fn binds(&self, path: &Path) -> bool {
+        let folded = |name: &std::ffi::OsStr| name.to_string_lossy().chars().flat_map(char::to_lowercase).collect::<String>();
+        self.bound.iter().any(|bound| {
+            bound.as_path() == path
+                || (bound.parent() == path.parent()
+                    && path.file_name().zip(bound.file_name()).zip(bound.file_stem()).is_some_and(|((name, own), stem)| {
+                        let name = folded(name);
+                        name == folded(own) || name.starts_with(&format!("{}.", folded(stem)))
+                    }))
+        })
+    }
 }
 
 thread_local! { static GUARD: RefCell<Option<Guard>> = const { RefCell::new(None) }; }
@@ -50,14 +66,15 @@ pub fn with_guard<T>(guard: Option<Guard>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Refuses `path` when this thread's run has a guard, the path is one of the files it binds, and
-/// it is in, or links into, one of its folders, or can't be resolved to tell (a dangling link, a
-/// folder that can't be read). Without a guard, and for any other file, every path passes.
+/// Refuses `path` when this thread's run has a guard, the path is one of the files it binds (or is
+/// named after one, beside it: [`Guard::binds`]), and it is in, or links into, one of its folders,
+/// or can't be resolved to tell (a dangling link, a folder that can't be read). Without a guard,
+/// and for any other file, every path passes.
 pub fn check(path: &Path) -> std::io::Result<()> {
     GUARD.with(|g| {
         let g = g.borrow();
         let Some(guard) = g.as_ref() else { return Ok(()) };
-        if std::path::absolute(path).is_ok_and(|absolute| !guard.bound.contains(&absolute)) {
+        if std::path::absolute(path).is_ok_and(|absolute| !guard.binds(&absolute)) {
             return Ok(());
         }
         match in_root(path, &guard.roots) {
@@ -400,5 +417,143 @@ mod tests {
         with_guard(Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&through), YOURSELF)), || {
             assert_eq!(check(&through).unwrap_err().to_string(), protected_text(&through));
         });
+    }
+
+    /// A file in the same folder as one the guard binds, named after it (its stem and a dot, in
+    /// any case), is checked as well: a companion read under another spelling than the one bound,
+    /// or made after the admission. It only adds checks: a file bound exactly is still refused,
+    /// whatever its name, and one not named after a bound file still passes.
+    #[test]
+    fn a_guard_checks_the_files_named_after_one_it_binds() {
+        let (_dir, protected, ordinary) = folders("named").unwrap();
+        let main = ordinary.join("DEM.tif");
+        let bare = protected.join("settings");
+        // A path with no name of its own is still checked as it was bound.
+        let up = protected.join("up").join("..");
+        let guard = Guard::new(vec![protected.clone()], &[main.clone(), bare.clone(), up.clone()], YOURSELF);
+        let companions = ["DEM.tif.aux.xml", "dem.tfw", "Dem.prj", "dem.QML", "dem.tif"];
+        let strangers = ["DEMx.tif", "other.tif", "DE.tif", "DEM"];
+        // Not in a protected folder: they all open.
+        std::fs::write(ordinary.join("dem.prj"), "GEOGCS").unwrap();
+        with_guard(Some(guard.clone()), || {
+            for name in companions.iter().chain(&strangers) {
+                assert!(check(&ordinary.join(name)).is_ok(), "{name}");
+            }
+            assert_eq!(crate::provenance::read_to_string(ordinary.join("dem.prj")).unwrap(), "GEOGCS");
+            assert_eq!(check(&bare).unwrap_err().to_string(), protected_text(&bare));
+            assert_eq!(check(&up).unwrap_err().to_string(), protected_text(&up));
+        });
+        swap(&ordinary, &protected).unwrap();
+        with_guard(Some(guard), || {
+            assert_eq!(check(&main).unwrap_err().to_string(), protected_text(&main));
+            for name in companions {
+                let path = ordinary.join(name);
+                assert_eq!(check(&path).unwrap_err().to_string(), protected_text(&path), "{name}");
+            }
+            for name in strangers {
+                assert!(check(&ordinary.join(name)).is_ok(), "{name}");
+            }
+            // In another folder, a file of the same name isn't the bound one's.
+            assert!(check(&ordinary.join("sub").join("dem.prj")).is_ok());
+            assert_eq!(check(&bare).unwrap_err().to_string(), protected_text(&bare));
+            assert_eq!(check(&up).unwrap_err().to_string(), protected_text(&up));
+        });
+    }
+
+    /// A raster's sidecars, made after the admission or read under the raster's spelling rather
+    /// than the one bound, are refused once its folder is swapped for a link into a protected
+    /// folder: nothing of them is read.
+    #[test]
+    fn a_rasters_sidecars_are_checked_under_its_guard() {
+        let (_dir, protected, ordinary) = folders("sidecars").unwrap();
+        let main = ordinary.join("DEM.tif");
+        let pam = r#"<PAMDataset><PAMRasterBand band="1"><Description>kept</Description></PAMRasterBand></PAMDataset>"#;
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("DEM.tif.aux.xml"), pam).unwrap();
+            std::fs::write(dir.join("DEM.tfw"), "1\n0\n0\n-1\n0\n2\n").unwrap();
+            std::fs::write(dir.join("DEM.prj"), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        }
+        let described = |pam: Option<crate::raster::pam::Pam>| pam.is_some_and(|p| p.bands.iter().any(|b| b.description.is_some()));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard.clone()), || {
+            assert!(described(crate::raster::pam::read(&main)));
+            assert!(matches!(crate::raster::world::beside(&main), Some((_, Ok(_)))));
+            assert!(crate::raster::read_prj_file(&ordinary.join("DEM.prj")).is_some());
+        });
+        swap(&ordinary, &protected).unwrap();
+        with_guard(Some(guard), || {
+            assert!(!described(crate::raster::pam::read(&main)));
+            let Some((tfw, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
+            assert!(why.contains(&protected_text(&tfw)), "{why}");
+            assert_eq!(crate::raster::read_prj_file(&ordinary.join("DEM.prj")), None);
+        });
+    }
+
+    /// A Shapefile's other parts are checked as its `.shp` is: read in place, its `.dbf` (opened
+    /// first) is refused once its folder is swapped, and so is its `.cpg`, which is read as it
+    /// is, not through the readers that check.
+    #[test]
+    fn a_shapefiles_parts_are_checked_under_its_guard() {
+        let (_dir, protected, ordinary) = folders("parts").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        for dir in [&ordinary, &protected] {
+            crate::io::write_path(&roads, &dir.join("roads.shp")).unwrap();
+            std::fs::write(dir.join("roads.cpg"), "UTF-8").unwrap();
+        }
+        let shp = ordinary.join("roads.shp");
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&shp), YOURSELF);
+        let cpg = ordinary.join("roads.cpg");
+        let mut notes = crate::loss::Notes::default();
+        with_guard(Some(guard.clone()), || {
+            assert_eq!(crate::dbf::read_cpg_at(Some(&cpg), 0, &mut notes).unwrap().as_deref(), Some(&b"UTF-8"[..]));
+            assert!(crate::source::shp::ShpSource::open_path(&shp, "roads").is_ok());
+        });
+        swap(&ordinary, &protected).unwrap();
+        with_guard(Some(guard), || {
+            assert_eq!(crate::dbf::read_cpg_at(Some(&cpg), 0, &mut notes).unwrap(), None);
+            let opened = crate::source::shp::ShpSource::open_path(&shp, "roads").err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(opened.contains(&protected_text(&ordinary.join("roads.dbf"))), "{opened}");
+        });
+    }
+
+    /// A picture's own file, linked into a protected folder, isn't opened to tell whether its
+    /// world file places it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pictures_placement_checks_the_picture() {
+        let (_dir, protected, ordinary) = folders("picture").unwrap();
+        image::RgbImage::new(2, 2).save(protected.join("map.png")).unwrap();
+        image::RgbImage::new(2, 2).save(ordinary.join("plain.png")).unwrap();
+        let (linked, plain) = (ordinary.join("map.png"), ordinary.join("plain.png"));
+        std::os::unix::fs::symlink(protected.join("map.png"), &linked).unwrap();
+        for name in ["map", "plain"] {
+            std::fs::write(ordinary.join(format!("{name}.pgw")), "0.1\n0\n0\n-0.1\n10\n10\n").unwrap();
+            std::fs::write(ordinary.join(format!("{name}.prj")), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        }
+        with_guard(Some(Guard::new(vec![protected.clone()], &[linked.clone(), plain.clone()], YOURSELF)), || {
+            assert!(crate::raster::world::places(&plain));
+            assert!(!crate::raster::world::places(&linked));
+        });
+    }
+
+    /// A Shapefile read in place checks its `.dbf` under the guard it was opened under at each
+    /// later read, as it does its `.shp`: one linked into a protected folder after is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_shapefile_read_in_place_checks_its_dbf_again_at_each_later_read() {
+        let (_dir, protected, ordinary) = folders("dbf-later").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        for dir in [&ordinary, &protected] {
+            crate::io::write_path(&roads, &dir.join("roads.shp")).unwrap();
+        }
+        let (shp, dbf) = (ordinary.join("roads.shp"), ordinary.join("roads.dbf"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&shp), YOURSELF);
+        let source = with_guard(Some(guard), || crate::source::shp::ShpSource::open_path(&shp, "roads").unwrap());
+        std::fs::remove_file(&dbf).unwrap();
+        std::os::unix::fs::symlink(protected.join("roads.dbf"), &dbf).unwrap();
+        let read = crate::source::FeatureSource::read(&source, &crate::source::Request::all()).err().map(|e| e.to_string());
+        assert!(read.as_deref().is_some_and(|read| read.contains(&protected_text(&dbf))), "{read:?}");
     }
 }

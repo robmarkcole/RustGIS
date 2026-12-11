@@ -28,10 +28,15 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request replaces its earlier run. Runs on main, by hand and for releases
-# are never cancelled: a merge landing mid-build must not stop the wheels being built.
+# A new push to a pull request replaces its earlier run. Runs on main coalesce (1 running + 1
+# pending; an older queued run is dropped when a newer commit lands, without cancelling the
+# in-progress run) instead of stacking parallel multi-platform builds. Release and manual runs
+# keep their own group so a release is never blocked or cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)
+    || (github.event_name == 'push' && github.ref)
+    || format('{0}-{1}', github.event_name, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -43,22 +48,56 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.os.outputs.os }}
+      pr_fast: ${{ steps.scope.outputs.pr_fast }}
+      run_sdist: ${{ steps.scope.outputs.run_sdist }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
+          filter: blob:none
           sparse-checkout: .github/scripts
+          persist-credentials: false
       - id: os
         env:
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: echo "os=$(.github/scripts/platforms.sh)" >> "$GITHUB_OUTPUT"
+      - id: scope
+        name: Check if Python packaging files changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          pr_fast=false
+          if [ "$EVENT" = pull_request ] && ! jq -e 'any(.[]; . == "ci:macos" or . == "ci:windows" or . == "ci:full")' <<<"${LABELS:-[]}" >/dev/null; then
+            base="origin/${BASE_REF:-main}"
+            if fork_point="$(git merge-base HEAD "$base" 2>/dev/null)"; then
+              changed_file="$(mktemp)"
+              trap 'rm -f "$changed_file"' EXIT
+              if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
+                if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
+                  pr_fast=true
+                fi
+              fi
+            fi
+          fi
+          run_sdist=true
+          if [ "$pr_fast" = true ]; then
+            run_sdist=false
+          fi
+          echo "pr_fast=$pr_fast" >> "$GITHUB_OUTPUT"
+          echo "run_sdist=$run_sdist" >> "$GITHUB_OUTPUT"
+          echo "Python scope: pr_fast=$pr_fast run_sdist=$run_sdist"
 
   test:
     needs: plan
     uses: ./.github/workflows/test-python.yml
     with:
       os: ${{ needs.plan.outputs.os }}
+      pr-fast: ${{ needs.plan.outputs.pr_fast == 'true' }}
 
   wheels:
     name: Wheels (${{ matrix.platform.name }})
@@ -99,10 +138,13 @@ jobs:
           name: wheels-${{ matrix.platform.name }}
           path: apps/rustgis-python/dist
 
-  # On every change too: the sdist carries the workspace crates it builds from, and a missing
-  # one would otherwise only show at release time.
+  # On main, releases, manual runs, and PRs touching Python packaging or manifests: the sdist
+  # carries the workspace crates it builds from, and a missing one would otherwise only show at
+  # release time.
   sdist:
     name: Source distribution
+    needs: plan
+    if: needs.plan.outputs.run_sdist == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -125,6 +167,10 @@ jobs:
           python-version: "3.14"
       - name: Build and test from the sdist alone
         shell: bash
+        env:
+          # Reuse the workspace target dir so Swatinem/rust-cache's compiled dependencies aren't
+          # thrown away when pip unpacks the sdist into /tmp.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           mkdir -p /tmp/sdist-check
           cp apps/rustgis-python/dist/*.tar.gz apps/rustgis-python/tests/test_session.py /tmp/sdist-check/
