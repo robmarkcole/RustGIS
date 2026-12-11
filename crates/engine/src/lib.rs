@@ -509,6 +509,18 @@ pub(crate) fn listed(v: &[String]) -> String {
     if more > 0 { format!("{shown}; and {more} more") } else { shown }
 }
 
+/// [`listed`] of entries that are each translated.
+pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::NoticeText {
+    use notice_text::NoticeText;
+    let more = v.len().saturating_sub(10);
+    let shown = v
+        .into_iter()
+        .take(10)
+        .reduce(|first, next| NoticeText::format("{first}; {next}", [("first", first), ("next", next)]))
+        .unwrap_or_else(|| String::new().into());
+    if more > 0 { NoticeText::format("{list}; and {more} more", [("list", shown), ("more", more.to_string().into())]) } else { shown }
+}
+
 /// Layer names for a notice: the first [`NAMES_SAID`], each clipped, and how many more.
 fn names_said(names: &[String]) -> String {
     let shown: Vec<String> = names.iter().take(NAMES_SAID).map(|n| clip(n, 80)).collect();
@@ -4097,33 +4109,42 @@ impl Session {
                         self.unplaced_checked.insert(l.instance_id(), (rev, crs, count.clone()));
                     }
                 }
-                let named = format!("map '{}', layer '{}'", map.name, l.name);
+                use notice_text::NoticeText;
+                let named = [("map", map.name.clone().into()), ("layer", l.name.clone().into())];
                 match count {
                     Ok(0) => {}
                     Ok(n) => {
                         features += n;
-                        partly.push(format!("{named} ({n})"));
+                        let [map, layer] = named;
+                        partly.push(NoticeText::format(
+                            "map '{map}', layer '{layer}' ({count})",
+                            [map, layer, ("count", n.to_string().into())],
+                        ));
                     }
-                    Err(e) => undrawn.push(format!("{named}: {e}")),
+                    Err(e) => {
+                        let [map, layer] = named;
+                        undrawn
+                            .push(NoticeText::format("map '{map}', layer '{layer}': {error}", [map, layer, ("error", e.clone().into())]));
+                    }
                 }
             }
         }
         // Layers gone are forgotten, so the map stays as small as the project.
         self.unplaced_checked.retain(|id, _| seen.contains(id));
+        use notice_text::NoticeText;
         if features > 0 {
-            let text = format!(
-                "{features} feature(s) have a place that can't be given in longitude/latitude: the map and the globe draw them without it, and labels' lines, block diagrams and terrain water leave them out ({})",
-                listed(&partly)
+            let text = NoticeText::format(
+                "{features} feature(s) have a place that can't be given in longitude/latitude: the map and the globe draw them without it, and labels' lines, block diagrams and terrain water leave them out ({layers})",
+                [("features", features.to_string().into()), ("layers", listed_text(partly))],
             );
-            self.notice(text, rustgis_data::diagnostics::Severity::Warning);
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text);
         }
         if !undrawn.is_empty() {
-            let text = format!(
-                "{} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {}",
-                undrawn.len(),
-                listed(&undrawn)
+            let text = NoticeText::format(
+                "{count} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {layers}",
+                [("count", undrawn.len().to_string().into()), ("layers", listed_text(undrawn))],
             );
-            self.notice(text, rustgis_data::diagnostics::Severity::Warning);
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text);
         }
     }
 

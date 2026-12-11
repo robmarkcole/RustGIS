@@ -3940,6 +3940,14 @@ impl Map {
         self.layers.iter().position(|l| l.id == id)
     }
 
+    /// Installs the raster reads that have landed. A copy of this map shares each read under way,
+    /// so one it installed while drawing is there to take.
+    pub fn take_landed_rasters(&mut self) {
+        for raster in self.layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
+            raster.poll_reload();
+        }
+    }
+
     /// Takes the projected geometry caches a copy of this map filled (see
     /// [`Layer::adopt_cache`]), layer by layer.
     pub fn adopt_caches(&mut self, other: &Map) {
