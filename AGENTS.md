@@ -223,8 +223,14 @@ or `ci:full` for every platform and the release build. Label-triggered runs star
 immediately; label-gated build jobs in `ci.yml` start from the next push.
 
 ## Review comments
-- Fix in the pull request what a review finds wrong: bugs, crash paths, silent data loss, a broken
-  rule from this file.
+- Fix in the pull request what a review shows wrong with a failing test or a trace through the
+  code: bugs, crash paths, silent data loss, a broken rule from this file. From the fourth reviewed
+  commit (one that has received a review), push again only for a finding that breaks Never crash,
+  Never silent or security, or produces wrong results, in realistic use; give any other bug a
+  follow-up issue linked in its thread, and send suggested new behaviour to an issue.
+- When fixes to one change keep drawing findings about themselves, that is churn: stop patching,
+  narrow the change or refuse the case with a notice (even from the fourth reviewed commit), and
+  say so in the pull request.
 - A quality point (style, naming, wording, a refactor, an extra test for code that works) may
   wait for the **release quality pass**, where maintainers handle them together before each
   release. Reply that it's left for the release quality pass, end the reply with
