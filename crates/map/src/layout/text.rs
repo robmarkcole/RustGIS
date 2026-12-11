@@ -473,8 +473,8 @@ pub(super) fn de_line_spacing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<
     })
 }
 
-/// A legend's text size until it is set (#2581), in points: its layers' names and classes'
-/// labels, as legends have always drawn them.
+/// A legend's text size until it is set (#2581), in points: its layers' names, as legends have
+/// always drawn them. Its classes' labels and subtitle are drawn at 17/18 of it (#4210).
 pub const LEGEND_TEXT_PT: f64 = 9.0;
 /// A scale bar's labels' size until it is set (#2581), in points, as scale bars have always
 /// drawn them.

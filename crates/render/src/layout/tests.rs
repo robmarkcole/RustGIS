@@ -30,6 +30,9 @@ thread_local! {
     /// While a test counts them (`Some`): the column counts [`measure`] laid a legend's rows
     /// into on this thread, in turn.
     pub(super) static LAYOUTS_MEASURED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    /// While a test collects them (`Some`): each line of text a legend drew in ink on this
+    /// thread, with its size in pixels, as [`legend_line`] was given them.
+    pub(super) static LINES_DRAWN: std::cell::RefCell<Option<Vec<(String, f32)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `rows` at 1:`scale`, measured at `size` times the default as the drawing measures them
