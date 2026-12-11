@@ -778,6 +778,8 @@ impl Reader {
             fields.iter().cloned().chain(self.keys.iter().map(|k| Field::new(k.clone(), FieldType::Text))).collect();
         let mut keys: Vec<(String, String)> = Vec::new();
         let mut renamed: Vec<(String, String)> = Vec::new();
+        // A fixed column can stand in for only one source field, even when two have equal values.
+        let mut represented = vec![false; fixed_fields];
         for k in &self.keys {
             let Some(i) = fields.iter().position(|f| f.name.eq_ignore_ascii_case(k)) else {
                 keys.push((k.clone(), k.clone()));
@@ -797,7 +799,12 @@ impl Reader {
                     None => i != 4 && v.is_empty(),
                 })
             };
-            if (i != 1 || k == "description") && self.rows.iter().all(repeats) {
+            if (i != 1 || k == "description")
+                && self.rows.iter().all(repeats)
+                && let Some(slot) = represented.get_mut(i)
+                && !*slot
+            {
+                *slot = true;
                 continue;
             }
             let column = crate::io::free_column_name(&taken, k);
@@ -1589,6 +1596,41 @@ mod tests {
         // Without a clash, nothing is said.
         let layers = read("trip.kml", DOC.as_bytes()).unwrap();
         assert!(layers[0].report.messages.iter().all(|m| !m.contains("renamed")), "{:?}", layers[0].report.messages);
+    }
+
+    #[test]
+    fn equal_name_fields_keep_separate_columns_on_a_kml_round_trip() {
+        let mut ds =
+            Dataset::new("places", GeometryType::Point, vec![Field::new("NAME", FieldType::Text), Field::new("name", FieldType::Text)]);
+        ds.push_next(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("Port".into()), Value::Text("Port".into())]);
+        let kml = crate::interop::to_kml(&ds, crate::io::name_field(&ds)).unwrap();
+        let layers = read("places.kml", kml.as_bytes()).unwrap();
+        let back = &layers[0].dataset;
+        for field in ["name", "name_1"] {
+            let index = back.fields.iter().position(|f| f.name == field).expect(field);
+            assert_eq!(back.value(0, index), &Value::Text("Port".into()));
+        }
+        assert!(layers[0].report.messages.iter().any(|m| m.contains("'name' → 'name_1'")));
+    }
+
+    #[test]
+    fn three_equal_name_fields_keep_separate_columns_on_a_kml_round_trip() {
+        let mut ds = Dataset::new(
+            "places",
+            GeometryType::Point,
+            vec![Field::new("NAME", FieldType::Text), Field::new("name", FieldType::Text), Field::new("Name", FieldType::Text)],
+        );
+        ds.push_next(
+            Some(Geometry::Point(Coord::new(0.0, 0.0))),
+            vec![Value::Text("Port".into()), Value::Text("Port".into()), Value::Text("Port".into())],
+        );
+        let kml = crate::interop::to_kml(&ds, crate::io::name_field(&ds)).unwrap();
+        let layers = read("places.kml", kml.as_bytes()).unwrap();
+        let back = &layers[0].dataset;
+        for field in ["name", "name_1", "Name_2"] {
+            let index = back.fields.iter().position(|f| f.name == field).expect(field);
+            assert_eq!(back.value(0, index), &Value::Text("Port".into()));
+        }
     }
 
     #[test]
