@@ -96,6 +96,7 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod label_convert_sites;
 mod label_keys;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;

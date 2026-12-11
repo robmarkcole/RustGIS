@@ -2905,7 +2905,12 @@ fn a_moved_label_the_layers_system_cant_hold_is_said() {
         let mark = s.notice_mark();
         let made = s.run("labels.convert", &json!({"layer": "Wells"})).unwrap();
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices.iter().any(|n| n.contains("can't be placed in")), said, "{to:?}: {notices:?}");
+        assert_eq!(notices.iter().any(|n| n.contains("whose place can't be given in")), said, "{to:?}: {notices:?}");
+        let lost = s
+            .notices_since(mark)
+            .iter()
+            .any(|n| n.text.contains("whose place can't be given in") && n.loss == Some(rustgis_data::loss::LossCode::ChangedPosition));
+        assert_eq!(lost, said, "a loss exactly when said");
         let a = s.map().layer(made["layer"].as_u64().unwrap() as u32).unwrap();
         assert_eq!(a.dataset.coord_crs(), polar);
         if said {

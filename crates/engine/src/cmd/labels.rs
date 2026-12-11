@@ -89,10 +89,38 @@ pub(super) fn background_change(v: &Value) -> Result<BackgroundChange, String> {
     }))
 }
 
+/// Labels are placed as the map shows them, which a tilted view can't be converted from.
+fn refused_tilted(s: &Session) -> bool {
+    s.map().camera.pitch != 0.0 && !s.map().label_display.paused
+}
+
+/// What drawing the frame that places labels holds at its peak, a feature and a vertex (measured
+/// with polygons, the dearest, debug), and what is drawn on any computer.
+const PLACE_FEATURE_BYTES: usize = 1200;
+const PLACE_VERTEX_BYTES: usize = 24;
+const PLACE_FLOOR: usize = 128 << 20;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the frame placing layer `l`'s labels would hold more than there is memory for.
+fn too_many_to_place(s: &Session, l: &rustgis_map::Layer) -> bool {
+    let limit = rustgis_data::memory::planned(PLACE_FLOOR, usize::MAX, 1);
+    #[cfg(test)]
+    let limit = PLACE_LIMIT.get().unwrap_or(limit);
+    let others = s.map().layers.iter().filter(|o| o.id != l.id && o.visible && o.raster.is_none());
+    let drawn = others.chain([l]).flat_map(|o| o.dataset.features.rows());
+    let bytes = drawn.map(|f| PLACE_FEATURE_BYTES + f.geometry().map_or(0, |g| g.coord_count()) * PLACE_VERTEX_BYTES);
+    bytes.fold(0, usize::saturating_add) > limit
+}
+
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let layer = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
-    // With no labels the command can report that immediately.
-    let work = has_label_text(layer, s.map().scale()).then(|| super::whole::ahead(s, p, ctx.name)).flatten();
+    // With no labels, or a view it refuses, the command can report that immediately.
+    let reads = has_label_text(layer, s.map().scale()) && !refused_tilted(s);
+    let work = reads.then(|| super::whole::ahead(s, p, ctx.name)).flatten();
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
 
@@ -1120,22 +1148,111 @@ pub(crate) fn has_label_text(l: &rustgis_map::Layer, scale: f64) -> bool {
     })
 }
 
-/// Converts a layer's labels into an annotation layer: one point per label, at the label point,
-/// carrying the label text and drawn with the same text symbol. Each class labelling a feature
+/// A label as the map placed it: its middle in longitude/latitude, and its angle in degrees
+/// clockwise when it was turned.
+struct Site {
+    /// `None` on its feature's label point, which is then kept exactly, not read back from pixels.
+    at: Option<Coord>,
+    angle: Option<f32>,
+}
+
+/// Where the map, as it stands and in a view the size of the command's, puts each of layer `l`'s
+/// labels, by feature id and class: drawn off screen on a copy of the map holding `l` (the whole
+/// of a layer read in place), its labels on. A repeated label gives the one at its line's middle.
+fn placed_sites(s: &Session, l: &rustgis_map::Layer) -> Result<std::collections::HashMap<(u64, usize), Site>, String> {
+    let mut map = s.map().detached();
+    let copy = map.layer_mut(l.id).ok_or("no such layer")?;
+    *copy = l.clone();
+    copy.labels.enabled = true;
+    // Nothing drawn here may be fetched, the command declaring no network of its own: no tiles
+    // (their labels are placed after every layer's) or rasters (no labels), and the other layers
+    // as the map holds them, not read again.
+    map.tiles.clear();
+    // Nor terrain: water's shore heights are read from its tiles, and it places no label.
+    map.view.terrain = None;
+    for other in map.layers.iter_mut().filter(|o| o.id != l.id) {
+        other.source = None;
+        other.visible &= other.raster.is_none();
+    }
+    // A lock holding none of the layer's labels (taken with them off or out of view) would place none.
+    if map.label_lock.as_ref().is_some_and(|lock| lock.iter().all(|(k, _)| k.0 != l.id)) {
+        map.label_lock = None;
+        map.label_lock_line_anchors.clear();
+        map.label_display.locked = false;
+    }
+    let (width, height) = s.view_size;
+    let camera = map.camera;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).ok_or("the labels couldn't be placed; try again")?;
+    let globe = map.projection.is_globe().then(|| rustgis_map::Globe::new(&camera, width, height));
+    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
+    let keyed: std::collections::HashSet<u64> = frame.keyed_labels().filter(|(k, _)| k.0 == l.id).map(|(k, _)| k.1).collect();
+    // The label points of the features the view labelled, found in one pass.
+    let own: std::collections::HashMap<u64, Coord> = l
+        .dataset
+        .features
+        .rows()
+        .filter(|f| keyed.contains(&f.id()))
+        .filter_map(|f| Some((f.id(), f.geometry()?.label_point()?)))
+        .collect();
+    let on_screen = |lonlat: Coord| match &globe {
+        Some(globe) => globe.forward(lonlat),
+        None => map.to_map(lonlat).map(|m| camera.to_screen(m, width, height)),
+    };
+    // A label's angle is the screen's; the map's turns with it. The globe's is drawn as it is.
+    let turn = if globe.is_some() { 0.0 } else { camera.bearing as f32 };
+    Ok(frame
+        .keyed_labels()
+        .filter(|(k, _)| k.0 == l.id && k.3 == 0)
+        .filter_map(|(k, label)| {
+            // A curved one by its middle: between its two middle characters when even.
+            let n = label.glyphs.len();
+            let (x, y, angle) = match (label.glyphs.get(n.saturating_sub(1) / 2), label.glyphs.get(n / 2)) {
+                (Some(a), Some(b)) => (label.x + (a.dx + b.dx) / 2.0, label.y + (a.dy + b.dy) / 2.0, Some(b.angle)),
+                _ => (label.center_x(), label.y, label.angle),
+            };
+            let (x, y) = (f64::from(x), f64::from(y));
+            let at = match &globe {
+                Some(globe) => globe.inverse(x, y),
+                None => map.to_lonlat(camera.to_map(x, y, width, height)),
+            };
+            // One whose middle is off the world (past the globe's edge) isn't a placed one.
+            let at = at.filter(|c| c.is_finite())?;
+            let there = own.get(&k.1).and_then(|c| to.point(*c)).and_then(on_screen);
+            let at = there.is_none_or(|(a, b)| (a - x).abs() > 0.5 || (b - y).abs() > 0.5).then_some(at);
+            Some(((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)) }))
+        })
+        .collect())
+}
+
+/// Converts a layer's labels into an annotation layer: one point per label, where the map places
+/// it in the view (at the label point when it isn't placed there, and along lines), carrying
+/// the label text and drawn with the same text symbol. Each class labelling a feature
 /// gives it a point (a hidden class none); with classes besides Default, a CLASS field keeps
 /// which, and the annotation has the same classes, each picking its points by it. The layer's
 /// own labels turn off. A layer read in place converts all of its source's features, not just
 /// those of the view, and says the rows it couldn't read; it stays read in place. The app reads
 /// them ahead on a thread of its own, as for Load All Features, whatever asks for the conversion
 /// there; a script or the command line reads them where the command runs. The conversion itself
-/// runs on the app's thread: it adds the annotation layer and turns the layer's labels off in one
-/// undoable step, a pass over features already in memory.
+/// runs on the app's thread, as it adds the annotation layer and turns the layer's labels off in
+/// one undoable step.
+///
+/// It places the labels first, drawing one frame of the map's vector layers on a copy (no rasters,
+/// tiles or terrain), at the command's view size and with the layer's labels on, unless they hold
+/// more than there is memory to draw, when each label is left at its feature's label point. That
+/// stays on the app's thread too: the points have to match the map the undoable step changes. Its
+/// cost grows with all those layers, not only this one (some 75 ms for 20,000 points, debug), and
+/// it has no Cancel within it.
 fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let scale = s.map().scale();
     // Refused before a layer read in place is read whole for nothing.
     if !has_label_text(s.map().layer(id).ok_or("no such layer")?, scale) {
         return Err("the layer has no label field".into());
+    }
+    let paused = s.map().label_display.paused;
+    if refused_tilted(s) {
+        return Err("the view is tilted; look straight down to convert labels, as they're placed as the map shows them".into());
     }
     // Its features, all of them: a copy of a layer read in place holds those of its whole source.
     let whole = if s.map().layer(id).ok_or("no such layer")?.is_streamed() {
@@ -1166,6 +1283,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         return Err("the layer has no label field".into());
     }
     let classes = !l.labels.classes.is_empty();
+    // Not placed paused, or with more to draw than there is memory for: then at label points.
+    let too_many = !paused && too_many_to_place(s, l);
+    let placing = !paused && !too_many;
+    let sites = if placing { placed_sites(s, l)? } else { Default::default() };
+    // Labels the view didn't place, left at their feature's label point.
+    let mut not_placed = 0usize;
     let rows = l.visible_rows();
     let matcher = LabelMatcher::new(&l.labels, &l.dataset, Some(scale));
     let mut out_fields = vec![Field::new("TEXT", FieldType::Text)];
@@ -1176,7 +1299,9 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     // draw by, when a class has them.
     let kept = |pick: fn(&rustgis_map::label_by::LabelBy) -> bool| l.labels.in_order().any(|c| c.visible && pick(&c.by));
     let (by_size, by_color) = (kept(|b| b.size.is_some()), kept(|b| b.color.is_some()));
-    let by_angle = l.labels.in_order().any(|c| c.visible && c.by.angle.is_some() && !(only_lines && c.placement.along_line()));
+    let along_only: Vec<bool> = l.labels.in_order().map(|c| only_lines && c.placement.along_line()).collect();
+    let by_angle = l.labels.in_order().zip(&along_only).any(|(c, along)| c.visible && c.by.angle.is_some() && !along)
+        || sites.iter().any(|((_, i), site)| site.angle.is_some() && along_only.get(*i) == Some(&false));
     // Texts cut to their most characters, said once.
     let mut cut = 0usize;
     // Labels along lines made upright points on them (not those moved by hand), and of them those
@@ -1289,9 +1414,17 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             // One that can't be placed in the layer's own system stays at its label point, and
             // isn't moved in the annotation's labels either.
             let moved_to = class.moved_to(ft.id());
+            let along_line = along(class, ft.geometry());
+            let site = sites.get(&(ft.id(), i)).filter(|_| !along_line);
             let (put, at) = match moved_to.map(|put| (put, put_at(put))) {
                 Some((put, Some(placed))) => (Some(put), placed),
-                Some((_, None)) | None => (None, at),
+                Some((_, None)) => (None, at),
+                None => {
+                    let placed = site.and_then(|site| site.at).and_then(|c| put_at([c.x, c.y]));
+                    let unseen = site.is_none() && !along_line && placing;
+                    not_placed += usize::from(unseen);
+                    (None, placed.unwrap_or(at))
+                }
             };
             let e = exprs.get(i).and_then(Option::as_ref);
             let number = |v: Option<f32>| v.map_or(Attr::Null, |v| Attr::Float(f64::from(v)));
@@ -1303,11 +1436,17 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
                 attrs.push(c.map_or(Attr::Null, |c| Attr::Text(format!("{},{},{},{}", c.r(), c.g(), c.b(), c.a()))));
             }
             if by_angle {
-                let turns = class.by.angle.is_some() && !along(class, ft.geometry());
-                attrs.push(number(e.filter(|_| turns).and_then(|e| e.angle(&l.dataset, row))));
+                let turns = class.by.angle.is_some() && !along_line;
+                let by_expr = || e.filter(|_| turns).and_then(|e| e.angle(&l.dataset, row));
+                // The expression's own number where it draws the same (kept upright, half a turn).
+                let angle = match (by_expr(), site.and_then(|site| site.angle)) {
+                    (Some(e), Some(a)) if ((e - a + 90.0).rem_euclid(180.0) - 90.0).abs() < 0.01 => Some(e),
+                    (e, a) => a.or(e),
+                };
+                attrs.push(number(angle));
             }
             ds.push(Some(Geometry::Point(at)), attrs);
-            let flat = moved_to.is_none() && along(class, ft.geometry());
+            let flat = moved_to.is_none() && along_line;
             flattened += usize::from(flat);
             repeated += usize::from(flat && class.repeat.is_some());
             if let (Some(put), Some(new)) = (put, ds.features.rows().next_back()) {
@@ -1344,13 +1483,13 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     });
     let astray_note = (astray.get() > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} moved label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
+            "{name}: {n} label(s) the map's own conversion doesn't reach put through WGS 84, which may be some decimetres from where they were drawn",
             [("name", ds.name.clone().into()), ("n", astray.get().to_string().into())],
         )
     });
     let unplaced_note = (unplaced.get() > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} moved label(s) that can't be placed in {system} became annotation at their feature's label point",
+            "{name}: {n} label(s) whose place can't be given in {system} became annotation at their feature's label point",
             [("name", ds.name.clone().into()), ("n", unplaced.get().to_string().into()), ("system", system.0.label().into())],
         )
     });
@@ -1360,6 +1499,33 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             ds.name,
             if cut == 1 { "" } else { "s" },
             rustgis_map::label_by::MAX_LABEL_TEXT
+        )
+    });
+    let placed_note = if paused {
+        NoticeText::format(
+            "{name}: the map's labels are paused, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide",
+            [("name", ds.name.clone().into())],
+        )
+    } else if too_many {
+        NoticeText::format(
+            "{name}: too many features to place their labels in the free memory, so each label not moved by hand is at its feature's label point and the classes keep their offset and guide; to place them, hide other layers, or export the features you need to a new layer and convert that with the others hidden",
+            [("name", ds.name.clone().into())],
+        )
+    } else {
+        NoticeText::format(
+            "{name}: labels placed at 1:{scale}, as in a {w} × {h} view",
+            [
+                ("name", ds.name.clone().into()),
+                ("scale", format!("{scale:.0}").into()),
+                ("w", format!("{:.0}", s.view_size.0).into()),
+                ("h", format!("{:.0}", s.view_size.1).into()),
+            ],
+        )
+    };
+    let not_placed_note = (not_placed > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) weren't placed in that view (outside it, hidden, out of scale range, with no room, not held by the label lock or past the 20,000 labels a view considers) and are at their feature's label point",
+            [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
     let mut labels = l.labels.clone();
@@ -1374,6 +1540,12 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         // And on one line.
         c.stack = false;
         c.min_size = None;
+        // The places read already include it. Paused, none were read, so it stays.
+        if placing {
+            c.offset = [0.0; 2];
+            // Nor curved along its guide again from there.
+            c.guide = None;
+        }
         // Not along a line any more, so its distance from one goes too (#1187).
         c.line_offset = 0.0;
         // The annotations' ids aren't the features': each moved label is already at its place.
@@ -1387,7 +1559,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
             text: None,
             size: field(by_size, &c.by.size, "SIZE"),
             color: field(by_color, &c.by.color, "COLOR"),
-            angle: field(by_angle, &c.by.angle, "ANGLE"),
+            angle: by_angle.then(|| "\"ANGLE\"".into()),
         };
     }
     // (Numbered as the labeling order is: the classes, then Default.)
@@ -1417,8 +1589,22 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = cut_note {
         s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedCut, note));
     }
-    for note in [flattened_note, repeated_note, astray_note, unplaced_note].into_iter().flatten() {
+    if let Some(note) = unplaced_note {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
+    }
+    if too_many {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, placed_note);
+    } else {
+        s.notify_text(placed_note, false);
+    }
+    if let Some(note) = not_placed_note {
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
+    }
+    for note in [flattened_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);
+    }
+    if let Some(note) = astray_note {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedTransformation, note);
     }
     if let Some(note) = unplaced_features_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, note);
