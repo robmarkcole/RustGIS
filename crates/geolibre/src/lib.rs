@@ -247,21 +247,24 @@ fn field_kind(name: &str) -> Option<ParamKind> {
     }
 }
 
-/// What the runner's guess makes of a parameter it has no type for, corrected (#4063).
+/// What the runner's guess makes of a parameter it has no type for, corrected (#4063, #4244).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Misread {
     /// A choice of these values, guessed an output file.
     Choice(&'static [&'static str]),
-    /// A checkbox, guessed an input raster.
+    /// A checkbox, guessed an input raster or an output file.
     Bool,
-    /// One raster layer, guessed text.
+    /// A number, guessed an output file.
+    Number,
+    /// One raster layer, guessed text or an output file.
     Raster,
 }
 
-/// The runner (GeoLibre 1.8.x) guesses the type of a parameter its tool doesn't declare from the
-/// name and description, and gets these wrong (#4063): a name starting with `output` makes an
-/// output file, the word "raster" in a description makes an input raster, and `composite`'s
-/// description has neither word, so it stays text. Each is corrected only while the manifest
+/// The runner guesses the type of a parameter its tool doesn't declare from the name and
+/// description (whitebox-wasm's `infer_param_schema`), and gets these wrong. In 1.8.1's manifests
+/// (#4063), `output_mode` is an output file, `maintain_dimensions` an input raster (its description
+/// says "raster") and `composite` text. In 1.8.3's (#4244), the parameters below are output files:
+/// most are named `destination`, `out_…` or `output_…`. Each is corrected only while the manifest
 /// still gives that guess (`role` and `data` are its `io_role` and `data_kind`), so a runner that
 /// declares another type wins.
 fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Option<Misread> {
@@ -269,6 +272,20 @@ fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Opti
         ("panchromatic_sharpening", "output_mode", Some("output"), _) => Some(Misread::Choice(&["packed", "bands"])),
         ("panchromatic_sharpening", "composite", None, Some("string")) => Some(Misread::Raster),
         ("clip_raster_to_polygon", "maintain_dimensions", Some("input"), Some("raster")) => Some(Misread::Bool),
+        // Parameters #4244 found among the output-role ones of 1.8.3's manifests.
+        ("network_service_area", "output_mode", Some("output"), _) => Some(Misread::Choice(&["nodes", "edges", "polygons"])),
+        ("cost_pathway", "destination", Some("output"), _) => Some(Misread::Raster),
+        ("rescale_value_range", "out_min" | "out_max", Some("output"), _) => Some(Misread::Number),
+        ("find_lowest_or_highest_points", "out_type", Some("output"), _) => Some(Misread::Choice(&["lowest", "highest", "both"])),
+        ("land_surface_temperature_single_channel" | "land_surface_temperature_split_window", "output_units", Some("output"), _) => {
+            Some(Misread::Choice(&["celsius", "kelvin"]))
+        }
+        ("orthorectification", "output_epsg" | "output_resolution", Some("output"), _) => Some(Misread::Number),
+        ("new_raster_from_base_raster" | "new_raster_from_base_vector", "out_val", Some("output"), _) => Some(Misread::Number),
+        ("lidar_elevation_slice", "out_class_value", Some("output"), _) => Some(Misread::Number),
+        ("split_lidar", "min_pts", Some("output"), _) => Some(Misread::Number),
+        // A legacy flag the tool no longer acts on, offered so no file path is passed for it.
+        ("lidar_kappa", "output_class_accuracy", Some("output"), _) => Some(Misread::Bool),
         _ => None,
     }
 }
@@ -298,6 +315,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         let data = match misread {
             Some(Misread::Raster) => Data::Raster,
             Some(Misread::Bool) => Data::Bool,
+            Some(Misread::Number) => Data::Number,
             Some(Misread::Choice(_)) => Data::Other,
             None if composite_inputs => Data::Raster,
             None => Data::of(p.get("data_kind").and_then(Value::as_str).unwrap_or("")),

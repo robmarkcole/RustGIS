@@ -390,6 +390,90 @@ fn misread_parameters_get_their_types() {
 }
 
 #[test]
+fn output_named_parameters_get_their_types() {
+    let f = Fixture::new();
+    // The parameters #4244 reports. Their names (`out…`, `output…`, `destination`) or descriptions
+    // make the runner (1.8.3) guess an output file, with a data kind from the description.
+    // Each: tool, parameter, the guessed data kind, its real field, a value and the argument it gives.
+    let nodes: &[&str] = &["nodes", "edges", "polygons"];
+    let points: &[&str] = &["lowest", "highest", "both"];
+    let units: &[&str] = &["celsius", "kelvin"];
+    let cases = [
+        ("network_service_area", "output_mode", "vector", ParamKind::Choice(nodes), json!("edges"), "--output_mode=edges"),
+        ("cost_pathway", "destination", "raster", ParamKind::RasterLayer, json!("embedded"), "--destination=/work/in0-embedded.tif"),
+        ("rescale_value_range", "out_min", "file", ParamKind::Number, json!(0), "--out_min=0"),
+        ("rescale_value_range", "out_max", "file", ParamKind::Number, json!(" 1.5 "), "--out_max=1.5"),
+        ("find_lowest_or_highest_points", "out_type", "vector", ParamKind::Choice(points), json!("highest"), "--out_type=highest"),
+        (
+            "land_surface_temperature_single_channel",
+            "output_units",
+            "file",
+            ParamKind::Choice(units),
+            json!("kelvin"),
+            "--output_units=kelvin",
+        ),
+        (
+            "land_surface_temperature_split_window",
+            "output_units",
+            "file",
+            ParamKind::Choice(units),
+            json!("kelvin"),
+            "--output_units=kelvin",
+        ),
+        ("orthorectification", "output_epsg", "raster", ParamKind::Number, json!("32617"), "--output_epsg=32617"),
+        ("orthorectification", "output_resolution", "raster", ParamKind::Number, json!(2.5), "--output_resolution=2.5"),
+        ("new_raster_from_base_raster", "out_val", "raster", ParamKind::Number, json!(-9999), "--out_val=-9999"),
+        ("new_raster_from_base_vector", "out_val", "raster", ParamKind::Number, json!("-32768"), "--out_val=-32768"),
+        ("lidar_elevation_slice", "out_class_value", "lidar", ParamKind::Number, json!(2), "--out_class_value=2"),
+        ("split_lidar", "min_pts", "lidar", ParamKind::Number, json!("5"), "--min_pts=5"),
+        ("lidar_kappa", "output_class_accuracy", "file", ParamKind::Bool, json!(true), "--output_class_accuracy=true"),
+    ];
+    let manifest = |id: &str, param: Value| {
+        json!({"id": id, "display_name": label_of(id), "category": "Raster", "params": [
+            param,
+            {"name": "output", "io_role": "output", "data_kind": "raster", "required": false, "schema": {"kind": "output"}}
+        ]})
+    };
+    let field = |m: &Value, name: &str| spec_of(m).unwrap().0.params.iter().find(|p| p.name == name).map(|p| p.kind);
+    let outputs = |m: &Value| spec_of(m).unwrap().1.params.iter().filter(|p| p.role == Role::Output).count();
+    for (id, name, data, kind, value, arg) in cases {
+        // The issue reports these three as required: the field keeps the manifest's flag.
+        let required = matches!(name, "out_min" | "out_max" | "destination");
+        let param = json!({"name": name, "io_role": "output", "data_kind": data, "required": required, "schema": {"kind": "output"}});
+        let guessed = manifest(id, param.clone());
+        // A field of its real kind, and one output (the tool's own) instead of two.
+        assert_eq!(field(&guessed, name), Some(kind), "{id}.{name}");
+        assert_eq!(outputs(&guessed), 1, "{id}.{name}");
+        let (spec, meta) = spec_of(&guessed).unwrap();
+        assert_eq!(spec.params.iter().find(|p| p.name == name).map(|p| p.required), Some(required), "{id}.{name}");
+        // The value reaches the runner, in place of a scratch file's path.
+        let j = prepare_with(&spec, &meta, &f, &json!({ name: value })).unwrap();
+        let given = j.argv("/work").into_iter().filter(|a| a.starts_with(&format!("--{name}="))).collect::<Vec<_>>();
+        assert_eq!(given, [arg], "{id}.{name}");
+        // The one layer takes the tool's name, with no " output" suffix for a second output.
+        let names = j.outputs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, [label_of(id)], "{id}.{name}");
+
+        // A runner that declares the parameter as text is read as it says.
+        let declared = manifest(id, json!({"name": name, "data_kind": "string", "schema": {"kind": "string"}}));
+        assert_eq!(field(&declared, name), Some(ParamKind::Text), "{id}.{name}");
+        // Another tool's parameter of this name keeps the runner's reading: an output, no field.
+        let other = manifest("other_tool", param);
+        assert_eq!((field(&other, name), outputs(&other)), (None, 2), "{id}.{name}");
+    }
+
+    // A choice left at the manifest's default isn't passed, as for any option.
+    let mut service = manifest(
+        "network_service_area",
+        json!({"name": "output_mode", "io_role": "output", "data_kind": "vector", "required": false, "schema": {"kind": "output"}}),
+    );
+    service["defaults"] = json!({"output_mode": "nodes"});
+    let (spec, meta) = spec_of(&service).unwrap();
+    assert_eq!(spec.params.iter().find(|p| p.name == "output_mode").map(|p| p.default), Some("\"nodes\""));
+    assert_eq!(prepare_with(&spec, &meta, &f, &json!({"output_mode": "nodes"})).unwrap().argv("/work"), ["--output=/work/output.tif"]);
+}
+
+#[test]
 fn composite_bands_runner_preserves_selected_band_order() {
     let Some(mut f) = setup() else { return };
     f.dem.bands[0].data.fill(14.3);
