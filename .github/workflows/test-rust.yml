@@ -48,9 +48,9 @@ jobs:
         ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static'
         || (matrix.os == 'ubuntu-latest' && '-D warnings -C linker=clang -C link-arg=-fuse-ld=mold'
         || '-D warnings') }}
-      # Line tables, not full debug info: backtraces keep their files and lines, and the test
-      # builds compile, link and cache faster (Windows is slow to write the debug info).
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Omit debug info in CI test builds (as lint, wasm, and schema already do): speeds up
+      # codegen and linking of the 48 test binaries and shrinks the cross-platform Rust caches.
+      CARGO_PROFILE_DEV_DEBUG: 0
     strategy:
       fail-fast: false
       matrix:
