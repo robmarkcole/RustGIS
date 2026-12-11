@@ -707,12 +707,37 @@ fn on_disk(p: &str) -> bool {
     !cfg!(target_arch = "wasm32") && Path::new(p).exists()
 }
 
-/// The extension an output is written with.
-fn output_ext(p: &MetaParam, meta: &Meta) -> &'static str {
+/// Table outputs that tool `id` writes as a vector file, refusing a `.csv` path ("Unknown or
+/// unsupported vector format", runner 1.8.3, #4247). They are written as GeoJSON and read back as
+/// any GeoJSON output is: a table when no row has a geometry. The tools are the ones #4247 ran on
+/// runner 1.8.3; the parameter names are from their sources in opengeos/geolibre-rust
+/// (`crates/geolibre-tools/src/<tool>.rs`, each written with `write_or_store_layer`). A new runner
+/// version may rename or add one: no test here can check these against a real manifest.
+fn table_as_geojson(id: &str, name: &str) -> bool {
+    matches!(
+        (id, name),
+        ("observer_points" | "spatially_constrained_multivariate_clustering", "output_table")
+            | ("simplify_by_circular_arcs", "output_arcs")
+            | (
+                "summary_statistics"
+                    | "pivot_table"
+                    | "summarize_categorical_raster"
+                    | "dendrogram"
+                    | "dissolve_route_events"
+                    | "forest_based_forecast"
+                    | "compute_accuracy_for_object_detection",
+                "output"
+            )
+    )
+}
+
+/// The extension an output of tool `id` is written with.
+fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
     let has_raster_input = meta.params.iter().any(|q| q.role == Role::Input && q.data == Data::Raster);
     match p.data {
         Data::Raster => "tif",
         Data::Vector => "geojson",
+        Data::Table if table_as_geojson(id, &p.name) => "geojson",
         Data::Table => "csv",
         Data::Lidar => "las",
         Data::Text => "txt",
@@ -886,7 +911,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 }
             }
             Role::Output => {
-                let file = format!("{}.{}", safe(&p.name), output_ext(p, meta));
+                let file = format!("{}.{}", safe(&p.name), output_ext(id, p, meta));
                 job.args.push((p.name.clone(), Arg::Files(vec![FileRef::Work(file.clone())])));
                 // Each output's own name after the one given, kept whole within the limit.
                 let suffix = if n_outputs > 1 { format!(" {}", label_of(&p.name).to_lowercase()) } else { String::new() };

@@ -1235,6 +1235,78 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
 }
 
+/// The table outputs #4247 reports: the runner (1.8.3) writes each with its vector writer, which
+/// refuses a `.csv` path ("Unknown or unsupported vector format").
+const NOT_CSV: [(&str, &str); 10] = [
+    ("observer_points", "output_table"),
+    ("summary_statistics", "output"),
+    ("pivot_table", "output"),
+    ("summarize_categorical_raster", "output"),
+    ("simplify_by_circular_arcs", "output_arcs"),
+    ("dendrogram", "output"),
+    ("dissolve_route_events", "output"),
+    ("forest_based_forecast", "output"),
+    ("spatially_constrained_multivariate_clustering", "output_table"),
+    ("compute_accuracy_for_object_detection", "output"),
+];
+
+#[test]
+fn table_outputs_their_tool_cant_write_as_csv_are_staged_as_geojson() {
+    let f = Fixture::new();
+    let table =
+        |name: &str| json!({"name": name, "io_role": "output", "data_kind": "table", "required": false, "schema": {"kind": "output"}});
+    let manifest = |id: &str, outputs: Vec<Value>| {
+        let mut params =
+            vec![json!({"name": "input", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}})];
+        params.extend(outputs);
+        json!({"id": id, "display_name": label_of(id), "category": "GIS", "params": params})
+    };
+    let job = |m: &Value| {
+        let (spec, meta) = spec_of(m).unwrap();
+        prepare_with(&spec, &meta, &f, &json!({})).unwrap()
+    };
+    let argv = |m: &Value| job(m).argv("/work");
+    // A hand-written GeoJSON like the runner writes for most of them: rows with no geometry.
+    let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#;
+    for (id, name) in NOT_CSV {
+        let mut outputs = vec![table(name)];
+        if name != "output" {
+            outputs.insert(0, json!({"name": "output", "io_role": "output", "data_kind": "vector", "schema": {"kind": "output"}}));
+        }
+        let run = job(&manifest(id, outputs));
+        let given = run.argv("/work");
+        assert!(given.contains(&format!("--{name}=/work/{name}.geojson")), "{id}.{name}: {given:?}");
+        // The file staged comes back as a table, with nothing said.
+        let r = finish(&run, &[(format!("{name}.geojson"), rows.to_vec())], &[], None);
+        let tables = match &r.output {
+            Output::Layers(l) => {
+                l.iter().filter_map(|l| if let OutputLayer::Table(t) = l { Some(t.features.len()) } else { None }).collect()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(tables, [1], "{id}.{name}: {:?}", r.output);
+        assert!(r.messages.is_empty() && r.losses.is_empty(), "{id}.{name}: {:?} {:?}", r.messages, r.losses);
+        // Another table output of the same tool, and the same parameter of another tool, stay CSV.
+        let given = argv(&manifest(id, vec![table(name), table("other_table")]));
+        assert!(given.contains(&"--other_table=/work/other_table.csv".to_string()), "{id}: {given:?}");
+        let given = argv(&manifest("polygon_neighbors", vec![table(name)]));
+        assert_eq!(given, [format!("--{name}=/work/{name}.csv")], "{id}.{name}");
+    }
+    // Observer Points' rasters keep their extension beside the table.
+    let observers = manifest(
+        "observer_points",
+        vec![
+            json!({"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+            json!({"name": "output_agl", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+            table("output_table"),
+        ],
+    );
+    assert_eq!(
+        argv(&observers),
+        ["--output=/work/output.tif", "--output_agl=/work/output_agl.tif", "--output_table=/work/output_table.geojson"]
+    );
+}
+
 /// A Reproject Vector run asking for `epsg`, in the working system of the issue's data (#4164).
 fn reproject_job(epsg: Value) -> Job {
     Job {
