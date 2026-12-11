@@ -9377,7 +9377,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
     let blue = Rgba::rgb(0, 0, 255);
     let outlined =
         rustgis_map::Symbol { fill: red, stroke: blue, stroke_width: 12.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let solid = rustgis_map::fills::FillLayer { color: Some(red), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid = rustgis_map::fills::FillLayer { level: None, color: Some(red), pattern: rustgis_map::fills::FillPattern::Solid };
     // (The stacked one at the default size: a stack is always composited, and cut, as #2518 set.)
     for (fills, opts) in [(vec![], small), (vec![solid], LegendOptions { size: 1.0, text_size: 9.0, ..opts })] {
         let stacked = !fills.is_empty();
@@ -9487,6 +9487,7 @@ fn plain_stroke(color: Rgba, width: f32) -> rustgis_map::LineStroke {
 /// Hatch lines `spacing` points apart, a point wide, across.
 fn hatch(color: Rgba, spacing: f32) -> rustgis_map::fills::FillLayer {
     rustgis_map::fills::FillLayer {
+        level: None,
         color: Some(color),
         pattern: rustgis_map::fills::FillPattern::Hatch { angle: 0.0, spacing, width: 1.0, offset: 0.0 },
     }
@@ -9621,7 +9622,8 @@ fn a_legend_cuts_a_shifted_stroke_at_its_box() {
 #[test]
 fn a_legend_draws_a_polygons_stacked_fills() {
     let (black, red, white) = (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 0, 0), Rgba::rgb(255, 255, 255));
-    let solid = rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(0, 200, 0)), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid =
+        rustgis_map::fills::FillLayer { level: None, color: Some(Rgba::rgb(0, 200, 0)), pattern: rustgis_map::fills::FillPattern::Solid };
     let map = shape_legend_map(GeometryType::Polygon, |l| l.fill_layers = vec![solid, hatch(black, 3.0)]);
     let pm = point_legend(&map);
     assert!(inked(&pm, 1..15, 4..11, black) > 5, "the hatch");
@@ -9660,7 +9662,7 @@ fn a_legend_draws_a_polygons_stacked_fills() {
 fn a_legend_draws_a_polygons_outline_over_its_fills() {
     let (blue, green) = (Rgba::rgb(0, 0, 255), Rgba::rgb(0, 200, 0));
     let s = rustgis_map::Symbol { stroke: blue, stroke_width: 2.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let solid = rustgis_map::fills::FillLayer { color: Some(green), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid = rustgis_map::fills::FillLayer { level: None, color: Some(green), pattern: rustgis_map::fills::FillPattern::Solid };
     let map = shape_legend_map(GeometryType::Polygon, |l| {
         l.renderer = rustgis_map::Renderer::Single(s);
         l.fill_layers = vec![solid];

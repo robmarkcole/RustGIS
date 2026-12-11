@@ -445,18 +445,19 @@ mod tests {
     #[test]
     fn stacked_fills_under_a_pixel_tint_as_their_ink_covers() {
         let (red, white) = (Rgba::rgb(255, 0, 0), Rgba::rgb(255, 255, 255));
-        let solid = |c| FillLayer { color: Some(c), pattern: FillPattern::Solid };
+        let solid = |c| FillLayer { level: None, color: Some(c), pattern: FillPattern::Solid };
         // A solid fill is its colour; one over another hides it.
         assert_eq!(tint(&[solid(white), solid(red)], white), red);
         // Hatch lines 1.5 wide every 6 cover a quarter: a quarter of red over white.
-        let hatch = FillLayer { color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } };
+        let hatch =
+            FillLayer { level: None, color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } };
         let t = tint(&[solid(white), hatch], white);
         assert_eq!((t.r(), t.a()), (255, 255));
         assert!((i32::from(t.g()) - 191).abs() <= 1, "{t:?}");
         // Alone, a quarter as opaque; nothing drawn, nothing.
         assert!((i32::from(tint(&[hatch], white).a()) - 64).abs() <= 1);
         assert_eq!(tint(&[], white).a(), 0);
-        assert_eq!(tint(&[FillLayer { color: None, pattern: FillPattern::Solid }], Rgba::new(0, 0, 0, 0)).a(), 0);
+        assert_eq!(tint(&[FillLayer { level: None, color: None, pattern: FillPattern::Solid }], Rgba::new(0, 0, 0, 0)).a(), 0);
         // Hollow dots show their outlines' ink.
         let hollow = FillPattern::Dots {
             marker: Marker::Circle,
@@ -467,7 +468,7 @@ mod tests {
             displacement: [5.0, 0.0],
             offset: [0.0, 0.0],
         };
-        let t = tint(&[FillLayer { color: Some(Rgba::new(0, 0, 0, 0)), pattern: hollow }], white);
+        let t = tint(&[FillLayer { level: None, color: Some(Rgba::new(0, 0, 0, 0)), pattern: hollow }], white);
         assert!(t.r() == 255 && t.g() == 0 && t.a() > 0, "{t:?}");
     }
 }

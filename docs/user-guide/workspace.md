@@ -432,8 +432,9 @@ Each layer keeps its look:
   as stacked fills, its brush patterns (horizontal, vertical, diagonal, cross) and line pattern
   fills as hatch lines, point pattern fills as markers on their grid, gradient and shapeburst
   fills with their colours or colour ramp, and the fills not drawn yet (dense brushes, SVG, raster
-  and random fills as a tint of their colour). A polygon layer's stacked fills in symbol levels
-  are drawn a feature at a time, noted.
+  and random fills as a tint of their colour). In symbol levels, a fill symbol's layers keep their
+  rendering passes as their fills' levels, and its outline's pass as the layer's outline level
+  (classes whose outlines are at different passes all drawn at the highest, noted).
 - **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and

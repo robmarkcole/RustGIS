@@ -4182,6 +4182,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && !l.graphics
             && !l.has_strokes()
             && !l.has_fills()
+            && !l.draws_fill_levels()
             && l.marker_rotation.is_none()
             && l.symbol_by.is_empty()
             && !(l.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(l))
@@ -4650,6 +4651,15 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
 /// What a feature waiting to be drawn in symbol levels holds at most: its entry, and a turn for
 /// each of up to [`rustgis_map::symbology::MAX_STROKES`] levels, twice over for the lists' growth.
 const LEVEL_FEATURE_BYTES: u64 = 2 * (24 + 16 * rustgis_map::symbology::MAX_STROKES as u64);
+
+/// A polygon's levels as it waits to be drawn in them: each of its stacked fills' (level 0 for
+/// its single fill, with none) and its outline's, the layer's outline level or else its top
+/// fill's, drawn over that level's fills.
+fn polygon_levels(fills: &[rustgis_map::fills::FillLayer], outline: Option<u8>) -> (impl Iterator<Item = u8> + '_, u8) {
+    let at = fills.iter().enumerate().map(|(i, f)| f.level_at(i));
+    let top = at.clone().max().unwrap_or(0);
+    (at.chain(fills.is_empty().then_some(0)), outline.unwrap_or(top))
+}
 
 /// How many features a layer's symbol levels may hold waiting, as the memory left allows: at
 /// least as many as 112 MiB holds.
@@ -7073,6 +7083,8 @@ fn render_frame_attempt(
                 && !layer.graphics
                 && !layer.has_strokes()
                 && !layer.has_fills()
+                // Outlines at a level of their own go down after every fill below it.
+                && !layer.draws_fill_levels()
                 && layer.marker_rotation.is_none()
                 && layer.diagram.is_none()
                 // Symbols and classes by expression are styled per feature on the CPU.
@@ -7287,12 +7299,15 @@ fn render_frame_attempt(
                     let mut drew_any = false;
                     dest.begin_bands();
                     let mut stroke_paths = stroke_paths::Paths::default();
-                    // Symbol levels: lines with stacked strokes and points wait, and go down a level
-                    // at a time after the rest (each batch of a streamed layer on its own); a point
-                    // with no marks of its own draws its marker at level 0, as QGIS's symbol of one
-                    // layer at pass 0.
+                    // Symbol levels: lines with stacked strokes, points and polygons with stacked
+                    // fills or an outline level wait, and go down a level at a time after the rest
+                    // (each batch of a streamed layer on its own); a point with no marks of its own
+                    // draws its marker at level 0, a polygon with no stacked fills its fill, as
+                    // QGIS's symbol of one layer at pass 0.
                     let has_strokes = layer.has_strokes();
                     let levels = layer.stroke_levels && has_strokes;
+                    // (In wireframe a polygon is its outline alone.)
+                    let fill_levels = layer.draws_fill_levels() && !ctx.wireframe;
                     // Whether row's marks show, for those it left out to be said: not in a layer wholly
                     // transparent, but for a selected line's, its highlight drawing them over it.
                     let marks_show = |row: usize| opacity > 0.0 || selection.contains(&row);
@@ -7308,7 +7323,7 @@ fn render_frame_attempt(
                     let mut turns: Vec<(u8, usize)> = Vec::new();
                     let mut its: Vec<u8> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
                     // As many as the memory left holds wait; the rest draw a feature at a time, said.
-                    let level_room = if levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
+                    let level_room = if levels || fill_levels { *level_room_cell.get_or_init(levels_room) } else { 0 };
                     // Vertices drawn since the stop was last looked at (see `cancel`).
                     let mut since_look = 0usize;
                     for (row, g) in drawn.iter().enumerate() {
@@ -7386,15 +7401,23 @@ fn render_frame_attempt(
                         // A feature under a pixel across: blend its coverage into the pixels it touches
                         // (a dense layer seen whole is mostly these, and a path each is slow). Not
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
-                        // fills show as the colour they make together at that size.
+                        // fills show as the colour they make together at that size. Nor a polygon
+                        // waiting to be drawn in levels: its fill and outline go down with their
+                        // levels (one past the room drawn now is splatted here).
                         let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
+                            && !(fill_levels && matches!(g, Geometry::Polygon(_)) && stacked.len() < level_room)
                             && let Some(e) = extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
                         {
+                            // (A polygon here in a layer drawing fills in levels found no room to
+                            // wait: drawn now, counted as the others past the room are.)
+                            if fill_levels && matches!(g, Geometry::Polygon(_)) {
+                                levels_past.set(levels_past.get() + 1);
+                            }
                             continue;
                         }
                         // A point's marks (sized with an expression's size), or its marker turned by a
@@ -7404,19 +7427,24 @@ fn render_frame_attempt(
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
-                        let waits = levels
-                            && match g {
-                                Geometry::Point(_) | Geometry::MultiPoint(_) => true,
-                                Geometry::Line(_) => !strokes.is_empty(),
-                                Geometry::Polygon(_) => false,
-                            };
+                        let waits = match g {
+                            Geometry::Point(_) | Geometry::MultiPoint(_) => levels,
+                            Geometry::Line(_) => levels && !strokes.is_empty(),
+                            Geometry::Polygon(_) => fill_levels,
+                        };
                         let room = stacked.len() < level_room;
                         if waits && !room {
                             levels_past.set(levels_past.get() + 1);
                         }
                         if waits && room {
                             its.clear();
-                            its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
+                            if let Geometry::Polygon(_) = g {
+                                let (fills_at, outline) = polygon_levels(fills, layer.fill_outline_level);
+                                its.extend(fills_at);
+                                its.push(outline);
+                            } else {
+                                its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
+                            }
                             its.sort_unstable();
                             its.dedup();
                             if its.is_empty() {
@@ -7431,7 +7459,7 @@ fn render_frame_attempt(
                             Geometry::MultiPoint(v) if !point_marks::plain(&marks, turn) => {
                                 v.iter().for_each(|c| ctx.marks(dest, *c, &sym, &marks, turn, None))
                             }
-                            Geometry::Line(_) if waits && room => stacked.push((g, 0.0, row, false)),
+                            Geometry::Line(_) | Geometry::Polygon(_) if waits && room => stacked.push((g, 0.0, row, false)),
                             Geometry::Line(parts) if !strokes.is_empty() => {
                                 if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
                                     approximations::marks_capped();
@@ -7462,12 +7490,54 @@ fn render_frame_attempt(
                     turns.sort_unstable();
                     turns.dedup();
                     let mut one: Vec<LineStroke> = Vec::with_capacity(rustgis_map::symbology::MAX_STROKES);
+                    // Vertices drawn since the stop was last looked at: a turn may be a whole
+                    // coastline.
+                    let mut since_look = 0usize;
                     for (n, (level, f)) in turns.into_iter().enumerate() {
                         // A stopped frame goes no further here either (see `cancel`).
-                        if n % cancel::EVERY == 0 && n > 0 && cancel::requested() {
+                        if (n % cancel::EVERY == 0 && n > 0 || since_look >= cancel::EVERY_VERTICES) && cancel::requested() {
                             break;
                         }
+                        if since_look >= cancel::EVERY_VERTICES {
+                            since_look = 0;
+                        }
                         let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
+                        since_look += rustgis_map::lod::vertices(g);
+                        // A polygon's fills at this level, then its outline if it is at it; one
+                        // under a pixel across as the coverage each would have (see `splat`).
+                        if let Geometry::Polygon(polys) = g {
+                            let e = extents.get(*row).copied().unwrap_or_else(|| g.extent());
+                            let splat =
+                                |ctx: &Ctx, dest: &mut Canvas, s: &Symbol| globe.is_none() && !layer.graphics && ctx.splat(dest, &e, g, s);
+                            let (sym, _, fills) =
+                                if has_fills { styler.style_and_fills(*row) } else { (styler.style(*row).0, &[] as &[_], &[] as &[_]) };
+                            let (_, outline) = polygon_levels(fills, layer.fill_outline_level);
+                            let bare = Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..sym };
+                            if fills.is_empty() {
+                                if level == 0 && !splat(ctx, dest, &bare) {
+                                    ctx.feature(dest, g, &bare);
+                                }
+                            } else {
+                                let here: Vec<rustgis_map::fills::FillLayer> =
+                                    fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
+                                // Bottom first, in runs: pictures keep their path (a tint has no
+                                // colour of theirs); a run of other fills is blended in under a
+                                // pixel as the colour it makes.
+                                let picture = |fl: &rustgis_map::fills::FillLayer| {
+                                    rustgis_map::fills::fills_have_pictures(std::slice::from_ref(fl), |_| true)
+                                };
+                                for run in here.chunk_by(|a, b| picture(a) == picture(b)) {
+                                    if picture(&run[0]) || !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(run, sym.fill), ..bare }) {
+                                        ctx.filled(dest, polys, &bare, run);
+                                    }
+                                }
+                            }
+                            let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
+                            if level == outline && sym.stroke.a() > 0 && !splat(ctx, dest, &rim) {
+                                ctx.feature(dest, g, &rim);
+                            }
+                            continue;
+                        }
                         let (sym, strokes) = marks_of(g, *row);
                         let sym = &sym;
                         one.clear();
@@ -17274,8 +17344,8 @@ mod tests {
         let hatch = rustgis_map::fills::FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 2.0, offset: 0.0 };
         if let Some(l) = m.layers.iter_mut().find(|l| l.name == "geo") {
             l.fill_layers = vec![
-                rustgis_map::fills::FillLayer { color: None, pattern: rustgis_map::fills::FillPattern::Solid },
-                rustgis_map::fills::FillLayer { color: Some(blue), pattern: hatch },
+                rustgis_map::fills::FillLayer { level: None, color: None, pattern: rustgis_map::fills::FillPattern::Solid },
+                rustgis_map::fills::FillLayer { level: None, color: Some(blue), pattern: hatch },
             ];
         }
         let frame = render(&mut m, &view).expect("a frame");
@@ -19677,6 +19747,7 @@ mod tests {
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
         let dots = |marker| FillLayer {
+            level: None,
             color: None,
             pattern: FillPattern::Dots {
                 marker,
@@ -19722,8 +19793,8 @@ mod tests {
         let plain = rgb(&before, 100, 100);
         // Hatched: red lines 6 points apart across the square's light fill, nothing outside it.
         m.layer_mut(id).unwrap().fill_layers = vec![
-            FillLayer { color: Some(Rgba::rgb(240, 240, 240)), pattern: FillPattern::Solid },
-            FillLayer { color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } },
+            FillLayer { level: None, color: Some(Rgba::rgb(240, 240, 240)), pattern: FillPattern::Solid },
+            FillLayer { level: None, color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } },
         ];
         let r = render(&mut m, &view).unwrap();
         let rows: Vec<u32> = (60..140).filter(|&y| rgb(&r, 100, y).0 > 200 && rgb(&r, 100, y).1 < 120).collect();
@@ -19757,7 +19828,7 @@ mod tests {
             displacement: [5.0, 0.0],
             offset: [0.0, 0.0],
         };
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(blue), pattern: dots }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(blue), pattern: dots }];
         let r = render(&mut m, &view).unwrap();
         let bluish = (60..140).flat_map(|y| (60..140).map(move |x| (x, y))).filter(|&(x, y)| rgb(&r, x, y) == (0, 0, 255)).count();
         assert!(bluish > 20, "dots: {bluish}");
@@ -19766,7 +19837,7 @@ mod tests {
         m.layer_mut(id).unwrap().renderer =
             rustgis_map::Renderer::unique(&m.layer(id).unwrap().dataset, &[], "kind", rustgis_map::Ramp::default(), base).unwrap();
         if let rustgis_map::Renderer::Unique { class_fills, .. } = &mut m.layer_mut(id).unwrap().renderer {
-            class_fills.insert("a".into(), vec![FillLayer { color: Some(red), pattern: FillPattern::Solid }]);
+            class_fills.insert("a".into(), vec![FillLayer { level: None, color: Some(red), pattern: FillPattern::Solid }]);
         }
         let r = render(&mut m, &view).unwrap();
         assert_eq!(rgb(&r, 100, 100), (255, 0, 0), "its class's fill");
@@ -19810,7 +19881,7 @@ mod tests {
         let (lo, hi) = (*inside.first().unwrap(), *inside.last().unwrap());
         let (mid, span) = ((lo + hi) / 2, (hi - lo) as f32);
         let set = |m: &mut Map, pattern: FillPattern| {
-            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(red), pattern }];
+            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(red), pattern }];
             render(m, &view).unwrap()
         };
         let redness = |r: &Rendered, x: u32, y: u32| {
@@ -19922,7 +19993,7 @@ mod tests {
         // a square near 3,000 pixels across, red at its edge and blue at its middle.
         let big = View { width: 3000.0, height: 3000.0, camera: Camera { res: 37.0, ..camera }, ..view };
         let (mut m, id) = map_of(vec![vec![ring(-0.5, -0.5, 0.5, 0.5)]]);
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(red), pattern: burst(None, false) }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(red), pattern: burst(None, false) }];
         let r = render(&mut m, &big).unwrap();
         let inside: Vec<u32> = (0..3000).filter(|&x| r.pixmap.pixel(x, 1500).is_some_and(|p| p.alpha() > 0 && (p.green() < 250))).collect();
         let (blo, bhi) = (*inside.first().unwrap(), *inside.last().unwrap());
@@ -19939,8 +20010,11 @@ mod tests {
         // place on the map as it pans: a map point the same colour before and after.
         let (mut m, id) = map_of(vec![vec![ring(-0.5, -0.5, 0.5, 0.5)]]);
         let far_out = GradientPoint::At([1.0, 0.5]);
-        m.layer_mut(id).unwrap().fill_layers =
-            vec![FillLayer { color: Some(red), pattern: gradient(GradientShape::Radial, GradientPoint::CENTROID, far_out, 0.0) }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer {
+            level: None,
+            color: Some(red),
+            pattern: gradient(GradientShape::Radial, GradientPoint::CENTROID, far_out, 0.0),
+        }];
         let near_corner = Camera { center: lonlat_to_merc(Coord::new(0.3, 0.3)), res: 25.0, ..camera };
         let a = render(&mut m, &View { camera: near_corner, ..view }).unwrap();
         let panned = Camera { center: Coord::new(near_corner.center.x + 20.0 * 25.0, near_corner.center.y), ..near_corner };
@@ -19956,7 +20030,7 @@ mod tests {
             Coord::new(0.45, 0.45),
             Coord::new(-0.45, -0.45),
         ]]]);
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(red), pattern: burst(None, false) }];
+        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: Some(red), pattern: burst(None, false) }];
         let r = render(&mut m, &big).unwrap();
         let row: Vec<u32> = (0..3000).filter(|&x| r.pixmap.pixel(x, 1500).is_some_and(|p| p.alpha() > 0 && p.green() < 250)).collect();
         assert!(row.len() >= 5 && row.len() < 20, "the strip across the middle row: {row:?}");
@@ -19997,7 +20071,8 @@ mod tests {
         };
         let plain = ink(&mut m);
         assert!(!plain.is_empty() && plain.iter().all(|(r, b)| b >= r), "the symbol's blue: {plain:?}");
-        m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
+        m.layer_mut(id).unwrap().fill_layers =
+            vec![FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
         let filled = ink(&mut m);
         assert!(!filled.is_empty() && filled.iter().all(|(r, b)| r > b), "its red fill: {filled:?}");
         // Far smaller (0.15 across), still blended in, not lost as a path of no area.
@@ -20010,11 +20085,69 @@ mod tests {
         let tiny = small.add_dataset(d);
         let l = small.layer_mut(tiny).unwrap();
         l.renderer = rustgis_map::Renderer::Single(symbol);
-        l.fill_layers = vec![FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
+        l.fill_layers = vec![FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }];
         // (A faint speck: about 2 % of a pixel's area.)
         let r = render(&mut small, &view).unwrap();
         let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
         assert!(!specks.is_empty() && specks.iter().all(|(r, g, b)| r > g && g == b), "a speck of red: {specks:?}");
+        // Drawn in levels with two fills, each level's fill still blended in at its level.
+        let l = small.layer_mut(tiny).unwrap();
+        l.stroke_levels = true;
+        l.fill_layers = vec![
+            FillLayer { level: None, color: Some(Rgba::rgb(0, 0, 255)), pattern: FillPattern::Solid },
+            FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
+        ];
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck, red over blue: {specks:?}");
+        // With room for one to wait, the other, drawn at once, is still blended in.
+        let mut two = Map::new("Map");
+        two.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("specks", GeometryType::Polygon, vec![]);
+        for dx in [-0.05, 0.05] {
+            let ring =
+                vec![Coord::new(dx - t, -t), Coord::new(dx + t, -t), Coord::new(dx + t, t), Coord::new(dx - t, t), Coord::new(dx - t, -t)];
+            d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        }
+        let both = two.add_dataset(d);
+        let l = two.layer_mut(both).unwrap();
+        l.renderer = rustgis_map::Renderer::Single(symbol);
+        l.stroke_levels = true;
+        l.fill_layers = small.layer(tiny).unwrap().fill_layers.clone();
+        approximations::take();
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut two, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        let r = r.unwrap();
+        let sides =
+            |left: bool| (0..20u32).any(|y| (0..20u32).any(|x| (x < 10) == left && r.pixmap.pixel(x, y).is_some_and(|p| p.green() < 255)));
+        assert!(sides(true) && sides(false), "both specks shown");
+        // The one drawn at once is said, as any past the room is.
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
+        // A picture fill at a solid fill's level keeps its path; the solid is still blended in.
+        let l = small.layer_mut(tiny).unwrap();
+        let dots = FillPattern::Dots {
+            marker: rustgis_map::Marker::Picture(rustgis_map::Picture::new(&picture_png())),
+            size: 3.0,
+            outline: None,
+            outline_width: 0.0,
+            spacing: [8.0, 8.0],
+            displacement: [0.0, 0.0],
+            offset: [0.0, 0.0],
+        };
+        l.fill_layers = vec![
+            FillLayer { level: Some(0), color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid },
+            FillLayer { level: Some(0), color: None, pattern: dots },
+        ];
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red: {specks:?}");
+        // And with the picture under the solid.
+        small.layer_mut(tiny).unwrap().fill_layers.reverse();
+        let r = render(&mut small, &view).unwrap();
+        let specks: Vec<_> = r.pixmap.pixels().iter().filter(|p| p.green() < 255).map(|p| (p.red(), p.green(), p.blue())).collect();
+        assert!(!specks.is_empty() && specks.iter().all(|(r, g, _)| r > g), "a speck of red over the picture: {specks:?}");
     }
 
     #[test]
@@ -20034,8 +20167,11 @@ mod tests {
         let red = Rgba::rgb(255, 0, 0);
         let l = m.layer_mut(id).unwrap();
         l.reference_scale = Some(scale * 2.0);
-        l.fill_layers =
-            vec![FillLayer { color: Some(red), pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 } }];
+        l.fill_layers = vec![FillLayer {
+            level: None,
+            color: Some(red),
+            pattern: FillPattern::Hatch { angle: 0.0, spacing: 6.0, width: 1.5, offset: 0.0 },
+        }];
         let starts = |r: &Rendered| -> Vec<u32> {
             let red_at = |y: u32| r.pixmap.pixel(100, y).is_some_and(|p| p.red() > 200 && p.green() < 120);
             (68..132).filter(|&y| red_at(y) && !red_at(y - 1)).collect()
@@ -20798,6 +20934,63 @@ mod tests {
         l.line_strokes[1].level = Some(0);
         let r = render(&mut m, &view).unwrap();
         assert_eq!(colour(&r, 60), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_outline_level_lays_every_outline_over_every_fill() {
+        // Two overlapping squares, grey with a black outline. Drawn a feature at a time, the second
+        // one's fill covers the first one's edge inside it; with the outlines at a level of their
+        // own over the fills, both outlines show.
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("fields", GeometryType::Polygon, vec![]);
+        let square = |x0: f64, x1: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, -0.5),
+                Coord::new(x1, -0.5),
+                Coord::new(x1, 0.5),
+                Coord::new(x0, 0.5),
+                Coord::new(x0, -0.5),
+            ]]])
+        };
+        d.push(Some(square(-1.0, 0.3)), vec![]);
+        d.push(Some(square(-0.3, 1.0)), vec![]);
+        let id = m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+        let colour = |r: &Rendered, x: u32| {
+            let p = r.pixmap.pixel(x, 100).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        let grey = Rgba::rgb(128, 128, 128);
+        let symbol = Symbol { fill: grey, stroke: Rgba::rgb(0, 0, 0), stroke_width: 4.0, size: 0.0, marker: Marker::Circle };
+        m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(symbol);
+        // The first square's right edge, 0.3° east of the centre.
+        let edge = (100.0 + 0.3 * 111_319.49 / 1500.0_f64).round() as u32;
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (128, 128, 128), "the second fill covers the first edge");
+        // Levels on alone: a polygon of one fill draws whole, as before.
+        m.layer_mut(id).unwrap().stroke_levels = true;
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (128, 128, 128));
+        m.layer_mut(id).unwrap().fill_outline_level = Some(1);
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (0, 0, 0), "every outline over every fill");
+        assert_eq!(colour(&r, 60), (128, 128, 128));
+        let clean = approximations::take();
+        assert!(!clean.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)), "{clean:?}");
+        // Stacked fills at levels of their own: a red fill at level 2 over every outline at 1.
+        let red = rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(255, 0, 0)), level: Some(2), ..Default::default() };
+        m.layer_mut(id).unwrap().fill_layers = vec![rustgis_map::fills::FillLayer { level: Some(0), ..Default::default() }, red];
+        let r = render(&mut m, &view).unwrap();
+        assert_eq!(colour(&r, edge), (255, 0, 0), "the second's top fill over the first's outline");
+        // With room for one waiting, the second draws whole at once, said.
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut m, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        r.unwrap();
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
     }
 
     #[test]

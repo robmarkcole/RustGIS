@@ -1045,7 +1045,7 @@ mod tests {
         };
         let rightward = DropShadow { dx: 20.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() };
         let (mut map, view) = square_at(-55.0, Some(rightward));
-        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: burst }];
+        map.layers[0].fill_layers = vec![FillLayer { level: None, color: None, pattern: burst }];
         let pixels = crate::render_pixmap(&mut map, &view).unwrap();
         map.layers[0].shadow = None;
         let plain = crate::render_pixmap(&mut map, &view).unwrap();
@@ -1055,7 +1055,7 @@ mod tests {
         let conical: FillPattern = serde_json::from_str(r#"{"kind": "gradient", "shape": "conical"}"#).unwrap();
         let inward = DropShadow { dx: -20.0, ..rightward };
         let (mut map, view) = square_past_the_edge(5.0, Some(inward));
-        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: conical }];
+        map.layers[0].fill_layers = vec![FillLayer { level: None, color: None, pattern: conical }];
         // No outline, which a recording keeps as a path past the edge.
         let unlined = rustgis_map::Symbol { stroke_width: 0.0, ..map.layers[0].symbol(0) };
         map.layers[0].renderer = rustgis_map::Renderer::Single(unlined);
@@ -1127,7 +1127,7 @@ mod tests {
         use rustgis_map::fills::{FillLayer, FillPattern};
         let conical: FillPattern = serde_json::from_str(r#"{"kind": "gradient", "shape": "conical"}"#).unwrap();
         let (mut map, view) = square_past_the_edge(-20.0, None);
-        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: conical }];
+        map.layers[0].fill_layers = vec![FillLayer { level: None, color: None, pattern: conical }];
         let plain = picture_sizes(&crate::render_drawing(&mut map, &view).unwrap().finish().2);
         map.layers[0].shadow = Some(inward);
         PAD_LIMIT.with(|l| l.set(Some(100)));

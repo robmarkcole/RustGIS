@@ -540,6 +540,21 @@ A gradient's `from` and `to` are places in the feature's box (`[across, down]`, 
 globe, patterns keep to the screen rather than the map as it turns). A layout legend draws
 them in the polygon's swatch, and the Layers and Symbology panes in its patch.
 
+Polygons draw in levels too: **Draw fills in levels** draws every feature's fills of one level
+before any of the next, so a fill at a higher level lies over every neighbour's lower ones, as
+QGIS's symbol levels draw them. A fill's level is its place in the stack (the bottom one 0) unless
+it is given one in its **Level** row. The outline is drawn with each feature's top fill, over it,
+unless **Outline level** gives it a level of its own: at level 1 over fills at 0, every polygon's
+outline lies over every neighbour's fill, so shared edges and overlapping polygons keep their
+outlines whole. A polygon with no stacked fills draws its fill at level 0. As for lines and
+points, a frame holds as many features waiting for their levels as the memory left allows. By
+command (`"level"` on a fill; `"outlineLevel"`, `null` for with the fills):
+
+```text
+layer.fillLayers={"layer":"Parcels","fills":[{"color":"#F2EBD9","level":0},{"color":"#8A6E4B","pattern":"hatch","angle":45,"level":2}]}
+layer.strokeLevels={"layer":"Parcels","on":true,"outlineLevel":1}
+```
+
 **Hatch only flagged polygons.** Use an overlay to hatch unreliable estimates while keeping
 the choropleth's colours visible.
 

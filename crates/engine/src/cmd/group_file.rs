@@ -87,6 +87,15 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
     for notice in picture_notices {
         s.notify_text(notice, false);
     }
+    // Named as placed (a name taken is changed), then said once.
+    if let Some(m) = s.project.maps.get_mut(mi) {
+        let added = |l: &Layer| placed.layers.contains(&l.id);
+        let notice = crate::levels_unread_notice(m.layers.iter().filter(|l| added(l)), []);
+        m.layers.iter_mut().filter(|l| added(l)).for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+        if let Some((code, text)) = notice {
+            s.notify_loss(code, text);
+        }
+    }
     named.say(s, &what);
     // Guides are followed along the map's layers, so they are audited where they went.
     let guides = s.project.maps.get(mi).map(|m| crate::project::label_losses::added_guide_notices(m, &placed.layers));

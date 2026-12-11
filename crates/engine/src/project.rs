@@ -184,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-credit",
     "unique-keep-order",
     CLASSES_OFF,
+    FILL_LEVELS,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -239,6 +240,9 @@ pub(crate) const POINT_CLUSTERS: &str = "point-clusters";
 /// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
 /// group them, and save the project without them.
 pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A polygon layer's fills or outlines kept at levels of their own (`FillLayer::level`,
+/// `Layer::fill_outline_level`, #882 piece 16b): an older reader would save the project without them.
+pub(crate) const FILL_LEVELS: &str = "fill-levels";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
@@ -1124,8 +1128,9 @@ pub struct ModelStep {
 }
 
 /// A saved style: a layer's symbology and labels.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "StyleItem"))]
 pub struct StyleItem {
     pub name: String,
     pub geometry: rustgis_data::GeometryType,
@@ -1135,6 +1140,38 @@ pub struct StyleItem {
     pub labels: rustgis_map::Labeling,
     #[serde(default)]
     pub transparency: f32,
+    /// How many of its fill levels it was read with other than saved, to be said where it was
+    /// read ([`rustgis_map::fills::de_level`]); 0 for a style not read from a file. Not part of
+    /// the style: two styles alike but for it are equal.
+    #[serde(skip)]
+    pub levels_unread: u32,
+}
+
+impl PartialEq for StyleItem {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { name, geometry, renderer, labels, transparency, levels_unread: _ } = self;
+        *name == other.name
+            && *geometry == other.geometry
+            && *renderer == other.renderer
+            && *labels == other.labels
+            && *transparency == other.transparency
+    }
+}
+
+impl Serialize for StyleItem {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        StyleItem::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for StyleItem {
+    /// Read as saved, keeping the count of its own levels read as other than saved.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (read, n) = rustgis_map::fills::counted(|| StyleItem::deserialize(d));
+        let mut item = read?;
+        item.levels_unread = u32::try_from(n).unwrap_or(u32::MAX);
+        Ok(item)
+    }
 }
 
 /// A task: steps that each run a command, in order.
@@ -1656,8 +1693,18 @@ impl Project {
             // Offline snapshots are saved with the project too.
             let layers = self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)).flat_map(|map| map.layers.iter());
             notices.extend(
-                picture_notices(layers, self.styles.iter().map(|s| (s.name.as_str(), &s.renderer))).into_iter().map(ReadNotice::from),
+                picture_notices(layers.clone(), self.styles.iter().map(|s| (s.name.as_str(), &s.renderer)))
+                    .into_iter()
+                    .map(ReadNotice::from),
             );
+            if let Some((code, text)) = crate::levels_unread_notice(layers, &self.styles) {
+                notices.push(ReadNotice::loss(code, text));
+            }
+            // Said once.
+            let layers =
+                self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|map| map.layers.iter_mut());
+            layers.for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+            self.styles.iter_mut().for_each(|s| s.levels_unread = 0);
         }
         notices
     }

@@ -186,6 +186,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
         // And its classes switched off: an older reader would apply the style with them grouped.
         (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
+        // And its classes' fill levels: an older reader would apply the style without them.
+        (styles.iter().any(|s| s.renderer.any_class_fills(sets_fill_level)), super::FILL_LEVELS),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -556,6 +558,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-shrink", command_shrinks_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
+    (super::FILL_LEVELS, command_sets_fill_levels),
     ("layer-glow", command_casts_glow),
     ("tile-resampling", command_resamples_tiles),
     ("raster-scaled", command_scales_tiles),
@@ -806,6 +809,26 @@ fn command_sets_layer_credit(id: &str, params: &Value) -> bool {
     match id {
         "layer.credit" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_layer_credit)),
+        _ => false,
+    }
+}
+
+/// Whether any of `fills` keeps a level of its own.
+fn sets_fill_level(fills: &[rustgis_map::fills::FillLayer]) -> bool {
+    fills.iter().any(|f| f.level.is_some())
+}
+
+/// A saved step giving a fill a level (`layer.fillLayers`) or a polygon layer's outlines one
+/// (`layer.strokeLevels`'s `outlineLevel`, even `null`: an older reader takes no step without `on`):
+/// an older reader would refuse the step or drop the level, so the project would draw otherwise
+/// where it runs.
+fn command_sets_fill_levels(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.fillLayers" => {
+            params.get("fills").and_then(Value::as_array).is_some_and(|l| l.iter().any(|f| f.get("level").is_some_and(|v| !v.is_null())))
+        }
+        "layer.strokeLevels" => params.get("outlineLevel").is_some(),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_fill_levels)),
         _ => false,
     }
 }
@@ -2845,6 +2868,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (raster_scaled(layer), "raster-scaled"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (layer.renderer.has_off(), super::CLASSES_OFF),
+        (layer.keeps_fill_levels(), super::FILL_LEVELS),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -2885,6 +2909,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
     let mut classes_off = false;
+    let mut fill_levels = false;
     let mut centre_outline = false;
     let (mut shadow, mut glow) = (false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
@@ -2979,6 +3004,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
+        fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -3024,6 +3050,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (scaled, "raster-scaled"),
         (class_order, UNIQUE_KEEP_ORDER),
         (classes_off, super::CLASSES_OFF),
+        (fill_levels, super::FILL_LEVELS),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -4702,6 +4729,12 @@ mod tests {
             (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
             (&[], "layer.mask", json!({"mask": "Countries"})),
             (&[], "layer.mask", json!({"mask": null})),
+            (&[crate::project::FILL_LEVELS], "layer.fillLayers", json!({"layer": "Lakes", "fills": [{"color": "#336699", "level": 2}]})),
+            (&[], "layer.fillLayers", json!({"layer": "Lakes", "fills": [{"color": "#336699", "level": null}]})),
+            (&[crate::project::FILL_LEVELS], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": 1})),
+            (&[], "layer.strokeLevels", json!({"layer": "Lakes", "on": true})),
+            // null puts the outlines back with the fills, but in a step an older reader refuses.
+            (&[crate::project::FILL_LEVELS], "layer.strokeLevels", json!({"layer": "Lakes", "outlineLevel": null})),
             (&["layer-shadow"], "layer.shadow", json!({"dx": 2})),
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-glow"], "layer.glow", json!({"spread": 2})),
@@ -4776,6 +4809,7 @@ mod tests {
             renderer: l.renderer.clone(),
             labels: l.labels.clone(),
             transparency: 0.0,
+            levels_unread: 0,
         };
         serde_json::to_string(&[item]).unwrap()
     }

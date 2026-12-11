@@ -2135,7 +2135,7 @@ fn a_fill_keeps_off_as_far_as_it_is_painted() {
     let stacked = |colour: Option<Rgba>, pattern: FillPattern| {
         move |m: &mut Map, id: u32| {
             fill_of(m, id, clear);
-            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: colour, pattern }];
+            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: colour, pattern }];
         }
     };
     assert!(!stays_in_a_lake(about, stacked(red, FillPattern::Solid)), "a stacked fill");

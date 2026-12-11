@@ -1193,7 +1193,14 @@ mod tests {
                             other_off: false,
                         }
                     };
-                    project.styles.push(StyleItem { name: text(), geometry: GeometryType::Point, renderer, labels, transparency: 0.0 });
+                    project.styles.push(StyleItem {
+                        name: text(),
+                        geometry: GeometryType::Point,
+                        renderer,
+                        labels,
+                        transparency: 0.0,
+                        levels_unread: 0,
+                    });
                     (if family == "graduated" { 32 } else { 38 }, 256 * size_of::<(f64, Rgba)>())
                 }
             };

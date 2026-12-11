@@ -100,7 +100,7 @@ fn a_circle_patch_is_as_wide_as_its_shorter_side_in_the_middle() {
 fn a_patchs_hatch_and_stacked_fills_stay_within_its_shape() {
     use rustgis_map::fills::{FillLayer, FillPattern};
     // A red solid layer under blue hatching.
-    let solid = FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid };
+    let solid = FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid };
     let hatch = FillLayer { color: Some(Rgba::rgb(0, 0, 255)), ..FillLayer::hatch(45.0, 3.0, 0.8) };
     let fills = vec![solid, hatch];
     let map = red_polygon(0.0, fills);

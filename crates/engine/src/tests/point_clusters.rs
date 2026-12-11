@@ -214,8 +214,175 @@ fn classes_switched_off_read_back_and_are_required() {
     fixture.maps[0].layers[0].renderer.clear_off();
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["point-clusters"]));
     let labels = fixture.maps[0].layers[0].labels.clone();
-    let style =
-        crate::project::StyleItem { name: "Off".into(), geometry: rustgis_data::GeometryType::Point, renderer, labels, transparency: 0.0 };
+    let style = crate::project::StyleItem {
+        name: "Off".into(),
+        geometry: rustgis_data::GeometryType::Point,
+        renderer,
+        labels,
+        transparency: 0.0,
+        levels_unread: 0,
+    };
     fixture.styles.push(style);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["point-clusters", "classes-switched-off"]));
+}
+
+/// Fills in levels and an outline level (#882 piece 16b) read back as saved and are required by
+/// name, so an older reader refuses the project rather than drawing them feature by feature and
+/// saving it without them. Taken off, the project requires nothing more.
+#[test]
+fn fill_levels_read_back_and_are_required() {
+    let text = include_str!("../../../../schema/fixtures/fill_levels.rgis");
+    let mut fixture = Project::from_json(text).unwrap();
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    let layer = &fixture.maps[0].layers[0];
+    assert!(layer.stroke_levels && layer.draws_fill_levels());
+    assert_eq!(layer.fill_layers.iter().enumerate().map(|(i, f)| f.level_at(i)).collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(layer.fill_outline_level, Some(1));
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!([crate::project::FILL_LEVELS]));
+    let layer = &mut fixture.maps[0].layers[0];
+    layer.fill_outline_level = None;
+    layer.fill_layers[1].level = None;
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(null));
+    // A hand-edited level out of range keeps its fill, held within range, and is said once by
+    // the command that read it, naming the layer; one in range says nothing. Taking the project's
+    // styles keeps the renderers, not the layer's own fills: nothing said.
+    let path = std::env::temp_dir().join(format!("rustgis-fill-levels-{}.rgis", std::process::id()));
+    for (level, said) in [("300", true), ("2", false)] {
+        std::fs::write(&path, text.replace(r#""level":2"#, &format!(r#""level":{level}"#))).unwrap();
+        for (id, params, said) in [
+            ("project.open", json!({"path": path.display().to_string()}), said),
+            ("style.import", json!({"path": path.display().to_string()}), false),
+        ] {
+            let mut s = Session::new(Project::default());
+            let mark = s.notice_mark();
+            s.run(id, &params).unwrap();
+            let levels: Vec<_> = s
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels))
+                .map(|n| n.text.clone())
+                .collect();
+            assert_eq!(levels.len(), usize::from(said), "{id}: {levels:?}");
+            assert!(levels.iter().all(|t| t.starts_with("1 fill or outline level(s) in 'parcels' ")), "{id}: {levels:?}");
+            if id == "project.open" && said {
+                assert_eq!(s.project.maps[0].layers[0].fill_layers[1].level, Some(255));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    // Read outside a command, by a peer or a recovery: said too, once; nothing for one in range.
+    for (level, said) in [("300", true), ("2", false)] {
+        let edited = text.replace(r#""level":2"#, &format!(r#""level":{level}"#));
+        let levels = |s: &Session, mark| {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels)).count()
+        };
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        s.open_peer_text(crate::peer::Peer::Embedder, &edited).unwrap();
+        assert_eq!(levels(&s, mark), usize::from(said), "peer, level {level}");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let s = crate::cmd::project::recovery_base(&edited, false).unwrap();
+            assert_eq!(levels(&s, 0), usize::from(said), "recovery, level {level}");
+        }
+    }
+    // A layer file with one: the layer added with it held within range, said once; one in range
+    // says nothing.
+    let mut layer = serde_json::to_value(&fixture.maps[0].layers[0]).unwrap();
+    for (level, said) in [(json!(300), true), (json!(2), false)] {
+        layer["fill_layers"][1]["level"] = level;
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        s.run("layer.addLayerFile", &json!({"text": layer.to_string()})).unwrap();
+        let levels: Vec<_> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels))
+            .map(|n| n.text.clone())
+            .collect();
+        assert_eq!(levels.len(), usize::from(said), "{levels:?}");
+        assert!(levels.iter().all(|t| t.starts_with("1 fill or outline level(s) in 'parcels' ")), "{levels:?}");
+    }
+}
+
+/// The levels said are those of what the command keeps: a layer's all (a class's fill and the
+/// outline's), a style's its renderer's, a project's saved style's when the project is opened but
+/// not when only its maps are imported.
+#[test]
+fn fill_levels_read_otherwise_are_said_where_kept() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let value = match &s.map().layer_by_name("Countries").unwrap().renderer {
+        rustgis_map::Renderer::Unique { classes, .. } => classes[0].0.clone(),
+        r => panic!("{r:?}"),
+    };
+    s.run("layer.fillLayers", &json!({"layer": "Countries", "value": value, "fills": [{"level": 2}]})).unwrap();
+    s.run("layer.strokeLevels", &json!({"layer": "Countries", "on": true, "outlineLevel": 1})).unwrap();
+    let mut layer = serde_json::to_value(s.map().layer_by_name("Countries").unwrap()).unwrap();
+    layer["fill_outline_level"] = json!(1.5);
+    let layer = layer.to_string();
+    assert_eq!(layer.matches(r#""level":2"#).count(), 1, "the class's fill");
+    let layer = layer.replace(r#""level":2"#, r#""level":300"#);
+    let said = |s: &Session, mark| -> Vec<String> {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedLevels))
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    // Added as a layer: both, the outline's read as the nearest level.
+    let mut s = world();
+    let mark = s.notice_mark();
+    s.run("layer.addLayerFile", &json!({"text": layer})).unwrap();
+    let levels = said(&s, mark);
+    // Named as added, beside the map's own Countries.
+    assert!(levels.len() == 1 && levels[0].starts_with("2 fill or outline level(s) in 'Countries (2)'"), "{levels:?}");
+    let added = s.map().layers.iter().rev().find(|l| l.fill_outline_level.is_some()).unwrap();
+    assert_eq!(added.fill_outline_level, Some(2));
+    // Fills No Fill hid count when they are kept, and not when what holds them doesn't read.
+    let mut clean: Value = serde_json::from_str(&layer.replace(r#""level":300"#, r#""level":2"#)).unwrap();
+    clean["fill_outline_level"] = json!(1);
+    for (partial, expected) in [(json!(false), 1), (json!("x"), 0)] {
+        clean["hidden_fills"] = json!({"fills": [{"level": 300}], "partial": partial});
+        let mut s = world();
+        let mark = s.notice_mark();
+        s.run("layer.addLayerFile", &json!({"text": clean.to_string()})).unwrap();
+        assert_eq!(said(&s, mark).len(), expected, "partial: {partial}");
+    }
+    // Taken as a style: the class's alone.
+    let mark = s.notice_mark();
+    s.run("style.import", &json!({"text": layer})).unwrap();
+    let levels = said(&s, mark);
+    assert!(levels.len() == 1 && levels[0].starts_with("1 fill or outline level(s) in 'Countries'"), "{levels:?}");
+    // A project whose only such level is in a saved style: said when it is opened, naming the
+    // style, and not when only its maps are imported.
+    let layer: Value = serde_json::from_str(&layer).unwrap();
+    let mut project = serde_json::to_value(&world().project).unwrap();
+    project["styles"] = json!([{
+        "name": "Saved",
+        "geometry": rustgis_data::GeometryType::Polygon,
+        "renderer": layer["renderer"],
+        "labels": layer["labels"],
+    }]);
+    // A style file whose style with one is replaced by a later one of the same name: nothing.
+    let style = |renderer: &Value| json!({"name": "A", "geometry": rustgis_data::GeometryType::Polygon, "renderer": renderer, "labels": layer["labels"]});
+    let clean: Value = serde_json::from_str(&layer.to_string().replace(r#""level":300"#, r#""level":2"#)).unwrap();
+    for (styles, expected) in [(json!([style(&layer["renderer"])]), 1), (json!([style(&layer["renderer"]), style(&clean["renderer"])]), 0)]
+    {
+        let mut s = world();
+        let mark = s.notice_mark();
+        s.run("style.add", &json!({"text": styles.to_string()})).unwrap();
+        assert_eq!(said(&s, mark).len(), expected, "{styles}");
+    }
+    let path = std::env::temp_dir().join(format!("rustgis-style-levels-{}.rgis", std::process::id()));
+    std::fs::write(&path, project.to_string()).unwrap();
+    for (id, expected) in [("project.open", 1), ("map.import", 0)] {
+        let mut s = world();
+        let mark = s.notice_mark();
+        s.run(id, &json!({"path": path.display().to_string()})).unwrap();
+        let levels = said(&s, mark);
+        assert_eq!(levels.len(), expected, "{id}: {levels:?}");
+        assert!(levels.iter().all(|t| t.starts_with("1 fill or outline level(s) in 'Saved'")), "{id}: {levels:?}");
+    }
+    let _ = std::fs::remove_file(&path);
 }

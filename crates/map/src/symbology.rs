@@ -2743,6 +2743,15 @@ impl Renderer {
         }
     }
 
+    /// Whether any class's own stacked fills are ones `f` holds true for.
+    pub fn any_class_fills(&self, f: impl Fn(&[crate::fills::FillLayer]) -> bool) -> bool {
+        match self {
+            Renderer::Single(_) | Renderer::Proportional { .. } => false,
+            Renderer::Unique { class_fills, other_fills, .. } => class_fills.values().chain([other_fills]).any(|fl| f(fl)),
+            Renderer::Graduated { class_fills, .. } => class_fills.values().any(|fl| f(fl)),
+        }
+    }
+
     /// Whether any symbol is a character of a font ([`Marker::Char`]) or an image
     /// ([`Marker::Picture`]): markers the GPU has no template for.
     pub fn has_char_or_picture_markers(&self) -> bool {
@@ -4725,6 +4734,7 @@ mod tests {
         assert!(strokes_have_pictures(&[LineStroke::default(), LineStroke { markers: Some(mark), ..LineStroke::default() }], |_| true));
         assert!(!strokes_have_pictures(&[LineStroke::default()], |_| true));
         let dots = |marker| crate::fills::FillLayer {
+            level: None,
             color: None,
             pattern: crate::fills::FillPattern::Dots {
                 marker,

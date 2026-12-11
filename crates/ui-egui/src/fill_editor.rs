@@ -18,6 +18,15 @@ use crate::theme::{Tokens, c32, rgba, semibold};
 
 /// The fill's settings as `layer.fillLayers` takes them.
 fn fill_json(f: &FillLayer) -> Value {
+    let mut o = pattern_json(f);
+    // Its level, where it has one of its own (sent again with every change so it keeps it).
+    if let Some(l) = f.level {
+        o["level"] = json!(l);
+    }
+    o
+}
+
+fn pattern_json(f: &FillLayer) -> Value {
     let color = f.color.map(|c| c.hex());
     match f.pattern {
         FillPattern::Solid => json!({"color": color, "pattern": "solid"}),
@@ -193,11 +202,13 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                     .labelled_by(input_label.id);
             });
         }
-        // The stacked fills on a square, bottom first, as the map draws them.
+        levels_controls(app, ui, l);
+        // The stacked fills on a square, bottom first (in levels, by level), as the map draws them.
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         ui.painter().rect_filled(r, CornerRadius::same(4), t.ribbon);
         let swatch = Rect::from_center_size(r.center(), vec2(r.width().min(120.0) - 8.0, r.height() - 10.0));
-        preview(ui.painter(), swatch, &fills, &base);
+        let (shown, under) = in_levels(&fills, l.stroke_levels, l.fill_outline_level);
+        preview(ui.painter(), swatch, &shown, under, &base);
         if borrowed {
             ui.label(
                 egui::RichText::new(tl!("This class is drawn with the layer's fills. Changing them here gives it its own."))
@@ -294,7 +305,7 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                             },
                         ];
                         for option in options {
-                            let option = FillLayer { color: f.color, ..option };
+                            let option = FillLayer { color: f.color, level: f.level, ..option };
                             if ui.selectable_label(kind(&option) == kind(&f), tl!(kind(&option))).clicked() && kind(&option) != kind(&f) {
                                 set(app, option);
                             }
@@ -321,6 +332,28 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
                     }
                 });
                 ui.end_row();
+                if l.stroke_levels {
+                    ui.label(tl!("Level"));
+                    ui.horizontal(|ui| {
+                        let mut lv = f.level_at(i);
+                        let resp = ui
+                            .add_enabled(
+                                f.level.is_some(),
+                                egui::DragValue::new(&mut lv).update_while_editing(false).range(0..=255).speed(0.1),
+                            )
+                            .on_hover_text(tl!("Level"));
+                        if crate::widgets::changed(&resp) {
+                            crate::widgets::one_step_per_press(app, &resp);
+                            set(app, FillLayer { level: Some(lv), ..f });
+                        }
+                        let mut auto = f.level.is_none();
+                        let tip = tl!("Draw at its place in the stack, the bottom fill first");
+                        if ui.checkbox(&mut auto, tl!("Auto")).on_hover_text(tip).changed() {
+                            set(app, FillLayer { level: if auto { None } else { Some(lv) }, ..f });
+                        }
+                    });
+                    ui.end_row();
+                }
                 // A number changed, its command run straight after (one step to undo a drag).
                 let number =
                     |app: &mut RustGisApp, ui: &mut Ui, label: &str, v: f32, range: std::ops::RangeInclusive<f32>, suffix: &str| {
@@ -488,15 +521,78 @@ pub(crate) fn fills_editor(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tok
     });
 }
 
+/// `fills` in the order a layer drawing in levels (`levels`) lays them: by level, a stable sort
+/// (each at its place in the stack where it has none of its own); as stacked otherwise. With how
+/// many of them its outline goes over: those up to its level (`outline`, else the top fill's), as
+/// the map draws it; all of them otherwise.
+pub(crate) fn in_levels(fills: &[FillLayer], levels: bool, outline: Option<u8>) -> (Vec<FillLayer>, usize) {
+    let mut v: Vec<(u8, FillLayer)> = fills.iter().enumerate().map(|(i, f)| (f.level_at(i), *f)).collect();
+    if !levels {
+        return (fills.to_vec(), fills.len());
+    }
+    v.sort_by_key(|(l, _)| *l);
+    let under = outline.map_or(v.len(), |o| v.iter().filter(|(l, _)| *l <= o).count());
+    (v.into_iter().map(|(_, f)| f).collect(), under)
+}
+
+/// Symbol levels for a polygon layer: drawing its fills in levels, and the level its outlines
+/// draw at.
+fn levels_controls(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let mut on = l.stroke_levels;
+    let tip = tl!(
+        "Draw every feature's fills of one level before the next, so one level's fills and outlines stay over another's where polygons overlap or meet"
+    );
+    if ui.checkbox(&mut on, tl!("Draw fills in levels")).on_hover_text(tip).changed() {
+        let _ = app.run("layer.strokeLevels", json!({"on": on}));
+    }
+    if !l.stroke_levels {
+        return;
+    }
+    ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Outline level"));
+        let mut lv = l.fill_outline_level.unwrap_or(0);
+        let resp = ui
+            .add_enabled(
+                l.fill_outline_level.is_some(),
+                egui::DragValue::new(&mut lv).update_while_editing(false).range(0..=255).speed(0.1),
+            )
+            .on_hover_text(tl!("The level every feature's outline draws at, over that level's fills"))
+            .labelled_by(input_label.id);
+        if crate::widgets::changed(&resp) {
+            crate::widgets::one_step_per_press(app, &resp);
+            let _ = app.run("layer.strokeLevels", json!({"outlineLevel": lv}));
+        }
+        let mut auto = l.fill_outline_level.is_none();
+        let tip = tl!("Draw each outline with its feature's top fill, over it");
+        if ui.checkbox(&mut auto, tl!("With the fills")).on_hover_text(tip).changed() {
+            let _ = app.run("layer.strokeLevels", json!({"outlineLevel": if auto { None } else { Some(lv) }}));
+        }
+    });
+}
+
 /// The stacked `fills` on `r`, bottom first: a colour fills it, hatch lines cross it at their
 /// angle and spacing, markers sit on their grid (as circles, images as themselves), a gradient or
-/// shapeburst shades it (in cells), each in its colour or `base`'s.
-pub(crate) fn preview(p: &egui::Painter, r: Rect, fills: &[FillLayer], base: &Symbol) {
+/// shapeburst shades it (in cells), each in its colour or `base`'s. The symbol's outline goes over
+/// the first `under` of them (see [`in_levels`]).
+pub(crate) fn preview(p: &egui::Painter, r: Rect, fills: &[FillLayer], under: usize, base: &Symbol) {
     let p = p.with_clip_rect(r);
     let one = [FillLayer::default()];
     let shown = if fills.is_empty() { &one[..] } else { fills };
+    // (The symbol's own fill, standing in for none stacked, is under its outline.)
+    let under = if fills.is_empty() { shown.len() } else { under };
+    let outline = || {
+        if base.stroke_width > 0.0 {
+            p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(base.stroke_width.min(3.0), c32(base.stroke)), egui::StrokeKind::Inside);
+        }
+    };
     // (Only what the map draws: a hatch of no width, a marker of no size, no colour to show.)
-    for f in shown.iter().filter(|f| f.draws(base.fill)) {
+    for (i, f) in shown.iter().enumerate() {
+        if i == under {
+            outline();
+        }
+        if !f.draws(base.fill) {
+            continue;
+        }
         let c = c32(f.color.unwrap_or(base.fill));
         match f.pattern {
             FillPattern::Solid => {
@@ -553,9 +649,9 @@ pub(crate) fn preview(p: &egui::Painter, r: Rect, fills: &[FillLayer], base: &Sy
             }
         }
     }
-    // The symbol's outline over them.
-    if base.stroke_width > 0.0 {
-        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(base.stroke_width.min(3.0), c32(base.stroke)), egui::StrokeKind::Inside);
+    // The symbol's outline over them, or those it goes over.
+    if under >= shown.len() {
+        outline();
     }
 }
 
@@ -617,6 +713,7 @@ mod tests {
             .unwrap();
         let pic = rustgis_engine::map::Picture::new(&base64::engine::general_purpose::STANDARD.encode(&png));
         let dots = |marker| FillLayer {
+            level: None,
             color: None,
             pattern: FillPattern::Dots {
                 marker,
@@ -633,12 +730,38 @@ mod tests {
         let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 20.0));
         let textured =
             |c: &egui::epaint::ClippedShape| matches!(&c.shape, egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default());
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| preview(ui.painter(), r, &[dots(Marker::Picture(pic))], &base));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| preview(ui.painter(), r, &[dots(Marker::Picture(pic))], 1, &base));
         assert!(!out.shapes.is_empty() && out.shapes.iter().all(textured));
         out.textures_delta.clear();
         // A shape is still circles.
-        let shapes = ctx.run_ui(egui::RawInput::default(), |ui| preview(ui.painter(), r, &[dots(Marker::Circle)], &base)).shapes;
+        let shapes = ctx.run_ui(egui::RawInput::default(), |ui| preview(ui.painter(), r, &[dots(Marker::Circle)], 1, &base)).shapes;
         assert!(shapes.iter().all(|c| matches!(c.shape, egui::Shape::Circle(_))));
+    }
+
+    /// The outline goes over the fills up to its level, the rest over it; with none stacked, over
+    /// the symbol's own fill.
+    #[test]
+    fn the_preview_lays_the_outline_at_its_level() {
+        use rustgis_engine::map::fills::{FillLayer, FillPattern};
+        let base = Symbol { stroke_width: 1.0, ..Symbol::default_for(rustgis_engine::data::GeometryType::Polygon, 0) };
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 20.0));
+        // The index of the outline (a rectangle with a stroke) among the shapes drawn.
+        let outline_at = |fills: &[FillLayer], under: usize| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| preview(ui.painter(), r, fills, under, &base));
+            out.textures_delta.clear();
+            let shapes = out.shapes;
+            let at = shapes.iter().position(|c| matches!(&c.shape, egui::Shape::Rect(rect) if rect.stroke.width > 0.0));
+            (at, shapes.len())
+        };
+        assert_eq!(outline_at(&[], 0), (Some(1), 2), "over the symbol's own fill");
+        let solid = |level| FillLayer { level, color: Some(rustgis_engine::map::Rgba::rgb(9, 9, 9)), pattern: FillPattern::Solid };
+        let fills = [solid(Some(0)), solid(Some(2))];
+        let (shown, under) = in_levels(&fills, true, Some(1));
+        assert_eq!(under, 1);
+        assert_eq!(outline_at(&shown, under), (Some(1), 3), "between the two");
+        assert_eq!(in_levels(&fills, true, None).1, 2);
+        assert_eq!(in_levels(&fills, false, Some(1)).1, 2);
     }
 
     /// Fills are added (the first the symbol's colour, the next hatch lines over it), drawn as
