@@ -607,9 +607,23 @@ fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing()
     let cases = [
         ("dem", Data::Vector, Err("'dem' is a raster layer, and this input takes vector data")),
         ("dem", Data::Table, Err("'dem' is a raster layer, and this input takes a table")),
+        ("dem", Data::Lidar, Err("'dem' is a raster layer, and this input takes a point cloud")),
+        ("dem", Data::Text, Err("'dem' is a raster layer, and this input takes a text file")),
+        ("dem", Data::Json, Err("'dem' is a raster layer, and this input takes JSON")),
+        // A manifest may name a scalar kind for an input (`io_role` "input"): a raster is refused for it too.
+        ("dem", Data::Number, Err("'dem' is a raster layer, and this input takes a number")),
+        ("dem", Data::Bool, Err("'dem' is a raster layer, and this input takes true or false")),
         ("dem", Data::Raster, Ok("in0-dem.tif")),
+        // An input whose kind the manifest doesn't name (or gives as any file) may take one.
+        ("dem", Data::Other, Ok("in0-dem.tif")),
+        ("dem", Data::File, Ok("in0-dem.tif")),
         ("unread", Data::Vector, Err("'unread' is a raster layer, and this input takes vector data")),
         ("unread", Data::Table, Err("'unread' is a raster layer, and this input takes a table")),
+        ("unread", Data::Lidar, Err("'unread' is a raster layer, and this input takes a point cloud")),
+        ("unread", Data::Text, Err("'unread' is a raster layer, and this input takes a text file")),
+        ("unread", Data::Json, Err("'unread' is a raster layer, and this input takes JSON")),
+        ("unread", Data::Number, Err("'unread' is a raster layer, and this input takes a number")),
+        ("unread", Data::Bool, Err("'unread' is a raster layer, and this input takes true or false")),
         ("unread", Data::Raster, Err(unread)),
         ("unread", Data::File, Err(unread)),
     ];

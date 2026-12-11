@@ -593,10 +593,21 @@ pub fn arg_text(v: &Value) -> String {
 
 /// Stages one input (a layer by name, or a file path) for `job`.
 fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &mut Job) -> Result<FileRef, String> {
-    // A raster layer holds no features: given for vector data or a table, it would be staged as an
-    // image, or as an empty table when its pixels aren't read (#4242).
-    if matches!(data, Data::Vector | Data::Table) && inputs.is_raster(value) {
-        let takes = if data == Data::Vector { "vector data" } else { "a table" };
+    // A raster layer holds no features, so an input that takes features, text or a value (vector
+    // data, a table, a point cloud, a text file, JSON, a number or true/false) refuses it: it would
+    // be staged as an image, or as an empty table when its pixels aren't read (#4242). Raster,
+    // any-file and unnamed-kind inputs take it.
+    let takes = match data {
+        Data::Vector => Some("vector data"),
+        Data::Table => Some("a table"),
+        Data::Lidar => Some("a point cloud"),
+        Data::Text => Some("a text file"),
+        Data::Json => Some("JSON"),
+        Data::Number => Some("a number"),
+        Data::Bool => Some("true or false"),
+        Data::Raster | Data::File | Data::Other => None,
+    };
+    if let Some(takes) = takes.filter(|_| inputs.is_raster(value)) {
         return Err(format!("'{value}' is a raster layer, and this input takes {takes}"));
     }
     if let Some(r) = inputs.raster(value) {
