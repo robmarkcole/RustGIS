@@ -290,12 +290,34 @@ fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Opti
     }
 }
 
+/// RustGIS's own summary for a tool whose runner summary says it does what it doesn't: the tool's
+/// id, the words the runner's says it with, and RustGIS's, taken only while the runner's still
+/// says them. Runner 1.8.3's Mosaic says it applies "weighted blending" where its inputs overlap,
+/// but it keeps one input's cells there (the first in the list, as measured with that runner),
+/// with no value between them, so the seam is a hard edge (#4239).
+const OWN_SUMMARIES: [(&str, &str, &str); 1] = [(
+    "mosaic",
+    "weighted blending",
+    "Joins rasters into one without blending: where they overlap, each cell takes one input's value, so the seam is a hard edge. For a blended seam, use Mosaic With Feathering.",
+)];
+
+/// The summary to show for tool `id`, whose runner gives `summary` ([`OWN_SUMMARIES`]).
+fn own_summary<'a>(id: &str, summary: &'a str) -> &'a str {
+    OWN_SUMMARIES.iter().find(|(tool, says, _)| *tool == id && summary.contains(says)).map_or(summary, |(.., own)| own)
+}
+
+/// Whether `summary` is one of RustGIS's own ([`OWN_SUMMARIES`]): a language pack's text is for
+/// the runner's, so it isn't given for it.
+pub(crate) fn is_own_summary(summary: &str) -> bool {
+    OWN_SUMMARIES.iter().any(|(.., own)| *own == summary)
+}
+
 /// Builds the form and staging metadata together, including legacy Composite Bands inputs.
 fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
     let id = m.get("id")?.as_str()?;
     let name = m.get("display_name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(id);
     let category = m.get("category").and_then(Value::as_str).unwrap_or("Other").to_string();
-    let summary = m.get("summary").and_then(Value::as_str).unwrap_or("");
+    let summary = own_summary(id, m.get("summary").and_then(Value::as_str).unwrap_or(""));
     let defaults = m.get("defaults");
     let mut params = Vec::new();
     let mut meta = Vec::new();

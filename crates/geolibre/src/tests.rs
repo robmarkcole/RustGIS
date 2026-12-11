@@ -1794,3 +1794,27 @@ fn assign_projection_vector_is_refused_for_define_projection() {
     let staged = rustgis_data::raster::read_bytes(name, bytes).unwrap();
     assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
 }
+
+/// Mosaic's summary from runner 1.8.3 says it blends where its inputs overlap, but it keeps one
+/// input's cells there (#4239): RustGIS gives its own while the runner's says so.
+#[test]
+fn mosaic_says_it_keeps_one_inputs_cells_where_they_overlap() {
+    let said = |id: &str, summary: &str| {
+        let m = json!({"id": id, "display_name": "Mosaic", "category": "Remote Sensing", "summary": summary, "params": []});
+        spec_of(&m).unwrap().0.summary
+    };
+    // Part of runner 1.8.3's summary, as the issue quotes it.
+    let runner = "applies weighted blending (Feather blending or exponential weighting) across overlap regions. Overlapping pixels are blended using distance-weighted averaging from raster edges, creating smooth transitions while preserving interior pixel accuracy.";
+    let own = said("mosaic", runner);
+    assert!(own.contains("without blending") && own.contains("Mosaic With Feathering"), "{own}");
+    // Whole in MCP `search_tools`, which cuts a summary at 200 characters.
+    assert!(own.chars().count() <= 200, "{own}");
+    assert!(!own.contains("weighted blending"), "{own}");
+    // A runner whose summary no longer says it blends (only where to) is shown as it is, as is
+    // another tool's.
+    let fixed = "Mosaics two or more rasters; use Mosaic With Feathering to blend the seam.";
+    assert_eq!(said("mosaic", fixed), fixed);
+    assert_eq!(said("mosaic_with_feathering", runner), runner);
+    // A language pack's text for the runner's summary isn't given for RustGIS's own.
+    assert!(is_own_summary(own) && !is_own_summary(runner));
+}
