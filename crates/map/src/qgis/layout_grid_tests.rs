@@ -2,7 +2,7 @@
 //! written in the shapes QGIS writes them; what RustGIS draws differently is said.
 
 use super::*;
-use crate::layout::{CoordFormat, ElementKind, Grid, GridEdges, GridKind, GridStyle, Orientation, PT_PER_MM};
+use crate::layout::{CoordFormat, ElementKind, Grid, GridEdges, GridKind, GridStyle, LabelPosition, Orientation, PT_PER_MM};
 
 fn read(text: &str, report: &mut Report) -> Project {
     super::read_project(text, "/data/proj", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), report).unwrap()
@@ -328,19 +328,29 @@ fn annotation_sides_and_directions() {
     assert!(texts(&report)[0].contains("map grids' annotations upright"), "{:?}", texts(&report));
 }
 
-/// QGIS's defaults (annotations outside, three decimals) on a measured grid say both.
+/// QGIS's defaults (annotations outside, three decimals) on a measured grid: the labels are kept
+/// outside (#3847); only the decimals are said.
 #[test]
-fn qgis_default_annotations_are_said() {
+fn qgis_default_annotations_are_kept_outside() {
     let mut report = Report::default();
     let attrs = r#"annotationPrecision="3" leftAnnotationPosition="1" rightAnnotationPosition="1" topAnnotationPosition="1" bottomAnnotationPosition="1""#;
-    read(&project("EPSG:2056", &plain(attrs)), &mut report);
-    assert_eq!(
-        texts(&report),
-        [
-            "its print layouts' map grids' annotations outside their map, drawn just inside its edge (1)",
-            "its print layouts' map grids' annotations' decimals, as many as the step needs (1)"
-        ]
-    );
+    let p = read(&project("EPSG:2056", &plain(attrs)), &mut report);
+    assert_eq!(grid_of(&p).unwrap().label_position, LabelPosition::Outside);
+    assert_eq!(texts(&report), ["its print layouts' map grids' annotations' decimals, as many as the step needs (1)"]);
+}
+
+/// Annotations inside the map stay inside, and edges that differ are said: a grid writes all its
+/// labels on one side of the frame.
+#[test]
+fn annotations_inside_stay_inside_and_mixed_ones_are_said() {
+    let mut report = Report::default();
+    let p = read(&project("EPSG:2056", &plain("")), &mut report);
+    assert_eq!(grid_of(&p).unwrap().label_position, LabelPosition::Inside);
+    assert!(texts(&report).is_empty(), "{:?}", texts(&report));
+    let mut report = Report::default();
+    let p = read(&project("EPSG:2056", &plain(r#"leftAnnotationPosition="1""#)), &mut report);
+    assert_eq!(grid_of(&p).unwrap().label_position, LabelPosition::Inside);
+    assert!(texts(&report)[0].contains("on some edges and inside it on others"), "{:?}", texts(&report));
 }
 
 /// Its frame and annotations alone: no lines, its ticks in its frame's pen.
@@ -475,6 +485,7 @@ fn the_corpus_grids_come_in() {
     assert_eq!(m.edges, GridEdges { top: true, bottom: true, left: true, right: true });
     assert_eq!((d.kind, d.step, d.style), (GridKind::Graticule, 0.005, GridStyle::Lines));
     assert_eq!((d.format, d.hemisphere), (CoordFormat::Dms, true));
+    assert_eq!((m.label_position, d.label_position), (LabelPosition::Inside, LabelPosition::Outside));
     assert_eq!(
         texts(&report),
         [
@@ -482,7 +493,6 @@ fn the_corpus_grids_come_in() {
             "its print layouts' map grids past the first one shown on a map item, which a frame draws (1)",
             "its print layouts' map grids' zebra, line border and nautical frames (1)",
             "its print layouts' map grids of crosses or markers, drawn as lines (1)",
-            "its print layouts' map grids' annotations outside their map, drawn just inside its edge (1)",
             "its print layouts' map grids' annotations by an expression, in plain decimals or in degrees and minutes (and seconds), which QGIS writes otherwise, or in degrees on a measured grid, in RustGIS's nearest format (1)",
             "its print layouts' map grids' annotations' decimals, as many as the step needs (1)",
             "its print layouts' map grids' annotations in a font, colour or style of their own, in RustGIS's grid labels' font and colour (2)",

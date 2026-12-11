@@ -252,8 +252,24 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         grid.as_ref().filter(|g| g.labels).map_or(GridEdges { top: false, bottom: false, left: false, right: false }, |g| g.edges);
     // Reserve space for the drawn labels, including the larger slide type, not just the margins.
     let strip_scale = grid.as_ref().map_or(k, |g| text_k * (g.label_size / grid_pt));
-    let room_side = if labelled.left || labelled.right { LABEL_ROOM_SIDE * strip_scale } else { 0.0 };
-    let room_end = if labelled.top || labelled.bottom { LABEL_ROOM_END * strip_scale } else { 0.0 };
+    let strip_side = if labelled.left || labelled.right { LABEL_ROOM_SIDE * strip_scale } else { 0.0 };
+    let strip_end = if labelled.top || labelled.bottom { LABEL_ROOM_END * strip_scale } else { 0.0 };
+    // Labels outside the frame (#3847) take their room from the page round it, not from the map
+    // inside: the frame gives up a ring for them (wider at the sides for long flat labels) on the
+    // edges they are on, and the extent fits the whole of what is left.
+    let outside = grid.as_ref().is_some_and(Grid::labels_outside);
+    if outside && edge {
+        return Err("grid takes no \"labelPosition\": \"outside\" on an edge sheet, whose map runs to the page's edges".into());
+    }
+    let (room_side, room_end) = if outside { (0.0, 0.0) } else { (strip_side, strip_end) };
+    // Long labels written flat: a measured grid's numbers, and a graticule's fractions of a degree.
+    let fraction = |g: &Grid| g.step.fract() != 0.0 || g.step_y.is_some_and(|y| y.fract() != 0.0);
+    let long = |g: &Grid| (g.kind == GridKind::Measured || fraction(g)) && g.label_orientation == Orientation::Horizontal;
+    let widen = if grid.as_ref().is_some_and(long) { LABEL_ROOM_SIDE_MEASURED / LABEL_ROOM_SIDE } else { 1.0 };
+    let (ring_side, ring_end) = if outside { (strip_side * widen, strip_end) } else { (0.0, 0.0) };
+    let ring = |on: bool, room: f64| if on { room } else { 0.0 };
+    let (ring_l, ring_r) = (ring(labelled.left, ring_side), ring(labelled.right, ring_side));
+    let (ring_t, ring_b) = (ring(labelled.top, ring_end), ring(labelled.bottom, ring_end));
     let reference = reference.unwrap_or_else(|| language.reference(step.is_some()).map(Into::into).to_vec());
     let step_said = step.map_or_else(
         || "—".to_string(),
@@ -1049,12 +1065,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             let area = (sheet && !slide && matches!(style, Style::Panel | Style::Editorial))
                 .then(|| aspect(&plane))
                 .flatten()
-                .map(|a| (((lw - 2.0 * room_side).max(1.0) * a + 2.0 * room_end) * 1.15).max(40.0 * k));
+                .map(|a| (((lw - 2.0 * room_side - ring_l - ring_r).max(1.0) * a + 2.0 * room_end + ring_t + ring_b) * 1.15).max(40.0 * k));
             // The least a sheet is cut to, with 1·k to spare (a pass may land 0.5 mm short): its
             // column's texts down to the locator and 30·k for it and the legend (which the panel's
             // check asks for), or the 40·k the map's frame needs. A shorter frame fails the next
             // pass and leaves the sheet uncut.
             let least = panel_head.map_or(0.0, |(head, _)| (head + 31.0 * k).max(41.0 * k));
+            // And its outside labels' ring takes no more than half of it, or it is refused.
+            let least = least.max(2.0 * (ring_t + ring_b) + k);
             // Only a frame clearly too tall is cut, and one the page can give up with what moves
             // under the map.
             target = area.map(|cut| cut.max(least)).filter(|n| *n < 0.97 * lh && *n + moved_under(panel_head) < lh);
@@ -1073,14 +1091,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             _ if freed > 0.0 => {
                 // The height the frame must grow to for its legend: none when the column holds it.
                 let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
-                    let inner = inner_frame((lw, lh), (room_side, room_end));
+                    // The frame as it will be drawn: less the ring its outside labels take.
+                    let framed = (lw - ring_l - ring_r, lh - ring_t - ring_b);
+                    let inner = inner_frame(framed, (room_side, room_end));
                     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, inner)
                         .map(|(center, fitted)| (center, fixed_scale.unwrap_or(fitted)))?;
                     // Read on a copy: the session's map is only changed after the last refusal.
                     let mut map = s.map().clone();
                     let at = crate::render::layout::frame_render_scale(&map, center, scale);
-                    let reading = sync_to_frame(&mut map, center, scale, (lw, lh), at);
-                    let content = legend_content(&mut map, center, scale, (lw, lh), Some(c), reading);
+                    let reading = sync_to_frame(&mut map, center, scale, framed, at);
+                    let content = legend_content(&mut map, center, scale, framed, Some(c), reading);
                     // A legend of unknown size gets a fixed one, which no cut is raised for: said.
                     if !content.said.is_empty() {
                         return None;
@@ -1122,6 +1142,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // on it; its panels take the rest.
     let ((fx, fy, fw, fh), cells) =
         if mosaic { mosaic_cells((fx, fy, fw, fh), panels.len(), 3.0 * k) } else { ((fx, fy, fw, fh), Vec::new()) };
+    // The frame gives up the ring its outside labels are written in, on each edge they are on.
+    // Like the strips inside, it takes no more than half of the box the frame and its rings fill.
+    if outside && (ring_l + ring_r > fw / 2.0 || ring_t + ring_b > fh / 2.0) {
+        return Err(
+            "grid \"labelSize\" leaves no room for the map: labels this large outside the frame would take more than half of it".into()
+        );
+    }
+    let (fx, fy, fw, fh) = (fx + ring_l, fy + ring_t, fw - ring_l - ring_r, fh - ring_t - ring_b);
     // The extent fits within the grid's label strips (drawn inside the frame along its labelled
     // edges), on both sides so it stays centred, and its labels cover none of it.
     let (strip_w, strip_h) = (2.0 * room_side, 2.0 * room_end);
@@ -2035,7 +2063,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // unveiled map; the map under them stays unveiled, which is said too.
     if let Some((x, y, w, h)) = veiled {
         warnings.push(
-            "what the map draws outside the extent is veiled to make room for the legend (except the strips under the graticule's labels), and the surrounds are grouped there: \"veil\": false leaves it unveiled"
+            "what the map draws outside the extent is veiled to make room for the legend (except any strips under the graticule's labels), and the surrounds are grouped there: \"veil\": false leaves it unveiled"
                 .into(),
         );
         let (x0, y0) = (x.max(area.0), y.max(area.1));

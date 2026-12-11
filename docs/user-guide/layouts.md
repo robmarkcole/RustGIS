@@ -124,13 +124,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     heading still says which step this is.
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
     two significant figures, rounded up so it still fits within the strips the graticule's labels
-    take inside the frame. A graticule's step follows the extent (2° for a state, 15′ for a city),
-    with labels on every edge of a sheet. With `crs`, the map's own coordinate system
-    (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that system's units, and the
-    frame fits the rectangle itself rather than the box in degrees around it, which is larger where
-    the projection curves. Any other system is refused, as are the globe, world projections other
-    than Web Mercator, local views, another body's map and a rectangle more than twice the Earth's
-    circumference across.
+    take inside the frame. With `"labelPosition": "outside"` there are no strips inside: the frame
+    is smaller instead, by a ring for the labels on each labelled edge, and a `labelSize` whose ring
+    would take more than half the frame is refused. A graticule's step follows the extent (2° for a
+    state, 15′ for a city), with labels on every edge of a sheet. With `crs`, the map's own
+    coordinate system (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that
+    system's units, and the frame fits the rectangle itself rather than the box in degrees around
+    it, which is larger where the projection curves. Any other system is refused, as are the globe,
+    world projections other than Web Mercator, local views, another body's map and a rectangle more
+    than twice the Earth's circumference across.
     The north arrow, the legend (sized to what it lists), the scale bar with the numeric scale
     under it (in a box the size of the bar) and the locator sit in the frame's corners, clear of
     the graticule's labels. The **arrangement** says which corner is each one's. `classic` (the default favourite) puts the
@@ -422,13 +424,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Outside (`"labelPosition": "outside"`), on the page around it, where map labels and credits no
   longer keep clear of them (MGRS square names stay inside; the frame doesn't move to make room,
   so a profile on a labelled side may need a wider gap; an export says when labels run off the
-  page, and a publication refuses it), and their **Label size** (`"labelSize"`, 4 to 100
-  points, 8 by default; their room from the frame's edge and a measured grid's MGRS square names
-  follow in proportion, labels that would then touch, or that reach further in than the frame is
-  across, are left out, and `null` gives the default back). A map label that would fall under a
-  grid label, or under a halo of the grid's own round it, is left out too, except text graphics and
-  a label whose icon needs its text (section names aren't covered, nor MGRS square names with their
-  usual border).
+  page; `layout.publication` leaves a ring for them round its frame on the labelled edges, but an
+  edge sheet, whose map runs to the page's edges, refuses it), and their **Label size**
+  (`"labelSize"`, 4 to 100 points, 8 by default; their room from the frame's edge and a measured
+  grid's MGRS square names follow in proportion, labels that would then touch, or that reach further
+  in than the frame is across, are left out, and `null` gives the default back). A map label that
+  would fall under a grid label, or under a halo of the grid's own round it, is left out too, except
+  text graphics and a label whose icon needs its text (section names aren't covered, nor MGRS square
+  names with their usual border).
   From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names; `"stepY"` spaces the lines across, latitudes

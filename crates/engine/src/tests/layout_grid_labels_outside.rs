@@ -129,11 +129,102 @@ fn a_damaged_label_position_opens_inside_and_is_counted() {
     }
 }
 
-#[test]
-fn a_publication_refuses_labels_outside() {
+/// A publication given `parts`, and its map frame's box.
+fn published(parts: Value) -> (Session, (f64, f64, f64, f64)) {
     let mut s = world();
-    refused(&mut s, "layout.publication", json!({"title": "T", "grid": {"labelPosition": "outside"}}), "outside");
-    s.run("layout.publication", &json!({"title": "T", "grid": {"labelPosition": "inside"}})).unwrap();
+    let mut p = json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0]});
+    p.as_object_mut().unwrap().extend(parts.as_object().unwrap().clone());
+    s.run("layout.publication", &p).unwrap();
+    let f = s.project.layouts[0].elements.iter().find(|e| e.name == "Map Frame").unwrap();
+    let at = (f.x, f.y, f.w, f.h);
+    (s, at)
+}
+
+#[test]
+fn a_publication_gives_its_frame_a_ring_for_labels_outside_on_the_edges_labelled() {
+    let (_, (x, y, w, h)) = published(json!({}));
+    let (s, (ox, oy, ow, oh)) = published(json!({"grid": {"labelPosition": "outside"}}));
+    // Labels on all four edges: the same area, the frame inside it by the strip the labels took.
+    let (side, end) = (ox - x, oy - y);
+    assert!(side > 5.0 && end > 3.0, "{side} {end}");
+    assert!((x + w - (ox + ow) - side).abs() < 1e-6 && (y + h - (oy + oh) - end).abs() < 1e-6);
+    assert!(requires_outside(&s));
+    let (_, (bx, by, bw, bh)) = published(json!({"grid": {"labelPosition": "outside", "edges": ["bottom"]}}));
+    assert_eq!((bx, by, bw), (x, y, w), "only the bottom edge is written on");
+    assert!((y + h - (by + bh) - end).abs() < 1e-6);
+}
+
+#[test]
+fn a_publication_with_its_labels_outside_keeps_no_strip_inside_the_frame() {
+    let room = |s: &Session| {
+        let find = |n: &str| s.project.layouts[0].elements.iter().find(|e| e.name == n).map(|e| (e.x, e.w)).unwrap();
+        let (frame, arrow) = (find("Map Frame"), find("North Arrow"));
+        frame.0 + frame.1 - (arrow.0 + arrow.1)
+    };
+    let (outside, _) = published(json!({"grid": {"labelPosition": "outside"}}));
+    assert!((room(&outside) - 4.0).abs() < 1e-6, "{}", room(&outside));
+}
+
+#[test]
+fn a_publication_figure_keeps_its_labels_outside_on_the_page() {
+    let (_, (x, y, w, h)) = published(json!({"profile": "figure-1col"}));
+    let (_, (ox, oy, ow, oh)) = published(json!({"profile": "figure-1col", "grid": {"labelPosition": "outside"}}));
+    // A figure labels its left and bottom edges: the frame leaves the page's edge there only.
+    assert!(ox > x && oy == y && (ox + ow - (x + w)).abs() < 1e-6 && oh < h, "{ox} {oy} {ow} {oh}");
+}
+
+/// Neither a measured grid's numbers nor a graticule's fractions of a degree, either format, leave
+/// the page on a figure, whose map starts at its edge.
+#[test]
+fn a_publication_figure_does_not_cut_long_labels_outside() {
+    for (case, mut grid) in
+        [json!({"type": "measured"}), json!({"step": 0.005, "format": "dms"}), json!({"step": 0.005, "format": "decimal"})]
+            .into_iter()
+            .enumerate()
+    {
+        grid["labelPosition"] = json!("outside");
+        let (mut s, _) = published(json!({"profile": "figure-1col", "extent": [-30.0, -30.02, -29.98, -30.0], "grid": grid}));
+        let dir = std::env::temp_dir().join(format!("rustgis-4069-{}-{case}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _removed = Removed(dir.clone());
+        let cut = |s: &mut Session| {
+            let mark = s.notice_mark();
+            s.run("layout.export", &json!({"path": dir.join("figure.png"), "dpi": 72})).unwrap();
+            s.notices_since(mark).iter().any(|n| n.text.contains("grid labels"))
+        };
+        assert!(!cut(&mut s), "{grid}");
+        // The same labels run off once the frame is at the page's edge: they are drawn at all.
+        let frame = s.project.layouts[0].elements.iter().find(|e| e.name == "Map Frame").unwrap().id;
+        s.run("layout.update", &json!({"element": frame, "x": 0})).unwrap();
+        assert!(cut(&mut s), "{grid}");
+    }
+}
+
+/// A sheet is not cut so short that the ring takes more than half its frame (which is refused).
+#[test]
+fn a_publication_is_not_cut_below_what_its_outside_labels_need() {
+    let (_, (.., h)) = published(json!({
+        "style": "editorial", "extent": [-30.0, 0.0, -20.0, 0.1], "title": "", "subtitle": "", "legend": "none", "locator": "none",
+        "grid": {"labelPosition": "outside", "labelSize": 40, "edges": ["top", "bottom"]}
+    }));
+    // The two rings are 30 mm each (6 mm per 8 pt of a 40 pt label), and the frame keeps as much.
+    assert!(h >= 60.0 - 1e-6, "{h}");
+}
+
+#[test]
+fn a_publication_refuses_outside_labels_so_large_they_leave_no_frame() {
+    let mut s = world();
+    let params =
+        json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0], "grid": {"labelPosition": "outside", "labelSize": 100}});
+    refused(&mut s, "layout.publication", params, "labelSize");
+}
+
+#[test]
+fn an_edge_sheet_refuses_labels_outside() {
+    let mut s = world();
+    let params =
+        json!({"profile": "a4-portrait", "style": "edge", "extent": [-30.0, -30.0, -20.0, -22.0], "grid": {"labelPosition": "outside"}});
+    refused(&mut s, "layout.publication", params, "edge sheet");
 }
 
 #[test]
@@ -147,6 +238,8 @@ fn a_saved_command_that_puts_labels_outside_requires_it() {
         ("layout.addElement", json!({"kind": "grid", "labelPosition": "outside", "off": "yes"}), false),
         ("layout.update", json!({"element": 1, "grid": {"labelPosition": "outside"}}), true),
         ("layout.update", json!({"element": 1, "grid": {"step": 5}}), false),
+        ("layout.publication", json!({"grid": {"labelPosition": "outside"}}), true),
+        ("layout.publication", json!({"grid": {"labelPosition": "inside"}}), false),
         ("script.run", json!({"script": "layout.addElement {\"kind\": \"grid\", \"labelPosition\": \"outside\"}"}), true),
     ] {
         let mut document = serde_json::to_value(Project::default()).unwrap();

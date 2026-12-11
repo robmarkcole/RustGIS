@@ -538,12 +538,13 @@ colour and width, and its annotations' sides (following a map turned a quarter),
 and size. A grid with no step in either direction, unless fitted to the page, draws no lines in QGIS and
 isn't read (a zebra, line border or nautical frame it has, which QGIS still draws, is noted): the
 next grid shown is taken instead. Further grids, zebra, line border and nautical frames, crosses
-and markers (drawn as lines), ticks or annotations outside the map (drawn inside), offsets,
-different steps across and up, a step on the page (drawn at round map coordinates and labelled with
-them), annotations' own fonts, decimals and formats RustGIS writes otherwise, a side of latitudes
-or longitudes only on a map turned other than a quarter or half turn or with grid lines running
-askew across it, steps finer than RustGIS draws (or unchecked, when the map's extent doesn't
-convert to the grid's coordinate system), a step fitted to the page and a coordinate system that
+and markers (drawn as lines), ticks outside the map (drawn inside) and annotations outside it on
+some edges only (all drawn inside), offsets, different steps across and up, a step on the page
+(drawn at round map coordinates and labelled with them), annotations' own fonts, decimals and
+formats RustGIS writes otherwise, a side of latitudes or longitudes only on a map turned other than
+a quarter or half turn or with grid lines running askew across it, steps finer than RustGIS draws
+(or unchecked, when the map's extent doesn't convert to the grid's coordinate system), a step fitted
+to the page and a coordinate system that
 doesn't read are noted. An attribute table's first frame becomes a table of the layer it lists,
 showing its page's first map: its columns of fields (an expression, or a field RustGIS doesn't read
 as one such as a GeoPackage's fid, left out), its first sort column (by an expression, in the

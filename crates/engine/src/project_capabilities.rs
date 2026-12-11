@@ -2246,7 +2246,7 @@ fn command_puts_grid_labels_outside(id: &str, params: &Value) -> bool {
                 && params.get("off").and_then(crate::cmd::bool_value) != Some(true)
                 && outside(params)
         }
-        "layout.update" => params.get("grid").is_some_and(outside),
+        "layout.update" | "layout.publication" => params.get("grid").is_some_and(outside),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"label_position"], grids_with_labels_outside),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_puts_grid_labels_outside)),
         _ => false,
