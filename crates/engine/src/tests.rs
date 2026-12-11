@@ -67168,16 +67168,34 @@ fn the_thread_setting_is_reserved() {
 /// as soon as the work starts ([`rustgis_analysis::control::Control::cancelled_once_started`]),
 /// so no timing is involved: a run that never looks finishes and is caught by its count of looks.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn long_commands_stop_when_cancelled_while_they_run() {
-    cancellation::long_commands(false);
+const CANCEL_SHARDS: usize = 4;
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! cancel_shard_tests {
+    ($($idx:literal => ($first:ident, $each:ident)),+ $(,)?) => {
+        $(
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $first() {
+                cancellation::long_commands(false, $idx, CANCEL_SHARDS);
+            }
+
+            /// Cancel at every existing work check, then verify the session, files and immediate retry.
+            #[cfg(not(target_arch = "wasm32"))]
+            #[test]
+            fn $each() {
+                cancellation::long_commands(true, $idx, CANCEL_SHARDS);
+            }
+        )+
+    };
 }
 
-/// Cancel at every existing work check, then verify the session, files and immediate retry.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn cancelling_at_each_check_leaves_nothing_behind() {
-    cancellation::long_commands(true);
+cancel_shard_tests! {
+    0 => (long_commands_stop_when_cancelled_while_they_run_0, cancelling_at_each_check_leaves_nothing_behind_0),
+    1 => (long_commands_stop_when_cancelled_while_they_run_1, cancelling_at_each_check_leaves_nothing_behind_1),
+    2 => (long_commands_stop_when_cancelled_while_they_run_2, cancelling_at_each_check_leaves_nothing_behind_2),
+    3 => (long_commands_stop_when_cancelled_while_they_run_3, cancelling_at_each_check_leaves_nothing_behind_3),
 }
 
 /// A GeoLibre step of a model is worked out on the copy and taken by the run here, as a built-in

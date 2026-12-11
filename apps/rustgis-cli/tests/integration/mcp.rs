@@ -149,7 +149,7 @@ fn mcp_save_stops_waiting_for_a_client_that_never_reads() {
 #[test]
 fn mcp_save_stops_a_session_whose_client_stalls() {
     let dir = TempDir::new("mcp-save-stall");
-    let mut child = start_server(&dir);
+    let mut child = start_server_with_env(&dir, "out.rgis", &[("RUSTGIS_MCP_STALL_MS", "1000")]);
     // More replies than the pipe and the queue hold, stdin closed behind them, stdout never read:
     // the server can't see the end of input, so it takes the client as stalled, saves and stops.
     let _unread = child.stdout.take();
@@ -194,17 +194,21 @@ fn start_server(dir: &TempDir) -> Child {
 }
 
 fn start_server_saving(dir: &TempDir, save: &str) -> Child {
+    start_server_with_env(dir, save, &[])
+}
+
+fn start_server_with_env(dir: &TempDir, save: &str, envs: &[(&str, &str)]) -> Child {
     std::fs::write(
         dir.0.join("records.geojson"),
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
     )
     .unwrap();
-    command(dir, &["mcp", "--data", "records.geojson", "--save", save])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+    let mut cmd = command(dir, &["mcp", "--data", "records.geojson", "--save", save]);
+    cmd.env_remove("RUSTGIS_MCP_STALL_MS");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
 fn rename_request() -> Value {
