@@ -471,8 +471,8 @@ pub fn external_complete(s: &mut Session, id: u64, ran: ExternalOutput) -> Resul
         s.check_continuation(&continuation)?;
         // Reading the runner's files back parses outside `Session::run`'s guard: a bug in a
         // reader must not take the app down.
-        let result = ran.map_err(|e| format!("{}: {e}", job.name)).and_then(|(files, lines)| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_geolibre::finish(&job, &files, &lines, None)))
+        let result = ran.map_err(|e| format!("{}: {e}", job.name)).and_then(|(mut files, lines)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_geolibre::finish(&job, &mut files, &lines, None)))
                 .map_err(|_| format!("{}: its output couldn't be read", job.name))
         });
         let tool_id = format!("{}{}", rustgis_geolibre::PREFIX, job.tool);

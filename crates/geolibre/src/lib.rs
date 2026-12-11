@@ -1009,6 +1009,97 @@ fn json_not_tiff(bytes: &[u8]) -> Option<&[u8]> {
     (json.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')).then_some(json)
 }
 
+/// Where a JSON document is, for [`non_finite_at`]: in a string (and just after its `\`), and the
+/// byte before.
+#[derive(Default)]
+struct JsonScan {
+    in_string: bool,
+    escaped: bool,
+    before: u8,
+}
+
+/// The length of the bare `NaN`, `-NaN`, `inf`, `-inf`, `Infinity` or `-Infinity` value that
+/// `rest` starts with, stepping `scan` over it (or over its first byte when there is none). Only
+/// whole words outside strings count: a name or text that says `NaN` stays.
+fn non_finite_at(scan: &mut JsonScan, rest: &[u8]) -> Option<usize> {
+    const WORDS: [&[u8]; 6] = [b"-Infinity", b"Infinity", b"-inf", b"inf", b"-NaN", b"NaN"];
+    let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+    let &b = rest.first()?;
+    let mut word = None;
+    if scan.in_string {
+        if scan.escaped {
+            scan.escaped = false;
+        } else if b == b'\\' {
+            scan.escaped = true;
+        } else if b == b'"' {
+            scan.in_string = false;
+        }
+    } else if b == b'"' {
+        scan.in_string = true;
+    } else if !part(scan.before) {
+        word = WORDS.iter().find(|w| rest.starts_with(w) && !rest.get(w.len()).copied().is_some_and(part)).map(|w| w.len());
+    }
+    scan.before = rest.get(word.unwrap_or(1) - 1).copied().unwrap_or(b);
+    word
+}
+
+/// Rewrites `json` in place with each bare non-finite value ([`non_finite_at`]) as `null`, and says
+/// how many there were: 0, leaving it as it was, when there is none (or no room for the byte `null`
+/// adds to each `NaN` and `inf`). No second copy of the file is kept: the buffer grows by those
+/// bytes (which may move it once, as any growing buffer), the file is moved along by them, then
+/// written back from the start. Each pass is a step of the progress, its bytes counted once a MiB
+/// ([`CANCEL_EVERY`]), when Cancel is looked at too: stopped while counting, the file is left as it
+/// was; while writing it back, it is left half-written, not to be read.
+fn non_finite_as_null(json: &mut Vec<u8>) -> rustgis_data::Result<usize> {
+    let (mut count, mut grow, mut i, mut counted) = (0, 0, 0, 0);
+    let mut scan = JsonScan::default();
+    rustgis_data::progress::begin(json.len());
+    while let Some(rest) = json.get(i..).filter(|r| !r.is_empty()) {
+        if i == 0 || i >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(i - counted)?;
+            counted = i;
+        }
+        let n = non_finite_at(&mut scan, rest);
+        count += usize::from(n.is_some());
+        grow += usize::from(n == Some(3));
+        i += n.unwrap_or(1);
+    }
+    // Exactly: room to spare would be another copy's worth for a file that fills its buffer.
+    if count == 0 || json.try_reserve_exact(grow).is_err() {
+        return Ok(0);
+    }
+    let len = json.len();
+    json.resize(len + grow, 0);
+    json.copy_within(..len, grow);
+    // What is written back never passes what is still to be read: each word adds at most one of
+    // the `grow` bytes the file was moved along by. The text between words is written back a run
+    // at a time, from `kept`.
+    let (mut read, mut kept, mut written, mut counted) = (grow, grow, 0, grow);
+    let mut scan = JsonScan::default();
+    rustgis_data::progress::begin(len);
+    while let Some(rest) = json.get(read..).filter(|r| !r.is_empty()) {
+        if read == grow || read >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(read - counted)?;
+            counted = read;
+        }
+        let Some(n) = non_finite_at(&mut scan, rest) else {
+            read += 1;
+            continue;
+        };
+        json.copy_within(kept..read, written);
+        written += read - kept;
+        let Some(word) = json.get_mut(written..written + 4) else { return Ok(0) };
+        word.copy_from_slice(b"null");
+        (read, kept, written) = (read + n, read + n, written + 4);
+    }
+    json.copy_within(kept..read, written);
+    json.truncate(written + read - kept);
+    Ok(count)
+}
+
+/// How many bytes of a file [`non_finite_as_null`] goes over between its looks at Cancel.
+const CANCEL_EVERY: usize = 1 << 20;
+
 /// A JSON object (after white space; [`json_not_tiff`] has left out a byte-order mark) whose own
 /// `type` ([`own_type`]) is one of GeoJSON's (a feature collection, a feature or a geometry),
 /// TopoJSON's or CityJSON's, which RustGIS reads as layers. Whether the document parses doesn't
@@ -1178,10 +1269,11 @@ fn hold_as_asked(ds: &mut Dataset, layer_name: &str, job: &Job, losses: &mut Vec
 }
 
 /// Reads one output file back as a layer, table or message. `dir` is the native working folder,
-/// for formats read with their sidecar files (shapefiles).
+/// for formats read with their sidecar files (shapefiles). GeoJSON with values JSON can't hold is
+/// rewritten in place ([`non_finite_as_null`]).
 fn load(
     file_name: &str,
-    bytes: &[u8],
+    file: &mut Vec<u8>,
     layer_name: &str,
     job: &Job,
     dir: Option<&Path>,
@@ -1189,6 +1281,7 @@ fn load(
     losses: &mut Vec<LossMessage>,
 ) -> Option<OutputLayer> {
     let mut ext = Path::new(file_name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let bytes: &[u8] = file;
     // A tool whose manifest calls its vector output a raster writes GeoJSON into the `.tif` it is
     // given (Longest Flowpath, #2762): read by what it holds, GeoJSON as `.json` and another JSON
     // document (a report) as text. A JSON object is taken without its byte-order mark, which the
@@ -1216,6 +1309,8 @@ fn load(
         None if matches!(ext.as_str(), "json" | "geojson") => (file_name, bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)),
         None => (file_name, bytes),
     };
+    // Where the bytes read start in the file: after a byte-order mark, if it has one.
+    let mark = file.len() - bytes.len();
     match ext.as_str() {
         "tif" | "tiff" | "asc" => match rustgis_data::raster::read_bytes(file_name, bytes) {
             Ok(grey) => {
@@ -1234,10 +1329,36 @@ fn load(
                 Some(rest) if file_name != original => format!("{original}{rest}"),
                 _ => text,
             };
-            let read = match (ext.as_str(), dir) {
+            let mut read = match (ext.as_str(), dir) {
                 ("shp", Some(d)) => rustgis_data::io::read_path(&d.join(file_name)),
                 _ => rustgis_data::io::read_bytes(file_name, bytes),
             };
+            // The runner writes a value that isn't a finite number (from a NaN or infinite cell) as
+            // a bare `NaN`, `inf` or `-inf`, which isn't JSON, so the whole GeoJSON failed to read
+            // (#4252). It is read again with them as `null`, rewritten in the buffer it was read
+            // from, and that is said with the count. Not a file the reader refused as too large,
+            // nor a read stopped by Cancel.
+            let mut non_finite = 0;
+            if (ext == "geojson" || layer)
+                && matches!(&read, Err(rustgis_data::DataError::Format(e)) if rustgis_data::io::file_size_error_args(e).is_none())
+            {
+                match non_finite_as_null(file) {
+                    Ok(n) => non_finite = n,
+                    Err(e) => read = Err(e),
+                }
+                // Read again, it is what it now reads as, but for a reader's error that isn't the
+                // file's size: the first one says where the file was broken as the tool wrote it. A
+                // file refused as too large is said (each `null` is a byte longer than `NaN` or
+                // `inf`, which can take a file past the limit), as is a Cancel. Read after a
+                // byte-order mark, which the reader refuses, as the first time; the mark stays in the
+                // file.
+                if non_finite > 0 {
+                    match rustgis_data::io::read_bytes(file_name, file.get(mark..).unwrap_or_default()) {
+                        Err(rustgis_data::DataError::Format(e)) if rustgis_data::io::file_size_error_args(&e).is_none() => {}
+                        again => read = again,
+                    }
+                }
+            }
             match read {
                 Ok((mut ds, report)) => {
                     ds.name = layer_name.to_string();
@@ -1249,6 +1370,15 @@ fn load(
                             Some(code) => losses.push(LossMessage { code, text: note.text }),
                             None => messages.push(note.text),
                         }
+                    }
+                    if non_finite > 0 {
+                        let what = if non_finite == 1 { "value" } else { "values" };
+                        losses.push(LossMessage {
+                            code: LossCode::DroppedValue,
+                            text: format!(
+                                "{layer_name}: {non_finite} {what} the tool wrote as NaN or infinite, which JSON can't hold, replaced by null so the file could be read"
+                            ),
+                        });
                     }
                     // A vector output with no features isn't a table, though none of its rows has a
                     // geometry (#4091). It isn't added as a layer either: no reader gives an empty
@@ -1309,7 +1439,7 @@ fn load(
                 }
                 // A JSON report rather than GeoJSON: show it. GeoJSON that can't be read says why.
                 Err(_) if ext == "json" && !layer => {
-                    text_message(bytes, layer_name, false, messages);
+                    text_message(file, layer_name, false, messages);
                     None
                 }
                 Err(e) => {
@@ -1427,8 +1557,9 @@ fn text_message(bytes: &[u8], layer_name: &str, html: bool, messages: &mut Vec<S
 
 /// Turns a finished run into layers and messages. `files` are the new files in the working
 /// folder (by file name), `lines` what the runner printed (its last line, if JSON, holds the
-/// tool's structured results), `dir` the native working folder if there is one.
-pub fn finish(job: &Job, files: &[(String, Vec<u8>)], lines: &[String], dir: Option<&Path>) -> ToolResult {
+/// tool's structured results), `dir` the native working folder if there is one. A file's bytes
+/// may be rewritten in their buffer as they are read ([`load`]).
+pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir: Option<&Path>) -> ToolResult {
     let mut lines: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     let outputs = match lines.last().map(|l| serde_json::from_str::<Value>(l)) {
         Some(Ok(Value::Object(m))) => {
@@ -1451,13 +1582,13 @@ pub fn finish(job: &Job, files: &[(String, Vec<u8>)], lines: &[String], dir: Opt
     for (file, name) in &job.outputs {
         // A tool may pick its own extension (a shapefile for a vector output).
         let stem = Path::new(file).file_stem();
-        let found = files.iter().find(|(f, _)| f == file).or_else(|| {
-            files.iter().find(|(f, _)| {
+        let found = files.iter().position(|(f, _)| f == file).or_else(|| {
+            files.iter().position(|(f, _)| {
                 let p = Path::new(f);
                 p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
             })
         });
-        if let Some((f, bytes)) = found
+        if let Some((f, bytes)) = found.and_then(|i| files.get_mut(i))
             && let Some(l) = load(f, bytes, name, job, dir, &mut messages, &mut losses)
         {
             layers.push(l);
