@@ -6073,7 +6073,9 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
     } else {
         None
     };
-    let parts = ShapefileParts { shp, shx, dbf, prj: files.existing("prj").and_then(crate::raster::read_prj_file), cpg };
+    // A system given replaces the `.prj`, which is then not read, as for one read in place.
+    let prj = if crs.is_none() { files.existing("prj").map(crate::raster::read_prj_file).transpose()?.flatten() } else { None };
+    let parts = ShapefileParts { shp, shx, dbf, prj, cpg };
     let (ds, mut report) = read_shapefile_parts_with_encoding(parts, name, crs, encoding)?;
     report.messages.extend(notes.prefixed(name));
     report.messages.extend(files.other_shp_note());

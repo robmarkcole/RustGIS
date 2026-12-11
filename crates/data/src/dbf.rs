@@ -600,6 +600,8 @@ pub(crate) fn read_cpg_at(cpg: Option<&std::path::Path>, ldid: u8, notes: &mut c
 fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, ldid: u8, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
     match result.map_err(crate::DataError::from) {
         Ok(bytes) => Ok(bytes),
+        // One the run's guard refuses stops the read, saying why (#4005).
+        Err(crate::DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(crate::DataError::Io(e)),
         Err(crate::DataError::Io(e)) => {
             let text = format!("could not read the .cpg ({e}); using the .dbf code page if RustGIS reads it, otherwise UTF-8");
             notes.push(if ldid == 0 {

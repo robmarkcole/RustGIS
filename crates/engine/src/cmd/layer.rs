@@ -2393,7 +2393,8 @@ pub(crate) fn scaled(p: &Value) -> bool {
 /// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
 /// their style together. In the desktop app the style is read on a read thread, after the file's
 /// own read where it has one ([`with_style_beside_ahead`]); in the browser a picked file has no
-/// folder to look in, so nothing is applied there.
+/// folder to look in, so nothing is applied there. A style the run's open guard refuses stops the
+/// add, saying why, and nothing is added (`qgis::style_refused`, #4005).
 fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     {
@@ -2416,13 +2417,18 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         let ahead = super::reads::take_beside::<(String, Option<super::qgis::StyleBeside>)>(s)
             .filter(|(read_for, _)| ps(p, "path") == Some(read_for.as_str()))
             .map(|(_, beside)| beside);
+        // Read before the file is added: a style the run's guard refuses stops the add, saying why.
+        let beside = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside));
+        if let Some(beside) = &beside {
+            super::qgis::style_refused(beside)?;
+        }
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
         let mut result = add_data_file(s, p)?;
         let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
         if added.is_empty() {
             return Ok(result);
         }
-        let Some(beside) = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside)) else { return Ok(result) };
+        let Some(beside) = beside else { return Ok(result) };
         let style = super::qgis::apply_style_beside(s, beside, &added);
         if let Some(answer) = result.as_object_mut() {
             answer.insert("qgisStyle".into(), style);

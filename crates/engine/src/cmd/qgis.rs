@@ -2971,6 +2971,17 @@ pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     Some(StyleBeside { file, stem, read })
 }
 
+/// The refusal of a style beside a file that the run's guard refused to open
+/// ([`rustgis_data::open_guard::check`]): it stops Add Data, saying why, rather than adding the
+/// file without its style (#4005). `Ok` for a style read, or one that can't be read otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn style_refused(beside: &StyleBeside) -> Result<(), String> {
+    if beside.read.is_ok() {
+        return Ok(());
+    }
+    rustgis_data::open_guard::check(std::path::Path::new(&beside.file)).map_err(|e| rustgis_data::io_text(&e))
+}
+
 /// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
 /// Data made from that file, as Import QGIS Style applies it to one, and says so; one that can't
 /// be read is said instead, leaving the layers as they were added. Gives what goes in Add Data's
