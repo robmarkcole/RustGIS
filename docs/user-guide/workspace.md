@@ -858,7 +858,14 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       tools' outputs are refused.
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
-  on desktop.
+  on desktop. Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
+  `height` (64 to 1080) each change one side, the other keeping its default. A frame shows the map
+  view at its current size, at each keyframe's centre and scale, fitted into the frame as an
+  exported map is: a frame of another shape shows more ground on both sides of one axis, and a
+  frame smaller than the view is drawn at a smaller scale, which layer and label scale ranges
+  follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
+  view already zoomed out near the farthest shows only the middle of the view, cut on one side
+  or both, which the export says, and a frame larger than a view at the closest zoom shows more ground round it.
 - **Time Slider** (View › Time) shows data through time, in a timeline docked under the map.
 
     <figure markdown="span">

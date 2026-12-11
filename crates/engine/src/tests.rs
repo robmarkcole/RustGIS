@@ -70679,6 +70679,83 @@ fn an_animation_export_says_its_missing_cast_shadows_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An animation's frames fit the view at each keyframe into the frame, as a map export of the
+/// same size does (#4225): with the view larger than the frames, a keyframe held still draws the
+/// map export at the frames' size, pixel for pixel, not the middle of the view at the keyframe's
+/// scale. So does a frame of another shape, one larger than the view, and one of its own size.
+/// Its help lists each of its four parameters, the frame's limits in a note none of them drops.
+#[test]
+fn an_animation_frame_fits_the_view_at_its_keyframe() {
+    let mut s = world();
+    let help = s.registry.get("animation.export").map(|c| c.params).unwrap_or_default();
+    let listed: Vec<_> = crate::param_list(help).unwrap_or_default().iter().map(|p| (p.key, p.text)).collect();
+    assert_eq!(
+        listed,
+        [
+            ("path", r#""path": "*.zip""#),
+            ("fps", r#""fps"?: 1..30"#),
+            ("width", r#""width"?: px (64 to 1920, 640 by default)"#),
+            ("height", r#""height"?: px (64 to 1080, 400 by default)"#)
+        ]
+    );
+    assert!(help.ends_with("as share.exportMap does)"), "{help}");
+    s.view_size = (1200.0, 720.0);
+    s.run("map.goToXY", &json!({"lon": 10.0, "lat": 45.0, "scale": 20_000_000})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-animation-framing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (w, h) in [(640u32, 400u32), (300, 300), (1600, 960), (1200, 720)] {
+        let (zip, png) = (dir.join(format!("anim-{w}x{h}.zip")), dir.join(format!("map-{w}x{h}.png")));
+        s.run("animation.export", &json!({"path": zip, "fps": 1, "width": w, "height": h})).unwrap();
+        s.run("share.exportMap", &json!({"path": png, "width": w, "height": h})).unwrap();
+        let frames = rustgis_data::zip::read(&std::fs::read(&zip).unwrap()).unwrap();
+        let frame = crate::render::decode_png(&frames.first().unwrap().1).unwrap();
+        let map = crate::render::decode_png(&std::fs::read(&png).unwrap()).unwrap();
+        assert_eq!((frame.width(), frame.height()), (w, h));
+        assert!(frame.data() == map.data(), "{w} × {h}: the first frame isn't the map export of that size");
+    }
+    // The view keeps its size: the frames are fitted, not drawn at a view of theirs.
+    assert_eq!(s.view_size, (1200.0, 720.0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Frames that would need the map zoomed out past its farthest zoom to fit the view show only
+/// its middle, and the animation says so once, with how much of the view they hold; frames that
+/// fit say nothing (#4225).
+#[test]
+fn an_animation_says_when_its_frames_cant_fit_the_view() {
+    let mut s = world();
+    s.view_size = (1200.0, 720.0);
+    let dir = std::env::temp_dir().join(format!("rustgis-animation-zoom-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 500_000_000})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    let said = |s: &mut Session, w: u32, h: u32| {
+        let mark = s.notice_mark();
+        s.run("animation.export", &json!({"path": dir.join(format!("a-{w}.zip")), "fps": 1, "width": w, "height": h})).unwrap();
+        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("zoom")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+        // Each is the loss of the view's extent, which --strict, scripts and agents see.
+        assert!(said.iter().all(|(_, code)| *code == Some(rustgis_data::loss::LossCode::DroppedViewExtent)), "{said:?}");
+        said.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        said(&mut s, 640, 400),
+        ["The animation: the map can't zoom out far enough to fit the view into 640 × 400 frames at every keyframe, so some frames show only the middle of the view, as little as 60% of its width and 63% of its height".to_string()]
+    );
+    // A frame of another shape is cut on the side that sets the fit only: 1920 × 64 frames hold
+    // all of the view's width (more ground on both sides) and a part of its height.
+    let wide = said(&mut s, 1920, 64);
+    assert!(
+        matches!(wide.as_slice(), [one] if one.contains("1920 × 64 frames") && one.ends_with("of its height") && !one.contains("width")),
+        "{wide:?}"
+    );
+    // A frame the view's own size needs no zooming out.
+    assert!(said(&mut s, 1200, 720).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A FlatGeobuf has no date type, so a date field with no values in the export reads back as a
 /// date-time field: the export says so, for a layer held whole and one read in place. A date
 /// field with a value, and one only in features without geometry (not written), are the other
