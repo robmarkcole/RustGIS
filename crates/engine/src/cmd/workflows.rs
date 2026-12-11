@@ -427,9 +427,13 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
     }
 }
 
+/// The 1-based `band` as a 0-based index, the first when it isn't given. One that isn't a whole
+/// number from 1 to the raster's bands (2.5, -1, a bool) is refused, not read as band 1 (#4221).
 fn band_of(p: &Value, r: &Raster) -> Result<usize, String> {
-    let b = p.get("band").and_then(Value::as_u64).unwrap_or(1) as usize;
-    if b == 0 || b > r.band_count() { Err(format!("{} has bands 1 to {}", r.name, r.band_count())) } else { Ok(b - 1) }
+    if r.band_count() == 0 {
+        return Err(format!("{} has no bands", r.name));
+    }
+    Ok(super::raster::band(p, "band", r).map_err(|e| format!("{}: {e}", r.name))?.unwrap_or(0))
 }
 
 fn point(p: &Value, k: &str) -> Result<Coord, String> {
@@ -1810,7 +1814,7 @@ fn apply_function(
     }
     match function {
         "ndvi" => {
-            let (nir, red) = (p.get("nir").and_then(Value::as_u64).unwrap_or(4), p.get("red").and_then(Value::as_u64).unwrap_or(3));
+            let (nir, red) = (super::raster::band_number(p, "nir", 4)?, super::raster::band_number(p, "red", 3)?);
             let (cells, past) = rasterops::band_math_reported(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))?;
             remaps.past_f32.push((r.name.clone(), past, at_most));
             Ok(cells)

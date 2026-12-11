@@ -36870,6 +36870,194 @@ fn rasters_made_from_rounded_ones_keep_the_rounded_note() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A stretch's percentages or deviations past what it takes, or that aren't numbers, are refused,
+/// naming the range, and leave the layer's stretch and the default style as they were, not held to
+/// 49 % or 0.1 to 10 without a word; a band number that isn't whole is refused as one out of range
+/// is, not drawn as the band below (#4221).
+#[test]
+fn stretch_values_and_band_numbers_a_raster_cant_use_are_refused() {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_map::{RasterRenderer, Stretch};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.1, pixel_height: -0.1 };
+    let band = |k: f32| (0..100).map(|i| i as f32 * k).collect::<Vec<f32>>();
+    let r = Raster::new("rgb", 10, 10, vec![band(1.0), band(2.0), band(0.5)], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&r).unwrap());
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "rgb.tif", "data": data})).unwrap();
+    let style = |s: &Session| s.map().layer_by_name("rgb").and_then(|l| l.raster.as_ref()).unwrap().style.clone();
+    let clip = "Percent Clip takes 0 to 49 % at each end";
+    let deviations = "Standard Deviation takes 0.1 to 10 deviations";
+    let refused = [
+        (json!({"type": "percentClip", "low": 60, "high": 60}), format!("low 60: {clip}")),
+        (json!({"type": "percentClip", "low": -5}), format!("low -5: {clip}")),
+        (json!({"type": "percentClip", "high": 49.5}), format!("high 49.5: {clip}")),
+        (json!({"type": "percentClip", "low": "abc"}), format!(r#"low "abc": {clip}"#)),
+        (json!({"type": "percentClip", "high": true}), format!("high true: {clip}")),
+        (json!({"type": "standardDeviation", "n": -2}), format!("n -2: {deviations}")),
+        (json!({"type": "standardDeviation", "n": 0}), format!("n 0: {deviations}")),
+        (json!({"type": "standardDeviation", "n": 0.05}), format!("n 0.05: {deviations}")),
+        (json!({"type": "standardDeviation", "n": 10.5}), format!("n 10.5: {deviations}")),
+        (json!({"type": "standardDeviation", "n": "x"}), format!(r#"n "x": {deviations}"#)),
+    ];
+    for (p, want) in refused {
+        let before = style(&s).stretch;
+        assert_eq!(s.run("raster.stretch", &p).unwrap_err(), want, "{p}");
+        assert_eq!(style(&s).stretch, before, "{p}: the stretch is as it was");
+    }
+    let taken = [
+        (json!({"type": "percentClip", "low": 0, "high": 49}), Stretch::PercentClip { low: 0.0, high: 49.0 }),
+        (json!({"type": "percentClip", "low": " 2 "}), Stretch::PercentClip { low: 2.0, high: 0.5 }),
+        (json!({"type": "percentClip", "low": null}), Stretch::PercentClip { low: 0.5, high: 0.5 }),
+        (json!({"type": "standardDeviation", "n": 0.1}), Stretch::StandardDeviation { n: 0.1 }),
+        (json!({"type": "standardDeviation", "n": 10}), Stretch::StandardDeviation { n: 10.0 }),
+        (json!({"type": "minMax", "low": null, "n": null}), Stretch::MinMax),
+    ];
+    let aside = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("left aside")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    for (p, want) in taken {
+        let mark = s.notice_mark();
+        s.run("raster.stretch", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(style(&s).stretch, want, "{p}");
+        assert!(aside(&s, mark).is_empty(), "{p}: all it was given is taken");
+    }
+    // Percentages are a Percent Clip's alone, deviations a Standard Deviation's: another stretch
+    // leaves them aside, and says so.
+    for (cmd, p, want) in [
+        ("raster.stretch", json!({"type": "minMax", "low": 60}), "low left aside: it's for Percent Clip, not Minimum Maximum"),
+        ("raster.stretch", json!({"type": "percentClip", "n": 3, "low": 1}), "n left aside: it's for Standard Deviation, not Percent Clip"),
+        (
+            "raster.stretch",
+            json!({"type": "none", "high": 2, "n": 3}),
+            "high, n left aside: they're for Percent Clip and Standard Deviation, not None",
+        ),
+        (
+            "raster.setDefaultStyle",
+            json!({"stretch": "standardDeviation", "low": 5}),
+            "low left aside: it's for Percent Clip, not Standard Deviation",
+        ),
+        (
+            "raster.stretch",
+            json!({"type": "custom", "min": 1, "max": 9, "low": 1, "high": 2}),
+            "low, high left aside: they're for Percent Clip, not Custom Min/Max",
+        ),
+        ("raster.stretch", json!({"like": "rgb", "n": 3}), "n left aside: it's for Standard Deviation, not Custom Min/Max"),
+        (
+            "raster.setDefaultStyle",
+            json!({"low": 5, "high": 5}),
+            r#"low, high left aside: they're for Percent Clip, and "stretch" wasn't given"#,
+        ),
+    ] {
+        let mark = s.notice_mark();
+        s.run(cmd, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(aside(&s, mark), [want], "{p}");
+    }
+    s.run("raster.stretch", &json!({"type": "minMax"})).unwrap();
+    // A stretch taken from a layer doesn't take them either: they go with a "stretch" given beside.
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    s.run("raster.stretch", &json!({"type": "minMax"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.setDefaultStyle", &json!({"fromLayer": true, "layer": "rgb", "low": 5})).unwrap();
+    assert_eq!(s.raster_defaults.stretch, Stretch::MinMax);
+    assert_eq!(
+        aside(&s, mark),
+        [r#"low left aside: it's for Percent Clip, and "stretch" wasn't given: the layer's stretch is taken as it is"#]
+    );
+    // The default style refuses them alike.
+    let defaults = s.raster_defaults.clone();
+    for (p, want) in [
+        (json!({"stretch": "percentClip", "low": 80, "high": 5}), format!("low 80: {clip}")),
+        (json!({"stretch": "standardDeviation", "n": 0}), format!("n 0: {deviations}")),
+        (json!({"stretch": "percentClip", "low": "abc"}), format!(r#"low "abc": {clip}"#)),
+    ] {
+        assert_eq!(s.run("raster.setDefaultStyle", &p).unwrap_err(), want, "{p}");
+        assert!(s.raster_defaults == defaults, "{p}: the default style is as it was");
+    }
+    let got = s.run("raster.setDefaultStyle", &json!({"stretch": "percentClip", "low": 1, "high": 2})).unwrap();
+    assert_eq!((got["low"].as_f64(), got["high"].as_f64()), (Some(1.0), Some(2.0)));
+    // A band number: whole, from 1 to the raster's bands.
+    s.run("raster.bands", &json!({"red": 3.0, "green": "2", "blue": 1})).unwrap();
+    assert_eq!(style(&s).renderer, RasterRenderer::Rgb { red: 2, green: 1, blue: 0 });
+    let whole = "a band is a whole number; the raster has bands 1–3";
+    for (p, want) in [
+        (json!({"red": 2.5, "green": 1, "blue": 3}), format!("red 2.5: {whole}")),
+        (json!({"green": "abc"}), format!(r#"green "abc": {whole}"#)),
+        (json!({"blue": false}), format!("blue false: {whole}")),
+        (json!({"red": 5}), "red 5: the raster has bands 1–3".to_string()),
+    ] {
+        assert_eq!(s.run("raster.bands", &p).unwrap_err(), want, "{p}");
+        assert_eq!(style(&s).renderer, RasterRenderer::Rgb { red: 2, green: 1, blue: 0 }, "{p}: the bands are as they were");
+    }
+    let e = s.run("raster.symbology", &json!({"type": "stretch", "band": 2.9})).unwrap_err();
+    assert_eq!(e, format!("band 2.9: {whole}"));
+    // An export's band alike, before anything is written.
+    let out = std::env::temp_dir().join(format!("rustgis-engine-band-{}.tif", std::process::id()));
+    let e = s.run("share.exportRaster", &json!({"layer": "rgb", "path": out, "band": 1.5})).unwrap_err();
+    assert_eq!(e, format!("band 1.5: {whole}"));
+    assert!(!out.exists(), "nothing written");
+    s.run("raster.symbology", &json!({"type": "stretch", "band": 2})).unwrap();
+    assert_eq!(style(&s).renderer.bands().first(), Some(&1));
+    // Brightness, contrast and gamma alike: none of the values given is set when one is refused.
+    s.run("raster.enhance", &json!({"brightness": 100, "contrast": -100, "gamma": 0.1})).unwrap();
+    let enhanced = |s: &Session| (style(s).brightness, style(s).contrast, style(s).gamma);
+    assert_eq!(enhanced(&s), (100.0, -100.0, 0.1));
+    for (p, want) in [
+        (json!({"brightness": 150}), "brightness 150: brightness takes -100 to 100"),
+        (json!({"contrast": -101, "brightness": 5}), "contrast -101: contrast takes -100 to 100"),
+        (json!({"gamma": 20}), "gamma 20: gamma takes 0.1 to 10"),
+        (json!({"gamma": 0}), "gamma 0: gamma takes 0.1 to 10"),
+        (json!({"brightness": "abc"}), r#"brightness "abc": brightness takes -100 to 100"#),
+    ] {
+        assert_eq!(s.run("raster.enhance", &p).unwrap_err(), want, "{p}");
+        assert_eq!(enhanced(&s), (100.0, -100.0, 0.1), "{p}: as it was");
+    }
+    s.run("raster.enhance", &json!({"brightness": "20", "gamma": null})).unwrap();
+    assert_eq!(enhanced(&s), (20.0, -100.0, 0.1));
+    // The other commands that take a band read it alike, not as band 1.
+    let range = "the raster has bands 1–3";
+    for (cmd, p, want) in [
+        ("raster.function", json!({"layer": "rgb", "function": "slope", "band": 2.5}), format!("rgb: band 2.5: {whole}")),
+        ("raster.function", json!({"layer": "rgb", "function": "slope", "band": -1}), format!("rgb: band -1: {range}")),
+        ("analysis.viewshed", json!({"layer": "rgb", "lon": 10.5, "lat": 49.5, "band": "x"}), format!(r#"rgb: band "x": {whole}"#)),
+        ("raster.change", json!({"before": "rgb", "after": "rgb", "band": true}), format!("rgb: band true: {whole}")),
+        ("raster.change", json!({"before": "rgb", "after": "rgb", "band": 0}), format!("rgb: band 0: {range}")),
+        ("raster.function", json!({"layer": "rgb", "function": "ndvi", "nir": 4.5}), "nir 4.5: a band is a whole number from 1".into()),
+        (
+            "raster.function",
+            json!({"layer": "rgb", "function": "ndvi", "nir": 3, "red": -1}),
+            "red -1: a band is a whole number from 1".into(),
+        ),
+        ("raster.index", json!({"layer": "rgb", "index": "ndvi", "nir": true}), "nir true: a band is a whole number from 1".into()),
+        ("raster.index", json!({"layer": "rgb", "index": "ndwi", "green": 0}), "green 0: a band is a whole number from 1".into()),
+    ] {
+        assert_eq!(s.run(cmd, &p).unwrap_err(), want, "{cmd} {p}");
+    }
+    // A whole band in range, as a number or as text, is the band read.
+    let layers = s.map().layers.len();
+    s.run("raster.function", &json!({"layer": "rgb", "function": "slope", "band": "2", "name": "slope2"})).unwrap();
+    s.run("raster.function", &json!({"layer": "rgb", "function": "slope", "name": "slope1"})).unwrap();
+    s.run("raster.change", &json!({"before": "rgb", "after": "rgb", "band": 3})).unwrap();
+    s.run("raster.function", &json!({"layer": "rgb", "function": "ndvi", "nir": "3", "red": 1})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": 1, "swir": null})).unwrap();
+    assert!(aside(&s, mark).is_empty(), "every band given is read");
+    // The desktop sends all five, those the index doesn't read at their defaults: nothing to say.
+    let mark = s.notice_mark();
+    let all = json!({"layer": "rgb", "index": "ndvi", "blue": 1, "green": 2, "red": 1, "nir": 3, "swir": 5});
+    s.run("raster.index", &all).unwrap();
+    assert!(aside(&s, mark).is_empty(), "the unread bands are at their defaults");
+    // A band the index doesn't read is left aside, and the caller told, whatever its value.
+    let mark = s.notice_mark();
+    s.run("raster.index", &json!({"layer": "rgb", "index": "ndvi", "nir": 3, "red": "2", "swir": true, "blue": 2.5})).unwrap();
+    assert_eq!(aside(&s, mark), ["blue, swir left aside: the NDVI index doesn't read them"]);
+    assert_eq!(s.map().layers.len(), layers + 7);
+    let cells = |s: &Session, name: &str| {
+        s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.as_ref()).unwrap().bands[0].data.clone()
+    };
+    assert_ne!(cells(&s, "slope2"), cells(&s, "slope1"), "band 2 is read, not band 1");
+}
+
 /// A resample's factor is a whole number from 2 to 64: one given outside that, or with a fraction,
 /// or not a number, is refused and makes no layer, not resampled by 2 or 64 without a word
 /// (#4238). An omitted or null factor is 2; a whole number as a float or as text is taken.

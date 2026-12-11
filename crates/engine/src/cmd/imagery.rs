@@ -1354,7 +1354,8 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     if !matches!(method.as_str(), "difference" | "ratio" | "percent") {
         return Err(format!("unknown method '{method}'"));
     }
-    let band = uint(p, "band").unwrap_or(1).saturating_sub(1) as usize;
+    // One that isn't a whole number from 1 to the bands is refused, not read as band 1 (#4221).
+    let band = super::raster::band(p, "band", a.held()).map_err(|e| format!("{}: {e}", a.held().name))?.unwrap_or(0);
     a.held().bands.get(band).ok_or("no such band")?;
     bfr.held().bands.get(band).ok_or_else(|| format!("{} has no band {}", bfr.held().name, band + 1))?;
     let out_name = name(p, format!("{}_change", a.held().name))?;
@@ -1818,9 +1819,24 @@ pub(crate) fn index_expression(idx: &str, blue: u64, green: u64, red: u64, nir: 
 /// What a spectral index reads of the session, and the work that makes it.
 pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
-    let bn = |k: &str, d: u64| uint(p, k).unwrap_or(d);
-    let (blue, green, red, nir, swir) = (bn("blue", 1), bn("green", 2), bn("red", 3), bn("nir", 4), bn("swir", 5));
     let idx = ps(p, "index").ok_or("index is required")?;
+    // A band the index reads that isn't a whole number from 1 is refused, not read as the default
+    // (#4221); one it doesn't read is left aside, with a notice unless it is its own default (the
+    // desktop sends all five). With each key at its own default (1 to 5), the expression names the
+    // bands it reads.
+    let reads = index_expression(idx, 1, 2, 3, 4, 5)?;
+    let read = |d: u64| reads.contains(&format!("b{d}"));
+    let bn = |k: &str, d: u64| if read(d) { super::raster::band_number(p, k, d) } else { Ok(d) };
+    let (blue, green, red, nir, swir) = (bn("blue", 1)?, bn("green", 2)?, bn("red", 3)?, bn("nir", 4)?, bn("swir", 5)?);
+    let unread: Vec<&str> = [("blue", 1), ("green", 2), ("red", 3), ("nir", 4), ("swir", 5)]
+        .into_iter()
+        .filter(|(k, d)| !read(*d) && p.get(*k).is_some_and(|v| !v.is_null()) && f(p, k) != Some(*d as f64))
+        .map(|(k, _)| k)
+        .collect();
+    let aside = (!unread.is_empty()).then(|| {
+        let it = if unread.len() == 1 { "it" } else { "them" };
+        format!("{} left aside: the {} index doesn't read {it}", unread.join(", "), idx.to_uppercase())
+    });
     let expr = index_expression(idx, blue, green, red, nir, swir)?;
     let out = name(p, format!("{}_{idx}", r.held().name))?;
     // A file too large to read whole at its full size: a block at a time (#2865).
@@ -1837,14 +1853,14 @@ pub(crate) fn index_work(s: &Session, p: &Value) -> Result<super::workflows::Wor
                 },
                 super::in_blocks::Shape::default(),
             )?;
-            let notes: Vec<String> = rasterops::past_f32_note(past.get()).map(|n| format!("{out}: {n}")).into_iter().collect();
+            let notes: Vec<String> = aside.into_iter().chain(rasterops::past_f32_note(past.get()).map(|n| format!("{out}: {n}"))).collect();
             Ok(super::workflows::also(made, super::workflows::notices(notes)))
         }));
     }
     Ok(Box::new(move || {
         let r = r.read()?;
         let (cells, past) = rasterops::band_math_reported(&r, &expr)?;
-        let notes: Vec<String> = rasterops::past_f32_note(past).map(|n| format!("{out}: {n}")).into_iter().collect();
+        let notes: Vec<String> = aside.into_iter().chain(rasterops::past_f32_note(past).map(|n| format!("{out}: {n}"))).collect();
         super::workflows::made_then(rasterops::derive(&r, &out, vec![cells])?, None, Some(super::workflows::notices(notes)))
     }))
 }
