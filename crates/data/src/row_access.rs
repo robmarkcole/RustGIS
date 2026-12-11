@@ -151,7 +151,7 @@ pub enum Values<'a> {
     #[doc(hidden)]
     Row(std::slice::Iter<'a, Value>),
     #[doc(hidden)]
-    Part(std::slice::Iter<'a, Arc<Vec<Value>>>, usize),
+    Part(std::slice::Iter<'a, Arc<crate::columns::Col>>, usize),
 }
 
 impl<'a> Iterator for Values<'a> {

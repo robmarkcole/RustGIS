@@ -414,6 +414,9 @@ impl Piece {
     /// allocator's header and rounding); 0 once nothing holds it.
     pub fn measure(&self, block: impl Fn(usize) -> usize) -> usize {
         let Some(held) = self.held.upgrade() else { return 0 };
+        if let Some(col) = held.downcast_ref::<columns::Col>() {
+            return col.measured(&block);
+        }
         if let Some(values) = held.downcast_ref::<Vec<Value>>() {
             return measured(values, &block);
         }
