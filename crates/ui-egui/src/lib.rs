@@ -11081,9 +11081,12 @@ mod record_tests {
         assert!(app.session.map().layer_by_name("Cancelled sheet").is_none());
         // A page drawn already when Cancel comes isn't added either.
         app.run("ui.addUrl", json!({"url": "https://cancel.invalid/late.pdf", "name": "Late sheet"})).unwrap();
+        // Held again while the page is looked at, so its thread can't draw it and have this same poll take it.
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
         held.lock().unwrap().pop().unwrap()(Ok(late));
         app.poll_data_downloads();
-        assert_eq!(app.ui.page_reads.len(), 1);
+        assert_eq!(app.ui.page_reads.len(), 1, "drawn off the frame");
+        drop(reading);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.ui.page_reads.first().is_some_and(|(_, slot, _)| slot.lock().unwrap().is_none()) {
             assert!(std::time::Instant::now() < deadline, "the page wasn't drawn");
