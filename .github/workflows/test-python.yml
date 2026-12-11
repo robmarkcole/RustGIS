@@ -11,6 +11,14 @@ on:
         description: Runners to test on, as a JSON list
         required: true
         type: string
+      pr-fast:
+        description: >-
+          PR fast path for non-packaging changes: test Python 3.12 (floor version + Qt) only on
+          Linux with the dev profile, reusing the Rust test cache instead of compiling 3 release
+          builds.
+        required: false
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,8 +36,13 @@ jobs:
       - id: include
         env:
           OS: ${{ inputs.os }}
+          PR_FAST: ${{ inputs.pr-fast }}
         run: |
-          echo "include=$(jq -c 'map(if . == "ubuntu-latest" then ("3.12", "3.13", "3.14") as $p | {os: ., python: $p} else {os: ., python: "3.14"} end)' <<<"$OS")" >> "$GITHUB_OUTPUT"
+          if [ "$PR_FAST" = true ]; then
+            echo "include=$(jq -c 'map(if . == "ubuntu-latest" then {os: ., python: "3.12"} else {os: ., python: "3.14"} end)' <<<"$OS")" >> "$GITHUB_OUTPUT"
+          else
+            echo "include=$(jq -c 'map(if . == "ubuntu-latest" then ("3.12", "3.13", "3.14") as $p | {os: ., python: $p} else {os: ., python: "3.14"} end)' <<<"$OS")" >> "$GITHUB_OUTPUT"
+          fi
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -43,11 +56,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # In PR fast mode on Linux, match test-rust.yml's RUSTFLAGS and debug level so rust-cache
+      # gets a 100% cache hit on `test`'s dev dependencies and links with mold. Set via GITHUB_ENV
+      # (not job env) so Windows and macOS keep `.cargo/config.toml`'s rustflags untouched.
+      - name: Configure fast Linux dev build
+        if: inputs.pr-fast && matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+          echo "RUSTFLAGS=-D warnings -C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ !inputs.pr-fast || matrix.os != 'ubuntu-latest' }}
         with:
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.pr-fast && matrix.os == 'ubuntu-latest'
+        with:
+          shared-key: test
+          save-if: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python }}
@@ -62,13 +90,19 @@ jobs:
       # Inject stores only in this test build; distributed wheels keep default features.
       - name: Build and install
         shell: bash
+        env:
+          PR_FAST: ${{ inputs.pr-fast }}
         run: |
           python -m pip install --upgrade pip
           # pyogrio, which geopandas needs, has no Windows ARM64 wheel and won't build without GDAL.
           extras="test"
           if [ "$RUNNER_OS $RUNNER_ARCH" != "Windows ARM64" ]; then extras="$extras,geopandas"; fi
           if [ "${RUSTGIS_TEST_QT:-}" = "1" ]; then extras="$extras,qt"; fi
-          python -m pip install "./apps/rustgis-python[$extras]" --config-settings="build-args=--features test-stores"
+          build_args="--features test-stores"
+          if [ "$PR_FAST" = true ] && [ "$RUNNER_OS" = Linux ]; then
+            build_args="--profile dev --features test-stores"
+          fi
+          python -m pip install "./apps/rustgis-python[$extras]" --config-settings="build-args=$build_args"
       - name: Test
         working-directory: apps/rustgis-python
         run: python -m pytest -q

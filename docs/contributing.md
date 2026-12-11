@@ -40,7 +40,7 @@ defect too large for the pull request gets an issue, filed and linked from the r
 the marker.
 
 The Claude review ends each inline comment with its category (`Category: bug`, security,
-performance, quality or agents-md). CI's **Review deferrals** check, which runs on each push and again in the
+performance, quality or agents-md). CI's **Preflight** job (`No defect left for the release quality pass`), which runs on each push and again in the
 merge queue, fails when a reply leaves a bug, security or AGENTS.md finding for the release quality
 pass. A maintainer can override it for one finding by ending a reply in its thread with
 `<!-- deferral-approved -->` and running the check again. The override isn't a reason: it records
@@ -49,8 +49,8 @@ collaborator, and the pull request's author may be that maintainer. Comments fro
 other reviewers carry no category, so the check lets them through: those reviewers answer the
 reply themselves.
 
-The limits in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. CI's **Limits only go
-down** check, which runs on each push and again in the merge queue, fails when a pull request raises
+The limits in `xtask/row-uses.txt` and `xtask/memory-limits.txt` only go down. CI's **Preflight**
+job (`No limit raised`), which runs on each push and again in the merge queue, fails when a pull request raises
 or removes one against the base commit; a new memory scenario is fine. A maintainer
 approves a deliberate raise (or a removed scenario) by commenting on the pull request, or reviewing
 it, with the line the failure prints for it on a line of its own, such as
@@ -348,10 +348,11 @@ the checksums beside them, and run
 
 A test that runs GDAL or DuckDB is skipped where the program isn't installed. It starts with
 `if !gdal::test_runs().unwrap() { return; }` (or `duckdb::test_runs()`, or `raster::gdal::test_runs()`
-for GDAL's raster programs), not with `available()` or `usable()`. CI's `GDAL and DuckDB` job
-installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`, so there a missing
-program fails the test instead of skipping it. The usual test jobs install neither, so they keep
-covering what a user without them sees. To run them the same way locally:
+for GDAL's raster programs), not with `available()` or `usable()`. CI's `GDAL and DuckDB` step (in
+`Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
+so there a missing program fails the test instead of skipping it. The earlier test step runs before
+they are installed, so it keeps covering what a user without them sees. To run them the same way
+locally:
 `RUSTGIS_REQUIRE_GDAL=1 RUSTGIS_REQUIRE_DUCKDB=1 cargo test -p rustgis-data -p rustgis-engine`.
 
 ### Performance regressions

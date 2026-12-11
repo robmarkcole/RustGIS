@@ -197,7 +197,14 @@ jobs:
           status=0
           python3 main-scripts/.github/scripts/mark-preview.py site/app || status=$?
           case "$status" in
-            0) if [ -f site/app/index.html ]; then echo "Web app marked as a preview."; else echo "No web app in this build."; fi ;;
+            0)
+              if [ -f site/app/index.html ]; then
+                echo "Web app marked as a preview."
+              else
+                echo "No web app in this build."
+                echo "app=skipped" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
             2)
               echo "::warning::The web app predates preview marking; only the docs are published. Merge main into the branch to publish the app."
               rm -rf site/app
@@ -300,7 +307,9 @@ jobs:
             // An app built before previews were marked isn't published (see the marking step).
             const app = process.env.APP === 'outdated'
               ? 'not published: this branch predates preview marking; merge main into it'
-              : `${url}app/`;
+              : process.env.APP === 'skipped'
+                ? 'not built (no web/UI/render changes; add the `preview` label to build)'
+                : `${url}app/`;
             const body = process.env.MODE === 'awaiting'
               ? `${marker}\n### 📖 Docs preview\n\nCommit \`${sha}\` from a fork built, but isn't published until ${approve}`
               : `${marker}\n### 📖 Docs preview\n\n| Item | Value |\n| --- | --- |\n| Preview | ${url} |\n| Web app | ${app} |\n| Commit | \`${sha}\` |\n\nGitHub Pages takes a minute or two to publish a new commit.` +
