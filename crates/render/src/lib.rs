@@ -1062,6 +1062,29 @@ fn draw_aggregate(
     }
 }
 
+thread_local! {
+    /// Sprite keys looked up or inserted while drawing the current per-layer picture.
+    static SPRITES_USED: std::cell::RefCell<Option<std::collections::HashSet<SpriteKey>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets [`SPRITES_USED`] aside while a layer draws with a sprite cache of its own (a reference
+/// scale's or a drop shadow's [`Ctx`]): those sprites never reach the frame's cache, so a
+/// per-layer picture must not restore them into it.
+struct SpritesUntracked(Option<std::collections::HashSet<SpriteKey>>);
+
+impl SpritesUntracked {
+    fn new() -> Self {
+        Self(SPRITES_USED.with_borrow_mut(Option::take))
+    }
+}
+
+impl Drop for SpritesUntracked {
+    fn drop(&mut self) {
+        let kept = self.0.take();
+        SPRITES_USED.with_borrow_mut(|u| *u = kept);
+    }
+}
+
 struct Ctx<'a> {
     view: &'a View,
     ppp: f32,
@@ -1576,6 +1599,11 @@ impl Ctx<'_> {
             sprites.insert(key, sprite);
         }
         if let Some(Some(sprite)) = sprites.get(&key) {
+            SPRITES_USED.with_borrow_mut(|u| {
+                if let Some(set) = u.as_mut() {
+                    set.insert(key);
+                }
+            });
             if let Some(ch) = sprite.missing {
                 approximations::missing_glyphs([ch]);
             }
@@ -5920,6 +5948,34 @@ fn render_frame_attempt(
     let mut saved_tiles: Option<tiles::TileOutput> = None;
     let mut over_mark: Option<OverMark> = None;
     let mut captured_over: Option<frame_cache::Over> = None;
+    // Per-layer CPU pictures (`frame_cache::LayerPic`): on 3+ layer normal-blend maps within the
+    // pixel budget, each layer draws onto its own transparent canvas so the first edit to any layer
+    // reuses all unchanged layers without redrawing them.
+    struct LayerPicMark {
+        key: (u32, usize),
+        look: rustgis_map::look::LayerLook,
+        main_pm: Canvas,
+        opacity: f32,
+        group_opacity: u32,
+        opaque_pixels: Option<std::sync::Arc<Pixmap>>,
+        candidates: usize,
+        obstacles: usize,
+        fixed: usize,
+        bursts: f32,
+        line_samples_before: usize,
+        approx_before: u64,
+    }
+    struct SpritesUsedGuard;
+    impl Drop for SpritesUsedGuard {
+        fn drop(&mut self) {
+            SPRITES_USED.with_borrow_mut(Option::take);
+        }
+    }
+    let _sprites_used_guard = SpritesUsedGuard;
+    let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
+    let mut active_layer_pic: Option<LayerPicMark> = None;
+    let mut captured_layer_pics: Vec<frame_cache::LayerPic> = Vec::new();
+    let mut layer_pic_bytes: usize = 0;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
     // one with a line that left marks out (#4079), or a layer drawn partly out of its symbol
@@ -6279,12 +6335,67 @@ fn render_frame_attempt(
     let mut below: Option<u32> = None;
     // A frame returning part-way leaves its layer's approximations to no one.
     let _approximating = approximations::LayerScope;
+    macro_rules! finish_layer_pic {
+        () => {
+            if let Some(mark) = active_layer_pic.take() {
+                let layer_pm = std::mem::replace(&mut pm, mark.main_pm);
+                if let Some(px) = &mark.opaque_pixels {
+                    let paint = PixmapPaint { opacity: mark.opacity, ..PixmapPaint::default() };
+                    pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
+                } else {
+                    pm.draw_pixmap(0, 0, layer_pm.pixmap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                }
+                let used_keys = SPRITES_USED.with_borrow_mut(Option::take).unwrap_or_default();
+                let sprites_now = ctx.sprites.borrow().len();
+                if !shadow_left_out
+                    && approximations::event_count() == mark.approx_before
+                    && complete(&tile_out)
+                    && ctx.bursts.get() == mark.bursts
+                    && sprites_now < MAX_SPRITES
+                    && line_samples <= max_line_samples()
+                    && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
+                {
+                    let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
+                    let obs = label_obstacles.get(mark.obstacles..).unwrap_or_default();
+                    let fixed = fixed_labels.get(mark.fixed..).unwrap_or_default();
+                    let b = frame_cache::LayerPic::slice_label_bytes(cands, obs, fixed);
+                    if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
+                        layer_pic_bytes = layer_pic_bytes.saturating_add(b);
+                        let (pixels, opaque) = match mark.opaque_pixels {
+                            Some(px) => (px, true),
+                            None => (std::sync::Arc::new(layer_pm.into_pixmap()), false),
+                        };
+                        let sprites = if used_keys.is_empty() {
+                            Default::default()
+                        } else {
+                            let all = ctx.sprites.borrow();
+                            used_keys.into_iter().filter_map(|k| all.get(&k).map(|v| (k, v.clone()))).collect()
+                        };
+                        captured_layer_pics.push(frame_cache::LayerPic {
+                            key: mark.key,
+                            look: mark.look,
+                            pixels: Some(pixels),
+                            opaque,
+                            held: false,
+                            group_opacity: mark.group_opacity,
+                            sprites,
+                            line_samples: line_samples.saturating_sub(mark.line_samples_before),
+                            candidates: cands.to_vec(),
+                            obstacles: obs.to_vec(),
+                            fixed: fixed.to_vec(),
+                        });
+                    }
+                }
+            }
+        };
+    }
     for (at, li) in order.into_iter().enumerate() {
         // Each layer drawn is a layer of the recording (#1815); what comes between them isn't.
         pm.layer(None);
         // And what it approximates is said under its name (see `approximations`).
         shadow_left_out |= approximations::marks_capped_in_layer();
         approximations::layer(None);
+        finish_layer_pic!();
         // A frame no longer wanted stops between layers (see `cancel`).
         if cancel::requested() {
             break;
@@ -6373,6 +6484,47 @@ fn render_frame_attempt(
                 },
             ));
         }
+        if layer_pics_mode
+            && let Some(pic) = cached.as_mut().and_then(|p| p.layer_pics.get_mut(at)).and_then(Option::take).filter(|pic| {
+                let lid = map.layers.get(li).map(|l| l.id);
+                let masked = lid.is_some_and(|id| masks.iter().any(|(mid, _)| *mid == id));
+                let now_held = lid.is_some_and(|id| held.contains(&id));
+                let g_op = lid.and_then(|id| group_opacity.get(&id).copied()).unwrap_or(1.0);
+                !masked
+                    && pic.held == now_held
+                    && (pic.opaque || pic.group_opacity == g_op.to_bits())
+                    && ctx.sprites.borrow().len().saturating_add(pic.sprites.len()) < MAX_SPRITES
+                    && line_samples.saturating_add(pic.line_samples) <= max_line_samples()
+                    && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(pic.obstacles.len()) < obstacle_check_from()
+            })
+        {
+            if let Some(px) = &pic.pixels {
+                let opacity = if pic.opaque {
+                    map.layers.get(li).map_or(1.0, |l| (l.opacity() * group_opacity.get(&l.id).copied().unwrap_or(1.0)).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
+                pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
+            }
+            if !pic.sprites.is_empty() {
+                let mut dst = ctx.sprites.borrow_mut();
+                for (k, v) in &pic.sprites {
+                    dst.entry(*k).or_insert_with(|| v.clone());
+                }
+            }
+            line_samples = line_samples.saturating_add(pic.line_samples);
+            label_candidates.extend(pic.candidates.iter().cloned());
+            label_obstacles.extend(pic.obstacles.iter().cloned());
+            fixed_labels.extend(pic.fixed.iter().cloned());
+            let b = pic.label_bytes();
+            if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
+                layer_pic_bytes = layer_pic_bytes.saturating_add(b);
+                captured_layer_pics.push(pic);
+            }
+            below = map.layers.get(li).map(|l| l.id);
+            continue;
+        }
         below = map.layers.get(li).map(|l| l.id);
         // The water under the shore band, read only when its layer is drawn; shore tiles on
         // their way leave the frame pending, for the band to be drawn once they land.
@@ -6384,8 +6536,47 @@ fn render_frame_attempt(
                 Some((water, darkness))
             });
         let Some(layer) = map.layers.get_mut(li) else { continue };
+        let g_op = group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         if !layer.visible || !layer.in_scale_range(scale) || held.contains(&layer.id) {
+            if layer_pics_mode && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at)) {
+                captured_layer_pics.push(frame_cache::LayerPic {
+                    key,
+                    look,
+                    pixels: None,
+                    opaque: false,
+                    held: held.contains(&layer.id),
+                    group_opacity: g_op.to_bits(),
+                    sprites: Default::default(),
+                    line_samples: 0,
+                    candidates: Vec::new(),
+                    obstacles: Vec::new(),
+                    fixed: Vec::new(),
+                });
+            }
             continue;
+        }
+        if layer_pics_mode
+            && !masks.iter().any(|(id, _)| *id == layer.id)
+            && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at))
+            && let Some(fresh) = Canvas::new(w, h)
+        {
+            let main_pm = std::mem::replace(&mut pm, fresh);
+            let opacity = (layer.opacity() * g_op).clamp(0.0, 1.0);
+            SPRITES_USED.with_borrow_mut(|u| *u = Some(Default::default()));
+            active_layer_pic = Some(LayerPicMark {
+                key,
+                look,
+                main_pm,
+                opacity,
+                group_opacity: g_op.to_bits(),
+                opaque_pixels: None,
+                candidates: label_candidates.len(),
+                obstacles: label_obstacles.len(),
+                fixed: fixed_labels.len(),
+                bursts: ctx.bursts.get(),
+                line_samples_before: line_samples,
+                approx_before: approximations::event_count(),
+            });
         }
         pm.layer_with_id(&layer_name(layer), u64::from(layer.id));
         approximations::layer(Some(&layer.name));
@@ -6582,7 +6773,10 @@ fn render_frame_attempt(
                         cpu_dirty = true;
                     }
                     if alone_at == Some(at) {
-                        drawn_alone = Some((at, target));
+                        drawn_alone = Some((at, std::sync::Arc::clone(&target)));
+                    }
+                    if let Some(mark) = &mut active_layer_pic {
+                        mark.opaque_pixels = Some(target);
                     }
                 } else {
                     draw_it(pm.pixels(), opacity);
@@ -6876,10 +7070,12 @@ fn render_frame_attempt(
         // with the map (built once for all of a streamed layer's batches): its points are wider or narrower in pixels.
         // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
+        let _sprites_untracked;
         let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
+            _sprites_untracked = SpritesUntracked::new();
             let cull = ctx.cull.padded(0.0, shadow_reach);
             scaled_ctx = Ctx {
                 ppp: ctx.ppp * size_factor,
@@ -7665,9 +7861,21 @@ fn render_frame_attempt(
                                 drawn_alone = Some((at, picture));
                             }
                         } else {
-                            composite(&mut pm, target.pixmap());
-                            if keep_alone {
-                                drawn_alone = Some((at, std::sync::Arc::new(target.pixmap().clone())));
+                            let keep_pic =
+                                active_layer_pic.is_some() && layer.selection.is_empty() && !layer.graphics && layer.extrusion.is_none();
+                            if (keep_alone || keep_pic)
+                                && let Some(empty) = Canvas::new(1, 1)
+                            {
+                                let picture = std::sync::Arc::new(std::mem::replace(&mut target, empty).into_pixmap());
+                                composite(&mut pm, &picture);
+                                if keep_alone {
+                                    drawn_alone = Some((at, std::sync::Arc::clone(&picture)));
+                                }
+                                if keep_pic && let Some(mark) = &mut active_layer_pic {
+                                    mark.opaque_pixels = Some(picture);
+                                }
+                            } else {
+                                composite(&mut pm, target.pixmap());
                             }
                         }
                     }
@@ -9485,6 +9693,8 @@ fn render_frame_attempt(
     pm.layer(None);
     shadow_left_out |= approximations::marks_capped_in_layer();
     approximations::layer(None);
+    finish_layer_pic!();
+    let _ = layer_pic_bytes;
     // A frame stopped part-way (see `cancel`) is no frame: its tiles, labels and effects aren't
     // worth working out. Nor is one the last layer left a picture in (see `pictureless`).
     if cancel::requested() || (pictureless && (cpu_dirty || holds_picture(&cmds))) {
@@ -9539,7 +9749,7 @@ fn render_frame_attempt(
     let keep = cached
         .take()
         .filter(|_| !shadow_left_out)
-        .map(|plan| move || frame_cache::keep(plan, captured, captured_alone, captured_over, layer_labels));
+        .map(|plan| move || frame_cache::keep(plan, captured, captured_alone, captured_over, captured_layer_pics, layer_labels));
     // A band of a tilted view: the sun's glint on the terrain's water, over the water's own fill.
     if matches!(labels_to, Labels::Tilted(..) | Labels::Shared)
         && let Some(g) = TILT_GLINT.with(|g| g.borrow().clone())
@@ -15266,9 +15476,9 @@ mod tests {
         let r = render(&mut m, &view).expect("render");
         assert_eq!(r.pixmap.data().len(), 800 * 500 * 4);
         let h = fnv1a(r.pixmap.data());
-        // Point markers are stamped from sprites at quarter-pixel offsets (the cities' anti-aliased
-        // edges moved by up to an eighth of a pixel); nothing else changed this frame.
-        assert_eq!(h, 0x89e2_f6ec_5589_a46e, "golden pixmap hash changed: {h:#x}");
+        // Point markers are stamped from sprites at quarter-pixel offsets, and 3+ layer normal-blend
+        // CPU maps composite per-layer premultiplied pictures (1 LSB rounding on anti-aliased edges).
+        assert_eq!(h, 0xa61f_0fc8_d5e0_7879, "golden pixmap hash changed: {h:#x}");
     }
 
     /// #1067: a frame large enough to draw its layers in bands comes out the same, byte for byte,

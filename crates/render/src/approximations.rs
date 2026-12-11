@@ -132,6 +132,7 @@ impl MissingGlyphs {
 thread_local! {
     /// What frames drawn on this thread approximated, each kind once, since [`take`].
     static SAID: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    static EVENTS: Cell<u64> = const { Cell::new(0) };
     /// The map layer a frame on this thread is drawing ([`layer`]), by name.
     static LAYER: RefCell<Option<String>> = const { RefCell::new(None) };
     /// How many dashed lines of [`LAYER`] were drawn solid ([`dashes_drawn_solid`]).
@@ -234,6 +235,7 @@ impl Relay {
 /// one coded summary for each loss code (#4117); entries without a loss are turned away (returns
 /// `false`).
 fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
+    EVENTS.set(EVENTS.get().wrapping_add(1));
     // Another store's summary counts only the kinds this one doesn't say apart already.
     if let Detail::MoreLosses { kinds, more, .. } = &mut entry.1 {
         kinds.retain(|kind| !to.iter().any(|(key, _)| key == kind));
@@ -603,6 +605,13 @@ pub(crate) fn marks_capped() {
     CAPPED_MARKS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
+/// Monotonic count of approximation notices and obstacle-limit omissions recorded on this thread,
+/// so per-layer picture caching can skip caching a layer that emitted any notice (including notices
+/// that merged into an existing entry).
+pub(crate) fn event_count() -> u64 {
+    EVENTS.get()
+}
+
 /// Whether a line of the layer being drawn had marks left out ([`marks_capped`]), not said yet:
 /// for a frame not to keep the layer so, as a frame drawn from it wouldn't say it.
 pub(crate) fn marks_capped_in_layer() -> bool {
@@ -772,6 +781,9 @@ pub(crate) fn walls_left_plain(name: &str, n: usize) {
 /// frame holds only as many as memory allows. The count is of the layer's chunks and of a tilted
 /// view's bands together: said when what frames approximated is taken ([`flush_obstacles_left`]).
 pub(crate) fn obstacles_left_out(name: &str, n: usize) {
+    if n > 0 {
+        EVENTS.set(EVENTS.get().wrapping_add(1));
+    }
     OBSTACLES_LEFT.with(|m| {
         let mut m = m.borrow_mut();
         let c = m.entry(name.to_string()).or_insert(0);
