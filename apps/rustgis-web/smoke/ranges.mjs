@@ -1,7 +1,7 @@
 // Run the production Rust Fetch reader in Chrome. Build with:
-// trunk build smoke/ranges.html --locked --example range-body --cargo-profile dev --dist /tmp/rustgis-ranges
+// trunk build smoke/ranges.html --locked --cargo-profile dev --dist /tmp/rustgis-ranges
 // node smoke/ranges.mjs --dist /tmp/rustgis-ranges --chrome /path/to/chrome
-import { spawn } from 'node:child_process';
+import { startChrome } from './chrome.mjs';
 import { createServer } from 'node:http';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -29,66 +29,7 @@ const server = createServer((req, res) => {
 });
 await new Promise(ok => server.listen(0, '127.0.0.1', ok));
 const chrome = opt('chrome', process.env.CHROME || 'google-chrome');
-const browser = spawn(chrome, [
-  '--headless', '--remote-debugging-pipe', '--no-sandbox', '--no-first-run',
-  `--user-data-dir=${work}`, 'about:blank',
-], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-// The DevTools protocol: JSON messages, each ended by a NUL byte, on file descriptors 3 and 4.
-let next = 0, buffer = "";
-const calls = new Map();
-const listeners = new Set();
-// Fails a request still waiting for its answer, so the run reaches its clean-up rather than hang.
-const settle = (id, error) => {
-  const call = calls.get(id);
-  if (!call) return;
-  calls.delete(id);
-  clearTimeout(call.timer);
-  call.fail(error);
-};
-// Once Chrome stops or its pipe breaks, nothing more will answer: every waiting request fails, and
-// so does each new one.
-let closed = false;
-const close = (why) => {
-  closed = true;
-  for (const id of [...calls.keys()]) settle(id, new Error(why));
-};
-const exited = new Promise((ok) => {
-  browser.on("error", (e) => {
-    close(`could not start ${chrome}: ${e.message}`);
-    ok();
-  });
-  browser.on("exit", (code, signal) => {
-    close(`Chrome stopped (${signal ?? code}) before answering`);
-    ok();
-  });
-});
-for (const pipe of [browser.stdio[3], browser.stdio[4]]) pipe.on("error", (e) => close(`the pipe to Chrome failed: ${e.message}`));
-// Decoded across reads: a read can end inside a character.
-browser.stdio[4].setEncoding("utf8");
-browser.stdio[4].on("data", (chunk) => {
-  buffer += chunk;
-  let end;
-  while ((end = buffer.indexOf("\0")) >= 0) {
-    const msg = JSON.parse(buffer.slice(0, end));
-    buffer = buffer.slice(end + 1);
-    if (msg.id !== undefined) {
-      const call = calls.get(msg.id);
-      if (!call) continue;
-      calls.delete(msg.id);
-      clearTimeout(call.timer);
-      if (msg.error) call.fail(new Error(`${call.method}: ${msg.error.message}`));
-      else call.ok(msg.result);
-    } else for (const l of [...listeners]) l(msg);
-  }
-});
-const send = (method, params = {}, sessionId) =>
-  new Promise((ok, fail) => {
-    if (closed) return fail(new Error(`${method}: Chrome has stopped`));
-    const id = ++next;
-    const timer = setTimeout(() => settle(id, new Error(`${method}: no answer within ${LIMIT_MS / 1000} s`)), LIMIT_MS);
-    calls.set(id, { ok, fail, method, timer });
-    browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
-  });
+const { browser, send, listeners, exited } = startChrome(chrome, work, LIMIT_MS);
 
 try {
   const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
@@ -97,6 +38,9 @@ try {
   const exceptions = [];
   listeners.add(msg => {
     if (msg.method === 'Runtime.exceptionThrown') exceptions.push(msg.params.exceptionDetails.text);
+    if (msg.method === 'Runtime.consoleAPICalled' && ['error', 'assert'].includes(msg.params.type)) {
+      exceptions.push(msg.params.args.map(arg => arg.value ?? arg.description ?? '').join(' '));
+    }
   });
   await send('Runtime.enable', {}, sessionId);
   const loaded = new Promise((ok, fail) => {

@@ -18,7 +18,7 @@
 // downloads. Nothing waits a fixed time; each step waits for the event it causes, and the project
 // state is read from saved copies.
 
-import { spawn } from "node:child_process";
+import { startChrome } from "./chrome.mjs";
 import { createServer } from "node:http";
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, truncateSync, writeFileSync, existsSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -105,69 +105,8 @@ const server = createServer((req, res) => {
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-// Chrome, headless, offline: every host but the loopback fails to resolve. WebGL2 through
-// SwiftShader, as on a machine without a GPU; WebGPU finds no adapter and the app falls back.
-const browser = spawn(chrome, [
-  "--headless", "--remote-debugging-pipe", `--user-data-dir=${join(work, "profile")}`, "--no-first-run",
-  "--no-default-browser-check", "--no-sandbox", "--window-size=1400,900", "--use-angle=swiftshader",
-  "--enable-unsafe-swiftshader", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank",
-], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-browser.on("error", (e) => {
-  console.error(`smoke: FAILED: could not start ${chrome}: ${e.message}`);
-  process.exit(1);
-});
-// The DevTools protocol: JSON messages, each ended by a NUL byte, on file descriptors 3 and 4.
-let next = 0, buffer = "";
-const calls = new Map();
-const listeners = new Set();
-// Fails a request still waiting for its answer, so the run reaches its clean-up rather than hang.
-const settle = (id, error) => {
-  const call = calls.get(id);
-  if (!call) return;
-  calls.delete(id);
-  clearTimeout(call.timer);
-  call.fail(error);
-};
-// Once Chrome stops or its pipe breaks, nothing more will answer: every waiting request fails, and
-// so does each new one.
-let closed = false;
-const close = (why) => {
-  closed = true;
-  for (const id of [...calls.keys()]) settle(id, new Error(why));
-};
-const exited = new Promise((ok) =>
-  browser.on("exit", (code, signal) => {
-    close(`Chrome stopped (${signal ?? code}) before answering`);
-    ok();
-  }),
-);
-for (const pipe of [browser.stdio[3], browser.stdio[4]]) pipe.on("error", (e) => close(`the pipe to Chrome failed: ${e.message}`));
-// Decoded across reads: a read can end inside a character.
-browser.stdio[4].setEncoding("utf8");
-browser.stdio[4].on("data", (chunk) => {
-  buffer += chunk;
-  let end;
-  while ((end = buffer.indexOf("\0")) >= 0) {
-    const msg = JSON.parse(buffer.slice(0, end));
-    buffer = buffer.slice(end + 1);
-    if (msg.id !== undefined) {
-      const call = calls.get(msg.id);
-      if (!call) continue;
-      calls.delete(msg.id);
-      clearTimeout(call.timer);
-      if (msg.error) call.fail(new Error(`${call.method}: ${msg.error.message}`));
-      else call.ok(msg.result);
-    } else for (const l of [...listeners]) l(msg);
-  }
-});
-const send = (method, params = {}, sessionId) =>
-  new Promise((ok, fail) => {
-    if (closed) return fail(new Error(`${method}: Chrome has stopped`));
-    const id = ++next;
-    const timer = setTimeout(() => settle(id, new Error(`${method}: no answer within ${LIMIT_MS / 1000} s`)), LIMIT_MS);
-    calls.set(id, { ok, fail, method, timer });
-    browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
-  });
+// Shared offline Chrome, SwiftShader and CDP transport, also used by ranges.mjs.
+const { browser, send, listeners, exited } = startChrome(chrome, join(work, "profile"), LIMIT_MS);
 // The next event `method` for which `test` holds, or an error naming `what` after the limit, or
 // as soon as the page throws (a panic ends the app, so nothing more will come). Its error is kept
 // until the caller awaits it, which may be after the steps that cause the event.
@@ -503,7 +442,7 @@ try {
   await checkPng((await download(pngStarted, png)).bytes, width, height);
 } catch (e) {
   failures.push(e.message);
-  if (shot && !closed) {
+  if (shot && !browser.killed) {
     try {
       const focus = await js(`(() => { const a = document.activeElement; return a ? a.tagName + "#" + a.id : "none" })()`);
       step(`keyboard focus at the failure: ${focus}`);

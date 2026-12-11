@@ -898,19 +898,7 @@ async fn fetch_reached(
             if !resp.ok() {
                 return Err(refused(&resp));
             }
-            // The last bytes asked for and the whole file answered: fine when it is no longer.
-            let whole_tail = tail.filter(|_| resp.status() != 206);
-            // A range answered whole (200): accept only a prefix range that holds the whole file
-            // (a small archive), checking decoded length as its chunks arrive.
-            let whole = range.is_some() && resp.status() != 206;
-            if range.is_some_and(|(a, _)| whole && a > 0) {
-                if let Some(body) = resp.body() {
-                    body::cancel(body.cancel());
-                }
-                return Err(message_with_address(&url, cache::NO_RANGES));
-            }
-            let whole_len = range.filter(|_| whole).and_then(|(a, b)| cache::range_len(a, b)).or(whole_tail);
-            let bytes = body::read(&resp, max, whole_len, abort.as_ref(), err).await.map_err(|error| match error.for_range(max, whole_len, whole_tail) {
+            let bytes = body::read(&resp, max, range, tail, abort.as_ref(), err).await.map_err(|error| match error {
                 body::Error::Range => message_with_address(&url, cache::NO_RANGES),
                 body::Error::TooLarge(limit) => format!("{LARGER_THAN} {limit} bytes"),
                 body::Error::HeaderTooLarge(len) => format!("{len} bytes is too large"),
@@ -1031,7 +1019,7 @@ async fn post_body(
                     }
                     let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(err)?);
                     if bytes.len().saturating_add(value.length() as usize) > post.max {
-                        let _ = reader.cancel();
+                        body::cancel(reader.cancel());
                         return Err(format!("{LARGER_THAN} {} bytes", post.max));
                     }
                     bytes.extend_from_slice(&value.to_vec());

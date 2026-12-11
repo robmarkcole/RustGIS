@@ -1,0 +1,110 @@
+//! Runs the production Fetch-body reader against actual browser streams. No app-only test API.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#[cfg(target_arch = "wasm32")]
+#[path = "../src/body.rs"]
+mod body;
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
+export async function response(kind) {
+    if (kind === 'gzip') return fetch('/gzip');
+    globalThis.rangeReads = 0;
+    globalThis.rangeCancelled = false;
+    if (kind === 'empty') return new Response(null);
+    if (kind === 'partial') return new Response(new Uint8Array(4), {status: 206});
+    if (kind === 'partial-header') return new Response(new Uint8Array(5), {status: 206, headers: {'Content-Length': '5'}});
+    const stream = new ReadableStream({
+        pull(c) {
+            globalThis.rangeReads++;
+            c.enqueue(new Uint8Array(kind === 'fits' ? 4 : 5));
+            if (kind === 'fits') c.close();
+        },
+        cancel() {
+            globalThis.rangeCancelled = true;
+            if (kind === 'pending') return new Promise(() => {});
+            if (kind === 'rejected') return Promise.reject(new Error('cancel refused'));
+        }
+    }, {highWaterMark: 0});
+    return new Response(stream, kind === 'header' ? {headers: {'Content-Length': '5'}} : {});
+}
+export function cancelledAfter(reads) { return globalThis.rangeCancelled && globalThis.rangeReads === reads; }
+export function report(text) { document.body.textContent = text; }
+// Let the browser deliver unhandled-rejection events before reporting success.
+export function turn() { return new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))); }
+")]
+extern "C" {
+    #[wasm_bindgen(catch)]
+    async fn response(kind: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen(js_name = cancelledAfter)]
+    fn cancelled_after(reads: u32) -> bool;
+    fn report(text: &str);
+    async fn turn();
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run() -> Result<usize, String> {
+    use body::Error::{HeaderTooLarge, Range, TooLarge};
+    use wasm_bindgen::JsCast as _;
+    // Same production range/status/budget inputs as fetch_reached. A valid 206 isn't capped
+    // by an ignored-range limit; equal-budget prefixes preserve #4007's budget-error behavior.
+    let cases = [
+        ("gzip", 1024, Some((0, 3)), None, Ok(4)),
+        ("empty", 1024, Some((0, 3)), None, Ok(0)),
+        ("fits", 1024, Some((0, 3)), None, Ok(4)),
+        ("partial", 1024, Some((1, 2)), None, Ok(4)),
+        ("partial-header", 4, Some((0, 2)), None, Err(HeaderTooLarge(5))),
+        ("header", 1024, Some((0, 3)), None, Err(Range)),
+        ("unknown", 1024, Some((0, 3)), None, Err(Range)),
+        ("pending", 1024, Some((0, 3)), None, Err(Range)),
+        ("rejected", 1024, Some((0, 3)), None, Err(Range)),
+        ("unknown", 4, Some((0, 1023)), None, Err(TooLarge(4))),
+        ("header", 4, None, None, Err(HeaderTooLarge(5))),
+        ("header", 4, Some((0, 3)), Some(4), Err(Range)),
+        ("header", 4, Some((0, 3)), None, Err(HeaderTooLarge(5))),
+        ("unknown", 1024, None, Some(4), Err(Range)),
+        ("header", 1024, None, Some(4), Err(Range)),
+        ("unknown", 4, None, Some(1024), Err(Range)),
+        ("header", 4, Some((0, 2)), None, Err(Range)),
+        ("header", 4, Some((0, 4)), None, Err(HeaderTooLarge(5))),
+        ("unknown", 4, Some((0, 3)), None, Err(TooLarge(4))),
+        ("unknown", 4, Some((0, 4)), None, Err(TooLarge(4))),
+        ("header", 4, None, Some(1024), Err(Range)),
+        ("unknown", 1024, Some((1, 4)), None, Err(Range)),
+        ("fits", 1024, None, Some(4), Ok(4)),
+        ("pending", 4, None, None, Err(TooLarge(4))),
+        ("rejected", 4, None, None, Err(TooLarge(4))),
+    ];
+    let count = cases.len();
+    for (kind, max, range, tail, expected) in cases {
+        let resp = response(kind).await.map_err(|e| format!("{e:?}"))?.dyn_into::<web_sys::Response>().map_err(|e| format!("{e:?}"))?;
+        let actual = body::read(&resp, max, range, tail, None, |e| format!("{e:?}")).await.map(|v| v.len());
+        if actual != expected {
+            return Err(format!("{kind}: range {range:?}, tail {tail:?}, budget {max}: expected {expected:?}, got {actual:?}"));
+        }
+        // A suffix retains #4007's one-byte probe: a five-byte chunk at that limit is
+        // followed by one more pull. Ignored prefixes and ordinary budgets stop on pull one.
+        let pulls = if tail == Some(4) && range.is_none() { 2 } else { 1 };
+        if matches!(kind, "unknown" | "pending" | "rejected")
+            && expected.is_err()
+            && range.is_none_or(|(a, _)| a == 0)
+            && !cancelled_after(pulls)
+        {
+            return Err(format!("{kind}: did not cancel after {pulls} overflowing chunk(s)"));
+        }
+    }
+    turn().await;
+    Ok(count)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    wasm_bindgen_futures::spawn_local(async {
+        match run().await {
+            Ok(count) => report(&format!("PASSED: {count} browser range-body cases")),
+            Err(e) => report(&format!("FAILED: {e}")),
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {}
