@@ -3530,9 +3530,16 @@ pub fn pageable(url: &str) -> bool {
     arcgis() || wfs() || items()
 }
 
+/// The value of a query parameter that says something: not blank. Only the first of a repeated
+/// parameter is judged, as the ArcGIS service of #4307 reads it, so a blank one ahead of a real
+/// one counts as none (a blank `resultOffset=` is the same as none, as the query form leaves it).
+pub(crate) fn given<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    query_value(url, key).filter(|v| !v.is_empty())
+}
+
 /// Whether an ArcGIS query asks for a window of its own, which is read as asked.
 fn asks_window(url: &str) -> bool {
-    ["resultOffset", "resultRecordCount"].iter().any(|k| query_value(url, k).is_some())
+    ["resultOffset", "resultRecordCount"].iter().any(|k| given(url, k).is_some())
 }
 
 /// What to say beside a service address's answer added as it came, when it is only part of what
@@ -3984,9 +3991,10 @@ pub(crate) fn arcgis_layer_url(query: &str) -> String {
 
 /// The page of an ArcGIS query that starts after `offset` features (`resultOffset`), `size` long.
 fn arcgis_page_url(query: &str, offset: usize, size: usize, order: Option<&str>) -> String {
-    let url = with_query(query, &format!("resultOffset={offset}&resultRecordCount={size}"));
+    // Replaced, not appended: the service of #4307 obeys the first of a repeated parameter, a blank one included.
+    let url = with_query_value(&with_query_value(query, "resultOffset", &offset.to_string()), "resultRecordCount", &size.to_string());
     match order {
-        Some(o) if query_value(&url, "orderByFields").is_none() => with_query(&url, &format!("orderByFields={o}")),
+        Some(o) if given(&url, "orderByFields").is_none() => with_query_value(&url, "orderByFields", o),
         _ => url,
     }
 }
@@ -7269,6 +7277,11 @@ mod tests {
         ] {
             assert!(!pageable(url), "{url}");
         }
+        // A blank parameter, as the ArcGIS query form leaves them, asks for nothing.
+        for blank in ["&resultOffset=", "&resultRecordCount=&resultOffset=", "&orderByFields=", "&resultOffset"] {
+            assert!(pageable(&format!("{arcgis}{blank}")), "{blank}");
+        }
+        assert!(!pageable(&format!("{arcgis}&resultOffset=5&resultRecordCount=")));
         let cut = br#"{"type":"FeatureCollection","features":[],"properties":{"exceededTransferLimit":true}}"#;
         let whole = br#"{"type":"FeatureCollection","features":[]}"#;
         let said = unread_pages(arcgis, cut).unwrap();
@@ -8952,6 +8965,37 @@ mod tests {
         assert_eq!(pages.take_drawing_info(), None);
     }
 
+    /// The address the ArcGIS query form builds, most of its parameters blank, is read in every
+    /// page: a service obeys the first of a repeated parameter, so a blank one left in place
+    /// would be asked for again (#4307).
+    #[test]
+    fn arcgis_form_address_with_blank_parameters_is_read_in_every_page() {
+        let form = "https://x.org/arcgis/rest/services/P/MapServer/0/query?where=1%3D1&text=&orderByFields=&resultOffset=&resultRecordCount=&f=geojson";
+        assert!(pageable(form));
+        let features = |from: u64, to: u64| -> Vec<serde_json::Value> {
+            (from..to).map(|i| serde_json::json!({"type": "Feature", "id": i, "properties": {}})).collect()
+        };
+        let (joined, note) = super::join_pages(form, 100, |u| {
+            if u == "https://x.org/arcgis/rest/services/P/MapServer/0?f=json" {
+                return Ok(
+                    br#"{"objectIdField": "OBJECTID", "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true}}"#
+                        .to_vec(),
+                );
+            }
+            // As the service does: the first of a repeated parameter, blank or not.
+            let at = |k: &str| query_value(u, k).and_then(|v| v.parse::<u64>().ok());
+            let (Some(o), Some(n)) = (at("resultOffset"), at("resultRecordCount")) else { return Err("http status: 404".into()) };
+            let mut page = serde_json::json!({"type": "FeatureCollection", "features": features(o, (o + n).min(5))});
+            if o + n < 5 {
+                page["properties"] = serde_json::json!({"exceededTransferLimit": true});
+            }
+            serde_json::to_vec(&page).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&joined).unwrap();
+        assert_eq!((v["features"].as_array().map(Vec::len), note), (Some(5), None));
+    }
+
     /// The addresses an ArcGIS layer is paged with: its description's (with the token), each page's
     /// (keeping the query's own order), and the order from the layer's object id field.
     #[test]
@@ -8966,6 +9010,12 @@ mod tests {
         // An order the query already has is kept.
         let ordered = "https://x.org/a/FeatureServer/0/query?orderByFields=NAME";
         assert_eq!(arcgis_page_url(ordered, 1, 1, Some("FID")), format!("{ordered}&resultOffset=1&resultRecordCount=1"));
+        // Blank parameters, as the query form leaves them, are replaced, not left first.
+        let form = "https://x.org/a/MapServer/3/query?where=1%3D1&orderByFields=&resultOffset=&resultRecordCount=&f=pbf";
+        assert_eq!(
+            arcgis_page_url(form, 4, 2, Some("FID")),
+            "https://x.org/a/MapServer/3/query?where=1%3D1&f=pbf&resultOffset=4&resultRecordCount=2&orderByFields=FID"
+        );
         // The object id field from the fields when `objectIdField` is missing; never a name that
         // isn't plain.
         let paging = |v: serde_json::Value| arcgis_paging(&v);
