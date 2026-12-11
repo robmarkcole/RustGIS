@@ -1312,3 +1312,50 @@ fn what_reading_a_split_colour_output_left_out_keeps_its_code() {
     assert!(messages.iter().any(|m| m == "Sharpened: a table was left out"), "{messages:?}");
     assert!(!messages.iter().any(|m| m.contains("rounded")), "{messages:?}");
 }
+
+/// Assign Projection Vector is refused (#4193): RustGIS stages a vector layer in a working system
+/// (here the UTM zone around the points), so the tool would label those numbers, not the layer's
+/// own, and move it. The error points to Define Projection. A file named by its path is passed
+/// as it is, so the tool labels its own numbers, and isn't refused. Its raster twin isn't either:
+/// a raster is staged as itself, in its own system, so the tool labels the raster's own numbers.
+#[test]
+fn assign_projection_vector_is_refused_for_define_projection() {
+    let f = Fixture::new();
+    let manifest = |id: &str, display: &str, data: &str| {
+        json!({
+            "id": id, "display_name": display, "category": "Projection", "summary": "",
+            "params": [
+                {"name": "input", "io_role": "input", "data_kind": data, "required": true, "schema": {"kind": "input"}},
+                {"name": "epsg", "data_kind": "number", "required": true, "schema": {"kind": "scalar"}},
+                {"name": "output", "io_role": "output", "data_kind": data, "required": true, "schema": {"kind": "output"}}
+            ]
+        })
+    };
+    let (spec, meta) = spec_of(&manifest("assign_projection_vector", "Assign Projection Vector", "vector")).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "pts", "epsg": 27700})).unwrap();
+    let error = prepare_with(&spec, &meta, &f, &params).unwrap_err();
+    assert_eq!(
+        error,
+        "Assign Projection Vector: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system"
+    );
+    // A file by its path: passed as it is.
+    let dir = std::env::temp_dir().join(format!("rustgis-4193-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("points.geojson");
+    std::fs::write(&path, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    let path = path.display().to_string();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": path, "epsg": 27700})).unwrap();
+    let job = prepare_with(&spec, &meta, &f, &params);
+    let _ = std::fs::remove_dir_all(&dir);
+    let job = job.unwrap();
+    assert!(job.files.is_empty(), "nothing staged");
+    assert_eq!(job.args("/work").first(), Some(&("input".to_string(), json!(path))));
+
+    let (spec, meta) = spec_of(&manifest("assign_projection_raster", "Assign Projection Raster", "raster")).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "dem", "epsg": 32618})).unwrap();
+    let job = prepare_with(&spec, &meta, &f, &params).unwrap();
+    assert_eq!(job.crs, f.dem.crs);
+    let [(name, bytes)] = job.files.as_slice() else { panic!("{:?}", job.files.iter().map(|(n, _)| n).collect::<Vec<_>>()) };
+    let staged = rustgis_data::raster::read_bytes(name, bytes).unwrap();
+    assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
+}

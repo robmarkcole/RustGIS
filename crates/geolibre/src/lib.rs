@@ -152,6 +152,8 @@ const MAX_OUTPUT_NAME: usize = 200;
 /// The Raster Calculator's tool id: its inputs are bound to the names its expression quotes
 /// ([`calculator_order`]).
 const CALCULATOR: &str = "raster_calculator";
+/// GeoLibre's Define Projection for vector layers, which RustGIS refuses ([`prepare_with`]).
+const ASSIGN_PROJECTION_VECTOR: &str = "assign_projection_vector";
 /// How the Raster Calculator's inputs meet its expression, added to the `inputs` field's help.
 const CALCULATOR_INPUTS_HELP: &str = "Each name quoted in the expression is the name of one of these layers (or a file's path, file name or name without extension), and is read from that input whatever the order here. With only files listed and no quoted name matching any of them, the k-th quoted name is the k-th file.";
 
@@ -807,6 +809,17 @@ pub fn staged_names<'a>(spec: &ToolSpec, params: &'a Value) -> Result<Vec<&'a st
 /// Validates input name lists before choosing a CRS or staging files, preserving their order.
 fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
     let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
+    // It labels the numbers it is given with another system, and a map layer's are never its own:
+    // an external tool is given its layers in longitude/latitude, and they are staged in a working
+    // system (a UTM zone). So it would move the layer, not label it (#4193). Refused before
+    // anything is staged; the built-in Define Projection labels the layer's own numbers. A file
+    // named by its path is passed as it is, so its own numbers are labelled, as before.
+    if id == ASSIGN_PROJECTION_VECTOR && input_names(meta, params)?.into_iter().any(|n| inputs.dataset(n).is_some()) {
+        return Err(format!(
+            "{}: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system",
+            spec.name
+        ));
+    }
     let value_of = |name: &str| value_of(params, name);
     let names = rustgis_analysis::layer_list;
 
