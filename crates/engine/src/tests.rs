@@ -12563,8 +12563,71 @@ fn opening_says_an_over_long_expression_in_a_positional_label_by() {
     project["maps"][0]["layers"][0]["labels"]["by"] = json!([long, "1", null, null, "extra", long]);
     let s = Session::new(Project::from_json(&project.to_string()).unwrap());
     let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("label expression")).collect();
-    assert!(said.len() == 1 && said[0].text.contains("2 label expression(s)"), "{said:?}");
-    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("2 label expression(s) longer than 10000 characters dropped")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("2 label expression(s) in a list of more than 4 entries dropped")), "{said:?}");
+    assert!(said.iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)), "{said:?}");
+}
+
+/// A positional `by` of more than four entries doesn't read as a class: the reader drops every
+/// expression in it, the short ones too, and opening counts them (#4053). Four entries or fewer
+/// read as written and say nothing; entries that hold no expression are no loss.
+#[test]
+fn opening_says_a_positional_label_by_of_more_than_four_entries_dropped_its_expressions() {
+    let mut s = world();
+    s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
+    let base: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
+    let cities = base["maps"][0]["layers"].as_array().unwrap().iter().position(|l| l["name"] == "Cities").unwrap();
+    let said = |project: &Value| {
+        let s = Session::new(Project::from_json(&project.to_string()).unwrap());
+        s.notices.iter().filter(|n| n.text.contains("label expression")).cloned().collect::<Vec<_>>()
+    };
+    let by_default = |by: Value| {
+        let mut p = base.clone();
+        p["maps"][0]["layers"][cities]["labels"]["by"] = by;
+        p
+    };
+    let by_class = |by: Value| {
+        let mut p = base.clone();
+        p["maps"][0]["layers"][cities]["labels"]["classes"][0]["by"] = by;
+        p
+    };
+    let code = Some(rustgis_data::loss::LossCode::DroppedOverLimit);
+    // The Default class and a named class: each expression in the list is counted, wherever it stands.
+    for project in
+        [by_default(json!(["upper(name)", "12", null, "'red'", "extra"])), by_class(json!(["upper(name)", "12", null, "'red'", "extra"]))]
+    {
+        let notes = said(&project);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].text.contains("4 label expression(s) in a list of more than 4 entries dropped while opening the project"),
+            "{notes:?}"
+        );
+        assert_eq!(notes[0].loss(), code);
+    }
+    let loaded = Project::from_json(&by_default(json!(["upper(name)", "12", null, "'red'", "extra"])).to_string()).unwrap();
+    assert!(loaded.maps[0].layer_by_name("Cities").unwrap().labels.default.by.is_empty(), "the reader drops the list");
+    // Four entries read as the class and say nothing; so does the object form.
+    for fine in [json!(["a", "b", "c", "d"]), json!(["a", null, null, null]), json!({"text": "a", "angle": "45"})] {
+        let project = by_default(fine.clone());
+        assert!(said(&project).is_empty(), "{fine}: {:?}", said(&project));
+        let loaded = Project::from_json(&project.to_string()).unwrap();
+        assert_eq!(loaded.maps[0].layer_by_name("Cities").unwrap().labels.default.by.text.as_deref(), Some("a"), "{fine}");
+    }
+    // Five entries that hold no expression lose none.
+    let none = by_default(json!(["", " ", null, 3, true]));
+    assert!(said(&none).is_empty(), "{:?}", said(&none));
+    // A class the reader drops as a repeat of Default's name is said by that notice, not counted here.
+    let mut repeated = base.clone();
+    let classes = repeated["maps"][0]["layers"][cities]["labels"]["classes"].as_array_mut().unwrap();
+    let mut again = classes[0].clone();
+    again["name"] = json!("BIG");
+    again["by"] = json!(["a", "b", "c", "d", "e"]);
+    classes.push(again);
+    assert!(said(&repeated).is_empty(), "{:?}", said(&repeated));
+    // A long list opens and is counted whole.
+    let notes = said(&by_default(Value::Array((0..100_000).map(|i| json!(format!("f{i}"))).collect())));
+    assert!(notes.len() == 1 && notes[0].text.contains("100000 label expression(s) in a list of more than 4 entries"), "{notes:?}");
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,

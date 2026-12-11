@@ -66,10 +66,20 @@ impl<'de> Deserialize<'de> for MoveCount {
     }
 }
 
-/// Counts a label class's four `by` expressions past the reader's length bound without keeping
-/// their text: the project's own bytes already hold it once, and a second tree is not needed.
+/// The expressions a label class sets by feature (text, size, color, angle): a positional list
+/// holds this many, and one longer doesn't read as a class at all.
+const LABEL_BY_LEN: usize = 4;
+
+/// Counts what the reader drops from a label class's `by` expressions without keeping their
+/// text: the project's own bytes already hold it once, and a second tree is not needed.
 #[derive(Default)]
-struct LongExpressions(usize);
+struct LongExpressions {
+    /// Expressions past the reader's length bound.
+    long: usize,
+    /// Expressions within the bound that go with a positional list of more than four entries,
+    /// which doesn't read as a class at all (#4053).
+    listed: usize,
+}
 
 impl<'de> Deserialize<'de> for LongExpressions {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -89,7 +99,7 @@ impl<'de> Visitor<'de> for ExpressionMap {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         // The reader takes `by` through `serde_json::Value`, which keeps the last value for a
         // repeated key: keep the latest result too, so a duplicated expression is counted once.
-        let mut latest = [false; 4];
+        let mut latest = [false; LABEL_BY_LEN];
         while let Some(key) = map.next_key::<String>()? {
             let slot = match key.as_str() {
                 "text" => Some(0),
@@ -99,60 +109,72 @@ impl<'de> Visitor<'de> for ExpressionMap {
                 _ => None,
             };
             if let Some(slot) = slot {
-                latest[slot] = map.next_value::<LongExpression>()?.0;
+                latest[slot] = map.next_value::<LongExpression>()?.over;
             } else {
                 let _: IgnoredAny = map.next_value()?;
             }
         }
-        Ok(LongExpressions(latest.into_iter().filter(|over| *over).count()))
+        Ok(LongExpressions { long: latest.into_iter().filter(|over| *over).count(), listed: 0 })
     }
 
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_borrowed_str<E: serde::de::Error>(self, _: &'de str) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(LongExpressions(0))
+        Ok(LongExpressions::default())
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         // Serde also reads `LabelBy` from a positional array (text, size, color, angle). More than
         // four elements don't read as a class at all, and the reader drops every expression in
-        // it: each over-long one is counted here (the short ones are #4053's), and the rest are
-        // consumed so the project still parses.
-        let mut latest = [false; 4];
+        // it: each over-long one is counted here as `long`, each other expression in a list that
+        // long as `listed`, and the rest are consumed so the project still parses.
+        let mut latest = [false; LABEL_BY_LEN];
         let mut n = 0usize;
         let mut extra = 0usize;
+        let mut usable = 0usize;
         while let Some(value) = seq.next_element::<LongExpression>()? {
             if let Some(slot) = latest.get_mut(n) {
-                *slot = value.0;
-            } else if value.0 {
+                *slot = value.over;
+            } else if value.over {
                 extra = extra.saturating_add(1);
+            }
+            if value.usable {
+                usable = usable.saturating_add(1);
             }
             n = n.saturating_add(1);
         }
-        Ok(LongExpressions(latest.into_iter().filter(|over| *over).count().saturating_add(extra)))
+        Ok(LongExpressions {
+            long: latest.into_iter().filter(|over| *over).count().saturating_add(extra),
+            listed: if n > LABEL_BY_LEN { usable } else { 0 },
+        })
     }
 }
 
-/// Whether one `by` value is a non-blank expression past the reader's length bound.
-struct LongExpression(bool);
+/// What one `by` value is: a non-blank expression past the reader's length bound (`over`), or a
+/// non-blank one within it (`usable`); anything else is neither.
+#[derive(Default)]
+struct LongExpression {
+    over: bool,
+    usable: bool,
+}
 
 impl<'de> Deserialize<'de> for LongExpression {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -170,7 +192,9 @@ impl<'de> Visitor<'de> for ExpressionValue {
     }
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-        Ok(LongExpression(!s.trim().is_empty() && s.chars().count() > rustgis_data::query::MAX_LEN))
+        let named = !s.trim().is_empty();
+        let over = named && s.chars().count() > rustgis_data::query::MAX_LEN;
+        Ok(LongExpression { over, usable: named && !over })
     }
     fn visit_borrowed_str<E: serde::de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
         self.visit_str(s)
@@ -179,27 +203,27 @@ impl<'de> Visitor<'de> for ExpressionValue {
         self.visit_str(&s)
     }
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
     fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
     fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
     fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(LongExpression(false))
+        Ok(LongExpression::default())
     }
 }
 
@@ -396,6 +420,8 @@ struct ClassLosses {
     unnamed_or_repeated: usize,
     /// Expressions past the reader's length bound in the classes kept.
     expressions: usize,
+    /// Expressions in the classes kept whose positional list holds more than four entries.
+    listed: usize,
 }
 
 impl ClassLosses {
@@ -417,7 +443,8 @@ impl ClassLosses {
         if default.is_empty() {
             default = DEFAULT_LABEL_CLASS.into();
         }
-        self.expressions = self.expressions.saturating_add(labels.by.0);
+        self.expressions = self.expressions.saturating_add(labels.by.long);
+        self.listed = self.listed.saturating_add(labels.by.listed);
         let mut kept: Vec<String> = Vec::new();
         for class in &labels.classes {
             if kept.len() >= MAX_LABEL_CLASSES {
@@ -431,7 +458,8 @@ impl ClassLosses {
             if name.is_empty() || same(&default) || kept.iter().any(|o| same(o)) {
                 self.unnamed_or_repeated = self.unnamed_or_repeated.saturating_add(1);
             } else {
-                self.expressions = self.expressions.saturating_add(class.by.0);
+                self.expressions = self.expressions.saturating_add(class.by.long);
+                self.listed = self.listed.saturating_add(class.by.listed);
                 kept.push(name);
             }
         }
@@ -571,6 +599,23 @@ fn count<'a>(
                         ("name", name.clone().into()),
                         ("n", classes.expressions.to_string().into()),
                         ("max", rustgis_data::query::MAX_LEN.to_string().into()),
+                        ("what", NoticeText::term(what)),
+                    ],
+                ),
+            ),
+        ));
+    }
+    if classes.listed > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::DroppedOverLimit,
+                NoticeText::format(
+                    "{name}: {n} label expression(s) in a list of more than {max} entries dropped while opening {what}",
+                    [
+                        ("name", name.clone().into()),
+                        ("n", classes.listed.to_string().into()),
+                        ("max", LABEL_BY_LEN.to_string().into()),
                         ("what", NoticeText::term(what)),
                     ],
                 ),
