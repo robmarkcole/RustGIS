@@ -126,6 +126,7 @@ measures.
   The same smoke step runs the production Fetch-body reader in Chrome (`smoke/ranges.mjs`),
   checking range and budget boundaries, decoded gzip length and failed or pending cancellations;
   both runners share `smoke/chrome.mjs` for Chrome control.
+  Runner argument and shutdown failures are checked with `node --test apps/rustgis-web/smoke/chrome.test.mjs`.
 - **Interface text is translatable**: wrap user-visible literals in `tl!("…")`, use
   `i18n::fmt("… {name} …", &[("name", …)])` instead of `format!` for messages, and pass labels to
   the ribbon widgets (they translate). Pull requests don't need to add the new strings to the

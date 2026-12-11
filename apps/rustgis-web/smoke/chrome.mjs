@@ -27,7 +27,10 @@ export function startChrome(chrome, profile, limit) {
     for (const id of [...calls.keys()]) settle(id, new Error(why));
   };
   const exited = new Promise((ok) => {
-    browser.on("error", (e) => { close(`could not start ${chrome}: ${e.message}`); ok(); });
+    browser.on("error", (e) => {
+      close(`Chrome process error: ${e.message}`);
+      if (!browser.pid) ok();
+    });
     browser.on("exit", (code, signal) => {
       close(`Chrome stopped (${signal ?? code}) before answering`);
       ok();
@@ -61,5 +64,39 @@ export function startChrome(chrome, profile, limit) {
       browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
     });
 
-  return { browser, send, listeners, exited };
+  const stop = async () => {
+    try {
+      await stopChrome(browser, exited);
+    } finally {
+      close("Chrome cleanup finished");
+    }
+  };
+  return { browser, send, listeners, exited, stop };
+}
+
+// A stuck or suspended browser must not defeat a smoke test's request deadline. Wait briefly
+// after SIGTERM, then SIGKILL; even a child the OS will not reap cannot hold cleanup forever.
+export async function stopChrome(browser, exited, deadline = 1000) {
+  const wait = async () => {
+    let timer;
+    try {
+      return await Promise.race([
+        exited.then(() => true),
+        new Promise(ok => { timer = setTimeout(() => ok(false), deadline); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  try {
+    if (!browser.pid || browser.exitCode !== null || browser.signalCode !== null) return;
+    browser.kill();
+    if (await wait()) return;
+    browser.kill("SIGKILL");
+    if (!await wait()) throw new Error("Chrome did not exit after SIGTERM and SIGKILL");
+  } finally {
+    browser.stdio[3].destroy();
+    browser.stdio[4].destroy();
+    browser.unref();
+  }
 }

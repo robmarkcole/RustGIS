@@ -106,7 +106,7 @@ await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
 // Shared offline Chrome, SwiftShader and CDP transport, also used by ranges.mjs.
-const { browser, send, listeners, exited } = startChrome(chrome, join(work, "profile"), LIMIT_MS);
+const { browser, send, listeners, stop } = startChrome(chrome, join(work, "profile"), LIMIT_MS);
 // The next event `method` for which `test` holds, or an error naming `what` after the limit, or
 // as soon as the page throws (a panic ends the app, so nothing more will come). Its error is kept
 // until the caller awaits it, which may be after the steps that cause the event.
@@ -454,8 +454,12 @@ try {
     }
   }
 } finally {
-  browser.kill();
-  await exited;
+  try {
+    await stop();
+  } catch (e) {
+    failures.push(e.message);
+  }
+  server.closeAllConnections();
   server.close();
   if (!args.includes("--keep")) rmSync(work, { recursive: true, force: true });
   else step(`kept ${work}`);

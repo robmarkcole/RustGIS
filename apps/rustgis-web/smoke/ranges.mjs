@@ -8,8 +8,21 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
 const args = process.argv.slice(2);
-const opt = (name, fallback) => args.includes('--' + name) ? args[args.indexOf('--' + name) + 1] : fallback;
-const dist = resolve(opt('dist', '../../../dist/ranges'));
+const opt = (name, fallback) => {
+  const i = args.indexOf('--' + name);
+  if (i < 0) return fallback;
+  const value = args[i + 1];
+  if (!value?.trim() || value.startsWith('--')) throw new Error(`--${name} needs a value`);
+  return value;
+};
+let dist, chrome;
+try {
+  dist = resolve(opt('dist', '../../../dist/ranges'));
+  chrome = opt('chrome', process.env.CHROME || 'google-chrome');
+} catch (e) {
+  console.error(`ranges: FAILED: ${e.message}`);
+  process.exit(2);
+}
 const LIMIT_MS = 30000;
 const work = mkdtempSync(join(tmpdir(), 'rustgis-ranges-'));
 const server = createServer((req, res) => {
@@ -28,8 +41,7 @@ const server = createServer((req, res) => {
   } catch { res.writeHead(404).end(); }
 });
 await new Promise(ok => server.listen(0, '127.0.0.1', ok));
-const chrome = opt('chrome', process.env.CHROME || 'google-chrome');
-const { browser, send, listeners, exited } = startChrome(chrome, work, LIMIT_MS);
+const { send, listeners, stop } = startChrome(chrome, work, LIMIT_MS);
 
 try {
   const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
@@ -67,8 +79,13 @@ try {
   console.error(`ranges: FAILED: ${e.message}`);
   process.exitCode = 1;
 } finally {
-  browser.kill();
-  await exited;
+  try {
+    await stop();
+  } catch (e) {
+    console.error(`ranges: FAILED: ${e.message}`);
+    process.exitCode = 1;
+  }
+  server.closeAllConnections();
   await new Promise(ok => server.close(ok));
   rmSync(work, {recursive: true, force: true});
 }
