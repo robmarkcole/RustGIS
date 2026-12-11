@@ -32,6 +32,17 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
+**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
+Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
+`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
+and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
+XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
+with nothing selected (a query that matches no row leaves nothing selected) they read every row.
+`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
+with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
+nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
+not show a table's selection yet.
+
 ### The attribute table
 
 ++ctrl+t++ (or **Home › Selection › Attributes**) docks the active layer's table under the map.

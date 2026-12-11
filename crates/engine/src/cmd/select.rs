@@ -8,7 +8,7 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::PopupMode;
 use serde_json::{Value, json};
 
-use super::{f, need_layer, need_layers, need_selection, ps};
+use super::{f, need_any_selection, need_layer, need_layers_or_tables, need_selection, ps};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
@@ -19,8 +19,8 @@ pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
-            .when(need_layers)
-            .params(r#"{"layer"?, "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features selected once the mode is applied, matched: the drawn features the clause matched (the rows the mode is applied to)}"#),
+            .when(need_layers_or_tables)
+            .params(r#"{"layer"?: name|id (a layer, else a standalone table of that name), "table"?: name|id (a standalone table, instead of a layer: its rows are selected, in memory only, and Summary Statistics, XY Table To Point and the other tools that take its name use only them), "where": sql, "mode"?: "new"|"add"|"remove"|"subset"} → {selected: the layer's features (a table's rows) selected once the mode is applied, matched: the drawn features (a table's rows) the clause matched (the rows the mode is applied to)}"#),
         C::new("select.byRect", "Select (rectangle)", "Home › Selection", by_rect).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"minLon", "minLat", "maxLon", "maxLat", "mode"?: "new"|"add"|"remove"}"#),
@@ -46,10 +46,14 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "rows": [number], "mode"?}"#),
         C::new("select.clear", "Clear", "Home › Selection", |s, _| {
             clear(s);
+            // The rows selected in standalone tables go with the features selected in layers.
+            for t in &mut s.project.tables {
+                t.selection.clear();
+            }
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
-        .when(need_selection),
+        .when(need_any_selection),
         C::new("select.all", "Select All", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let n = s.map().layer(id).map(|l| l.dataset.features.len()).unwrap_or(0);
@@ -176,7 +180,62 @@ fn apply(s: &mut Session, id: u32, rows: Vec<usize>, m: Mode) {
     l.normalize_selection();
 }
 
+/// The standalone table `p` names, as its position among the project's tables: `"table"`, or a
+/// `"layer"` that is no layer of the map but the name of a table (a layer of that name wins, as
+/// it does where tools find their inputs). `None` when it names a layer, or nothing at all.
+fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
+    if p.get("table").is_some_and(|t| !t.is_null()) {
+        if p.get("layer").is_some_and(|l| !l.is_null()) {
+            return Err("give a layer or a standalone table (\"table\"), not both".into());
+        }
+        return s.table_index(p).map(Some);
+    }
+    if let Some(i) = super::table_given_as_layer(s, p) {
+        return Ok(Some(i));
+    }
+    match super::given_layer(s.map(), p, "layer") {
+        Some(Err(why)) => match p.get("layer") {
+            Some(Value::String(name)) => Err(format!("no layer or table named '{name}'")),
+            _ => Err(why),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Selects rows of a standalone table by a where clause: the same engine and modes as a layer's,
+/// kept in memory with the table, and undone and redone with the project. A table has no
+/// definition query, time window or display filters, so every row is a candidate.
+fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
+    let w = ps(p, "where").ok_or("where is required")?;
+    let table = s.project.tables.get(i).ok_or("no such table")?;
+    let rows = rustgis_data::query::select(w, &table.dataset)?;
+    let applied = rows.len();
+    s.selection_intent = s.selection_intent.max(s.selection_epoch());
+    let table = s.project.tables.get_mut(i).ok_or("no such table")?;
+    let n = table.dataset.features.len();
+    match mode(p) {
+        Mode::New => table.selection = rows,
+        Mode::Add => table.selection.extend(rows),
+        Mode::Remove | Mode::Subset => {
+            let rows: std::collections::HashSet<usize> = rows.into_iter().collect();
+            let keep = mode(p) == Mode::Subset;
+            table.selection.retain(|r| rows.contains(r) == keep);
+        }
+    }
+    table.selection.retain(|r| *r < n);
+    table.selection.sort_unstable();
+    table.selection.dedup();
+    let selected = table.selection.len();
+    let name = table.dataset.name.clone();
+    // A template, so a translated interface says it in its language; the table's name stays literal.
+    s.notify_text(NoticeText::format("{n} rows selected in {name}", [("n", selected.to_string().into()), ("name", name.into())]), false);
+    Ok(json!({"selected": selected, "matched": applied}))
+}
+
 fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
+    if let Some(i) = named_table(s, p)? {
+        return table_by_attributes(s, i, p);
+    }
     let id = s.layer_id(p)?;
     let w = ps(p, "where").ok_or("where is required")?;
     // As every selection tool, only the features drawn: the definition query, time window and

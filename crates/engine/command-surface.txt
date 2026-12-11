@@ -528,7 +528,7 @@ s3.list url? bucket? prefix? connection? limit?
 script.run script
 select.all layer?
 select.atPoint lon lat tolerancePx? mode?
-select.byAttributes layer? where mode?
+select.byAttributes layer? table? where mode?
 select.byPolygon points mode?
 select.byRadius lon lat radius mode?
 select.byRect minLon minLat maxLon maxLat mode?

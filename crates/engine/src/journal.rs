@@ -63,6 +63,10 @@ struct Context {
     layers: Vec<u32>,
     /// Selections are view state, so selecting features does not need its own journal record.
     selected: Vec<(u32, Vec<usize>)>,
+    /// The rows selected in standalone tables (table id, rows), recorded as layer selections are. Absent in
+    /// journals written before tables had a selection, which means none.
+    #[serde(default)]
+    table_selected: Vec<(u32, Vec<usize>)>,
     #[serde(default)]
     view: Option<ViewContext>,
 }
@@ -123,6 +127,13 @@ impl Context {
         }
         let mut remaining = ENTRY_BYTES / 8;
         let mut selected = Vec::new();
+        let mut table_selected = Vec::new();
+        for table in &s.project.tables {
+            if !table.selection.is_empty() {
+                remaining = remaining.checked_sub(table.selection.len())?;
+                table_selected.push((table.id, table.selection.clone()));
+            }
+        }
         for layer in &s.map().layers {
             if !layer.selection.is_empty() {
                 remaining = remaining.checked_sub(layer.selection.len())?;
@@ -136,6 +147,7 @@ impl Context {
             editing: s.map().editing.settings.enabled,
             layers: s.selected_layers().into_iter().filter(|id| s.map().layer(*id).is_some()).collect(),
             selected,
+            table_selected,
             view: Some(ViewContext::take(s)),
         })
     }
@@ -156,6 +168,9 @@ impl Context {
         if self.layer.is_some_and(|id| map.layer(id).is_none())
             || self.layers.iter().any(|id| map.layer(*id).is_none())
             || self.selected.iter().any(|(id, rows)| map.layer(*id).is_none_or(|l| rows.iter().any(|row| *row >= l.dataset.features.len())))
+            || self.table_selected.iter().any(|(id, rows)| {
+                s.project.tables.iter().find(|t| t.id == *id).is_none_or(|t| rows.iter().any(|row| *row >= t.dataset.features.len()))
+            })
         {
             return Err("the selection is missing");
         }
@@ -175,10 +190,22 @@ impl Context {
                 .filter(|layer| !layer.selection.is_empty())
                 .map(|layer| (layer.id, std::mem::take(&mut layer.selection)))
                 .collect(),
+            tables: s
+                .project
+                .tables
+                .iter_mut()
+                .filter(|table| !table.selection.is_empty())
+                .map(|table| (table.id, std::mem::take(&mut table.selection)))
+                .collect(),
         };
         for (id, rows) in self.selected {
             if let Some(layer) = map.layer_mut(id) {
                 layer.selection = rows;
+            }
+        }
+        for (id, rows) in self.table_selected {
+            if let Some(table) = s.project.tables.iter_mut().find(|t| t.id == id) {
+                table.selection = rows;
             }
         }
         s.project.active_map = self.map;
@@ -202,6 +229,7 @@ struct PreviousContext {
     selection_of: Option<u32>,
     view: Option<ViewContext>,
     selected: Vec<(u32, Vec<usize>)>,
+    tables: Vec<(u32, Vec<usize>)>,
 }
 
 impl PreviousContext {
@@ -213,6 +241,14 @@ impl PreviousContext {
                 if let Some(layer) = map.layer_mut(id) {
                     layer.selection = rows;
                 }
+            }
+        }
+        for table in &mut s.project.tables {
+            table.selection.clear();
+        }
+        for (id, rows) in self.tables {
+            if let Some(table) = s.project.tables.iter_mut().find(|t| t.id == id) {
+                table.selection = rows;
             }
         }
         s.project.active_map = self.map;
@@ -726,6 +762,68 @@ mod tests {
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(restored.map().layer_by_name("Sites").is_some());
     }
+    #[test]
+    fn a_run_while_a_table_has_selected_rows_is_not_recorded_for_replay() {
+        let mut s = Session::new(Project::default());
+        let text = "name,v\nA,2\nB,8\n";
+        s.run("layer.addDataText", &json!({"fileName": "pts.csv", "text": text})).unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        s.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let stop = |s: &mut Session| {
+            s.run("layer.template", &json!({"template":"points","name":"Sites"})).unwrap();
+            let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            record["stop"].clone()
+        };
+        assert_eq!(stop(&mut s), Value::Null, "nothing selected: recorded in full");
+        s.run("select.byAttributes", &json!({"table": "pts", "where": "v > 5"})).unwrap();
+        assert!(!s.project.tables[0].selection.is_empty());
+        assert_eq!(stop(&mut s), Value::Null, "a table's selection is in the context: recorded in full");
+        s.run("select.clear", &Value::Null).unwrap();
+        assert_eq!(stop(&mut s), Value::Null, "cleared: recorded in full");
+    }
+
+    #[test]
+    fn an_unrelated_layer_edit_is_replayed_while_a_table_has_selected_rows() {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataText", &json!({"fileName": "pts.csv", "text": "name,v\nA,2\nB,8\n"})).unwrap();
+        s.run("select.byAttributes", &json!({"table": "pts", "where": "v > 5"})).unwrap();
+        let selected = s.project.tables[0].selection.clone();
+        assert!(!selected.is_empty());
+        let mut restored = Session::new(s.project.clone());
+        restored.project.tables[0].selection.clear();
+        let mut replay = Replay::new(s.state(), &restored);
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        s.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        s.run("layer.template", &json!({"template":"points","name":"Sites"})).unwrap();
+        let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["stop"], Value::Null, "recorded in full");
+        // A record naming a row the table doesn't have is refused, not applied.
+        let mut bad = record;
+        bad["context"]["table_selected"] = json!([[s.project.tables[0].id, [999]]]);
+        let refusal = replay.step(&mut restored, &encode(&bad).unwrap()).err().unwrap();
+        assert!(refusal.reason.contains("selection"), "{}", refusal.reason);
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert!(restored.map().layer_by_name("Sites").is_some());
+        assert_eq!(restored.project.tables[0].selection, selected, "the replay sets the recorded rows, as it does for a layer");
+        // Once the selection is cleared, the next edit is recorded and replayed as before.
+        s.run("select.clear", &Value::Null).unwrap();
+        if let Some(Recorded::Entry { bytes, .. }) = captured.lock().unwrap().take() {
+            replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        }
+        assert!(restored.project.tables[0].selection.is_empty());
+        s.run("layer.template", &json!({"template":"points","name":"Sites 2"})).unwrap();
+        let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["stop"], Value::Null);
+        assert_eq!(record["context"]["table_selected"], json!([]));
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert!(restored.map().layer_by_name("Sites 2").is_some());
+    }
+
     #[test]
     fn map_new_reuses_its_theme_and_transient_edits_require_a_copy() {
         use rustgis_map::Basemap;

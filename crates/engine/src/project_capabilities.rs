@@ -3158,7 +3158,7 @@ fn project_needs_wkt(project: &Project) -> bool {
             crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _ } = t;
+            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
             dataset.needs_wkt()
         })
         || maps.iter().any(Map::needs_wkt)

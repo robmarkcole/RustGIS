@@ -214,6 +214,10 @@ pub trait Inputs {
     fn table(&self, _id: u32) -> Option<&Dataset> {
         None
     }
+    /// The rows selected in a standalone table given by its id ([`Inputs::table`]). Empty means every row.
+    fn table_selection(&self, _id: u32) -> &[usize] {
+        &[]
+    }
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];

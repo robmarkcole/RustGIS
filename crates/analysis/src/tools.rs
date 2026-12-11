@@ -1602,9 +1602,18 @@ fn selected_rows(sel: &[usize], len: usize) -> impl Iterator<Item = usize> + '_ 
     sel.iter().copied().filter(move |r| *r < len).chain(all)
 }
 
+/// The selection of the input `k` names: a layer's or table's by name, or a standalone table's by the id a
+/// number gives (which [`input`] reads the table by).
+fn selection_of<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> &'a [usize] {
+    match p.get(k).filter(|v| v.is_number()).and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()) {
+        Some(id) => inp.table_selection(id),
+        None => inp.selection(s(p, k)),
+    }
+}
+
 /// Selected rows, or all rows when nothing is selected.
 fn rows(inp: &dyn Inputs, p: &Json, k: &str, ds: &Dataset) -> Vec<usize> {
-    selected_rows(inp.selection(s(p, k)), ds.features.len()).collect()
+    selected_rows(selection_of(inp, p, k), ds.features.len()).collect()
 }
 
 /// The features [`rows`] lists, walked in place: nothing is allocated, so a tool can count what
@@ -1641,7 +1650,7 @@ fn vector_to_pmtiles(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let output = s(p, "output").trim();
     let default_name = ds.name.rsplit(['/', '\\']).find(|name| !name.is_empty()).unwrap_or("output");
     let file_name = if output.is_empty() { format!("{default_name}.pmtiles") } else { output.to_string() };
-    let selected = inp.selection(s(p, "input"));
+    let selected = selection_of(inp, p, "input");
     let (bytes, messages) = inp.vector_to_pmtiles(ds, selected, min_zoom, max_zoom, source_layer, &file_name)?;
     Ok(ToolResult { losses: Vec::new(), output: Output::File { file_name, bytes }, messages })
 }
@@ -4868,7 +4877,7 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
         out.fields.push(field);
     }
     let (kept, width) = (ds.fields.len(), out.fields.len());
-    let sel = inp.selection(s(p, "input"));
+    let sel = selection_of(inp, p, "input");
     let feats = || selected_features(sel, ds);
     // Counted first, so the points are allocated once at their final size: growing the list would
     // copy it and briefly hold it twice. In the browser, whose memory has a ceiling, the points'
@@ -5263,7 +5272,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         out.fields.push(field);
     }
     let (kept, width) = (ds.fields.len(), out.fields.len());
-    let sel = inp.selection(s(p, "input"));
+    let sel = selection_of(inp, p, "input");
     let feats = || selected_features(sel, ds);
     // Counted first from each line's length bound, so the points are allocated once, and their
     // memory checked before anything is built; the bound counts about 0.5 % more
@@ -10315,7 +10324,7 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 
     let mut messages = Vec::new();
 
-    let target_sel = inp.selection(s(p, "target"));
+    let target_sel = selection_of(inp, p, "target");
     let target_subset = SelectedSubset::from_selection(target, target_sel)?;
     if !target_sel.is_empty() {
         if target_subset.is_empty() {
@@ -10334,7 +10343,7 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
 
-    let source_sel = inp.selection(s(p, "joinTable"));
+    let source_sel = selection_of(inp, p, "joinTable");
     let source_subset = SelectedSubset::from_selection(source, source_sel)?;
     if !source_sel.is_empty() {
         if source_subset.is_empty() {
