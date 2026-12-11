@@ -905,7 +905,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Text,
                 required: false,
                 default: "",
-                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System); the input's extent when empty.",
+                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System), or the name of a layer on the map, whose whole extent is taken into that system; the input's extent when empty.",
             },
             P {
                 name: "pixelSize",
@@ -1079,7 +1079,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Text,
                 required: false,
                 default: "",
-                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System); the input's extent when empty.",
+                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System), or the name of a layer on the map, whose whole extent is taken into that system; the input's extent when empty.",
             },
             P {
                 name: "pixelSize",
@@ -6188,18 +6188,20 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             why.as_deref(),
         ));
     }
-    let extent = match s(p, "extent").trim() {
+    let (extent, named) = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
             // Points in a row span no area: give the grid some.
-            if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
+            (if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }, false)
         }
-        t => interpolation_extent(t, crs)?,
+        t => interpolation_extent(inp, t, crs)?,
     };
     // Defaults only when a value is not given: a bad one is refused, not replaced.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize"]);
+    // A layer's extent is taken into the grid's system, not read in its units.
+    let keys: &[&str] = if named { &["pixelSize"] } else { &["extent", "pixelSize"] };
+    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let cell = match num(p, "pixelSize") {
         Some(c) if c > 0.0 => c,
         _ if given("pixelSize") => return Err("the pixel size must be more than zero".into()),
@@ -6244,13 +6246,17 @@ pub fn beyond_degrees(e: &Extent) -> bool {
 pub const DEGREES_HOLD: &str = "latitude within -90..90, longitude within -360..360 and at most 360 across";
 
 /// The extent IDW Interpolation and Ordinary Kriging are given, `t` (xmin,ymin,xmax,ymax in the
-/// units of `crs`, the system the raster is made in). Every component must parse: dropping a bad
+/// units of `crs`, the system the raster is made in), and whether `t` named a layer instead, whose
+/// whole extent is taken ([`layer_extent_in`], #4071). Every component must parse: dropping a bad
 /// one would shift the rest. In degrees, an extent [`beyond_degrees`] is refused: it was made into
 /// a grid far past the pole, every cell near the points' mean, without a word (#4071).
-fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
+fn interpolation_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<(Extent, bool), String> {
     let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
     let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
-        return Err("the extent is xmin,ymin,xmax,ymax".into());
+        let e = layer_extent_in(inp, t, crs)?.ok_or_else(|| {
+            format!("the extent is xmin,ymin,xmax,ymax or the name of a layer whose extent can be read, and '{t}' is neither")
+        })?;
+        return Ok((e, true));
     };
     let e = Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
     if crs.is_geographic() && beyond_degrees(&e) {
@@ -6259,7 +6265,7 @@ fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
             crs.label()
         ));
     }
-    Ok(e)
+    Ok((e, false))
 }
 
 /// What a point [`beyond_degrees`] lies past: one point spans no width.
@@ -6381,16 +6387,17 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
 
-    let extent = match s(p, "extent").trim() {
+    let (extent, named) = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
-            if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
+            (if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }, false)
         }
-        t => interpolation_extent(t, crs)?,
+        t => interpolation_extent(inp, t, crs)?,
     };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize", "range"]);
+    let keys: &[&str] = if named { &["pixelSize", "range"] } else { &["extent", "pixelSize", "range"] };
+    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let neighbours = match num(p, "neighbours") {
         Some(n) if n >= 2.0 => (n as usize).min(32),
         Some(_) => return Err("neighbours must be at least 2".into()),
@@ -6780,6 +6787,76 @@ fn beyond_note(crs: Crs, beyond: usize) -> Option<String> {
 /// degrees, or 1000 of a projected system's units (1 km in metres).
 pub fn min_pad(crs: Crs) -> f64 {
     if crs.is_geographic() { 0.01 } else { 1000.0 }
+}
+
+/// The whole extent of the layer named `name` in `crs`, the system an interpolation's grid is
+/// made in, as ArcGIS's Processing Extent and QGIS's "Calculate from layer" take one (#4071);
+/// `None` when there is no such layer. A vector layer's box is taken from all of its features in
+/// the system it holds them in, looking at Cancel every [`LOOK_EVERY`] rows; a raster's from
+/// its grid. In another system, that box's edges and inside are followed into `crs`
+/// ([`crate::warp::bounds_from`], as the Geostatistical Wizard takes the environment's extent),
+/// which can make it a little larger than the features'. In degrees, a box [`beyond_degrees`] is
+/// refused, as a layer of metres held as longitude/latitude gives it: a vector layer's in its own
+/// system before it is taken into another, which could clamp it, and in the grid's; a raster's
+/// cells' centres in its own system, as a global grid registered on them reaches half a cell past
+/// the poles at its edges, and its footprint in the grid's when that is another system.
+fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<Extent>, String> {
+    let placed =
+        |e: String| format!("the extent of '{name}' can't be placed in {}: {e}; give the extent as xmin,ymin,xmax,ymax", crs.label());
+    let in_degrees = |e: &Extent, held: Crs, whose: &str| {
+        if held.is_geographic() && beyond_degrees(e) {
+            return Err(format!(
+                "the extent of '{name}' reaches {},{},{},{}, which is not in degrees ({DEGREES_HOLD}), the units of {whose} ({}); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection",
+                e.min_x,
+                e.min_y,
+                e.max_x,
+                e.max_y,
+                held.label()
+            ));
+        }
+        Ok(())
+    };
+    // Held in the grid's system, the box is looked at there, below.
+    let held_in_degrees = |e: &Extent, held: Crs| if held == crs { Ok(()) } else { in_degrees(e, held, "the system it is held in") };
+    let e = if let Some(ds) = inp.own_dataset(name) {
+        let ds = ds?;
+        let mut e = Extent::EMPTY;
+        // Every row is counted, a place or not, so a long run without one is looked through.
+        for (n, r) in ds.features.rows().enumerate() {
+            if n % LOOK_EVERY == 0 {
+                crate::control::check()?;
+            }
+            if let Some(g) = r.geometry() {
+                e = e.union(&g.extent());
+            }
+        }
+        if e.is_empty() {
+            return Err(format!("'{name}' has no features with a place to give the extent"));
+        }
+        held_in_degrees(&e, ds.coord_crs())?;
+        let [x0, y0, x1, y1] = crate::warp::bounds_from([e.min_x, e.min_y, e.max_x, e.max_y], ds.coord_crs(), crs).map_err(placed)?;
+        let e = Extent::new(x0, y0, x1, y1);
+        in_degrees(&e, crs, "the system the raster is made in")?;
+        e
+    } else if let Some(r) = inp.raster(name) {
+        r.raster.require_coordinates()?;
+        let (t, w, h) = (r.raster.transform, f64::from(r.raster.width), f64::from(r.raster.height));
+        // Its cells' centres, where its values are: a global grid registered on them reaches half
+        // a cell past the poles and the antimeridian at its edges. They are looked at in its own
+        // system, the grid's or not; its footprint in another is looked at there too, as a
+        // projection such as Web Mercator doesn't wrap a longitude past the world.
+        let (p, q) = (t.to_world(0.5, 0.5), t.to_world(w - 0.5, h - 0.5));
+        in_degrees(&Extent::new(p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)), r.raster.crs, "the system it is held in")?;
+        let [x0, y0, x1, y1] = crate::warp::footprint_in(r.raster, crs).map_err(placed)?.0;
+        let e = Extent::new(x0, y0, x1, y1);
+        if r.raster.crs != crs {
+            in_degrees(&e, crs, "the system the raster is made in")?;
+        }
+        e
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(e))
 }
 
 /// `c` (longitude/latitude) in the projected `crs` through its transformer `to`, or `None` where
@@ -13967,6 +14044,205 @@ mod tests {
         assert_eq!(rustgis_data::raster::Crs::parse(&on_wgs84), Ok(Crs::LonLat), "{on_wgs84}");
         assert_eq!(coded(&on_wgs84, 0.001), 1);
         assert_eq!(coded("EPSG:4326", 0.001), 0);
+    }
+
+    /// #4071: an `extent` naming a layer, vector or raster, takes its whole extent in the system
+    /// the grid is made in: as it is in the same system, followed into another one, refused in
+    /// degrees past what they hold (naming Define Projection), and refused with what `extent`
+    /// takes when no layer gives one. Its box is read with a look at Cancel.
+    #[test]
+    fn an_extent_naming_a_layer_takes_its_whole_extent_in_the_grids_system() {
+        use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, y0),
+                Coord::new(x1, y0),
+                Coord::new(x1, y1),
+                Coord::new(x0, y1),
+                Coord::new(x0, y0),
+            ]]])
+        };
+        let area = |name: &str, g: Geometry| {
+            let mut d = Dataset::new(name, GeometryType::Polygon, vec![]);
+            d.push(Some(g), vec![]);
+            d.crs = Some(Crs::LonLat);
+            d
+        };
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (x, y, v) in [(-43.94, -19.92, 6.0), (-42.54, -19.47, 9.0), (-46.87, -17.22, 16.0), (-43.62, -19.71, 33.0)] {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(v)]);
+        }
+        pts.crs = Some(Crs::LonLat);
+        // The same points, read in EPSG:5880: a grid is made there when no crs is given.
+        let mut read_in_5880 = pts.clone();
+        read_in_5880.name = "read_in_5880".into();
+        read_in_5880.crs = Some(Crs::Epsg(5880));
+        // The state, a box from -48,-21 to -41,-16; the same held in EPSG:5880; and metres held
+        // as degrees.
+        let state = area("state", rect(-48.0, -21.0, -41.0, -16.0));
+        let mut state_5880 = area("state_5880", rect(-48.0, -21.0, -41.0, -16.0));
+        state_5880.hold_in(Crs::Epsg(5880)).unwrap_or_else(|e| panic!("{e}"));
+        let own = state_5880.extent();
+        let metres = area("metres", rect(5_303_000.0, 7_394_000.0, 6_526_000.0, 8_424_000.0));
+        // Latitudes past the pole held as degrees: Web Mercator would clamp them to its edge.
+        let past_pole = area("past_pole", rect(0.0, 95.0, 1.0, 96.0));
+        // Many features, for Cancel; and one with a place followed by many without one.
+        let mut many = Dataset::new("many", GeometryType::Point, vec![]);
+        for i in 0..10_000 {
+            many.push(Some(Geometry::Point(Coord::new(-48.0 + f64::from(i) * 0.0007, -20.0))), vec![]);
+        }
+        let mut sparse = Dataset::new("sparse", GeometryType::Point, vec![]);
+        sparse.push(Some(Geometry::Point(Coord::new(-48.0, -20.0))), vec![]);
+        for _ in 0..5_000 {
+            sparse.push(None, vec![]);
+        }
+        let dem = Raster::new(
+            "dem",
+            14,
+            10,
+            vec![vec![1.0; 140]],
+            GeoTransform { origin_x: -48.0, origin_y: -16.0, pixel_width: 0.5, pixel_height: -0.5 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // Millimetres held as Web Mercator: past one world, in degrees well past 360.
+        let mut mm_as_mercator = dem.clone();
+        mm_as_mercator.name = "mm_as_mercator".into();
+        mm_as_mercator.crs = Crs::WebMercator;
+        mm_as_mercator.transform =
+            GeoTransform { origin_x: 0.0, origin_y: 5_000_000.0, pixel_width: 10_000_000.0, pixel_height: -500_000.0 };
+        let mut dem_past_pole = dem.clone();
+        dem_past_pole.name = "dem_past_pole".into();
+        dem_past_pole.transform.origin_y = 96.0;
+        // The whole world registered on its cells' centres: its edges reach 15° past the poles
+        // and the antimeridian.
+        let global = Raster::new(
+            "global",
+            13,
+            7,
+            vec![vec![1.0; 91]],
+            GeoTransform { origin_x: -195.0, origin_y: 105.0, pixel_width: 30.0, pixel_height: -30.0 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let m = RasterMap {
+            datasets: [pts, read_in_5880, state, state_5880, metres, past_pole, many, sparse]
+                .into_iter()
+                .map(|d| (d.name.clone(), d))
+                .collect(),
+            rasters: HashMap::from([
+                ("dem".into(), &dem),
+                ("dem_past_pole".into(), &dem_past_pole),
+                ("global".into(), &global),
+                ("mm_as_mercator".into(), &mm_as_mercator),
+            ]),
+        };
+        let grid = |tool: &str, p: serde_json::Value| {
+            let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
+            let Output::Layers(out) = &r.output else { panic!("{tool}: expected layers") };
+            let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{tool}: expected a raster") };
+            (rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}")), r.messages)
+        };
+        let near = |a: f64, b: f64, by: f64| (a - b).abs() <= by;
+        for tool in ["idwInterpolation", "kriging"] {
+            // In the same system, a vector layer's box and a raster's grid are taken as they are.
+            for layer in ["state", "dem"] {
+                let (g, _) = grid(tool, serde_json::json!({"input": "pts", "field": "v", "extent": layer, "pixelSize": 0.5}));
+                let t = g.transform;
+                assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 14, 10), "{tool}: {layer}");
+                assert!(near(t.origin_x, -48.0, 1e-9) && near(t.origin_y, -16.0, 1e-9), "{tool}: {layer}: {t:?}");
+            }
+            // Held in EPSG:5880, its own box is the grid's there.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "state_5880", "crs": "EPSG:5880", "pixelSize": 10000});
+            let (g, _) = grid(tool, p);
+            let t = g.transform;
+            assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
+            assert!(near(t.origin_x, own.min_x, 1e-6) && near(t.origin_y, own.max_y, 1e-6), "{tool}: {t:?} {own:?}");
+            assert_eq!((g.width, g.height), ((own.width() / 10000.0).ceil() as u32, (own.height() / 10000.0).ceil() as u32), "{tool}");
+            // In another system, its box is followed there: it holds the state and reaches little
+            // past it.
+            let (g, _) = grid(tool, serde_json::json!({"input": "pts", "field": "v", "extent": "state_5880", "pixelSize": 0.1}));
+            let t = g.transform;
+            assert_eq!(g.crs, Crs::LonLat, "{tool}");
+            assert!(t.origin_x <= -48.0 + 1e-6 && t.origin_x > -49.0, "{tool}: {t:?}");
+            assert!(t.origin_y >= -16.0 - 1e-6 && t.origin_y < -15.0, "{tool}: {t:?}");
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "state", "crs": "EPSG:5880", "pixelSize": 10000});
+            let (g, _) = grid(tool, p);
+            let t = g.transform;
+            assert!(t.origin_x <= own.min_x + 1e-6 && t.origin_x > own.min_x - 100_000.0, "{tool}: {t:?} {own:?}");
+            assert!(t.origin_y >= own.max_y - 1e-6 && t.origin_y < own.max_y + 100_000.0, "{tool}: {t:?} {own:?}");
+            // Made in the layer's own system, the note names the sizes read in its units, not the
+            // extent, which was taken into it.
+            let (g, said) = grid(tool, serde_json::json!({"input": "read_in_5880", "field": "v", "extent": "state", "pixelSize": 10000}));
+            assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
+            assert!(said.iter().any(|m| m.contains("(pixelSize as given, in its units)")), "{tool}: {said:?}");
+            assert!(!said.iter().any(|m| m.contains("extent, pixelSize as given")), "{tool}: {said:?}");
+            // Metres held as degrees give a box past them: refused, naming Define Projection.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "metres", "pixelSize": 0.5});
+            assert_eq!(
+                crate::run(tool, &m, &p).err().as_deref(),
+                Some(
+                    "the extent of 'metres' reaches 5303000,7394000,6526000,8424000, which is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across), the units of the system the raster is made in (EPSG:4326); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection"
+                ),
+                "{tool}"
+            );
+            // Held as degrees past what they hold, the box is refused before it is taken into a
+            // projected system, which would clamp it.
+            for (layer, reach) in [("past_pole", "0,95,1,96"), ("dem_past_pole", "-47.75,91.25,-41.25,95.75")] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": layer, "crs": "EPSG:3857", "pixelSize": 10000});
+                let want = format!(
+                    "the extent of '{layer}' reaches {reach}, which is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across), the units of the system it is held in (EPSG:4326); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection"
+                );
+                assert_eq!(crate::run(tool, &m, &p).err(), Some(want), "{tool}");
+            }
+            // A global grid registered on its cells' centres, its edges past the poles, gives
+            // a grid in degrees over the same cells.
+            let (g, _) = grid(tool, serde_json::json!({"input": "pts", "field": "v", "extent": "global", "pixelSize": 30}));
+            let t = g.transform;
+            assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 13, 7), "{tool}");
+            assert!(near(t.origin_x, -195.0, 1e-9) && near(t.origin_y, 105.0, 1e-9), "{tool}: {t:?}");
+            // A raster from another system that lands past degrees is refused in the grid's.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "mm_as_mercator", "pixelSize": 0.5});
+            let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+            assert!(
+                e.starts_with("the extent of 'mm_as_mercator' reaches ") && e.contains("the system the raster is made in (EPSG:4326)"),
+                "{tool}: {e}"
+            );
+            // A raster in degrees is taken into another system: its cells' centres are in them.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "dem", "crs": "EPSG:5880", "pixelSize": 10000});
+            assert_eq!(grid(tool, p).0.crs, Crs::Epsg(5880), "{tool}");
+            // No layer by that name, and not four numbers.
+            for t in ["nowhere", "1,2,3"] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": t, "pixelSize": 0.5});
+                let want =
+                    format!("the extent is xmin,ymin,xmax,ymax or the name of a layer whose extent can be read, and '{t}' is neither");
+                assert_eq!(crate::run(tool, &m, &p).err(), Some(want), "{tool}");
+            }
+        }
+        // A global grid registered on its cells' centres is taken into Web Mercator, clamped at
+        // its limit.
+        let e = layer_extent_in(&m, "global", Crs::WebMercator).unwrap_or_else(|e| panic!("{e}"));
+        assert!(e.is_some_and(|e| e.max_y > 19_000_000.0), "{e:?}");
+        // Its rows are read with a look at Cancel every 4,096, at rows 0, 4,096 and 8,192:
+        // cancelled at the third, it stops there.
+        let cancelled = crate::control::Control::cancelled_at_look(3);
+        let _installed = crate::control::install(Some(cancelled.clone()));
+        let e = layer_extent_in(&m, "many", Crs::LonLat).unwrap_err();
+        assert!(e.contains("cancel"), "{e}");
+        assert_eq!(cancelled.looked(), 3);
+        // Rows without a place are counted too: a long run of them is looked through, not read
+        // to its end.
+        let cancelled = crate::control::Control::cancelled_at_look(2);
+        let _installed = crate::control::install(Some(cancelled.clone()));
+        let e = layer_extent_in(&m, "sparse", Crs::LonLat).unwrap_err();
+        assert!(e.contains("cancel"), "{e}");
+        assert_eq!(cancelled.looked(), 2);
     }
 
     #[test]

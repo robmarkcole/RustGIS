@@ -221,6 +221,13 @@ pub trait Inputs {
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
     }
+    /// A vector layer by name as it is held, in its own system ([`Dataset::coord_crs`]), all of
+    /// its features, for what is measured of it whole: an interpolation's `extent` naming it
+    /// (#4071). Not for reading its rows, which [`Inputs::dataset`] gives in the run's system.
+    /// `Some(Err)` says why a layer can't be given whole. By default, [`Inputs::dataset`]'s.
+    fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
+        self.dataset(layer).map(Ok)
+    }
     /// The active map's flat projection, for tools that show what it does to the Earth (Tissot's
     /// indicatrix): its name. `None` when there's no map or it is a globe.
     fn projection_name(&self) -> Option<String> {
