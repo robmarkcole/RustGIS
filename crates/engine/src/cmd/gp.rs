@@ -2946,6 +2946,11 @@ impl Inputs for MapInputs<'_> {
                     })
             })
     }
+    fn is_raster(&self, layer: &str) -> bool {
+        // The layer [`Self::dataset`] finds by that name: what it loads or converts for the run is
+        // that same layer ([`inputs_in`]), never a raster.
+        self.snap.map.layer_by_name(layer).is_some_and(|l| l.raster.is_some())
+    }
     fn table(&self, id: u32) -> Option<&Dataset> {
         // Converted before the run when the tool's parameters give its number ([`inputs_in`]);
         // else read as it is only in the system the tool works in, as a layer is, or when the
@@ -8962,6 +8967,50 @@ mod raster_input_tests {
         assert!(staged.header_only);
         let inputs = map_inputs(&s, None, &json!({}), Tiled::Overview).unwrap();
         assert!(inputs.raster("preview").is_none());
+    }
+
+    /// A raster layer named where a tool reads features or rows is refused, as a raster, and
+    /// nothing is added: it isn't read as an empty table with no geometry (#4242). Each input of
+    /// the tools the issue lists, and a raster whose pixels aren't read yet alike.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_raster_layer_given_where_a_tool_reads_features_is_refused() {
+        let gt = rustgis_data::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let grid = || {
+            let gray = rustgis_data::raster::ColorHint::Gray;
+            rustgis_data::raster::Raster::new("grid", 2, 2, vec![vec![1.0; 4]], gt, Crs::LonLat, None, gray, "Float32").unwrap()
+        };
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_raster("dem".to_string(), rustgis_map::raster::RasterLayer::from_path(grid(), "/data/dem.tif"));
+        // Its overview never lands while the test runs: no pixels to give a tool.
+        let preview = rustgis_map::raster::RasterLayer::opening_tiled("/data/preview.tif".into(), grid(), false, |_| {});
+        s.map_mut().add_raster("preview".to_string(), preview);
+        let mut points = Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
+        points.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.5, 0.5))), Vec::new());
+        s.map_mut().add_dataset(points);
+        let cases = [
+            ("buffer", json!({"input": "dem", "distance": 10}), "dem", "input"),
+            ("buffer", json!({"input": "preview", "distance": 10}), "preview", "input"),
+            ("featureToPoint", json!({"input": "dem"}), "dem", "input"),
+            ("convexHull", json!({"input": "dem"}), "dem", "input"),
+            ("exportFeatures", json!({"input": "dem"}), "dem", "input"),
+            ("spatialJoin", json!({"target": "dem", "join": "pts"}), "dem", "target"),
+            ("spatialJoin", json!({"target": "pts", "join": "dem"}), "dem", "join"),
+            ("selectByLocation", json!({"input": "dem", "select": "pts"}), "dem", "input"),
+            ("selectByLocation", json!({"input": "pts", "select": "dem"}), "dem", "select"),
+            ("calculateGeometry", json!({"input": "dem"}), "dem", "input"),
+            ("zonalStats", json!({"raster": "dem", "polygons": "dem"}), "dem", "polygons"),
+            ("tabulateArea", json!({"raster": "dem", "zones": "dem", "zoneField": "id"}), "dem", "zones"),
+            ("checkGeometry", json!({"input": "dem"}), "dem", "input"),
+            ("erase", json!({"input": "dem", "erase": "pts"}), "dem", "input"),
+            ("erase", json!({"input": "pts", "erase": "dem"}), "dem", "erase"),
+        ];
+        let layers = s.map().layers.len();
+        for (tool, params, raster, key) in cases {
+            let refused = s.run("gp.run", &json!({"tool": tool, "params": params})).unwrap_err();
+            assert_eq!(refused, format!("'{raster}' is a raster layer, and '{key}' doesn't take rasters"), "{tool} {params}");
+            assert_eq!(s.map().layers.len(), layers, "{tool} {params} added a layer");
+        }
     }
 }
 

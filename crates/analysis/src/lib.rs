@@ -221,6 +221,11 @@ pub trait Inputs {
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
     }
+    /// Whether `layer` names a raster layer, its pixels read or not: a tool that reads features
+    /// or rows refuses it rather than read it as a table with no rows (#4242).
+    fn is_raster(&self, _layer: &str) -> bool {
+        false
+    }
     /// A vector layer by name as it is held, in its own system ([`Dataset::coord_crs`]), all of
     /// its features, for what is measured of it whole: an interpolation's `extent` naming it
     /// (#4071). Not for reading its rows, which [`Inputs::dataset`] gives in the run's system.

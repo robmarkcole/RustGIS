@@ -573,6 +573,71 @@ fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder()
     assert!(job.files.is_empty(), "placeholder must not be staged as a TIFF");
 }
 
+/// A raster layer given for vector data or a table is refused, its pixels read or not, rather
+/// than staged as an image or an empty table; one given for raster data with no pixels to give
+/// (still being read, or its read failed) is refused too, and one with pixels is staged as before
+/// (#4242).
+#[test]
+fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing() {
+    struct Rasters {
+        grid: Raster,
+        empty: Dataset,
+    }
+    impl Inputs for Rasters {
+        fn dataset(&self, layer: &str) -> Option<&Dataset> {
+            // As the map holds a raster's layer: no rows, no geometry.
+            matches!(layer, "dem" | "unread").then_some(&self.empty)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+            (layer == "dem").then_some(RasterInput { raster: &self.grid, path: None, embedded: None, header_only: false })
+        }
+        fn is_raster(&self, layer: &str) -> bool {
+            matches!(layer, "dem" | "unread")
+        }
+    }
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let grid = Raster::new("grid", 1, 1, vec![vec![1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let inputs = Rasters { grid, empty: Dataset::new("dem", rustgis_data::GeometryType::None, vec![]) };
+    let tf = Crs::LonLat.transformer().unwrap();
+    let unread =
+        "unread: its pixels aren't loaded (still being read, or the read failed): wait, or Reload Data or Repair Data Source first";
+    let cases = [
+        ("dem", Data::Vector, Err("'dem' is a raster layer, and this input takes vector data")),
+        ("dem", Data::Table, Err("'dem' is a raster layer, and this input takes a table")),
+        ("dem", Data::Raster, Ok("in0-dem.tif")),
+        ("unread", Data::Vector, Err("'unread' is a raster layer, and this input takes vector data")),
+        ("unread", Data::Table, Err("'unread' is a raster layer, and this input takes a table")),
+        ("unread", Data::Raster, Err(unread)),
+        ("unread", Data::File, Err(unread)),
+    ];
+    for (layer, data, expected) in cases {
+        let mut job = Job {
+            tool: "slope".into(),
+            name: "Slope".into(),
+            files: Vec::new(),
+            args: Vec::new(),
+            outputs: Vec::new(),
+            crs: Crs::LonLat,
+            notes: Vec::new(),
+        };
+        let staged = stage(&inputs, layer, data, &tf, &mut job);
+        let names: Vec<&str> = job.files.iter().map(|(name, _)| name.as_str()).collect();
+        match expected {
+            Ok(file) => {
+                assert!(matches!(staged, Ok(FileRef::Work(ref f)) if f == file), "{layer} {data:?}: {staged:?}");
+                assert_eq!(names, [file], "{layer} {data:?}");
+            }
+            Err(message) => {
+                assert_eq!(staged.unwrap_err(), message, "{layer} {data:?}");
+                assert!(names.is_empty(), "{layer} {data:?}: nothing is staged");
+            }
+        }
+    }
+}
+
 #[test]
 fn raster_calculator_binds_quoted_names_to_their_layers() {
     // The input/output subset of `geolibre manifests` in 1.8.1, which calls the list single.

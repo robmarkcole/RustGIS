@@ -1589,6 +1589,10 @@ fn input<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> Result<&'a Dataset, Stri
         return table.ok_or_else(|| format!("no standalone table with id {n}"));
     }
     let name = s(p, k);
+    // A raster's layer holds no rows or geometry: read here, it would run as an empty table.
+    if inp.is_raster(name) {
+        return Err(format!("'{name}' is a raster layer, and '{k}' doesn't take rasters"));
+    }
     inp.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))
 }
 

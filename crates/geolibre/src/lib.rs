@@ -571,6 +571,12 @@ pub fn arg_text(v: &Value) -> String {
 
 /// Stages one input (a layer by name, or a file path) for `job`.
 fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &mut Job) -> Result<FileRef, String> {
+    // A raster layer holds no features: given for vector data or a table, it would be staged as an
+    // image, or as an empty table when its pixels aren't read (#4242).
+    if matches!(data, Data::Vector | Data::Table) && inputs.is_raster(value) {
+        let takes = if data == Data::Vector { "vector data" } else { "a table" };
+        return Err(format!("'{value}' is a raster layer, and this input takes {takes}"));
+    }
     if let Some(r) = inputs.raster(value) {
         // Every tool places what it makes on the ground; a scan's place is only where it was laid.
         r.raster.require_coordinates().map_err(|e| format!("{value}: {e}"))?;
@@ -593,6 +599,13 @@ fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &m
         }
         let bytes = rustgis_data::raster::geotiff::write(r.raster, 0).map_err(|e| format!("{value}: {e}"))?;
         return Ok(job.stage(value, "tif", bytes));
+    }
+    // A raster given no pixels (still being read, or its read failed: `Inputs` can't tell which):
+    // staged as its layer, it would reach the tool as an empty table.
+    if inputs.is_raster(value) {
+        return Err(format!(
+            "{value}: its pixels aren't loaded (still being read, or the read failed): wait, or Reload Data or Repair Data Source first"
+        ));
     }
     if let Some(ds) = inputs.dataset(value) {
         if data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector) {
