@@ -1114,6 +1114,56 @@ pub(crate) fn line_stroke(st: &LineStroke, width: f32) -> Stroke {
     }
 }
 
+/// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
+/// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
+/// ring runs along the limb in its true order and encloses no area; empty for a ring that is
+/// wholly hidden or has fewer than three places.
+pub(crate) fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
+    let vs = Ctx::globe_vectors(g, ring);
+    let h = g.horizon();
+    if vs.len() < 3 || vs.iter().all(|v| v[2] <= h) {
+        return Vec::new();
+    }
+    let r = (1.0 - h * h).sqrt();
+    let limb = |v: V3| {
+        let a = v[1].atan2(v[0]);
+        [r * a.cos(), r * a.sin(), h]
+    };
+    let mut out: Vec<V3> = Vec::with_capacity(vs.len() + 8);
+    let push_limb = |out: &mut Vec<V3>, p: V3| {
+        // Follow the limb between hidden points that are far apart in bearing.
+        if let Some(last) = out.last().copied()
+            && last[2] <= h + 1e-9
+        {
+            out.extend(g.horizon_arc(last, p));
+        }
+        out.push(p);
+    };
+    let mut prev: Option<V3> = None;
+    for v in vs {
+        let vis = v[2] > h;
+        if let Some(p) = prev
+            && (p[2] > h) != vis
+        {
+            push_limb(&mut out, g.horizon_crossing(p, v));
+        }
+        if vis {
+            out.push(v)
+        } else {
+            push_limb(&mut out, limb(v))
+        }
+        prev = Some(v);
+    }
+    // A ring that ends and starts behind the horizon closes along the limb, not across it.
+    if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied())
+        && first[2] <= h + 1e-9
+        && last[2] <= h + 1e-9
+    {
+        out.extend(g.horizon_arc(last, first));
+    }
+    out
+}
+
 impl Ctx<'_> {
     /// Logical screen position of a coordinate, `None` when it is behind the globe.
     fn screen(&self, c: Coord) -> Option<(f64, f64)> {
@@ -1151,59 +1201,9 @@ impl Ctx<'_> {
         out
     }
 
-    /// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
-    /// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
-    /// ring runs along the limb in its true order and encloses no area; empty for a ring that is
-    /// wholly hidden or has fewer than three places.
-    fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
-        let vs = Self::globe_vectors(g, ring);
-        let h = g.horizon();
-        if vs.len() < 3 || vs.iter().all(|v| v[2] <= h) {
-            return Vec::new();
-        }
-        let r = (1.0 - h * h).sqrt();
-        let limb = |v: V3| {
-            let a = v[1].atan2(v[0]);
-            [r * a.cos(), r * a.sin(), h]
-        };
-        let mut out: Vec<V3> = Vec::with_capacity(vs.len() + 8);
-        let push_limb = |out: &mut Vec<V3>, p: V3| {
-            // Follow the limb between hidden points that are far apart in bearing.
-            if let Some(last) = out.last().copied()
-                && last[2] <= h + 1e-9
-            {
-                out.extend(g.horizon_arc(last, p));
-            }
-            out.push(p);
-        };
-        let mut prev: Option<V3> = None;
-        for v in vs {
-            let vis = v[2] > h;
-            if let Some(p) = prev
-                && (p[2] > h) != vis
-            {
-                push_limb(&mut out, g.horizon_crossing(p, v));
-            }
-            if vis {
-                out.push(v)
-            } else {
-                push_limb(&mut out, limb(v))
-            }
-            prev = Some(v);
-        }
-        // A ring that ends and starts behind the horizon closes along the limb, not across it.
-        if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied())
-            && first[2] <= h + 1e-9
-            && last[2] <= h + 1e-9
-        {
-            out.extend(g.horizon_arc(last, first));
-        }
-        out
-    }
-
-    /// A polygon ring's path on the globe ([`Self::globe_ring_vectors`]).
+    /// A polygon ring's path on the globe ([`globe_ring_vectors`]).
     fn globe_ring(&self, g: &Globe, pb: &mut PathBuilder, ring: &[Coord]) {
-        let out = Self::globe_ring_vectors(g, ring);
+        let out = globe_ring_vectors(g, ring);
         for (i, v) in out.iter().enumerate() {
             let (x, y) = self.vpx(g, *v);
             if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }

@@ -165,7 +165,7 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
                         tally.overviews_past += 1;
                         continue;
                     }
-                    shown.push(ExtentIndicator { of, color, width });
+                    shown.push(ExtentIndicator { of, color, width, fill: None });
                     e.kind.set_extent_indicators(shown);
                     counts.add_to(tally);
                 }

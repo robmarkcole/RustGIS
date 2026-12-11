@@ -2719,6 +2719,42 @@ fn an_overview_frame_numbers_its_extent_indicators() {
     assert!(!numbered(h.state()), "and off again");
 }
 
+/// An extent indicator's Fill box (#4019) fills its outline with the outline's colour at a quarter
+/// of its strength, and takes the fill away again.
+#[test]
+fn an_extent_indicator_takes_a_fill_and_drops_it() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Overview"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let main = app.session.project.layouts[li].first_frame().unwrap();
+    let inset = app.run("layout.addFrame", json!({"x": 200, "y": 150, "w": 60, "h": 40})).unwrap()["element"].as_u64().unwrap() as u32;
+    app.run("layout.addElement", json!({"kind": "extentIndicator", "frame": inset, "of": main})).unwrap();
+    app.layout.selected = Some(inset);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1100.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let fill = |app: &RustGisApp| app.session.project.layouts[li].element(inset).unwrap().kind.extent_indicators()[0].fill;
+    assert_eq!(fill(h.state()), None);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Fill").click();
+    h.run_steps(3);
+    let red = rustgis_engine::map::layout::INDICATOR_COLOR.0;
+    assert_eq!(fill(h.state()), Some(rustgis_engine::map::Rgba([red[0], red[1], red[2], 0x40])));
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Fill").click();
+    h.run_steps(3);
+    assert_eq!(fill(h.state()), None, "and off again");
+}
+
 /// A frame's Section Lines section (#2863) adds one each way, renames it, says one isn't drawn
 /// when its place is outside the frame, and removes it.
 #[test]

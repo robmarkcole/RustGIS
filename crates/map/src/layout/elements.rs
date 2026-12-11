@@ -27,6 +27,11 @@ pub enum ElementKind {
         extent_color: Rgba,
         #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
         extent_width: f64,
+        /// The first extent indicator's fill (#4019), as [`ExtentIndicator::fill`]: read and set
+        /// with [`ElementKind::extent_indicators`] and [`ElementKind::set_extent_indicators`].
+        /// Left out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extent_fill: Option<Rgba>,
         /// The further frames it outlines (#3394), after `extent_of`'s: read and set the whole
         /// list with [`ElementKind::extent_indicators`] and
         /// [`ElementKind::set_extent_indicators`]. The first stays in the fields above, and this
@@ -1033,22 +1038,32 @@ impl ElementKind {
 
     /// The frames a map frame outlines, in order; none for another kind.
     pub fn extent_indicators(&self) -> Vec<ExtentIndicator> {
-        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return Vec::new() };
-        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width });
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else {
+            return Vec::new();
+        };
+        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width, fill: *extent_fill });
         first.into_iter().chain(more_extents.iter().copied()).collect()
     }
 
-    /// Sets the frames a map frame outlines. Emptied, the first one's look is kept for the next
-    /// one added.
+    /// Sets the frames a map frame outlines. Emptied, the first one's colour and width are kept
+    /// for the next one added, and its fill is not: a file saves no fill the project doesn't
+    /// require a reader to know (#4019).
     pub fn set_extent_indicators(&mut self, indicators: Vec<ExtentIndicator>) {
-        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return };
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else { return };
         let mut rest = indicators.into_iter();
         let first = rest.next();
         *extent_of = first.map(|i| i.of);
+        *extent_fill = first.and_then(|i| i.fill);
         if let Some(i) = first {
             (*extent_color, *extent_width) = (i.color, i.width);
         }
         *more_extents = rest.collect();
+    }
+
+    /// Whether it is a map frame holding an extent indicator's fill (#4019), which an older
+    /// reader would drop on saving. A file can hold the first one's with no frame outlined.
+    pub fn has_extent_fill(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { extent_fill: Some(_), .. }) || self.extent_indicators().iter().any(|i| i.fill.is_some())
     }
 
     /// Whether it is a map frame that outlines more than one other frame (#3394).

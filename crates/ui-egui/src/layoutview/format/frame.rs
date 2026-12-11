@@ -511,6 +511,25 @@ pub(super) fn frame_sections(
                 let drag = drag_key(&format!("extentWidth{of}"));
                 let line = Outline { key: "extentIndicator", drag, color: i.color, width: i.width, range };
                 outline_rows(app, ui, ("indicator_props", id, of), line, None, &one);
+                // What the outline encloses, under it (#4019): off, or a colour (the outline's, a
+                // quarter solid, to begin with).
+                ui.horizontal_wrapped(|ui| {
+                    let mut filled = i.fill.is_some();
+                    let check = ui.checkbox(&mut filled, tl!("Fill"));
+                    if check.changed() {
+                        let start = rustgis_engine::map::Rgba([i.color.0[0], i.color.0[1], i.color.0[2], 0x40]);
+                        one(app, json!({"extentIndicator": {"fill": filled.then(|| start.hex())}}));
+                    }
+                    if let Some(fill) = i.fill {
+                        // Its hue kept at an opacity of 0.
+                        let (resp, picked) = crate::widgets::rgba_button(ui, fill);
+                        let resp = resp.labelled_by(check.id);
+                        if let Some(c) = picked {
+                            crate::widgets::one_step_per_press(app, &resp);
+                            one(app, json!({"extentIndicator": {"fill": c.hex()}}));
+                        }
+                    }
+                });
                 ui.push_id(of, |ui| {
                     if ui.button(tl!("Remove Extent Indicator")).clicked() {
                         let remove = if several { json!({"of": of, "remove": true}) } else { json!(false) };

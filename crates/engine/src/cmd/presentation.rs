@@ -413,6 +413,7 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                     extent_of: None,
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    extent_fill: None,
                     more_extents: Vec::new(),
                     extent_numbers: false,
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,

@@ -395,24 +395,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (the keys not given keep theirs; `null` gives the default back).
 - **Extent indicators**: an overview frame outlines up to 16 other frames, one added at a time with
   **Extent Indicator**, whose menu ticks the ones it outlines already. The **Extent Indicator**
-  section of its properties (**Extent Indicators** with more than one) sets each outline's
-  **Color** and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page,
-  and **Remove Extent Indicator** takes that one away. Scripts set the same with `color` and `width`
-  on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame to outline), or
-  `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
-  indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
-  removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
-  centre of each outline, in its colour, so a key map points to numbered detail maps; the numbers of
-  outlines that would fall on one another (one centre, or close ones) go side by side in a row
-  there (where the whole row fits the frame and clears the other numbers; otherwise they keep
-  their places). Removing one renumbers the rest, and an outline centred off the frame has no
-  number (`layout.update` with `"extentNumbers": true`). The frame keeps the setting when all its
-  indicators are removed, so the next one added is numbered. An outline breaks where the other
-  frame's edge leaves the Earth (off a globe's disc, or past the edge of its projection's world)
-  and runs up to it there, and where the overview's own projection can't show
-  the place. An outline across the overview map's edge (on a world projection, the meridian
-  opposite its central one) is cut there, each piece on its side of the map, and so is a frame on
-  the globe around a pole outlined on Web Mercator, at ±180°.
+  section of its properties (**Extent Indicators** with more than one) sets each outline's **Color**
+  and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page, and
+  **Remove Extent Indicator** takes that one away. **Fill** paints what the outline encloses, under
+  the outline and the map's credit, in a colour of its own (the outline's at a quarter of its
+  strength to begin with, so the map shows through); a fill with no opacity draws nothing. An outline with a gap, where an edge
+  of the outlined frame has no place on the Earth, is drawn without its fill. Scripts set the same
+  with `color`, `width` and `fill` on `layout.addElement` (`kind` `extentIndicator`, with `of` the
+  frame to outline), or `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1,
+  "fill": "#55555540"}` (`"fill": null` takes the fill away). With several indicators, `of` says
+  which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false` removes them all. **Number
+  them**, in the same section, draws 1, 2, 3… in their order at the centre of each outline, in its
+  colour, so a key map points to numbered detail maps; the numbers of outlines that would fall on
+  one another (one centre, or close ones) go side by side in a row there (where the whole row fits
+  the frame and clears the other numbers; otherwise they keep their places). Removing one renumbers
+  the rest, and an outline centred off the frame has no number (`layout.update` with
+  `"extentNumbers": true`). The frame keeps the setting when all its indicators are removed, so the
+  next one added is numbered. An outline breaks where the other frame's edge leaves the Earth (off a
+  globe's disc, or past the edge of its projection's world) and runs up to it there, and where the
+  overview's own projection can't show the place. An outline across the overview map's edge (on a
+  world projection, the meridian opposite its central one) is cut there, each piece on its side of
+  the map, and so is a frame on the globe around a pole outlined on Web Mercator, at ±180°.
 - **Grids**: the **Grid** section of a frame's properties turns the grid on and sets its
   **Interval** in degrees (**Auto** picks one from the frame's extent), its **Style** (full lines
   across the frame, ticks along its neatline only, or both, with the **Tick length**), its colour
