@@ -1197,7 +1197,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   in a last **Other bar**, its statistic over their features (their sum when not grouped), last
   whatever the order. A negative value is drawn the other way from a line at zero. Features
   with no number in the field are left out, and the chart says how many; a count counts them,
-  since it reads no number. From a command:
+  since it reads no number. A group or stack field with more distinct values than this computer can
+  tally (an id of its own on every feature, on a large layer) is not charted: the chart draws as a
+  placeholder and says to group by a field with fewer values, or filter first. From a command:
   `layout.update={"element":6,"group":"region","statistic":"mean","order":"category","bars":8,"other":true}`,
   and `"group":""` for a bar per feature again; `layout.addElement` takes them too.
 - **Chart look**: **Orientation** draws bars running across (the default) or **Vertical**

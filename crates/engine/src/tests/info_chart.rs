@@ -214,6 +214,22 @@ fn read_ahead(s: &mut Session, p: &Value) -> crate::cmd::reads::Read {
     read.run(&rustgis_analysis::control::Control::new()).unwrap()
 }
 
+/// The rows a chart read still holds are counted in Undo's memory budget while an edit replaces
+/// them and the history is cleared (#4191): the budget would otherwise not see them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_chart_read_ahead_counts_its_rows_while_an_edit_replaces_them() {
+    let mut s = shops();
+    s.undo_memory.memory = None;
+    let read = read_ahead(&mut s, &json!({"layer": "Shops", "group": "region"}));
+    s.run("edit.setValue", &json!({"layer": "Shops", "row": 0, "field": "note", "value": "y".repeat(4096)})).unwrap();
+    s.clear_history();
+    let with_read = s.undo_memory.held(&s.project, &[], &[]);
+    drop(read);
+    let without = s.undo_memory.held(&s.project, &[], &[]);
+    assert!(with_read > without, "the read's rows were counted: {with_read} with it, {without} without");
+}
+
 #[test]
 fn a_chart_read_ahead_lands_what_reading_it_here_answers() {
     let mut s = shops();

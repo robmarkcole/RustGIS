@@ -1247,7 +1247,9 @@ impl ElementKind {
     /// It holds a value and an index per feature with a number (16 bytes) ungrouped. Grouped, it
     /// holds a 48-byte tally and an index per value, with the value's name once: at most the
     /// group field's own text again when every feature has a value of its own; a number or a
-    /// yes/no value also has its key and index. Labels are read only for the bars drawn, except
+    /// yes/no value also has its key and index. That is bounded (#4191): past [`tally_limit`] bytes
+    /// for its values, their names, its stack's values and their pairs it reads no bars and says
+    /// [`ChartData::too_many_values`]. Labels are read only for the bars drawn, except
     /// sorted by label: then, while it sorts, a label and its lowercase copy are held for every
     /// bar not yet cut to its limit (every feature with a number, ungrouped), about the label
     /// field's own text twice over.
@@ -1298,6 +1300,27 @@ impl ElementKind {
         kept: Option<&[bool]>,
         colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
     ) -> Option<ChartData> {
+        self.chart_data_within(ds, kept, colour, None)
+    }
+
+    /// [`ElementKind::chart_data_with`] with the tally held to `tally_cap` bytes (#4191); `None` holds it
+    /// to [`tally_limit`], asked only once the tally passes [`TALLY_FLOOR`], so an ordinary chart,
+    /// drawn on every frame, never asks the system for its free memory. Grouped, past the cap the
+    /// read stops with no bars and [`ChartData::too_many_values`], rather than hold a tally in step
+    /// with the rows: the group values, the stack values and their pairs are measured as each row is
+    /// read, so it holds at most one row's more than the cap.
+    pub(super) fn chart_data_within(
+        &self,
+        ds: &rustgis_data::Dataset,
+        kept: Option<&[bool]>,
+        colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
+        tally_cap: Option<usize>,
+    ) -> Option<ChartData> {
+        let planned = std::cell::OnceCell::new();
+        let too_big = |bytes: usize| match tally_cap {
+            Some(cap) => bytes > cap,
+            None => bytes > TALLY_FLOOR && bytes > *planned.get_or_init(tally_limit),
+        };
         let ElementKind::Chart { field, label, group, statistic, order, bars, other, .. } = self else { return None };
         let fi = ds.field_index(field)?;
         let gi = match group {
@@ -1375,6 +1398,10 @@ impl ElementKind {
                         if let Some(shade) = shades.get_mut(at).filter(|s| !matches!(s, Shade::Mixed)) {
                             shade.add(colour(row));
                         }
+                    }
+                    // Past what memory gives the tally, no bars: the chart says so, never a cut tally.
+                    if too_big(tally_bytes(&index, &stacks, cells.len())) {
+                        return Some(ChartData { too_many_values: true, ..ChartData::default() });
                     }
                 }
                 if let Some((pair, cell)) = run.take() {
@@ -1535,6 +1562,7 @@ impl ElementKind {
             left_out,
             out_of_range,
             no_number,
+            too_many_values: false,
             title,
             colors,
             mixed,

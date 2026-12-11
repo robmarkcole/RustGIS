@@ -586,6 +586,10 @@ pub(in crate::cmd::layout) fn chart_notices(
     let ElementKind::Chart { layer, field, .. } = &e.kind else { return Vec::new() };
     let mut said: Vec<ChartNote> =
         if crowded_only { Vec::new() } else { chart_losses(&e.kind, data, layer, field).into_iter().map(|t| (t, None)).collect() };
+    // Refused for its tally (#4191): it draws as a placeholder, and no bar is there to be crowded.
+    if data.too_many_values {
+        return said;
+    }
     let kind = &e.kind;
     // Drawn as parts of a whole (#2860), a bar of zero or below has no shape.
     let form = kind.chart_form().unwrap_or_default();
@@ -682,6 +686,10 @@ pub(in crate::cmd::layout) fn chart_losses(
     field: &str,
 ) -> Vec<String> {
     let mut said = Vec::new();
+    // No bars were read: nothing else of the chart is true to say.
+    if data.too_many_values {
+        return vec![format!("the chart is not drawn: its group or stack field {}", rustgis_map::layout::TOO_MANY_VALUES)];
+    }
     if data.left_out > 0 {
         let drawn = data.bars.len();
         said.push(format!(
@@ -756,4 +764,46 @@ pub(in crate::cmd::layout) fn chart_losses(
         said.push(format!("{n} bar{plural} of the chart {is} drawn whole, not stacked: {its} stretches add up past the largest number"));
     }
     said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_map::layout::ChartData;
+
+    /// A chart refused for its tally (#4191) says so once, with the way out, and nothing of the bars
+    /// it never read; one drawn says nothing of it.
+    #[test]
+    fn a_chart_refused_for_its_tally_says_so_and_nothing_else() {
+        let kind: ElementKind =
+            serde_json::from_value(json!({"Chart": {"frame": 1, "layer": "Parcels", "field": "area", "group": "id"}})).unwrap();
+        let refused = ChartData { too_many_values: true, ..ChartData::default() };
+        assert_eq!(
+            chart_losses(&kind, &refused, "Parcels", "area"),
+            [
+                "the chart is not drawn: its group or stack field has more distinct values than this computer can tally now: group by a field with fewer values, or filter first"
+            ]
+        );
+        let drawn = ChartData { bars: vec![(1.0, "a".into())], ..ChartData::default() };
+        assert!(chart_losses(&kind, &drawn, "Parcels", "area").is_empty());
+    }
+
+    /// A refused chart in a box too small for a treemap gets its one notice and no crowded one, though
+    /// the data it would have had does crowd the box (the guard).
+    #[test]
+    fn a_refused_chart_in_a_small_box_gets_no_crowded_notice() {
+        let element: rustgis_map::layout::Element = serde_json::from_value(json!({
+            "id": 1, "name": "c", "x": 0.0, "y": 0.0, "w": 5.0, "h": 5.0,
+            "kind": {"Chart": {"frame": 1, "layer": "Parcels", "field": "area", "group": "id", "form": "treemap"}}
+        }))
+        .unwrap();
+        let crowded = ChartData { bars: vec![(1.0, "a".into())], title: "Count by id".into(), ..ChartData::default() };
+        let look = element.kind.chart_look().unwrap_or_default();
+        assert!(rustgis_render::layout::chart_crowded(&crowded, &look, element.w, element.h).is_some(), "the box must crowd the data");
+        let refused = ChartData { too_many_values: true, ..crowded };
+        let said = chart_notices(&element, &refused, false);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0.starts_with("the chart is not drawn: "), "{said:?}");
+        assert!(chart_notices(&element, &refused, true).is_empty());
+    }
 }

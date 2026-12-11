@@ -534,6 +534,8 @@ struct StatsAhead {
     dataset: Dataset,
     target: Target,
     done: Result<Done, String>,
+    /// Keeps the rows counted in Undo's memory budget while the count holds them (#4191).
+    _retained: crate::undo_memory::ReadRows,
 }
 
 impl StatsAhead {
@@ -549,9 +551,10 @@ impl StatsAhead {
 pub(crate) fn stats_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let target = resolve(s, p).ok()?;
     let dataset = s.map().layer(target.id)?.dataset.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     Some(super::reads::ahead("Column Statistics", ahead_key(target.id), move || {
         let done = gather(&dataset, &target);
-        StatsAhead { dataset, target, done }
+        StatsAhead { dataset, target, done, _retained: retained }
     }))
 }
 

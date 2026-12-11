@@ -14,13 +14,57 @@ pub(super) fn is_chart_bars(n: &usize) -> bool {
     *n == CHART_BARS
 }
 
+/// The least memory a grouped chart's tally may take (#4191): the figure in the browser and where
+/// the computer's memory isn't known.
+pub(super) const TALLY_FLOOR: usize = 64 << 20;
+/// The most, however much memory the computer has.
+const TALLY_CEILING: usize = 1 << 30;
+/// What a distinct value of the group field holds besides its text: a tally (48 bytes), its bar (16),
+/// its colour (8), its name's slot (24) and its entries in the lookup tables, with their control bytes.
+pub(super) const PER_GROUP: usize = 192;
+/// What a distinct value of the stack field holds besides its text.
+pub(super) const PER_STACK_VALUE: usize = 96;
+/// What a key of a number or a yes/no holds in `by_value` (its key, its index and the table's control
+/// bytes): charged for each key, since values written alike (1 and 1.0000001) are one group but
+/// each is a key of its own.
+pub(super) const PER_KEY: usize = 48;
+/// What a pair of a group value and a stack value holds: a sum, a colour and two indexes in a B-tree.
+pub(super) const PER_CELL: usize = 64;
+
+/// The most bytes a grouped chart's tally of group values, stack values and their pairs may take
+/// before it is refused, with a way out (#4191): what [`rustgis_data::memory::planned`] leaves of the
+/// computer's memory now, from [`TALLY_FLOOR`] up to 1 GiB. Independent of the layer's size, so a
+/// chart of any layer is refused only for the number of distinct values it would hold.
+pub fn tally_limit() -> usize {
+    rustgis_data::memory::planned(TALLY_FLOOR, TALLY_CEILING, 1)
+}
+
+/// What a refusal for the tally says after who was refused, with the way out (#4191).
+pub const TOO_MANY_VALUES: &str =
+    "has more distinct values than this computer can tally now: group by a field with fewer values, or filter first";
+
+/// The bytes a grouped chart's tally holds: its distinct group values and stack values with their
+/// names and number keys, and `cells` pairs of them (a stacked chart's).
+pub(super) fn tally_bytes(groups: &ValueIndex, stacks: &ValueIndex, cells: usize) -> usize {
+    groups
+        .len
+        .saturating_mul(PER_GROUP)
+        .saturating_add(groups.text)
+        .saturating_add(groups.by_value.len().saturating_mul(PER_KEY))
+        .saturating_add(stacks.len.saturating_mul(PER_STACK_VALUE))
+        .saturating_add(stacks.text)
+        .saturating_add(stacks.by_value.len().saturating_mul(PER_KEY))
+        .saturating_add(cells.saturating_mul(PER_CELL))
+}
+
 /// The bars of a chart of a layer shown outside a layout, in the Infographics pane (#3678): one per
 /// value of the `group` field, its `statistic` of `field` over the rows `kept` marks (all of them
 /// without it), the largest first, cut to `bars` with the rest gathered in a last [`CHART_OTHER`]
 /// bar, so none is left out. As a layout's chart reads them ([`ElementKind::chart_data_of`]),
 /// without a definition query of its own (`kept` says which rows), colours or stacks: the same
 /// tallies, the same counts of what has no number or is past a number's range, and the same looks
-/// at Cancel. `None` when `ds` has no such field, or the read was cancelled.
+/// at Cancel. `None` when `ds` has no such field, or the read was cancelled. A group field with
+/// more distinct values than [`tally_limit`] holds gives no bars and [`ChartData::too_many_values`].
 pub fn grouped_bars(
     ds: &rustgis_data::Dataset,
     kept: Option<&[bool]>,
@@ -28,6 +72,19 @@ pub fn grouped_bars(
     field: &str,
     statistic: StatKind,
     bars: usize,
+) -> Option<ChartData> {
+    grouped_bars_within(ds, kept, group, field, statistic, bars, None)
+}
+
+/// [`grouped_bars`] with the tally held to `tally_cap` bytes instead of [`tally_limit`] (`None`).
+pub fn grouped_bars_within(
+    ds: &rustgis_data::Dataset,
+    kept: Option<&[bool]>,
+    group: &str,
+    field: &str,
+    statistic: StatKind,
+    bars: usize,
+    tally_cap: Option<usize>,
 ) -> Option<ChartData> {
     ElementKind::Chart {
         frame: 0,
@@ -55,7 +112,7 @@ pub fn grouped_bars(
         form: ChartForm::Bars,
         percent: false,
     }
-    .chart_data_with(ds, kept, None)
+    .chart_data_within(ds, kept, None, tally_cap)
 }
 
 /// How a chart orders its bars.
@@ -395,6 +452,9 @@ pub struct ChartData {
     /// Features with no number in its field (not a number, or not finite), left out; a count
     /// counts them.
     pub no_number: usize,
+    /// Its group or stack values, with their pairs, would take more memory than [`tally_limit`]
+    /// gives the tally (#4191): no bars were read, and `bars` is empty.
+    pub too_many_values: bool,
     /// Its title: the field, or the statistic of the field by the group.
     pub title: String,
     /// Coloured by classes, each bar's colour as its features have it on the map, in the order of
@@ -530,6 +590,8 @@ pub(super) struct ValueIndex {
     pub(super) by_value: std::collections::HashMap<GroupKey, usize>,
     pub(super) blank: Option<usize>,
     pub(super) len: usize,
+    /// The bytes of the names copied into `index` (the tally's meter, [`tally_bytes`]).
+    pub(super) text: usize,
 }
 
 impl ValueIndex {
@@ -562,6 +624,7 @@ impl ValueIndex {
             Some(t) => match self.index.get(t) {
                 Some(at) => return *at,
                 None => {
+                    self.text = self.text.saturating_add(t.len());
                     self.index.insert(t.to_string(), self.len);
                     self.len
                 }
