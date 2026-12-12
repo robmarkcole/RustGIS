@@ -299,6 +299,12 @@ jobs:
           name: flaky-programs
           path: flaky-programs.txt
           retention-days: 1
+      # A warning for each test that took 5 s or longer, so the slowest don't grow unnoticed: they
+      # set how long the tests take, and the merge queue waits for them. Both runs' reports, as the
+      # tests that need GDAL or DuckDB do their work only in the second (slow-tests.sh).
+      - name: Slow tests
+        if: ${{ !cancelled() && inputs.packages != 'none' && steps.build.outputs.shards == '[]' }}
+        run: .github/scripts/slow-tests.sh 5 target/nextest/ci/junit-first.xml target/nextest/ci/junit.xml
 
   # One slice of the tests `linux` built (`--partition slice`: round-robin over every test, so the
   # numbered parts of a long test land on different shards), then the same slice of the GDAL and
@@ -378,6 +384,12 @@ jobs:
           name: flaky-programs-shard${{ matrix.shard }}
           path: flaky-programs-shard${{ matrix.shard }}.txt
           retention-days: 1
+      # A warning for each test that took 5 s or longer, so the slowest don't grow unnoticed: they
+      # set how long the tests take, and the merge queue waits for them. Both runs' reports, as the
+      # tests that need GDAL or DuckDB do their work only in the second (slow-tests.sh).
+      - name: Slow tests
+        if: ${{ !cancelled() }}
+        run: .github/scripts/slow-tests.sh 5 target/nextest/ci/junit-first.xml target/nextest/ci/junit.xml
 
   # The release apps (nightly and `ci:full`), beside the Linux tests rather than ahead of the shards.
   linux-release:

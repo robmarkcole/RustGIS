@@ -9,7 +9,10 @@
 #   .github/scripts/gdal-duckdb-tests.sh <cargo nextest run arguments>
 set -euo pipefail
 
-rm -f target/nextest/ci/junit.xml
+# The first run's report is kept for slow-tests.sh; this run writes its own.
+if [ -f target/nextest/ci/junit.xml ]; then
+  mv target/nextest/ci/junit.xml target/nextest/ci/junit-first.xml
+fi
 if [ "${EVENT:-}" = pull_request ] || [ "${EVENT:-}" = merge_group ]; then
   filter="$(python3 "$(dirname "$0")/gdal-duckdb-filter.py")"
 else

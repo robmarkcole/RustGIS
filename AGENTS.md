@@ -168,6 +168,8 @@ the pull request which of these it reaches and why the rest don't apply:
 `cargo xtask test-hygiene` (also in CI) requires `// test-wait: reason` on timer waits in tests and
 `#[ignore = "reason"]` on ignored tests, and refuses an `assert_eq!` or `assert_ne!` (or `debug_assert_*`)
 whose two sides are the same tokens; prefer completion or progress signals, and a fixed expected value.
+CI's Linux tests warn of each test that takes 5 s or longer (`.github/scripts/slow-tests.sh`; the threshold
+is set in `test-rust.yml`).
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
 `Test (ubuntu-latest)` or its shards) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
