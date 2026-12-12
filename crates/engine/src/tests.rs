@@ -22687,6 +22687,7 @@ fn an_in_place_layers_failed_overview_is_read_again_when_its_wait_is_over() {
     assert!(rl.error.is_none() && rl.read_failure().is_none());
     assert!(sent.load(Ordering::Relaxed) > 0);
     assert_eq!(said(&s), 1, "{:?}", s.notices);
+    assert!(s.in_place_retried, "a view that draws a copy of the maps is told");
 }
 
 /// A cloud-optimised GeoTIFF added without waiting before its header is in (the browser, where

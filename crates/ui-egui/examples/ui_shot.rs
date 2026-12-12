@@ -265,9 +265,9 @@ fn main() {
             for _ in 0..4 {
                 harness.step();
             }
-            // A tilted map's exact frame is drawn off the UI thread: wait for it.
+            // A tilted map's exact frame and a layout's page are drawn off the UI thread: wait.
             let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while harness.state().map.drawing() && std::time::Instant::now() < end {
+            while (harness.state().map.drawing() || harness.state().page_drawing()) && std::time::Instant::now() < end {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 harness.step();
             }

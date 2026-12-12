@@ -24,6 +24,15 @@ impl PageMaps {
     pub fn maps_mut(&mut self) -> &mut [Map] {
         &mut self.maps
     }
+
+    /// Whether a layer's rows are read in place (a streamed vector source): drawing the copy
+    /// reads a window of rows of its own, which keeping the copy would hold besides the live
+    /// layer's. A raster read in place holds only an overview, which the copy shares through the
+    /// slot its read lands in. A hidden layer isn't read (and showing it moves the revision, which
+    /// retires a kept copy).
+    pub fn reads_in_place(&self) -> bool {
+        self.maps.iter().flat_map(|m| &m.layers).any(|l| l.visible && l.source.is_some())
+    }
 }
 
 impl Session {
@@ -40,6 +49,12 @@ impl Session {
             }
         }
         PageMaps { maps, made: (self.opened, self.revision), _retained: retained }
+    }
+
+    /// Whether `copy` was made of the project as it is now: it can be drawn on again, and what
+    /// it notes still lands.
+    pub fn page_maps_current(&self, copy: &PageMaps) -> bool {
+        copy.made == (self.opened, self.revision)
     }
 
     /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it,

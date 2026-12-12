@@ -1051,6 +1051,9 @@ pub struct Session {
     /// Desktop and browser sessions take the results as the map draws. Failed raster reads
     /// can retry through [`Session::read_in_place_again`].
     pub in_place_wait: bool,
+    /// [`Session::read_in_place_again`] has started a read since this was last cleared, from a
+    /// command or a frame: a copy of the maps made before doesn't have it.
+    pub in_place_retried: bool,
     /// Whether commands run on the desktop window's own thread, which draws nothing until each
     /// answers: a plugin command there is held to the usual two minutes, whatever longer
     /// `timeout` it declares. The command line, Python, scripts and tests run off any window.
@@ -1088,9 +1091,9 @@ pub struct Session {
     /// grids are asked for again when downloads are turned on ([`Session::want_grids_in_use`]),
     /// as the systems in use are.
     grid_pairs: Vec<(rustgis_data::raster::Crs, rustgis_data::raster::Crs)>,
-    /// The coordinate systems a background export used on its worker thread, as (definition,
-    /// label), for [`Session::say_grid_notes`].
-    pub(crate) crs_used_elsewhere: Vec<(String, String)>,
+    /// The coordinate systems a background export or a layout page used on its worker thread, as
+    /// (definition, label), for [`Session::say_grid_notes`].
+    pub crs_used_elsewhere: Vec<(String, String)>,
     /// The coordinate systems a background tool's run converted through on its worker thread,
     /// taken by the command that applies it (`gp.finish`, a script's run taken ahead), for
     /// [`Session::note_grid_conversions`] after it, as (definition, label).
@@ -1728,6 +1731,7 @@ impl Session {
             view_size: (1200.0, 720.0),
             style_view: None,
             in_place_wait: true,
+            in_place_retried: false,
             on_window_thread: false,
             notices: Vec::new(),
             loss_notices: Vec::new(),
@@ -3715,6 +3719,7 @@ impl Session {
                 }
             }
         }
+        self.in_place_retried |= started;
         started
     }
 
