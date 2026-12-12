@@ -135,6 +135,15 @@ impl LikePattern {
         };
         Self { kind }
     }
+
+    /// The pattern lowered, when it is ASCII: what a server compares a lowered text with.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ascii_lowered(&self) -> Option<&[u8]> {
+        match &self.kind {
+            CompiledLike::Ascii(p) => Some(p),
+            CompiledLike::Unicode(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1712,7 +1721,7 @@ fn same_text(x: &str, y: &str) -> bool {
 }
 
 /// A comparison of two values: unknown when either is null.
-fn compare(a: &Value, op: Op, b: &Value) -> Option<bool> {
+pub(crate) fn compare(a: &Value, op: Op, b: &Value) -> Option<bool> {
     if a.is_null() || b.is_null() {
         return None;
     }

@@ -514,6 +514,16 @@ their ids between views: the table's integer primary key, else the row's place i
 rows of a view or a partitioned table without a key are numbered as read, so theirs can change
 between views).
 
+A definition query ([expression](expressions.md)) on a layer read a view at a time is sent to the server with
+each view, for the part of it that means exactly the same there: comparisons of whole-number,
+decimal and text fields with a value, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL` and `LIKE`
+(text compared ignoring case, as the expression does, for values in ASCII). Only the rows
+matching what the server takes cross the network, and a sample of a crowded view is a sample of
+those. When it takes all of the query, they are the matches; the layer still checks a `LIKE`
+again, as the expression can answer a very long one differently. The rest of a query (functions,
+arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
+A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
+
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
 whatever the server's or database's time zone. Values a date field can't hold (`infinity`, a

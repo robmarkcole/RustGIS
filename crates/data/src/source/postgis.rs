@@ -13,7 +13,8 @@
 
 use super::client_pool::{Lease, Pool};
 use super::edits::{Conflict, Edits, Saved};
-use super::{Batch, Family, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
+use super::pg_where::{self, Kind, Where};
+use super::{Applied, Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
 use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use postgres::types::ToSql;
@@ -866,6 +867,7 @@ pub struct Editable {
 }
 
 /// One geometry column of a table (one family of it, for a column of mixed types), read live.
+#[derive(Clone)]
 pub struct PostgisSource {
     info: SourceInfo,
     conn: Arc<Conn>,
@@ -894,6 +896,12 @@ pub struct PostgisSource {
     /// RustGIS kept a table's own coordinates read it: what [`Self::save`] compares the rows of
     /// a layer held so with.
     lonlat_wkb: String,
+    /// How each field's column is compared on the server, for a definition query sent with a
+    /// read; `None` for one that can't be ([`pg_where`]).
+    columns: Vec<Option<pg_where::Column>>,
+    /// The part of the layer's definition query every read adds to its condition
+    /// ([`FeatureSource::narrowed`]).
+    pushed: Option<Arc<Where>>,
 }
 
 impl std::fmt::Debug for PostgisSource {
@@ -917,6 +925,24 @@ fn field_cast(ty: &str) -> Option<(FieldType, &'static str)> {
         "geometry" | "geography" | "raster" | "bytea" | "box2d" | "box3d" | "tsvector" => None,
         _ => Some((FieldType::Text, "text")),
     }
+}
+
+/// How a column of a PostgreSQL type read as `ft` is compared on the server: as the number or text
+/// it is read as. Integer and floating-point columns compare as they are (the server compares
+/// across their widths exactly), so an integer column's index serves; `numeric` and `oid` as their
+/// cast.
+///
+/// Text only on a server whose text is UTF-8 (`utf8`), for the letters it is lowered by.
+fn compared(name: &str, ty: &str, ft: FieldType, utf8: bool) -> Option<pg_where::Column> {
+    let (sql, kind) = match (ft, ty) {
+        (FieldType::Integer, "int2" | "int4" | "int8") => (ident(name), Kind::Int),
+        (FieldType::Integer, _) => (format!("{}::int8", ident(name)), Kind::Int),
+        (FieldType::Double, "float4" | "float8") => (ident(name), Kind::Float),
+        (FieldType::Double, _) => (format!("{}::float8", ident(name)), Kind::Float),
+        (FieldType::Text, _) if utf8 => (format!("{}::text", ident(name)), Kind::Text),
+        _ => return None,
+    };
+    Some(pg_where::Column { sql, kind })
 }
 
 impl PostgisSource {
@@ -978,7 +1004,8 @@ impl PostgisSource {
         let rel = format!("{}.{}", ident(&table.schema), ident(&table.name));
         let cols = conn.with(|c| {
             c.query(
-                "SELECT a.attname::text, t.typname::text, COALESCE(i.indisprimary, false), c.relkind::text \
+                "SELECT a.attname::text, t.typname::text, COALESCE(i.indisprimary, false), c.relkind::text, \
+                 current_setting('server_encoding') = 'UTF8' \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_type t ON t.oid = a.atttypid \
@@ -990,6 +1017,7 @@ impl PostgisSource {
         })?;
         let mut fields = Vec::new();
         let mut casts = Vec::new();
+        let mut columns = Vec::new();
         let mut pk = None;
         let mut relkind = String::new();
         for r in &cols {
@@ -998,6 +1026,7 @@ impl PostgisSource {
             else {
                 continue;
             };
+            let utf8 = r.try_get::<_, bool>(4).unwrap_or(false);
             relkind = kind;
             if is_pk && matches!(ty.as_str(), "int2" | "int4" | "int8") {
                 pk = Some(name.clone());
@@ -1007,6 +1036,7 @@ impl PostgisSource {
             }
             if let Some((ft, cast)) = field_cast(&ty) {
                 casts.push(format!("{}::{cast}", ident(&name)));
+                columns.push(compared(&name, &ty, ft, utf8));
                 fields.push(Field::new(name, ft));
             }
         }
@@ -1054,6 +1084,8 @@ impl PostgisSource {
             reproject,
             held,
             lonlat_wkb,
+            columns,
+            pushed: None,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -1299,6 +1331,41 @@ impl PostgisSource {
             }
         })?;
         Ok(row.and_then(|r| row_extent(&r)))
+    }
+
+    /// [`FeatureSource::narrowed`], as this type: a field is compared on the server only when it
+    /// is the source's field of that place, name and type.
+    fn narrowed_by(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<(PostgisSource, Applied)> {
+        let columns: Vec<Option<pg_where::Column>> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let same = self.info.fields.get(i).is_some_and(|g| g.name == f.name && g.ty == f.ty);
+                self.columns.get(i).filter(|_| same).cloned().flatten()
+            })
+            .collect();
+        let (w, applied) = pg_where::translate(query, &columns)?;
+        let mut source = self.clone();
+        source.pushed = Some(Arc::new(w));
+        Some((source, applied))
+    }
+
+    /// The `WHERE` condition of a read and its parameters: [`Self::filter`], in the box `native`
+    /// (in the column's coordinates) when given, and the part of the definition query this source
+    /// applies ([`FeatureSource::narrowed`]).
+    fn condition(&self, native: Option<Extent>) -> (String, Vec<Param>) {
+        let mut filter = self.filter(native.is_some());
+        let mut params: Vec<Param> =
+            native.map(|e| [e.min_x, e.min_y, e.max_x, e.max_y].map(|a| Box::new(a) as Param).into()).unwrap_or_default();
+        if let Some(w) = &self.pushed {
+            filter.push_str(&format!(" AND ({})", w.sql(params.len() + 1)));
+            params.extend(w.params.iter().map(|p| match p {
+                pg_where::Param::Int(i) => Box::new(*i) as Param,
+                pg_where::Param::Float(x) => Box::new(*x) as Param,
+                pg_where::Param::Text(t) => Box::new(t.clone()) as Param,
+            }));
+        }
+        (filter, params)
     }
 
     /// The `WHERE` condition: a geometry, of the family read, and with `in_extent`, in the extent
@@ -1745,6 +1812,13 @@ impl FeatureSource for PostgisSource {
         &self.info
     }
 
+    /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
+    /// condition.
+    fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
+        let (source, applied) = self.narrowed_by(query, fields)?;
+        Some(Narrowed { source: Box::new(source), applied })
+    }
+
     fn reads_own_box(&self) -> bool {
         true
     }
@@ -1769,9 +1843,8 @@ impl FeatureSource for PostgisSource {
         if limit == 0 {
             return Ok(out);
         }
-        let filter = self.filter(native.is_some());
-        let args: Vec<f64> = native.map(|e| vec![e.min_x, e.min_y, e.max_x, e.max_y]).unwrap_or_default();
-        let params: Vec<&(dyn ToSql + Sync)> = args.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        let (filter, params) = self.condition(native);
+        let params = refs(&params);
         let from = self.table.sql_from();
         // Counted first, so a sample keeps every `step`-th row, numbered on the server; both in
         // one snapshot, so the count is of the rows read.
@@ -1898,7 +1971,130 @@ mod tests {
             reproject: None,
             held: Crs::LonLat,
             lonlat_wkb: String::new(),
+            columns: Vec::new(),
+            pushed: None,
         }
+    }
+
+    /// A definition query narrows a read by the terms the server compares exactly, numbered after
+    /// the box's four parameters; a field the source doesn't hold at that place isn't compared.
+    #[test]
+    fn a_narrowed_read_adds_the_query_to_its_condition() {
+        let mut src = source("POINT");
+        src.info.fields = vec![Field::new("week", FieldType::Integer), Field::new("site", FieldType::Text)];
+        src.columns = vec![compared("week", "int4", FieldType::Integer, true), compared("site", "varchar", FieldType::Text, true)];
+        let ds = crate::Dataset::new("t", GeometryType::Point, src.info.fields.clone());
+        let query = crate::query::parse("week = 49 AND site = 'North' AND week + 1 > 2", &ds).unwrap();
+        let (narrowed_src, applied) = src.narrowed_by(&query, &ds.fields).unwrap();
+        assert_eq!(applied, Applied::Part);
+        let (sql, params) = narrowed_src.condition(Some(Extent::new(0.0, 0.0, 1.0, 1.0)));
+        assert!(sql.ends_with(" AND ((\"week\" = $5::int8) AND (translate(replace(\"site\"::text, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\" = $6::text))"), "{sql}");
+        assert_eq!(params.len(), 6);
+        let (sql, params) = narrowed_src.condition(None);
+        assert!(sql.contains("$1::int8") && sql.contains("$2::text") && params.len() == 2, "{sql}");
+        // Text isn't compared on a server whose text isn't UTF-8, nor a field of another name.
+        assert_eq!(compared("site", "text", FieldType::Text, false), None);
+        let renamed = [Field::new("wk", FieldType::Integer), Field::new("site", FieldType::Text)];
+        let query = crate::query::parse("wk = 49", &crate::Dataset::new("t", GeometryType::Point, renamed.to_vec())).unwrap();
+        assert!(src.narrowed(&query, &renamed).is_none());
+    }
+
+    /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
+    /// fewer, for each kind of term sent: nulls, NaN, letters that fold past ASCII, LIKE's
+    /// wildcards and a backslash. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_definition_query() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("rustgis_where_{}", std::process::id());
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, week int4, big int8, area numeric, depth float4, site varchar(40), code char(6), geom geometry(Point, 4326)); \
+             INSERT INTO {name} VALUES \
+             (1, 49, 9007199254740993, 1.5, 0.25, 'North', 'a', 'SRID=4326;POINT(1 1)'), \
+             (2, 49, NULL, 'NaN', 'NaN', 'NORTH', 'B', 'SRID=4326;POINT(2 2)'), \
+             (3, 50, -1, NULL, NULL, 'Mine \u{212A}ilo', NULL, 'SRID=4326;POINT(3 3)'), \
+             (4, NULL, 0, 2, 1e30, '\u{130}stanbul', 'c_d', 'SRID=4326;POINT(4 4)'), \
+             (5, 7, 5, -3.5, -2, 'MÜNCHEN', 'x\\y', 'SRID=4326;POINT(5 5)'), \
+             (6, 49, 6, 0, 0, 'mine kilo', '', 'SRID=4326;POINT(6 6)'), \
+             (7, 1, 7, 2.5, 3, NULL, 'CD', 'SRID=4326;POINT(7 7)'), \
+             (8, 2, 8, 'Infinity', '-Infinity', 'ſouth', 'abc', 'SRID=4326;POINT(8 8)');"
+        );
+        // Dropped however the test ends.
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1)));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let mut ds = crate::Dataset::new(name.clone(), src.info().geometry_type, src.info().fields.clone());
+        let whole = src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}"));
+        ds.features = whole.features.into();
+        for text in [
+            "week = 49",
+            "week <> 49",
+            "NOT (week = 49)",
+            "week IS NULL OR week > 7",
+            "week IN (49, NULL, 1)",
+            "week NOT IN (49, NULL)",
+            "week BETWEEN 2 AND 49",
+            "week NOT BETWEEN 2 AND 49",
+            "big = 9007199254740993",
+            "big < 5.0",
+            "area > 1",
+            "area >= 0",
+            "NOT (area > 1)",
+            "area <> 2",
+            "depth > 0.2",
+            "depth < 2",
+            "depth > -5",
+            "depth <= -5",
+            "area BETWEEN -1 AND 2",
+            "site = 'north'",
+            "site <> 'NORTH'",
+            "NOT (site = 'North')",
+            "site = 'mine kilo'",
+            "site LIKE 'mine k%'",
+            "site LIKE 'i%'",
+            "site LIKE '__stanbul'",
+            "site LIKE 'south'",
+            "site NOT LIKE '%n%'",
+            "site IN ('NORTH', 'south')",
+            "area IN (1e308)",
+            "depth NOT IN (-1e308, 3)",
+            "code LIKE 'c_d'",
+            "code LIKE 'x\\y'",
+            "code = ''",
+            "code IS NULL",
+            "site = 'north' AND week = 49 AND area IS NOT NULL",
+        ] {
+            let expr = crate::query::parse(text, &ds).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap_or_else(|| panic!("{text}: not sent"));
+            // A LIKE isn't counted as exact (the expression may give up on one).
+            let like = if text.contains("LIKE") { Applied::Rechecked } else { Applied::Exactly };
+            assert_eq!(applied, like, "{text}");
+            let read = narrowed.read(&Request::all()).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let mut server: Vec<u64> = read.features.iter().map(|f| f.id).collect();
+            server.sort_unstable();
+            let local: Vec<u64> = (0..ds.features.len())
+                .filter(|&r| crate::query::eval(&expr, &ds, r))
+                .filter_map(|r| ds.features.row(r).map(|f| f.id()))
+                .collect();
+            assert_eq!(server, local, "{text}");
+            assert_eq!(read.matched, local.len() as u64, "{text}");
+        }
+        // A part sent: the server keeps the rows of the terms it can compare.
+        let expr = crate::query::parse("week = 49 AND upper(site) = 'NORTH'", &ds).unwrap();
+        let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap();
+        assert_eq!(applied, Applied::Part);
+        assert_eq!(narrowed.read(&Request::all()).unwrap().matched, 3);
     }
 
     #[test]

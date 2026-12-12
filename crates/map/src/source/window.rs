@@ -1,7 +1,7 @@
 //! A view is decoded and projected on the source worker. The UI installs Arc-backed caches.
 use rustgis_data::query::Expr;
 use rustgis_data::raster::Crs;
-use rustgis_data::source::{Batch, FeatureSource, Request, WindowRowOrder, memory};
+use rustgis_data::source::{Applied, Batch, FeatureSource, Request, WindowRowOrder, memory};
 use rustgis_data::{DataError, Dataset, Field, Geometry, Result};
 use rustgis_geom::Extent;
 use std::sync::Arc;
@@ -20,6 +20,9 @@ pub(crate) struct Cache {
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
+    /// How much of the definition query the source applied as it read, when it applied some (its
+    /// `matched` counts the rows it kept).
+    pub narrowed: Option<Applied>,
     /// Whether this retained read was verified to hold the complete source.
     pub whole: bool,
     /// Whole-layer positions established for this window's definition query.
@@ -105,6 +108,15 @@ pub(super) fn read_mode(
     // A query that doesn't parse draws every feature, so the view is read as without one.
     let Some(query) = query else { return read(source) };
     let Some((scratch, expr)) = parsed_query(source, query) else { return read(source) };
+    let row_number = rustgis_data::query::reads_row_number(&query.text);
+    // A source that applies the query as it reads (a database, in its own query) reads only the
+    // rows it keeps, so a sample is of them. The layer still filters what it reads by the whole
+    // query, which rows that already match pass.
+    let narrowed = if row_number { None } else { source.narrowed(&expr, &query.fields) };
+    let (source, applied) = match &narrowed {
+        Some(n) => (n.source.as_ref(), Some(n.applied)),
+        None => (source, None),
+    };
     // A view read whole is filtered exactly by the layer. A sampled one would leave matches out
     // (#1456): the source is walked instead, keeping up to the view's limit of the matches.
     // Half the budget holds them; their projection and display levels take the rest.
@@ -112,7 +124,13 @@ pub(super) fn read_mode(
     if full {
         check_areas(&expr, &scratch, &first.0.features, &source.info().name, first.0.complete)?;
     }
-    if rustgis_data::query::reads_row_number(&query.text) {
+    // Every row read matches, and the read's count is of matches.
+    first.1.narrowed = applied;
+    if applied == Some(Applied::Exactly) {
+        first.1.filtered = true;
+        return Ok(first);
+    }
+    if row_number {
         // Known positions for a sample do not prove that the query's matches survived thinning.
         first.1.row_order = first.0.complete.then(|| source.window_row_order(&first.0)).flatten();
         first.1.row_order_refused = !first.0.complete || (first.1.row_order.is_none() && !first.0.features.is_empty());
@@ -130,6 +148,16 @@ pub(super) fn read_mode(
         cache.areas = areas;
     }
     Ok((batch, cache))
+}
+
+/// How much of `query` `source` applies as it reads, `None` for none of it:
+/// [`FeatureSource::narrowed`]. Reads nothing.
+pub(super) fn narrows(source: &dyn FeatureSource, query: &Query) -> Option<Applied> {
+    if rustgis_data::query::reads_row_number(&query.text) {
+        return None;
+    }
+    let (_, expr) = parsed_query(source, query)?;
+    source.narrowed(&expr, &query.fields).map(|n| n.applied)
 }
 
 /// What a sampled view of `source` is walked with, keeping the matches: the parsed `query` and a
@@ -255,6 +283,7 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
         projected: Arc::new(projected.unwrap_or_default()),
         key: projection.code(),
         filtered: false,
+        narrowed: None,
         whole: false,
         row_order: None,
         row_order_refused: false,
@@ -427,6 +456,7 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             mean_bytes,
             projected_bytes,
             filtered: false,
+            narrowed: None,
             whole: false,
             row_order: None,
             row_order_refused: false,
@@ -478,6 +508,78 @@ mod tests {
         assert!(!opaque.visits_chunks());
         let error = read_mode(&opaque, &req, usize::MAX, &crate::Projection::WebMercator, 0, true, None, Some(&query)).err().unwrap();
         assert!(error.to_string().contains("2 ring(s) in 2 feature(s)"), "{error}");
+    }
+
+    /// A source read whole, and narrowed to the rows of week 1 as a database narrows its query
+    /// ([`FeatureSource::narrowed`]), applying `applied` of it.
+    struct Narrowing {
+        whole: Box<dyn FeatureSource>,
+        applied: Applied,
+    }
+
+    fn points(keep: impl Fn(i64) -> bool) -> Box<dyn FeatureSource> {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in (0..400).filter(|i| keep(i % 4)) {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64 * 0.01, 0.0))), vec![Value::Int(i % 4)]);
+        }
+        let (bytes, _) = rustgis_data::io::write_bytes(&ds, "fgb").unwrap();
+        rustgis_data::source::open_bytes("weeks.fgb", bytes, None).unwrap()
+    }
+
+    /// A source that can't be walked, as a database's.
+    struct Unwalked(Box<dyn FeatureSource>);
+    impl FeatureSource for Unwalked {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> Result<Batch> {
+            self.0.read(req)
+        }
+    }
+
+    impl FeatureSource for Narrowing {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.whole.info()
+        }
+        fn read(&self, req: &Request) -> Result<Batch> {
+            self.whole.read(req)
+        }
+        fn narrowed(&self, _: &Expr, _: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+            Some(rustgis_data::source::Narrowed { source: Box::new(Unwalked(points(|w| w == 1))), applied: self.applied })
+        }
+    }
+
+    /// A view of a source that applies the query as it reads is a sample of the matches, counted,
+    /// where one that can't is a sample of every row (which the layer then filters).
+    #[test]
+    fn a_source_that_applies_the_query_reads_only_its_matches() {
+        let query = Query { text: "week = 1".into(), fields: vec![Field::new("week", FieldType::Integer)], env: Default::default() };
+        let req = Request { extent: None, limit: 50, own: None };
+        let read = |source: &dyn FeatureSource| {
+            read_mode(source, &req, usize::MAX, &crate::Projection::WebMercator, 0, true, None, Some(&query)).unwrap()
+        };
+        let weeks = |b: &Batch| b.features.iter().map(|f| f.attrs.first().cloned()).collect::<Vec<_>>();
+        let (batch, cache) = read(&Narrowing { whole: points(|_| true), applied: Applied::Exactly });
+        assert_eq!((batch.features.len(), batch.matched, batch.complete, cache.filtered), (50, 100, false, true));
+        assert!(weeks(&batch).iter().all(|w| *w == Some(Value::Int(1))));
+        assert_eq!(narrows(&Narrowing { whole: points(|_| true), applied: Applied::Exactly }, &query), Some(Applied::Exactly));
+        // Part of the query applied: the rows still need the whole of it, so the read isn't
+        // taken as its matches.
+        let (batch, cache) = read(&Narrowing { whole: points(|_| true), applied: Applied::Part });
+        assert_eq!((batch.matched, cache.filtered, cache.narrowed), (100, false, Some(Applied::Part)));
+        assert_eq!(narrows(&Narrowing { whole: points(|_| true), applied: Applied::Part }, &query), Some(Applied::Part));
+        // Every term applied, one the layer may answer otherwise: still checked by the layer.
+        let (batch, cache) = read(&Narrowing { whole: points(|_| true), applied: Applied::Rechecked });
+        assert_eq!((batch.matched, cache.filtered, cache.narrowed), (100, false, Some(Applied::Rechecked)));
+        // Not narrowed: a sample of every row.
+        let unwalked = Unwalked(points(|_| true));
+        let (batch, cache) = read(&unwalked);
+        assert_eq!((batch.matched, cache.filtered, cache.narrowed), (400, false, None));
+        assert!(weeks(&batch).iter().any(|w| *w != Some(Value::Int(1))));
+        assert_eq!(narrows(&unwalked, &query), None);
+        // A row number reads the whole layer's order: never narrowed.
+        let numbered = Query { text: "week = 1 AND @row_number > 0".into(), ..query.clone() };
+        assert_eq!(narrows(&Narrowing { whole: points(|_| true), applied: Applied::Exactly }, &numbered), None);
     }
 
     fn source() -> Box<dyn FeatureSource> {
