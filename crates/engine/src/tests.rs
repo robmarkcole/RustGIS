@@ -363,6 +363,25 @@ fn cancelling_the_first_world_sample_keeps_the_cached_layers() {
     }
 }
 
+/// The default view's sample is built once and copied: two samples share their rows until one
+/// changes, a change to one leaves the next as built, and each has its own map and layer identities.
+#[test]
+fn world_samples_are_copies_of_the_one_built() {
+    let cities = |p: &Project| p.maps.first().and_then(|m| m.layer_by_name("Cities")).map(|l| l.dataset.features.clone()).unwrap();
+    let mut first = sample::world_project();
+    let second = sample::world_project();
+    assert!(cities(&first).shares(&cities(&second)), "the sample was built again");
+    let (a, b) = (first.maps.first().unwrap(), second.maps.first().unwrap());
+    assert_ne!(a.instance_id(), b.instance_id());
+    assert!(a.layers.iter().zip(&b.layers).all(|(x, y)| x.instance_id() != y.instance_id()));
+    let built = cities(&second).value(0, 0).clone();
+    let changed = rustgis_data::Value::Text("changed".into());
+    let layer = first.maps.first_mut().and_then(|m| m.layers.iter_mut().find(|l| l.name == "Cities")).unwrap();
+    assert!(layer.dataset.features.set_value(0, 0, changed.clone()).is_some());
+    assert_eq!(*cities(&first).value(0, 0), changed);
+    assert_eq!(*cities(&sample::world_project()).value(0, 0), built);
+}
+
 #[test]
 fn a_failed_worldview_download_doesnt_name_the_worldview_twice() {
     use sample::{Detail, View, Worldview};
