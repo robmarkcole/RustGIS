@@ -402,6 +402,7 @@ fn file_geodatabase_names() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+#[expect(deprecated, reason = "the MySQL client builds with the process-wide provider, which is what this checks")]
 fn tls_provider_builds_client_config() {
     tls_provider();
     let _ = rustls::ClientConfig::builder();

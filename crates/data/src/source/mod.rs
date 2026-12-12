@@ -2236,6 +2236,11 @@ pub(crate) struct Fitted {
 /// into rustls, and with two providers built in rustls picks neither by itself (the MySQL
 /// client's `ClientConfig::builder()` would panic).
 #[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; moving every \
+              client to aws-lc-rs is a separate change"
+)]
 pub(crate) fn tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

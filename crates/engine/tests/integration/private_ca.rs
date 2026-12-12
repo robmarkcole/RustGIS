@@ -278,6 +278,7 @@ struct Server {
 }
 
 impl Server {
+    #[expect(deprecated, reason = "the test server uses ring, as the clients under test do")]
     fn new(root: &Path) -> Self {
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(std::fs::read(root.join("server-key.der")).unwrap()));
         let certs = vec![CertificateDer::from(std::fs::read(root.join("server.der")).unwrap())];
