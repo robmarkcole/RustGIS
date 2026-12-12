@@ -142,8 +142,18 @@ the table's name beside it (`input_name`). The **XY Table To Point** tool
 ([Geoprocessing](analysis.md), and a table's right-click menu) makes points of a table already in
 the project, from two fields of coordinates and their coordinate system. The points keep the table's
 numbers, held in that system, which exports use by default; a row whose numbers have no place in
-longitude/latitude gets no point. In a text field a single comma is the decimal separator
-(`1,234` is 1.234); thousands separators are not read.
+longitude/latitude gets no point. In a coordinate field of text, XY Table To Point reads a single
+comma as the decimal separator (`1,234` is 1.234) and never reads thousands separators; that is
+separate from how a delimited-text file's columns are read, below.
+
+**Numbers written with thousands separators.** A delimited-text column whose values are all
+plain numbers or grouped numbers (`"12,345"`, `"1,234,567.5"`, or `"1.234.567,5"` with `.` as the
+group mark) is read as a numeric field when the whole column fits one convention and at least one
+value only that convention allows (two or more groups, or both marks). A notice says so:
+`'affected': read as numbers, ',' taken as thousands separator (3 values)`. A column of
+single groups only (`1,234` and `5,678`: 1234 or 1.234) stays text, and so does a column that mixes
+grouped numbers with other text; the notice says why. Columns with no grouped-looking value are
+read as before, without a notice.
 
 **Use a polygon's published interior point.** To place TIGER interior points, run **XY Table
 To Point** with the polygon layer as **Input Table**. Set **X Field** to `INTPTLON` and **Y Field**
