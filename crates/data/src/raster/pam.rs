@@ -424,7 +424,7 @@ impl Snapshot {
     /// what it read. Later reads which must pair with those pixels require a verified revision.
     pub fn capture(path: &Path) -> Result<Self, String> {
         let revision = Revision::of(path).map_err(|error| format!("the .aux.xml sidecar revision could not be verified ({error})"));
-        let (parsed, selected) = read_with_path(path);
+        let (parsed, selected) = read_with_path(path)?;
         if let Ok(revision) = &revision {
             revision.check(path)?;
         }
@@ -530,24 +530,41 @@ impl Revision {
 /// looked at, too large, not text, not GDAL's), it names nothing and says why ([`Pam::losing`]):
 /// each one's reason, named, when both are there; when the first doesn't and the other does, the
 /// other is read and says the first was left out.
-pub fn read(path: &Path) -> Option<Pam> {
-    read_with_path(path).0
+/// One the run's guard refuses stops the read: that is the error ([`crate::open_guard::check`]).
+pub fn read(path: &Path) -> Result<Option<Pam>, String> {
+    Ok(read_with_path(path)?.0)
 }
 
-/// Also records which sidecar successfully parsed, if any.
-fn read_with_path(path: &Path) -> (Option<Pam>, Option<PathBuf>) {
-    first_parsed(Candidate::ORDER.into_iter().filter_map(|candidate| {
+/// Also records which sidecar successfully parsed, if any. A sidecar the run's guard refuses is
+/// the error, not one that can't be read, even after one that parses.
+fn read_with_path(path: &Path) -> Result<(Option<Pam>, Option<PathBuf>), String> {
+    // Each one there is checked first: a sidecar that parses, tried before it, doesn't hide one the
+    // guard refuses (#4005).
+    for p in Candidate::ORDER.map(|candidate| candidate.path(path)) {
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            crate::open_guard::check(&p).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut refused = None;
+    let read = first_parsed(Candidate::ORDER.into_iter().filter_map(|candidate| {
         let p = candidate.path(path);
         let read = match std::fs::metadata(&p) {
             // No sidecar by that name (or none can be, the name being too long).
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename) => return None,
             Err(e) => Err(format!("it can't be read ({e})")),
             Ok(meta) if !meta.is_file() => return None,
-            Ok(meta) => read_candidate(&p, meta.len()),
+            Ok(meta) => match crate::open_guard::check(&p) {
+                Ok(()) => read_candidate(&p, meta.len()),
+                Err(e) => {
+                    refused.get_or_insert(e.to_string());
+                    return None;
+                }
+            },
         };
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Some((p, name, read))
-    }))
+    }));
+    refused.map_or(Ok(read), Err)
 }
 
 /// The first of `candidates`, in order, that parsed (each with what names it, its name as a notice
@@ -633,7 +650,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
     let root = doc.root_element();
     if root.tag_name().name() != "PAMDataset" {
         let name = root.tag_name().name().chars().take(40).collect::<String>();
-        return Err(format!("it is a <{name}> document, not GDAL's <PAMDataset>"));
+        return Err(format!("it is a {name} document, not GDAL's PAMDataset"));
     }
     let mut pam = Pam::default();
     let mut systems = root.children().filter(|n| n.has_tag_name("SRS"));
@@ -838,7 +855,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
         let tag = tag.chars().take(40).collect::<String>();
         pam.lost.push(Note::loss(
             LossCode::DroppedValue,
-            format!("{unsupported_band_records} unsupported PAM band record(s) left out, starting with <{tag}> on band {band}"),
+            format!("{unsupported_band_records} unsupported PAM band record(s) left out, starting with {tag} on band {band}"),
         ));
     }
     if odd_bands > 0 {
@@ -1103,7 +1120,7 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
     if root.tag_name().name() != "GDALMetadata" {
         let name = root.tag_name().name().chars().take(40).collect::<String>();
         return Some(Pam::losing(format!(
-            "it is a <{name}> document, not GDAL's <GDALMetadata>: band and class names and wavelengths are left out"
+            "it is a {name} document, not GDAL's GDALMetadata: band and class names and wavelengths are left out"
         )));
     }
     let mut pam = Pam::default();
@@ -1960,13 +1977,45 @@ mod tests {
         );
     }
 
+    /// The redactor reads `<name>` as the start of a body and cuts the notice there (#4220): a
+    /// notice names an element without brackets, and reaches the user whole.
+    #[test]
+    fn a_sidecar_notice_that_names_an_element_survives_redaction() {
+        use crate::diagnostics::redact;
+        let histograms = "<PAMDataset><PAMRasterBand band=\"1\"><Histograms><HistItem><HistMin>-0.5</HistMin><HistMax>255.5</HistMax>\
+            <BucketCount>256</BucketCount></HistItem></Histograms></PAMRasterBand></PAMDataset>";
+        let pam = parse(histograms).unwrap();
+        let said = "1 unsupported PAM band record(s) left out, starting with Histograms on band 1";
+        assert!(pam.lost.iter().any(|l| l.text == said && l.loss == Some(crate::loss::LossCode::DroppedValue)), "{:?}", pam.lost);
+        for note in &pam.lost {
+            assert_eq!(redact(&note.text), note.text.as_str());
+        }
+        let other = parse("<Metadata><Item>x</Item></Metadata>").unwrap();
+        assert_eq!(other.lost.len(), 1, "{other:?}");
+        assert!(other.lost[0].contains("it is a Metadata document, not GDAL's PAMDataset"), "{:?}", other.lost);
+        assert_eq!(redact(other.lost[0].as_str()), other.lost[0].as_str());
+        let tag = parse_gdal_metadata("<Metadata/>").unwrap();
+        let said = "it is a Metadata document, not GDAL's GDALMetadata: band and class names and wavelengths are left out";
+        assert!(tag.lost[0].contains(said), "{:?}", tag.lost);
+        assert_eq!(redact(tag.lost[0].as_str()), tag.lost[0].as_str());
+        // A clean sidecar says none of it.
+        let clean = parse("<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>").unwrap();
+        assert!(clean.lost.iter().all(|l| !l.contains("unsupported PAM")), "{:?}", clean.lost);
+        // A hostile name is cut, and never leaves a bracket or panics.
+        for name in ["a".repeat(100), "Password".to_string(), "token".to_string()] {
+            let pam = parse(&format!("<{name}/>")).unwrap();
+            let shown = redact(pam.lost[0].as_str());
+            assert!(!shown.contains('<') && !shown.contains(&"a".repeat(41)), "{shown}");
+        }
+    }
+
     #[test]
     fn junk_is_not_a_sidecar() {
         // Each names nothing, and says why.
         for (text, said) in [
             ("", "doesn't read as XML"),
             ("not xml", "doesn't read as XML"),
-            ("<GDALMetadata/>", "it is a <GDALMetadata> document, not GDAL's <PAMDataset>"),
+            ("<GDALMetadata/>", "it is a GDALMetadata document, not GDAL's PAMDataset"),
             ("<PAMDataset><PAMRasterBand band=\"x\"/>", "doesn't read as XML"),
             ("<!DOCTYPE x><PAMDataset/>", "doesn't read as XML"),
         ] {
@@ -1986,10 +2035,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustgis-pam-junk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tif = dir.join("x.tif");
-        assert_eq!(read(&tif), None, "no sidecar, nothing said");
+        assert_eq!(read(&tif), Ok(None), "no sidecar, nothing said");
         // Not text: said.
         std::fs::write(dir.join("x.tif.aux.xml"), [0xff, 0xfe, 0x00]).unwrap();
-        let junk = read(&tif).unwrap();
+        let junk = read(&tif).unwrap().unwrap();
         assert!(junk.bands.is_empty() && junk.lost[0].starts_with("it isn't UTF-8 text"), "{junk:?}");
         assert_eq!(junk.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         // The other name, when it parses, is read instead, and says the first was left out.
@@ -1998,7 +2047,7 @@ mod tests {
             r#"<PAMDataset><PAMRasterBand band="1"><Description>NIR</Description></PAMRasterBand></PAMDataset>"#,
         )
         .unwrap();
-        let other = read(&tif).unwrap();
+        let other = read(&tif).unwrap().unwrap();
         assert_eq!(other.band(1).unwrap().description.as_deref(), Some("NIR"), "{other:?}");
         assert!(
             other.lost.len() == 1
@@ -2008,7 +2057,7 @@ mod tests {
         );
         // Neither reads: both are named, each with its reason.
         std::fs::write(dir.join("x.aux.xml"), "not xml").unwrap();
-        let both = read(&tif).unwrap();
+        let both = read(&tif).unwrap().unwrap();
         assert!(
             both.bands.is_empty()
                 && both.lost.len() == 1
@@ -2019,9 +2068,9 @@ mod tests {
         );
         // A sidecar that parses first says nothing of the other.
         std::fs::write(dir.join("x.tif.aux.xml"), "<PAMDataset/>").unwrap();
-        assert!(read(&tif).unwrap().lost.is_empty());
+        assert!(read(&tif).unwrap().unwrap().lost.is_empty());
         std::fs::File::create(dir.join("x.tif.aux.xml")).unwrap().set_len(MAX_BYTES + 1).unwrap();
-        let oversized = read(&tif).unwrap();
+        let oversized = read(&tif).unwrap().unwrap();
         assert!(oversized.lost[0].contains("over 16 MiB"));
         assert_eq!(oversized.lost[0].loss, Some(crate::loss::LossCode::DroppedValue));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2077,7 +2126,7 @@ mod tests {
         for (text, said) in [
             ("not xml", "doesn't read as XML"),
             ("<GDALMetadata><Item>", "doesn't read as XML"),
-            ("<PAMDataset/>", "a <PAMDataset> document"),
+            ("<PAMDataset/>", "a PAMDataset document"),
         ] {
             let pam = parse_gdal_metadata(text).unwrap();
             assert!(pam.bands.is_empty() && pam.lost.len() == 1 && pam.lost[0].contains(said), "{text}: {pam:?}");

@@ -188,6 +188,7 @@ pub(super) fn add_panels(
                     extent_of: None,
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    extent_fill: None,
                     more_extents: Vec::new(),
                     extent_numbers: false,
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -196,7 +197,7 @@ pub(super) fn add_panels(
                     pitch: 0.0,
                 },
             );
-            ExtentIndicator { of, color: rustgis_map::layout::INDICATOR_COLOR, width: rustgis_map::layout::INDICATOR_WIDTH }
+            ExtentIndicator { of, color: rustgis_map::layout::INDICATOR_COLOR, width: rustgis_map::layout::INDICATOR_WIDTH, fill: None }
         })
         .collect();
     let pt = 10.0 * text_k;

@@ -48,6 +48,14 @@ A date-time was written to a date field, which keeps only the day, so the time o
 
 **What to do:** Write to a date-time field to keep the time of day.
 
+### `dropped.view-extent` { #dropped.view-extent }
+
+An exported frame shows only the middle of the map view, because fitting the whole view into it would zoom the map out past its farthest zoom.
+
+**Where you see it:** an animation exported as frames (`animation.export`) smaller than the map view, with keyframes near the map's farthest zoom. The notice gives how much of the view's width and height the frames hold.
+
+**What to do:** Set the keyframes at a closer scale, or export larger frames (up to 1920 × 1080).
+
 ### `dropped.column` { #dropped.column }
 
 A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.
@@ -198,7 +206,7 @@ A picture's EXIF held a GPS position that was not used: the picture was read as 
 
 RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries.
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
@@ -325,11 +333,11 @@ Something that refers to an item that isn't there, such as a layout element or m
 
 ### `dropped.symbol-layers` { #dropped.symbol-layers }
 
-Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones.
+Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline.
 
 **Where you see it:** importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`).
 
-**What to do:** Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it.
+**What to do:** Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it; for outlines, keep one per fill symbol, or draw the others as a line layer of the polygons' outlines.
 
 ### `dropped.preset-setting` { #dropped.preset-setting }
 
@@ -521,11 +529,11 @@ Some points of a clustered or displaced layer were drawn alone at their own plac
 
 ### `approximated.levels` { #approximated.levels }
 
-Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, levels of polygon fills not kept, a lone marker drawn at level 0), so where features overlap, one feature's lower marks may cover another's upper ones.
+Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, a symbol's polygon outlines at different levels drawn as its last one, at its level, the ones under it left out, outlines at different levels among a renderer's classes drawn at one, a lone marker drawn at level 0, a saved fill or outline level that isn't a whole number from 0 to 255 read as the nearest one, or as none: a fill at its place in the stack, an outline with its feature's top fill), so where features overlap, one feature's lower marks, strokes or fills may cover another's upper ones.
 
-**Where you see it:** drawing a map or exporting it with **Draw strokes in levels** or **Draw marks in levels** on (`layer.strokeLevels`), for a layer read in place from its file, displaced points with marks, or more features than memory lets wait; and importing a QGIS project or style with symbol levels (`.qgs`, `.qgz`, `.qml`).
+**Where you see it:** drawing a map or exporting it with **Draw strokes in levels**, **Draw marks in levels** or **Draw fills in levels** on (`layer.strokeLevels`), for a layer read in place from its file, displaced points with marks, or more features than memory lets wait; and importing a QGIS project or style with symbol levels (`.qgs`, `.qgz`, `.qml`).
 
-**What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest.
+**What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines.
 
 ### `approximated.nodata-gap` { #approximated.nodata-gap }
 
@@ -542,6 +550,22 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 **Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
 **What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
+
+### `approximated.sight-line` { #approximated.sight-line }
+
+A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.
+
+**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured). The notice gives the spacing, or how many points were read.
+
+**What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
+
+### `approximated.staging-scale` { #approximated.staging-scale }
+
+A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.
+
+**Where you see it:** a run of a [GeoLibre tool](analysis.md#geolibre-tools) with vector layers from the map and no raster input, whose data reach far enough from the zone's meridian that lengths there come out more than 0.5% too large (about 6° from it at the equator, farther at higher latitudes). The notice names the zone, how far the data reach, and by how much at most lengths and areas come out too large. RustGIS can't tell which tools measure, so every such run says it.
+
+**What to do:** Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`).
 
 ### `approximated.style` { #approximated.style }
 

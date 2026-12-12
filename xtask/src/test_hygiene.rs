@@ -573,11 +573,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // CI runs the workspace tests even when it doesn't invoke `cargo xtask ci`.
-    #[test]
-    fn repository_tests_follow_the_guardrails() {
-        if let Err(error) = run(&crate::root()) {
-            panic!("{error}");
-        }
-    }
+    // The repository itself is checked by `cargo xtask test-hygiene` in CI's Preflight job, on
+    // every run, and by `cargo xtask ci`: not again as a test, which took as long.
 }

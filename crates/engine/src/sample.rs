@@ -12,17 +12,31 @@ pub use rustgis_render::sample_data::{
 
 /// The worldview this system calls for: `RUSTGIS_WORLDVIEW` (a worldview's code, such as `ind`)
 /// when set, else China when the system's time zone or first locale is mainland China's. Nothing
-/// is looked up over the network. Test builds of the engine don't look at the system.
+/// is looked up over the network. The engine's unit tests don't look at the system; its
+/// integration tests turn that off with [`detect_worldview`].
 pub fn system_worldview() -> Worldview {
     if let Some(w) = std::env::var("RUSTGIS_WORLDVIEW").ok().and_then(|v| Worldview::from_code(&v)) {
         return w;
     }
-    if cfg!(test) {
+    if !DETECT.load(std::sync::atomic::Ordering::Relaxed) {
         return Worldview::DEFAULT;
     }
     let tz = iana_time_zone::get_timezone().ok();
     let locales: Vec<String> = sys_locale::get_locales().take(4).collect();
     Worldview::detect(tz.as_deref(), locales.iter().map(String::as_str))
+}
+
+/// Whether [`system_worldview`] looks at the system's time zone and locales: not in the engine's
+/// unit tests, whose sample must not depend on the computer they run on. Integration tests link
+/// the library as it ships, with this on, and turn it off with [`detect_worldview`].
+static DETECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
+
+/// Turns looking at the system's time zone and locales for the worldview on or off. For the
+/// engine's integration tests, which call it before their first session: off, they get the
+/// default worldview unless `RUSTGIS_WORLDVIEW` names another, which always comes first.
+#[doc(hidden)]
+pub fn detect_worldview(on: bool) {
+    DETECT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The worldview a preference asks for: a worldview's code, or the system's for `auto` (or
@@ -52,7 +66,9 @@ pub fn apply_view(pref: &str, detail: &str) -> View {
 /// engine's own tests, which mustn't touch the computer's cache).
 static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
 
-/// Turns keeping downloaded worldviews in the cache folder on or off (off for tests).
+/// Turns keeping downloaded worldviews in the cache folder on or off: off for the engine's
+/// integration tests, which mustn't touch the computer's cache.
+#[doc(hidden)]
 pub fn keep_downloads(on: bool) {
     KEEP.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -238,8 +254,10 @@ pub fn world_project() -> Project {
     // the built project avoids re-parsing the four Natural Earth GeoJSON files and recomputing
     // Jenks breaks on every sample open and test. Renew live map and layer instance ids on each
     // copy so a fresh sample session never shares identities with an earlier one.
-    let text = countries();
-    if view() == View::DEFAULT && std::ptr::eq(text, COUNTRIES) {
+    // The view is read once and decides: the default view's countries are `COUNTRIES`, built in.
+    // (Not the text's address: each crate that uses the constant has its own copy of it.)
+    let shown = view();
+    if shown == View::DEFAULT {
         static DEFAULT_WORLD: std::sync::OnceLock<Project> = std::sync::OnceLock::new();
         let mut p = DEFAULT_WORLD
             .get_or_init(|| {
@@ -256,7 +274,9 @@ pub fn world_project() -> Project {
         }
         return p;
     }
-    build_world_project(text)
+    // `view` gives a view only once its countries are at hand, so `text` has them; the fallback
+    // is what `countries` takes too.
+    build_world_project(text(shown).unwrap_or(COUNTRIES))
 }
 
 fn build_world_project(countries_text: &str) -> Project {

@@ -126,7 +126,8 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
     remote::testing::handle(&format!("https://{host}/"), move |url| {
         a.count.fetch_add(1, Ordering::Relaxed);
         a.urls.lock().unwrap().push(url.to_string());
-        let value = |k: &str| crate::ogc::query_value(url, k).map(crate::address::percent_decode);
+        // A blank parameter is none to the service too.
+        let value = |k: &str| crate::ogc::given(url, k).map(crate::address::percent_decode);
         if !url.contains("/query") {
             return Some(match description {
                 Some(d) => d.as_bytes().to_vec(),
@@ -333,6 +334,11 @@ fn layers_that_cant_be_read_a_view_at_a_time_are_refused_to_be_downloaded() {
         let e = open_blocking(&format!("{query}{extra}")).unwrap_err();
         assert!(e.to_string().contains(NOT_LIVE), "{extra}: {e}");
     }
+    // The query form's blank parameters ask for nothing (#4307).
+    let blank = "&resultOffset=&resultRecordCount=&objectIds=&geometry=&maxAllowableOffset=&quantizationParameters=&returnIdsOnly=false&returnCountOnly=false&returnExtentOnly=false";
+    assert!(open_blocking(&format!("{query}{blank}")).is_ok());
+    // A switch turned on still asks for another answer.
+    assert!(open_blocking(&format!("{query}&returnIdsOnly=true")).is_err());
 }
 
 #[test]

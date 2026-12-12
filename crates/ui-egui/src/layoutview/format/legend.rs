@@ -244,8 +244,9 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         }
         ui.end_row();
     }
-    // Its names' and labels' points; the title, rows and swatches follow (#2581).
-    if let Some(pt) = text_size_row(ui, tl!("Text size"), drag_key("textSize"), *text_size) {
+    // Its layer names' points; the labels, title, rows and swatches follow (#2581, #4210).
+    let hint = tl!("The size of the layer names. Class labels and the subtitle are drawn at 17/18 of it");
+    if let Some(pt) = points_row(ui, tl!("Text size"), drag_key("textSize"), *text_size, LAYOUT_TEXT_SIZE, Some(hint)) {
         update(app, json!({"textSize": pt}));
     }
     // Each level of its texts over that size (#3676).

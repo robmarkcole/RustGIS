@@ -70,6 +70,7 @@ fn bare(layer: &Layer) -> Layer {
         no_fill,
         hidden_fills,
         stroke_levels,
+        fill_outline_level,
         marker_rotation,
         diagram,
         symbol_by,
@@ -112,6 +113,7 @@ fn bare(layer: &Layer) -> Layer {
         view_memory: _,
         geometry_kinds: _,
         geometry_rev,
+        levels_unread: _,
     } = layer;
     let crate::design::Design { domains, subtypes, rules, contingent, archive, templates } = design;
     let mut kept = Layer {
@@ -149,6 +151,7 @@ fn bare(layer: &Layer) -> Layer {
         no_fill: *no_fill,
         hidden_fills: hidden_fills.clone(),
         stroke_levels: *stroke_levels,
+        fill_outline_level: *fill_outline_level,
         marker_rotation: marker_rotation.clone(),
         diagram: diagram.clone(),
         symbol_by: symbol_by.clone(),
@@ -196,6 +199,7 @@ fn bare(layer: &Layer) -> Layer {
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
         geometry_rev: *geometry_rev,
+        levels_unread: crate::LevelsUnread::default(),
     };
     kept.dataset.features = Default::default();
     kept.clear_cache();
@@ -259,6 +263,7 @@ impl LayerLook {
             no_fill,
             hidden_fills,
             stroke_levels,
+            fill_outline_level,
             marker_rotation,
             diagram,
             symbol_by,
@@ -303,6 +308,7 @@ impl LayerLook {
             view_memory: _,
             geometry_kinds: _,
             geometry_rev,
+            levels_unread: _,
         } = &self.layer;
         let drawn = *id == layer.id
             && *name == layer.name
@@ -330,6 +336,7 @@ impl LayerLook {
             && *no_fill == layer.no_fill
             && *hidden_fills == layer.hidden_fills
             && *stroke_levels == layer.stroke_levels
+            && *fill_outline_level == layer.fill_outline_level
             && *marker_rotation == layer.marker_rotation
             && *diagram == layer.diagram
             && *symbol_by == layer.symbol_by

@@ -42,6 +42,53 @@ pub struct FillLayer {
     pub color: Option<Rgba>,
     #[serde(default)]
     pub pattern: FillPattern,
+    /// When the layer draws in levels (`Layer::stroke_levels`), the level this fill draws at:
+    /// every feature's fills of one level go down before any of the next. `None` is its place in
+    /// the stack, the bottom one 0.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_level")]
+    pub level: Option<u8>,
+}
+
+thread_local! {
+    /// How many levels [`de_level`] read as other than saved: a field's reader can't say so
+    /// itself, so the layer or style holding it takes the count ([`counted`]).
+    static LEVELS_ADJUSTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `read` and how many levels it read as other than saved, counted apart from those around it:
+/// a layer's or a style's own, which it keeps.
+pub fn counted<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    let kept = LEVELS_ADJUSTED.take();
+    let out = read();
+    (out, LEVELS_ADJUSTED.replace(kept))
+}
+
+/// [`counted`], the count kept for the reader around it too: a part's own, within its whole's.
+pub fn counted_within<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    let (out, n) = counted(read);
+    LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + n);
+    (out, n)
+}
+
+/// `read`'s adjusted fill levels counted only when it reads: an attempt that fails (a file tried
+/// as one kind, then another) counts none.
+pub(crate) fn counted_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (out, n) = counted(read);
+    if out.is_ok() {
+        LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + n);
+    }
+    out
+}
+
+/// A fill's level read leniently, so a crafted one doesn't drop the fill: a number rounded and
+/// held to 0–255, anything else none; each one changed counted for whoever reads it ([`counted`]).
+pub fn de_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let level = v.as_f64().filter(|v| v.is_finite()).map(|v| v.round().clamp(0.0, 255.0) as u8);
+    if !v.is_null() && level.is_none_or(|l| v.as_f64() != Some(f64::from(l))) {
+        LEVELS_ADJUSTED.set(LEVELS_ADJUSTED.get() + 1);
+    }
+    Ok(level)
 }
 
 /// Whether any of `fills` draws an image as its dots' marker that `f` holds true for.
@@ -326,7 +373,12 @@ fn within(v: f32, lo: f32, hi: f32, none: f32) -> f32 {
 impl FillLayer {
     /// A fill in the feature's colour, hatched `angle` degrees `spacing` points apart.
     pub fn hatch(angle: f32, spacing: f32, width: f32) -> FillLayer {
-        FillLayer { color: None, pattern: FillPattern::Hatch { angle, spacing, width, offset: 0.0 } }.clamped()
+        FillLayer { level: None, color: None, pattern: FillPattern::Hatch { angle, spacing, width, offset: 0.0 } }.clamped()
+    }
+
+    /// The level it draws at as the `i`th fill of its stack (see [`FillLayer::level`]).
+    pub fn level_at(&self, i: usize) -> u8 {
+        self.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX))
     }
 
     /// Kept as the command would leave it: sizes within their ranges, an angle within a turn,
@@ -407,7 +459,12 @@ pub fn de_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FillLayer>
 
 fn fills_of(v: serde_json::Value) -> Vec<FillLayer> {
     let serde_json::Value::Array(list) = v else { return Vec::new() };
-    list.into_iter().filter_map(|f| serde_json::from_value::<FillLayer>(f).ok()).take(MAX_FILLS).map(FillLayer::clamped).collect()
+    // (A fill left out counts none of its levels.)
+    list.into_iter()
+        .filter_map(|f| counted_if_read(|| serde_json::from_value::<FillLayer>(f)).ok())
+        .take(MAX_FILLS)
+        .map(FillLayer::clamped)
+        .collect()
 }
 
 /// A renderer's per-class fills read as [`de_fills`] reads a layer's; a class left with none is
@@ -437,6 +494,7 @@ mod tests {
     fn fills_read_leniently_and_within_their_ranges() {
         let hatch = FillLayer::hatch(45.0, 4.0, 0.5);
         let dots = FillLayer {
+            level: None,
             color: Some(Rgba::rgb(0, 0, 255)),
             pattern: FillPattern::Dots {
                 marker: Marker::Circle,
@@ -469,6 +527,16 @@ mod tests {
         assert_eq!(displacement, [0.0, 499.0], "within a cell");
         assert_eq!(fills_of(serde_json::json!((0..20).map(|_| serde_json::json!({})).collect::<Vec<_>>())).len(), MAX_FILLS);
         assert!(fills_of(serde_json::json!("solid")).is_empty());
+        // A level out of range is held within it; one that isn't a number is none: the fill stays.
+        let (levels, adjusted) = counted(|| {
+            fills_of(serde_json::json!([{"level": 300}, {"level": -2}, {"level": 2.6}, {"level": "top"}, {"level": null}, {"level": 7}]))
+        });
+        assert_eq!(levels.iter().map(|f| f.level).collect::<Vec<_>>(), [Some(255), Some(0), Some(3), None, None, Some(7)]);
+        // Each changed is counted (not a null, nor one read as saved).
+        assert_eq!(adjusted, 4);
+        // A fill left out (unreadable) counts none of its levels.
+        let (kept, adjusted) = counted(|| fills_of(serde_json::json!([{"level": 300, "pattern": "x"}, {"level": 9}])));
+        assert_eq!((kept.len(), adjusted), (1, 0), "{kept:?}");
         // What draws: a colour that shows, and a pattern of some size.
         let feature = Rgba::rgb(200, 100, 0);
         assert!(FillLayer::default().draws(feature));
@@ -500,6 +568,7 @@ mod tests {
         let held = super::ramp(red, blue, &stops, true);
         assert_eq!((color_at(&held, 0.49), color_at(&held, 0.51), color_at(&held, 1.0)), (red, green, blue));
         let g = FillLayer {
+            level: None,
             color: Some(red),
             pattern: FillPattern::Gradient {
                 shape: GradientShape::Conical,
@@ -541,6 +610,7 @@ mod tests {
         // What draws: either colour showing.
         let clear = Rgba::new(0, 0, 0, 0);
         let burst = |c2| FillLayer {
+            level: None,
             color: Some(clear),
             pattern: FillPattern::Shapeburst {
                 color2: c2,

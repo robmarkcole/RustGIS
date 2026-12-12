@@ -950,6 +950,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         border_width,
         bearing,
         pitch: 0.0,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
     };

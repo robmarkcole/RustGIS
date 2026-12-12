@@ -71,10 +71,16 @@ pub fn with_guard<T>(guard: Option<Guard>, f: impl FnOnce() -> T) -> T {
 /// or can't be resolved to tell (a dangling link, a folder that can't be read). Without a guard,
 /// and for any other file, every path passes.
 pub fn check(path: &Path) -> std::io::Result<()> {
+    check_for(path, path)
+}
+
+/// [`check`] of `path`, bound as `named` is: refused as `path` would be when the guard binds
+/// `named`.
+fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
     GUARD.with(|g| {
         let g = g.borrow();
         let Some(guard) = g.as_ref() else { return Ok(()) };
-        if std::path::absolute(path).is_ok_and(|absolute| !guard.binds(&absolute)) {
+        if std::path::absolute(named).is_ok_and(|absolute| !guard.binds(&absolute)) {
             return Ok(());
         }
         match in_root(path, &guard.roots) {
@@ -84,6 +90,35 @@ pub fn check(path: &Path) -> std::io::Result<()> {
         }
     })
 }
+
+/// [`check`] for an SQLite database (a GeoPackage), and for the files SQLite opens beside it by
+/// itself, by path, and reads or writes: its rollback journal, write-ahead log and shared-memory
+/// index (`-journal`, `-wal`, `-shm`), whether they are there yet or SQLite would make them. Each
+/// is named after the database ([`Guard::binds`]). On Windows SQLite opens one that is a link
+/// through it; on Unix it refuses to (`O_NOFOLLOW`), so there this is a second line. SQLite on
+/// Unix names them after the database as it resolves it, following links: a database that is a
+/// link to a file elsewhere has them beside that file, under its name, and those are checked as
+/// the database's own.
+pub fn check_sqlite(path: &Path) -> std::io::Result<()> {
+    check(path)?;
+    let guarded = GUARD.with(|g| g.borrow().is_some());
+    let real = if cfg!(unix) && guarded { std::fs::canonicalize(path).ok() } else { None };
+    let companion = |of: &Path, suffix: &str| {
+        let mut companion = of.as_os_str().to_owned();
+        companion.push(suffix);
+        PathBuf::from(companion)
+    };
+    for suffix in SQLITE_COMPANIONS {
+        check(&companion(path, suffix))?;
+        if let Some(real) = &real {
+            check_for(&companion(real, suffix), path)?;
+        }
+    }
+    Ok(())
+}
+
+/// What SQLite appends to a database's name for the files it keeps beside it ([`check_sqlite`]).
+pub const SQLITE_COMPANIONS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 /// The guard a source read in place was opened under, kept for the reads that open its file
 /// again later: on threads of their own and after the run, where no guard is in place.
@@ -99,6 +134,11 @@ impl Kept {
     /// [`check`] under the kept guard, just before the file is opened again.
     pub fn check(&self, path: &Path) -> std::io::Result<()> {
         with_guard(self.0.clone(), || check(path))
+    }
+
+    /// [`check_sqlite`] under the kept guard, just before the database is opened again.
+    pub fn check_sqlite(&self, path: &Path) -> std::io::Result<()> {
+        with_guard(self.0.clone(), || check_sqlite(path))
     }
 
     /// Runs `f` under the kept guard, in place of this thread's, when one was kept: a later read
@@ -124,6 +164,12 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Whether `e` is a file [`check`] refused: a read that turns other errors into a note or into
+/// "there is none" stops with this one instead, saying why.
+pub fn refusal(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Refused>())
+}
 
 /// Why `path` (with `with`, a file read or written with it) isn't opened: it is in, or links into,
 /// RustGIS's own folders. The admission says the same.
@@ -462,7 +508,8 @@ mod tests {
 
     /// A raster's sidecars, made after the admission or read under the raster's spelling rather
     /// than the one bound, are refused once its folder is swapped for a link into a protected
-    /// folder: nothing of them is read.
+    /// folder: nothing of them is read, and the read stops with the refusal rather than going on
+    /// as if there were none.
     #[test]
     fn a_rasters_sidecars_are_checked_under_its_guard() {
         let (_dir, protected, ordinary) = folders("sidecars").unwrap();
@@ -474,24 +521,121 @@ mod tests {
             std::fs::write(dir.join("DEM.prj"), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
         }
         let described = |pam: Option<crate::raster::pam::Pam>| pam.is_some_and(|p| p.bands.iter().any(|b| b.description.is_some()));
+        let unplaced = || {
+            let gt = crate::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let (gray, lonlat) = (crate::raster::ColorHint::Gray, crate::raster::Crs::LonLat);
+            let mut r = crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap();
+            r.georeferenced = false;
+            r
+        };
+        let (aux, tfw, prj) = (ordinary.join("DEM.tif.aux.xml"), ordinary.join("DEM.tfw"), ordinary.join("DEM.prj"));
         let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
         with_guard(Some(guard.clone()), || {
-            assert!(described(crate::raster::pam::read(&main)));
+            assert!(described(crate::raster::pam::read(&main).unwrap()));
             assert!(matches!(crate::raster::world::beside(&main), Some((_, Ok(_)))));
-            assert!(crate::raster::read_prj_file(&ordinary.join("DEM.prj")).is_some());
+            assert!(crate::raster::apply_world_file(&main, unplaced()).unwrap().georeferenced, "placed by the world file and .prj");
+            assert!(crate::raster::read_prj_file(&prj).unwrap().is_some());
         });
         swap(&ordinary, &protected).unwrap();
         with_guard(Some(guard), || {
-            assert!(!described(crate::raster::pam::read(&main)));
-            let Some((tfw, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
-            assert!(why.contains(&protected_text(&tfw)), "{why}");
-            assert_eq!(crate::raster::read_prj_file(&ordinary.join("DEM.prj")), None);
+            assert_eq!(crate::raster::pam::read(&main).err(), Some(protected_text(&aux)));
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
+            assert!(found == tfw && why.contains(&protected_text(&tfw)), "{why}");
+            let placed = crate::raster::apply_world_file(&main, unplaced()).err().map(|e| e.to_string());
+            assert_eq!(placed, Some(protected_text(&tfw)));
+            assert_eq!(crate::raster::read_prj_file(&prj).err().map(|e| e.to_string()), Some(protected_text(&prj)));
+            assert_eq!(crate::raster::read_prj(&main).err().map(|e| e.to_string()), Some(protected_text(&prj)));
+        });
+    }
+
+    /// An ASCII grid read with a coordinate system given, whose `.prj` the guard refuses, stops
+    /// with the refusal, as one read without does: not a note that the `.prj` isn't read.
+    #[test]
+    fn an_ascii_grids_refused_prj_stops_its_read_with_a_system_given() {
+        let (_dir, protected, ordinary) = folders("ascii-given").unwrap();
+        let grid = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n";
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("grid.asc"), grid).unwrap();
+            std::fs::write(dir.join("grid.prj"), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        }
+        let (asc, prj) = (ordinary.join("grid.asc"), ordinary.join("grid.prj"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&asc), YOURSELF);
+        let read =
+            || crate::raster::read_ascii(&asc, grid, "grid", None, Some("EPSG:4326")).map(|r| r.lost.len()).map_err(|e| e.to_string());
+        assert_eq!(with_guard(Some(guard.clone()), read), Ok(0));
+        swap(&ordinary, &protected).unwrap();
+        assert_eq!(with_guard(Some(guard), read).err().map(|e| e.contains(&protected_text(&prj))), Some(true));
+    }
+
+    /// A world file the guard refuses stops the read even when one tried before it can be read:
+    /// a readable `.tfw` doesn't hide a refused `.wld` beside it.
+    #[test]
+    fn a_refused_world_file_isnt_hidden_by_a_readable_one_tried_first() {
+        let (_dir, _protected, ordinary) = folders("hidden").unwrap();
+        let (main, tfw, wld) = (ordinary.join("DEM.tif"), ordinary.join("DEM.tfw"), ordinary.join("DEM.wld"));
+        for wf in [&tfw, &wld] {
+            std::fs::write(wf, "1\n0\n0\n-1\n0\n2\n").unwrap();
+        }
+        let gt = crate::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let (gray, lonlat) = (crate::raster::ColorHint::Gray, crate::raster::Crs::LonLat);
+        let mut unplaced = crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap();
+        unplaced.georeferenced = false;
+        // Only the `.wld` is protected: the `.tfw` beside it reads.
+        let guard = Guard::new(vec![wld.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the readable .tfw hid the refused .wld") };
+            assert!(found == wld && why.contains(&protected_text(&wld)), "{why}");
+            let placed = crate::raster::apply_world_file(&main, unplaced).err().map(|e| e.to_string());
+            assert_eq!(placed, Some(protected_text(&wld)));
+        });
+    }
+
+    /// An `.aux.xml` the guard refuses stops the read even when the one tried before it parses: a
+    /// readable `DEM.tif.aux.xml` doesn't hide a refused `DEM.aux.xml`.
+    #[test]
+    fn a_refused_aux_xml_isnt_hidden_by_a_readable_one_tried_first() {
+        let (_dir, _protected, ordinary) = folders("hidden-aux").unwrap();
+        let (main, appended, replaced) = (ordinary.join("DEM.tif"), ordinary.join("DEM.tif.aux.xml"), ordinary.join("DEM.aux.xml"));
+        let pam = r#"<PAMDataset><PAMRasterBand band="1"><Description>kept</Description></PAMRasterBand></PAMDataset>"#;
+        for aux in [&appended, &replaced] {
+            std::fs::write(aux, pam).unwrap();
+        }
+        // Only `DEM.aux.xml` is protected: `DEM.tif.aux.xml`, tried first, parses.
+        let guard = Guard::new(vec![replaced.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard), || {
+            assert_eq!(crate::raster::pam::read(&main).err(), Some(protected_text(&replaced)));
+        });
+    }
+
+    /// A world file or `.prj` too large to be one, which reads as none, is refused all the same
+    /// once the guard refuses it: the read stops, whatever its size.
+    #[test]
+    fn a_refused_sidecar_too_large_to_be_one_is_refused_all_the_same() {
+        let (_dir, protected, ordinary) = folders("oversized").unwrap();
+        let main = ordinary.join("DEM.tif");
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("DEM.tfw"), "1\n".repeat(4096)).unwrap();
+            std::fs::write(dir.join("DEM.prj"), " ".repeat((1 << 20) + 1)).unwrap();
+        }
+        let (tfw, prj) = (ordinary.join("DEM.tfw"), ordinary.join("DEM.prj"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard.clone()), || {
+            let Some((_, Err(why))) = crate::raster::world::beside(&main) else { panic!("an oversized world file was read") };
+            assert!(why.contains("too large"), "{why}");
+            assert!(crate::raster::read_prj_file(&prj).unwrap().is_none());
+        });
+        swap(&ordinary, &protected).unwrap();
+        with_guard(Some(guard), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
+            assert!(found == tfw && why.contains(&protected_text(&tfw)), "{why}");
+            assert_eq!(crate::raster::read_prj_file(&prj).err().map(|e| e.to_string()), Some(protected_text(&prj)));
         });
     }
 
     /// A Shapefile's other parts are checked as its `.shp` is: read in place, its `.dbf` (opened
     /// first) is refused once its folder is swapped, and so is its `.cpg`, which is read as it
-    /// is, not through the readers that check.
+    /// is, not through the readers that check: the read stops with the refusal rather than
+    /// falling back to another code page.
     #[test]
     fn a_shapefiles_parts_are_checked_under_its_guard() {
         let (_dir, protected, ordinary) = folders("parts").unwrap();
@@ -511,9 +655,35 @@ mod tests {
         });
         swap(&ordinary, &protected).unwrap();
         with_guard(Some(guard), || {
-            assert_eq!(crate::dbf::read_cpg_at(Some(&cpg), 0, &mut notes).unwrap(), None);
+            let read = crate::dbf::read_cpg_at(Some(&cpg), 0, &mut notes).err().map(|e| e.to_string());
+            assert_eq!(read, Some(protected_text(&cpg)));
+            assert!(notes.is_empty());
             let opened = crate::source::shp::ShpSource::open_path(&shp, "roads").err().map(|e| e.to_string()).unwrap_or_default();
             assert!(opened.contains(&protected_text(&ordinary.join("roads.dbf"))), "{opened}");
+        });
+    }
+
+    /// A Shapefile read with a coordinate system given doesn't read its `.prj`, read whole or in
+    /// place, so one the guard refuses doesn't stop it; read without one, the refusal does.
+    #[test]
+    fn a_shapefile_read_with_a_system_given_leaves_its_refused_prj_unread() {
+        let (_dir, _protected, ordinary) = folders("given").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        let (shp, prj) = (ordinary.join("roads.shp"), ordinary.join("roads.prj"));
+        crate::io::write_path(&roads, &shp).unwrap();
+        std::fs::write(&prj, crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        // Only the `.prj` is protected: the rest of the Shapefile reads.
+        let guard = Guard::new(vec![prj.clone()], std::slice::from_ref(&shp), YOURSELF);
+        let given = Some(crate::raster::Crs::LonLat);
+        with_guard(Some(guard), || {
+            let whole = |crs| crate::io::read_shapefile_with_encoding(&shp, "roads", crs, None).map(|_| ()).map_err(|e| e.to_string());
+            let in_place = |crs| crate::source::shp::ShpSource::open_path_in(&shp, "roads", crs).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(whole(given), Ok(()));
+            assert_eq!(in_place(given), Ok(()));
+            for refused in [whole(None), in_place(None)] {
+                assert!(refused.as_ref().is_err_and(|e| e.contains(&protected_text(&prj))), "{refused:?}");
+            }
         });
     }
 
@@ -535,6 +705,212 @@ mod tests {
             assert!(crate::raster::world::places(&plain));
             assert!(!crate::raster::world::places(&linked));
         });
+    }
+
+    /// A world file named in a case its reader doesn't try (`DEM.Tfw`), found by looking through
+    /// the folder, that links into a protected folder is refused, not passed over as a link. Linux
+    /// only: where names ignore case (macOS, Windows), that spelling is found as written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_world_file_in_another_case_linked_into_a_protected_folder_is_refused() {
+        let (_dir, protected, ordinary) = folders("any-case").unwrap();
+        let main = ordinary.join("DEM.tif");
+        std::fs::write(protected.join("real.tfw"), "1\n0\n0\n-1\n0\n2\n").unwrap();
+        let linked = ordinary.join("DEM.Tfw");
+        std::os::unix::fs::symlink(protected.join("real.tfw"), &linked).unwrap();
+        with_guard(Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF)), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the linked world file was passed over") };
+            assert!(found == linked && why.contains(&protected_text(&linked)), "{why}");
+        });
+    }
+
+    /// A picture whose world file or `.prj` links into a protected folder is read as a raster, and
+    /// that read stops with the refusal, rather than opening as a photo; a refused world file is
+    /// the one found even when another beside it can be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_pictures_refused_world_file_or_prj_stops_its_read() {
+        let (_dir, protected, ordinary) = folders("picture-sidecars").unwrap();
+        let wf = "0.1
+0
+0
+-0.1
+10
+10
+";
+        let wkt = crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap();
+        std::fs::write(protected.join("any.pgw"), wf).unwrap();
+        std::fs::write(protected.join("any.prj"), &wkt).unwrap();
+        for (name, linked) in [("world", "pgw"), ("prj", "prj")] {
+            let picture = ordinary.join(format!("{name}.png"));
+            image::RgbImage::new(2, 2).save(&picture).unwrap();
+            for ext in ["pgw", "wld", "prj"] {
+                let at = ordinary.join(format!("{name}.{ext}"));
+                if ext == linked {
+                    std::os::unix::fs::symlink(protected.join(format!("any.{ext}")), &at).unwrap();
+                } else {
+                    std::fs::write(&at, if ext == "prj" { wkt.as_str() } else { wf }).unwrap();
+                }
+            }
+            let refused = protected_text(&ordinary.join(format!("{name}.{linked}")));
+            with_guard(Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&picture), YOURSELF)), || {
+                assert!(crate::raster::world::places(&picture), "{name}");
+                let read = crate::raster::read_path(&picture).err().map(|e| e.to_string());
+                assert!(read.as_deref().is_some_and(|read| read.contains(&refused)), "{name}: {read:?}");
+            });
+        }
+    }
+
+    /// Links `at` into `protected`, as another process may: to a file there on Unix, through a
+    /// junction to the folder (which any user can make) on Windows.
+    fn link_into(protected: &Path, at: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::fs::write(protected.join("settings.json"), "{}")?;
+            std::os::unix::fs::symlink(protected.join("settings.json"), at)?;
+        }
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(protected).output()?;
+            if !made.status.success() {
+                return Err(std::io::Error::other(String::from_utf8_lossy(&made.stderr).into_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// For each file SQLite keeps beside a GeoPackage (`-journal`, `-wal`, `-shm`): a GeoPackage
+    /// in a folder of its own, a guard bound to it, and `ready` run under that guard before the
+    /// companion is linked into the protected folder (when it isn't there, it isn't refused), then
+    /// `linked` after, whose error must be that companion's refusal.
+    fn each_companion<T>(
+        name: &str,
+        ready: impl Fn(&Path) -> T,
+        linked: impl Fn(&Path, T, &dyn Fn() -> Option<Guard>) -> Option<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, protected, ordinary) = folders(name)?;
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        // Spelled out, not taken from SQLITE_COMPANIONS: a name dropped or misspelled there fails.
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let folder = ordinary.join(suffix.trim_start_matches('-'));
+            std::fs::create_dir(&folder)?;
+            let path = folder.join("roads.gpkg");
+            crate::source::gpkg::write(&roads, &path)?;
+            let guard = || Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&path), YOURSELF));
+            let made = with_guard(guard(), || ready(&path));
+            let mut companion = path.clone().into_os_string();
+            companion.push(suffix);
+            let companion = PathBuf::from(companion);
+            link_into(&protected, &companion)?;
+            let error = linked(&path, made, &guard);
+            assert!(error.as_deref().is_some_and(|e| e.contains(&protected_text(&companion))), "{suffix}: {error:?}");
+        }
+        Ok(())
+    }
+
+    /// A GeoPackage whose journal, write-ahead log or shared-memory index links into a protected
+    /// folder is refused before SQLite opens it; one whose companions aren't there opens.
+    #[test]
+    fn a_geopackages_companions_are_checked_as_it_is_opened() {
+        let open = |path: &Path| crate::source::gpkg::GpkgSource::open(path, Some("roads"));
+        each_companion(
+            "sqlite-open",
+            |path| assert!(open(path).is_ok()),
+            |path, (), guard| with_guard(guard(), || open(path).err().map(|e| e.to_string())),
+        )
+        .unwrap();
+    }
+
+    /// A GeoPackage that is a link to a file elsewhere has its companions beside that file, under
+    /// its name, as SQLite names them on Unix: one of those linked into a protected folder is
+    /// refused as the GeoPackage is opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_geopackages_companions_are_checked_beside_the_file_it_links_to() {
+        let (_dir, protected, ordinary) = folders("sqlite-linked").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        let open = |path: &Path| crate::source::gpkg::GpkgSource::open(path, Some("roads"));
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let folder = ordinary.join(suffix.trim_start_matches('-'));
+            std::fs::create_dir_all(folder.join("elsewhere")).unwrap();
+            let real = folder.join("elsewhere").join("real.gpkg");
+            crate::source::gpkg::write(&roads, &real).unwrap();
+            let path = folder.join("roads.gpkg");
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            let guard = || Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&path), YOURSELF));
+            assert!(with_guard(guard(), || open(&path)).is_ok(), "{suffix}");
+            let mut companion = real.into_os_string();
+            companion.push(suffix);
+            let companion = PathBuf::from(companion);
+            link_into(&protected, &companion).unwrap();
+            let error = with_guard(guard(), || open(&path).err().map(|e| e.to_string()));
+            assert!(error.as_deref().is_some_and(|e| e.contains(&protected_text(&companion))), "{suffix}: {error:?}");
+        }
+    }
+
+    /// A GeoPackage read in place checks its companions again, under the guard it was opened
+    /// under, as it opens the file again to read it.
+    #[test]
+    fn a_geopackage_read_again_checks_its_companions() {
+        each_companion(
+            "sqlite-again",
+            |path| crate::source::gpkg::GpkgSource::open(path, Some("roads")).unwrap(),
+            |_, source, _| {
+                use crate::source::FeatureSource;
+                source.visit_chunks(None, 1 << 20, &mut |_| Ok(())).err().map(|e| e.to_string())
+            },
+        )
+        .unwrap();
+    }
+
+    /// A table written into an existing GeoPackage checks its companions before SQLite opens it to
+    /// write.
+    #[test]
+    fn a_table_written_into_a_geopackage_checks_its_companions() {
+        let mut more = crate::Dataset::new("more", crate::GeometryType::Point, Vec::new());
+        more.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(3.0, 4.0))), Vec::new());
+        let into = |name: &str| crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some(name.into()) };
+        let write = |path: &Path, name: &str| crate::source::gpkg::write_table_in(&more, path, crate::raster::Crs::LonLat, &into(name));
+        each_companion(
+            "sqlite-write",
+            |path| assert!(write(path, "first").is_ok()),
+            |path, (), guard| with_guard(guard(), || write(path, "second").err().map(|e| e.to_string())),
+        )
+        .unwrap();
+    }
+
+    /// A GeoPackage table's edits check its companions, under the guard the table was opened
+    /// under, before SQLite opens it to save them.
+    #[test]
+    fn a_geopackage_tables_edits_check_its_companions_as_they_are_saved() {
+        each_companion(
+            "sqlite-save",
+            |path| crate::source::gpkg::edit::EditTable::open(path, "roads").unwrap(),
+            |_, table, _| {
+                let edits = crate::source::edits::Edits::default();
+                let crs = crate::raster::Crs::LonLat;
+                table.save(&edits, &table.info().fields, std::iter::empty(), "", crs).err().map(|e| e.to_string())
+            },
+        )
+        .unwrap();
+    }
+
+    /// A table opened with no guard (the user's own) whose edits a guarded run saves checks its
+    /// companions under that run's guard.
+    #[test]
+    fn a_geopackage_tables_edits_saved_by_a_guarded_run_check_its_companions() {
+        each_companion(
+            "sqlite-save-run",
+            |path| with_guard(None, || crate::source::gpkg::edit::EditTable::open(path, "roads").unwrap()),
+            |_, table, guard| {
+                let edits = crate::source::edits::Edits::default();
+                let crs = crate::raster::Crs::LonLat;
+                with_guard(guard(), || table.save(&edits, &table.info().fields, std::iter::empty(), "", crs).err().map(|e| e.to_string()))
+            },
+        )
+        .unwrap();
     }
 
     /// A Shapefile read in place checks its `.dbf` under the guard it was opened under at each

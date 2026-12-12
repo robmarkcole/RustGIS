@@ -42,11 +42,14 @@ impl Session {
         PageMaps { maps, made: (self.opened, self.revision), _retained: retained }
     }
 
-    /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it.
+    /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it,
+    /// with the places it couldn't give; the geometry it projected is kept for the live layers.
     /// What was noted leaves the copy, so landing it again after another drawing says nothing
     /// twice; a layer removed or opened anew since keeps its own. Nothing is taken from a copy
-    /// made before the project changed: a new copy reads again.
+    /// made before the project changed: a new copy reads again. Raster reads that have landed,
+    /// which a copy shares, are installed here whatever its age.
     pub fn land_noted(&mut self, copy: &mut PageMaps) {
+        self.project.maps.iter_mut().for_each(Map::take_landed_rasters);
         // What the layers still had to say comes first: what the copy noted may replace it.
         self.notice_landed_pixels();
         if copy.made != (self.opened, self.revision) {
@@ -57,18 +60,22 @@ impl Session {
             let instance = layer.instance_id();
             let areas = layer.source.is_some() && crate::cmd::design::has_area_display(layer);
             let live = self.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
-            if let Some(live) = live.and_then(|l| l.source.as_mut())
+            let Some(live) = live else { continue };
+            if let Some(own) = &mut live.source
                 && let Some(source) = &mut layer.source
-                && live.take_noted(source, areas)
+                && own.take_noted(source, areas)
             {
                 shown.push(&*layer);
             }
+            live.adopt_cache(layer);
         }
         if let Some(message) = crate::cmd::design::display_area_messages(shown.into_iter()) {
             self.notify(message, false);
         }
         // Then what the copy's reads noted, now the layers hold it.
         self.notice_landed_pixels();
+        // And the places its drawing couldn't give.
+        self.say_unplaced();
     }
 }
 

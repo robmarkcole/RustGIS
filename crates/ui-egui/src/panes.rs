@@ -639,6 +639,8 @@ pub struct Stack<'a> {
     pub strokes: &'a [LineStroke],
     pub fills: &'a [FillLayer],
     pub levels: bool,
+    /// A polygon layer's outline level ([`Layer::fill_outline_level`]).
+    pub outline: Option<u8>,
 }
 
 impl<'a> Stack<'a> {
@@ -652,6 +654,7 @@ impl<'a> Stack<'a> {
             strokes: if strokes.is_empty() { &l.line_strokes } else { strokes },
             fills: if fills.is_empty() { &l.fill_layers } else { fills },
             levels: l.stroke_levels,
+            outline: l.fill_outline_level,
         }
     }
 }
@@ -758,7 +761,10 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
             let k = k.unwrap_or(1.0).min(half / strokes_reach(stack.strokes, s));
             strokes_preview(&p.with_clip_rect(r), (r.min.x + 2.0, r.max.x - 2.0), r.center().y, stack.strokes, s, stack.levels, k);
         }
-        GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
+        GeometryType::Polygon if !stack.fills.is_empty() => {
+            let (shown, under) = crate::fill_editor::in_levels(stack.fills, stack.levels, stack.outline);
+            crate::fill_editor::preview(p, r.shrink(2.0), &shown, under, s)
+        }
         GeometryType::Point => {
             // At most 14 points tall (less in a shorter patch), as far as its shape and half its
             // outline reach (a star's top point past its size). A shape is cut to the patch, as the
@@ -2418,7 +2424,18 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
                             ("matched", &matched.to_string()),
                             ("renderer", tl_raw!(l.renderer.kind_label())),
                         ];
-                        if src.sampled_matches() {
+                        let narrowed = src.sampled_narrowed();
+                        if narrowed == Some(rustgis_engine::data::source::Applied::Part) {
+                            crate::i18n::fmt(
+                                "{type} · {format}, read in place · a sample of {n} of the {matched} features in view matching part of the definition query (zoom in to see them all) · {renderer}",
+                                &args,
+                            )
+                        } else if narrowed == Some(rustgis_engine::data::source::Applied::Rechecked) {
+                            crate::i18n::fmt(
+                                "{type} · {format}, read in place · a sample of {n} of the {matched} features in view the database matches to the definition query (zoom in to see them all) · {renderer}",
+                                &args,
+                            )
+                        } else if src.sampled_matches() {
                             crate::i18n::fmt(
                                 "{type} · {format}, read in place · a sample of {n} of the {matched} features in view matching the definition query (zoom in to see them all) · {renderer}",
                                 &args,
@@ -10416,6 +10433,7 @@ pub(crate) mod tests {
         }
         app.session.active_layer = app.session.map().layer_by_name("Countries").map(|l| l.id);
         let dots = |marker| FillLayer {
+            level: None,
             color: None,
             pattern: FillPattern::Dots {
                 marker,
@@ -11371,6 +11389,10 @@ pub(crate) mod tests {
                     }
                     let original: Vec<_> = app.session.map().layers.iter().map(|l| l.id).collect();
                     let undo = app.session.undo_depth();
+                    // Close over open ocean, the map draws next to nothing: drawing the world was most
+                    // of the time. The Layers pane is the same.
+                    use rustgis_engine::geom::{Coord, lonlat_to_merc};
+                    app.session.map_mut().camera = rustgis_engine::map::Camera::new(lonlat_to_merc(Coord::new(-150.0, 0.0)), 10.0);
                     let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
                         |ui, app: &mut RustGisApp| {
                             let ctx = ui.ctx().clone();

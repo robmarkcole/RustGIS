@@ -299,7 +299,7 @@ jobs:
         with:
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-ndk
       # The platform the manifest targets (build-apk.sh refuses an older one).
@@ -328,7 +328,7 @@ jobs:
           # leaves room in the repository's 10 GB of caches for every platform's.
           shared-key: select
           save-if: false
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-deny,cargo-about@0.9.2
       - name: Cargo source replacements
@@ -398,7 +398,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      # One file a runner, each line a test ("<binary> <test>").
+      # One file a runner (`-shard<n>` for each of Linux's shards), each line a test ("<binary> <test>").
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: flaky-*
@@ -414,7 +414,7 @@ jobs:
           [ "${#files[@]}" -gt 0 ] || exit 0
           sort -u "${files[@]}" | while read -r test; do
             title="Flaky test: $test"
-            runners="$(grep -lxF -- "$test" flaky/flaky-*.txt | sed 's|^flaky/flaky-||; s|\.txt$||' | paste -sd, - | sed 's/,/, /g')"
+            runners="$(grep -lxF -- "$test" flaky/flaky-*.txt | sed 's|^flaky/flaky-||; s|\.txt$||; s|-shard[0-9]*$||' | sort -u | paste -sd, - | sed 's/,/, /g')"
             body="$test failed and passed on a retry on $runners, for $GITHUB_SHA: $RUN"
             open="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
               | jq -sr --arg t "$title" '[.[][] | select(.pull_request | not) | select(.title == $t)][0].number // ""')"

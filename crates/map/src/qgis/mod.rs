@@ -269,6 +269,12 @@ pub struct Style {
     /// A polygon layer's stacked fills (a single-symbol fill with patterns, or several fills).
     pub fill_layers: Option<Vec<crate::fills::FillLayer>>,
     pub stroke_levels: Option<bool>,
+    /// A polygon layer's outline level, drawn in levels (`Some(None)`: each outline with its
+    /// feature's top fill).
+    pub fill_outline_level: Option<Option<u8>>,
+    /// The outlines of the fill symbols its renderer keeps, as it keeps them (turned into
+    /// `fill_outline_level` once the renderer is read).
+    pub outlines: Vec<symbol::Outline>,
     /// Point markers turned by a field (`Some(None)`: not turned).
     pub marker_rotation: Option<Option<MarkerRotation>>,
     /// Its data-defined size, colours, outline width and angle, as expressions (`Some` of an
@@ -596,6 +602,10 @@ impl Style {
         }
         if let Some(on) = self.stroke_levels {
             layer.stroke_levels = on;
+        }
+        // (Only a polygon layer's outlines.)
+        if let Some(l) = self.fill_outline_level.filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
+            layer.fill_outline_level = l;
         }
         // Only a point layer's markers turn.
         if let Some(r) = &self.marker_rotation {
@@ -1050,7 +1060,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     let doc = parse(text, "a QGIS project")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
-        return Err("not a QGIS project (.qgs): its root element isn't <qgis>".into());
+        return Err("not a QGIS project (.qgs): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
     // The main map canvas: its view, and (before QGIS 3) the project's coordinate system.
@@ -1443,7 +1453,7 @@ pub fn read_style(text: &str, layer: &str, dir: &str, images: &mut ReadImage, re
     let doc = parse(text, "a QGIS layer style")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
-        return Err("not a QGIS layer style (.qml): its root element isn't <qgis>".into());
+        return Err("not a QGIS layer style (.qml): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
     Ok(read_style_node(root, layer, report))

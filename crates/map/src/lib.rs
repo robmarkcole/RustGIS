@@ -196,11 +196,13 @@ impl LegendCount {
 
 /// A layer: a dataset drawn with a renderer and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Layer {
     pub id: u32,
     pub name: String,
     pub visible: bool,
     pub dataset: Dataset,
+    #[serde(deserialize_with = "de_renderer_counted")]
     pub renderer: Renderer,
     pub labels: Labeling,
     /// 0 = opaque, 100 = invisible.
@@ -276,6 +278,12 @@ pub struct Layer {
     /// instead of cutting across them where lines meet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stroke_levels: bool,
+    /// When a polygon layer draws in levels, the level its outlines draw at: every feature's
+    /// outline goes down with that level's fills, over them (QGIS's outline layer at a pass of its
+    /// own, so outlines lie over every neighbour's fill). `None` draws each outline with its
+    /// feature's top fill, over it, as with levels off.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "fills::de_level")]
+    pub fill_outline_level: Option<u8>,
     /// Turns each point's marker (and its marks, their offsets with them) by the angle in a
     /// field, as QGIS's data-defined symbol angle does.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "symbology::de_marker_rotation")]
@@ -422,6 +430,48 @@ pub struct Layer {
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
+    /// Its fill and outline levels read with other than saved, to be said where it was read
+    /// ([`fills::de_level`]); none for a layer not read from a file.
+    #[serde(skip)]
+    pub levels_unread: LevelsUnread,
+}
+
+/// How many of a layer's fill and outline levels were read as other than saved
+/// ([`fills::de_level`]): all of them, and those in its renderer, which a style taken from it keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LevelsUnread {
+    pub all: u32,
+    pub in_renderer: u32,
+}
+
+thread_local! {
+    /// [`LevelsUnread::in_renderer`] of the layer being read, from [`de_renderer_counted`].
+    static RENDERER_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A layer's renderer, its levels read as other than saved counted apart too.
+fn de_renderer_counted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Renderer, D::Error> {
+    let (read, n) = fills::counted_within(|| Renderer::deserialize(d));
+    RENDERER_LEVELS.set(n);
+    read
+}
+
+impl Serialize for Layer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Layer::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Layer {
+    /// Read as saved, keeping the count of its own levels read as other than saved.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (read, all) = fills::counted(|| Layer::deserialize(d));
+        let in_renderer = RENDERER_LEVELS.take();
+        let mut layer = read?;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        layer.levels_unread = LevelsUnread { all: count(all), in_renderer: count(in_renderer) };
+        Ok(layer)
+    }
 }
 
 fn yes() -> bool {
@@ -467,6 +517,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            fill_outline_level: _,
             marker_rotation: _,
             diagram: _,
             symbol_by: _,
@@ -506,6 +557,7 @@ impl Layer {
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
+            levels_unread: _,
         } = self;
         dataset.needs_wkt() || source.as_ref().is_some_and(source::SourceLayer::needs_wkt)
     }
@@ -758,6 +810,7 @@ impl Layer {
             no_fill: None,
             hidden_fills: None,
             stroke_levels: false,
+            fill_outline_level: None,
             marker_rotation: None,
             diagram: None,
             symbol_by: Default::default(),
@@ -793,6 +846,7 @@ impl Layer {
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
+            levels_unread: LevelsUnread::default(),
             view_memory: Default::default(),
             geometry_kinds: Default::default(),
         }
@@ -1443,6 +1497,23 @@ impl Layer {
         (symbol, strokes.unwrap_or(&self.line_strokes), fills.unwrap_or(&self.fill_layers))
     }
 
+    /// Whether its polygons draw in levels: symbol levels on, with stacked fills (each at its level)
+    /// or an outline level; a polygon of one fill and its outline is otherwise drawn whole at level 0.
+    pub fn draws_fill_levels(&self) -> bool {
+        self.stroke_levels && (self.has_fills() || self.fill_outline_level.is_some())
+    }
+
+    /// Whether it keeps a level for its fills of its own: a fill's ([`fills::FillLayer::level`],
+    /// the layer's or a class's, or one No Fill hid) or its outlines' ([`Layer::fill_outline_level`]).
+    pub fn keeps_fill_levels(&self) -> bool {
+        let set = |fl: &[fills::FillLayer]| fl.iter().any(|f| f.level.is_some());
+        self.fill_outline_level.is_some()
+            || set(&self.fill_layers)
+            || self.renderer.any_class_fills(set)
+            // What No Fill hid is saved too.
+            || self.hidden_fills.as_ref().is_some_and(|h| set(&h.fills) || h.class_fills.iter().any(|(_, fl)| set(fl)))
+    }
+
     /// Whether some feature may be drawn with stacked fills ([`Layer::fills`]).
     pub fn has_fills(&self) -> bool {
         !self.graphics && (!self.fill_layers.is_empty() || self.renderer.has_class_fills())
@@ -1707,7 +1778,8 @@ impl Layer {
     }
 
     /// Prepares a bounded Mercator display copy without filling the exact projection cache.
-    /// Callers needing labels, selection or other exact positions must use `thinned_in` instead.
+    /// Callers needing selection or other exact positions must use `thinned_in` instead; labels may
+    /// use this copy when they project each feature's exact geometry as they place it.
     /// `whole_layer_eligible` applies the complete source's LOD decision to each streamed chunk.
     /// Returns false for unsupported projections, small layers, weak savings or a full budget.
     /// Every failure clears the active display; recent reusable levels may remain cached.
@@ -3869,6 +3941,14 @@ impl Map {
         self.layers.iter().position(|l| l.id == id)
     }
 
+    /// Installs the raster reads that have landed. A copy of this map shares each read under way,
+    /// so one it installed while drawing is there to take.
+    pub fn take_landed_rasters(&mut self) {
+        for raster in self.layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
+            raster.poll_reload();
+        }
+    }
+
     /// Takes the projected geometry caches a copy of this map filled (see
     /// [`Layer::adopt_cache`]), layer by layer.
     pub fn adopt_caches(&mut self, other: &Map) {
@@ -4529,9 +4609,10 @@ fn de_no_fill<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NoFill>, 
 }
 
 /// [`Layer::hidden_fills`] that don't read as this version keeps them read as none kept, rather
-/// than failing the whole project; Restore Fill then says what it couldn't put back.
+/// than failing the whole project; Restore Fill then says what it couldn't put back. Fills left
+/// out so count none of their levels.
 fn de_hidden_fills<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HiddenFills>, D::Error> {
-    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| serde_json::from_value(v).ok()))
+    Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| fills::counted_if_read(|| serde_json::from_value(v)).ok()))
 }
 
 /// [`HiddenFills::class_fills`] read as a layer's own fill stacks are: each stack at most
@@ -4681,6 +4762,7 @@ impl Layer {
             no_fill: _,
             hidden_fills: _,
             stroke_levels: _,
+            fill_outline_level: _,
             marker_rotation: _,
             symbol_by: _,
             size_by: _,
@@ -4718,6 +4800,7 @@ impl Layer {
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
+            levels_unread: _,
             replacement_rev: _,
             diagram: _,
         } = self;
@@ -4906,6 +4989,7 @@ mod tests {
     }
 
     use super::*;
+    use rustgis_data::source::Applied;
     use rustgis_data::{Field, FieldType, Value};
     use rustgis_geom::lonlat_to_merc;
 
@@ -5573,6 +5657,7 @@ mod tests {
     fn an_image_no_fill_hid_is_one_the_layer_keeps() {
         let mut l = Layer::new(1, Dataset::new("parcels", GeometryType::Polygon, vec![]));
         let dots = fills::FillLayer {
+            level: None,
             color: None,
             pattern: fills::FillPattern::Dots {
                 marker: symbology::Marker::Picture(symbology::Picture::new("aGlkZGVu")),
@@ -5936,6 +6021,83 @@ mod tests {
         assert_eq!(held.feature_count(), Some(1));
         held.definition_query = Some("n > 5".into());
         assert_eq!(held.feature_count(), Some(1), "a definition query doesn't change the size");
+    }
+
+    /// A source that applies the definition query as it reads (a database), and can't be walked:
+    /// its narrowed copy holds the rows of `whole` the query keeps. The flag says how much of the
+    /// query it applies (`None`: none).
+    struct Applies(Box<dyn rustgis_data::source::FeatureSource>, Option<Applied>);
+    impl rustgis_data::source::FeatureSource for Applies {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &rustgis_data::query::Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+            let applied = self.1?;
+            let mut ds = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
+            ds.features = self.0.read(&rustgis_data::source::Request::all()).ok()?.features.into();
+            let mut kept = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
+            for r in (0..ds.features.len()).filter(|&r| rustgis_data::query::eval(query, &ds, r)) {
+                let f = ds.features.row(r)?;
+                kept.push(f.geometry().cloned(), vec![f.value(0).clone()]);
+            }
+            let bytes = rustgis_data::source::fgb::write(&kept).ok()?;
+            let source = Applies(rustgis_data::source::open_bytes("kept.fgb", bytes, None).ok()?, self.1);
+            Some(rustgis_data::source::Narrowed { source: Box::new(source), applied })
+        }
+    }
+
+    /// A view of a layer whose source applies its definition query is a sample of the matches,
+    /// counted as such, and another query reads the view again.
+    #[test]
+    fn a_source_that_applies_the_query_reads_its_matches_again_for_another_query() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+        let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes, None, Box::new(Applies(handle, Some(Applied::Exactly))));
+        src.limit = 50;
+        let mut l = Layer::new_streamed(1, src);
+        let view = Extent::new(-1.0, -1.0, 5.0, 1.0);
+        let weeks = |l: &Layer| -> Vec<Value> {
+            l.visible_rows()
+                .iter()
+                .zip(l.dataset.features.iter())
+                .filter(|(v, _)| **v)
+                .filter_map(|(_, f)| f.attrs.first().cloned())
+                .collect()
+        };
+        for week in [1, 2] {
+            l.definition_query = Some(format!("week = {week}"));
+            l.sync_source(&view, true);
+            let shown = weeks(&l);
+            assert_eq!(shown.len(), 50, "week {week}");
+            assert!(shown.iter().all(|w| *w == Value::Int(week)), "week {week}: {shown:?}");
+            let src = l.source.as_ref().unwrap();
+            assert_eq!((src.sampled(), src.sampled_matches()), (Some((50, 100)), true));
+        }
+    }
+
+    /// What `layer.definitionQuery` says of a crowded view follows how much of the query its source
+    /// applies: all of it (a view a sample of the matches), every term but rechecked, part, or none
+    /// (the query filters a sample of every row). Each can leave matches out of a view.
+    #[test]
+    fn a_crowded_views_query_notice_follows_what_its_source_applies() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        for applies in [Some(Applied::Exactly), Some(Applied::Rechecked), Some(Applied::Part), None] {
+            let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+            let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
+            src.limit = 50;
+            assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
+        }
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition

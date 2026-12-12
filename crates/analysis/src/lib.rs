@@ -214,12 +214,28 @@ pub trait Inputs {
     fn table(&self, _id: u32) -> Option<&Dataset> {
         None
     }
+    /// The rows selected in a standalone table given by its id ([`Inputs::table`]). Empty means every row.
+    fn table_selection(&self, _id: u32) -> &[usize] {
+        &[]
+    }
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
     /// A raster layer by name.
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
+    }
+    /// Whether `layer` names a raster layer, its pixels read or not: a tool that reads features
+    /// or rows refuses it rather than read it as a table with no rows (#4242).
+    fn is_raster(&self, _layer: &str) -> bool {
+        false
+    }
+    /// A vector layer by name as it is held, in its own system ([`Dataset::coord_crs`]), all of
+    /// its features, for what is measured of it whole: an interpolation's `extent` naming it
+    /// (#4071). Not for reading its rows, which [`Inputs::dataset`] gives in the run's system.
+    /// `Some(Err)` says why a layer can't be given whole. By default, [`Inputs::dataset`]'s.
+    fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
+        self.dataset(layer).map(Ok)
     }
     /// The active map's flat projection, for tools that show what it does to the Earth (Tissot's
     /// indicatrix): its name. `None` when there's no map or it is a globe.

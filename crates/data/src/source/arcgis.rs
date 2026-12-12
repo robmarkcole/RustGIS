@@ -118,11 +118,15 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
         "groupByFieldsForStatistics",
         "outStatistics",
     ];
-    if WINDOWS.iter().any(|k| crate::ogc::query_value(&query, k).is_some()) {
+    if WINDOWS.iter().any(|k| {
+        // The query form sends its switches as `false`, which asks for nothing either.
+        let off = matches!(*k, "returnCountOnly" | "returnIdsOnly" | "returnExtentOnly");
+        crate::ogc::given(&query, k).is_some_and(|v| !(off && v.eq_ignore_ascii_case("false")))
+    }) {
         return Err(refuse("the query asks for a part of the layer of its own"));
     }
     // A view is read at full precision: a query rounding geometry is read as it is, downloaded.
-    if ["quantizationParameters", "maxAllowableOffset", "geometryPrecision"].iter().any(|k| crate::ogc::query_value(&query, k).is_some()) {
+    if ["quantizationParameters", "maxAllowableOffset", "geometryPrecision"].iter().any(|k| crate::ogc::given(&query, k).is_some()) {
         return Err(refuse("the query rounds the layer's geometry"));
     }
     let description = crate::ogc::arcgis_layer_url(&query);

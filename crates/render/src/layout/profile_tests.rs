@@ -31,6 +31,7 @@ fn frame_kind(sections: Vec<Section>, bearing: f64, pitch: f64) -> ElementKind {
         extent_of: None,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: FRAME_BORDER_COLOR,

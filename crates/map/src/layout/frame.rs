@@ -57,6 +57,10 @@ pub struct ExtentIndicator {
     pub color: Rgba,
     #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
     pub width: f64,
+    /// What the outline encloses is filled with, under the outline (#4019): none unless set, and
+    /// left out then, so layouts saved before keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Rgba>,
 }
 
 /// A map frame's border until it is set (#2557): dark grey, 0.8 points.

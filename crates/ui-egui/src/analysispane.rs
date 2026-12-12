@@ -650,21 +650,45 @@ fn num(s: &str, d: f64) -> f64 {
     s.trim().parse().unwrap_or(d)
 }
 
+/// What a number field of the pane sends, as typed: a number as it is (not rounded), other text
+/// as it is, for the command to refuse, naming it (`inf`, `NaN` and `1e400` parse, but aren't
+/// numbers JSON holds: they'd be null). Empty: nothing, so the command takes its own default.
+fn typed(text: &str) -> Option<Value> {
+    match text.trim() {
+        "" => None,
+        t => Some(t.parse::<f64>().ok().filter(|v| v.is_finite()).map_or_else(|| json!(t), |v| json!(v))),
+    }
+}
+
 /// The viewshed's parameters from the pane, seen from `at`: an empty radius field leaves the
 /// radius out, so the command takes the whole DEM.
 fn viewshed_params(w: &Workflow, at: rustgis_engine::geom::Coord) -> Value {
     let mut params = json!({"layer": w.layer, "lon": at.x, "lat": at.y});
-    // A number is the height or radius; other text goes as it is, for the command to refuse,
-    // naming it (`inf`, `NaN` and `1e400` parse, but aren't numbers JSON holds: they'd be null).
     // Empty: the command's own (1.7 m up; the whole raster).
     for (key, text) in [("height", &w.number), ("radius", &w.number2)] {
-        match text.trim() {
-            "" => {}
-            t => params[key] = t.parse::<f64>().ok().filter(|v| v.is_finite()).map_or_else(|| json!(t), |v| json!(v)),
+        if let Some(v) = typed(text) {
+            params[key] = v;
         }
     }
     if w.bilinear {
         params["heights"] = json!("bilinear");
+    }
+    params
+}
+
+/// The resample's parameters from the pane: the factor as typed, not rounded, a whole number as an
+/// integer, so the app and the command line take the same value (one that isn't a whole number
+/// from 2 to 64 is refused); an empty field leaves it out, for the command's 2.
+fn resample_params(w: &Workflow) -> Value {
+    // The largest whole number a float holds exactly (2^53).
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let mut params = json!({"layer": w.layer, "operation": "resample"});
+    if let Some(v) = typed(&w.number) {
+        // A whole number goes as one, so a refusal names it as typed ("factor 1", not "1.0").
+        params["factor"] = match v.as_f64() {
+            Some(x) if x.fract() == 0.0 && x.abs() <= EXACT => json!(x as i64),
+            _ => v,
+        };
     }
     params
 }
@@ -1470,11 +1494,8 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.add(egui::TextEdit::singleline(&mut app.workflow.number).hint_text(tl!("factor")).desired_width(50.0))
                     .labelled_by(factor_label.id);
                 if ui.add_enabled(!app.workflow.layer.is_empty(), egui::Button::new(tl!("Resample"))).clicked() {
-                    run(
-                        app,
-                        "raster.process",
-                        json!({"layer": app.workflow.layer, "operation": "resample", "factor": num(&app.workflow.number, 2.0).round() as u64}),
-                    );
+                    let params = resample_params(&app.workflow);
+                    run(app, "raster.process", params);
                 }
             });
         }
@@ -3058,6 +3079,33 @@ mod tests {
             let workflow = Workflow { layer: layer.clone(), number2: text.into(), ..Default::default() };
             let e = app.session.run("analysis.viewshed", &viewshed_params(&workflow, at)).unwrap_err();
             assert_eq!(e, format!(r#"radius must be a number of metres above 0, not "{text}""#));
+        }
+    }
+
+    /// The Resample box sends the factor as typed, as the command line would (#4238): 2.6 and
+    /// 1.25 are refused as there, not rounded to 3 or 1 (then 2); an empty box is the command's 2.
+    #[test]
+    fn the_resample_box_sends_the_factor_as_typed() {
+        use base64::Engine;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_000_000.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let grid =
+            Raster::new("grid", 8, 8, vec![vec![1.0; 64]], gt, Crs::from_epsg(32633).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(geotiff::write(&grid, 0).unwrap());
+        app.session.run("layer.addDataBytes", &json!({"fileName": "grid.tif", "data": data})).unwrap();
+        let box_with = |text: &str| resample_params(&Workflow { layer: "grid".into(), number: text.into(), ..Default::default() });
+        for (text, shown) in [("2.6", "2.6"), ("1.25", "1.25"), ("1", "1"), ("-3", "-3"), ("abc", r#""abc""#)] {
+            let e = app.session.run("raster.process", &box_with(text)).unwrap_err();
+            let want = format!(
+                "factor {shown}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize"
+            );
+            assert_eq!(e, want, "box {text:?}");
+        }
+        for (text, width) in [("", 4), ("  ", 4), (" 4 ", 2)] {
+            let r = app.session.run("raster.process", &box_with(text)).unwrap_or_else(|e| panic!("box {text:?}: {e}"));
+            let made = app.session.map().layer(r["layer"].as_u64().unwrap() as u32).and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+            assert_eq!(made.width, width, "box {text:?}");
         }
     }
 

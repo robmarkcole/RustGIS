@@ -8,6 +8,8 @@
 //! Sources are hostile input: malformed rows are skipped and counted, never a panic.
 
 pub mod arcgis;
+#[cfg(not(target_arch = "wasm32"))]
+mod client_pool;
 pub mod credentials;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod duckdb;
@@ -31,6 +33,8 @@ pub mod myconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mysql;
 pub mod parquet;
+#[cfg(not(target_arch = "wasm32"))]
+mod pg_where;
 pub mod pgconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod postgis;
@@ -591,8 +595,34 @@ pub enum DrawRows<'a> {
     Ids(&'a [u64]),
 }
 
+/// A source that reads only the rows a definition query keeps ([`FeatureSource::narrowed`]).
+pub struct Narrowed {
+    pub source: Box<dyn FeatureSource>,
+    /// How much of the query it applies.
+    pub applied: Applied,
+}
+
+/// How much of a definition query a [`Narrowed`] source applies as it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// All of it, exactly: each row it reads matches, and its counts ([`Batch::matched`]) count
+    /// matches.
+    Exactly,
+    /// Every term, but one (a `LIKE`) where the expression may answer otherwise: its counts are
+    /// of the rows it matches, and the layer checks each row it reads again.
+    Rechecked,
+    /// Some of the query's AND-terms: the rows it reads still need the whole query.
+    Part,
+}
+
 /// A vector data source read in place.
 pub trait FeatureSource: Send + Sync {
+    /// This source reading only the rows `query` keeps, where it can apply (part of) it as it
+    /// reads, as a database does in its own query: `query` is a definition query parsed against
+    /// `fields`, the layer's. `None` when it can apply none of it. Reads nothing.
+    fn narrowed(&self, _query: &crate::query::Expr, _fields: &[Field]) -> Option<Narrowed> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -1625,7 +1655,7 @@ fn ext(path: &Path) -> String {
 pub(crate) fn given_epsg(given: &str) -> Result<(u16, Option<crate::loss::Note>)> {
     match Crs::parse(given) {
         Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::unapplied_note(given, c).map(|note| note.prefixed("crs")))),
-        _ => Err(DataError::Format(format!("'{given}': give the coordinate system as EPSG:<code>"))),
+        _ => Err(DataError::Format(format!("'{given}': give the coordinate system as an EPSG code (EPSG:4326)"))),
     }
 }
 
@@ -2206,6 +2236,11 @@ pub(crate) struct Fitted {
 /// into rustls, and with two providers built in rustls picks neither by itself (the MySQL
 /// client's `ClientConfig::builder()` would panic).
 #[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; moving every \
+              client to aws-lc-rs is a separate change"
+)]
 pub(crate) fn tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

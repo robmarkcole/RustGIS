@@ -843,6 +843,18 @@ fn draw_page(
                     placeholder(&mut pm, r, "Missing map", ppp);
                     continue;
                 };
+                // Each indicator with its place in the list, the middle of what its frame shows and
+                // its outline, built once for the fill and the outline (#4019).
+                let outlines: Vec<_> = (e.kind.extent_indicators().into_iter().enumerate())
+                    .filter_map(|(n, i)| {
+                        let other = frame(i.of)?;
+                        let om = maps.get(other.1)?;
+                        let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
+                        Some((n, i, om.to_lonlat(other.2.center), om.projection.is_globe(), ring))
+                    })
+                    .collect();
+                // This frame's fills go under all its outlines, so none hides another's.
+                let fills: Vec<_> = outlines.iter().filter_map(|(_, i, _, globe, ring)| Some((ring.as_slice(), *globe, i.fill?))).collect();
                 let Some(map) = maps.get_mut(mi) else { continue };
                 // A frame larger than the page budget is drawn at a lower resolution and scaled up.
                 let fppp = ppp.min((MAX_PIXELS / (fw * fh).max(1.0)).sqrt()).max(0.01);
@@ -852,7 +864,7 @@ fn draw_page(
                 let grid = grid.as_ref().map(|g| (g, layout.decimal_comma));
                 let sections: Vec<_> =
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
-                let over = FrameOver { grid, sections: &sections, shape: Some(shape) };
+                let over = FrameOver { grid, sections: &sections, fills: &fills, shape: Some(shape) };
                 let mut failed_source = None;
                 let mut cut_here = false;
                 let drawn = match frame_canvas(
@@ -903,22 +915,16 @@ fn draw_page(
                 }
                 // The extent indicators, in order, a later one over an earlier one.
                 let mut numbers = Vec::new();
-                for (n, i) in e.kind.extent_indicators().into_iter().enumerate() {
-                    if let Some(other) = frame(i.of)
-                        && let Some(om) = maps.get(other.1)
-                    {
-                        let ring = frame_outline_lonlat(om, &other.2, other.3, other.4);
-                        if let Some(map) = maps.get(mi) {
-                            let from_globe = om.projection.is_globe();
-                            outline_lonlat(&mut frame_pm, map, &view, &ring, from_globe, i.color, i.width as f32);
-                            // Its number's place, for an outline there is (a frame showing the
-                            // whole globe has none): the middle of what that frame shows.
-                            let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));
-                            if e.kind.numbers_extents()
-                                && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, &ring, from_globe))
-                            {
-                                numbers.push((n + 1, i.color, at));
-                            }
+                for (n, i, middle, from_globe, ring) in &outlines {
+                    if let Some(map) = maps.get(mi) {
+                        outline_lonlat(&mut frame_pm, map, &view, ring, *from_globe, i.color, i.width as f32);
+                        // Its number's place, for an outline there is (a frame showing the
+                        // whole globe has none): the middle of what that frame shows.
+                        let middle = middle.filter(|_| ring.iter().any(Option::is_some));
+                        if e.kind.numbers_extents()
+                            && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, ring, *from_globe))
+                        {
+                            numbers.push((n + 1, i.color, at));
                         }
                     }
                 }

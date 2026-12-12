@@ -846,6 +846,15 @@ fn plugin_tabs_are_checked() {
     }
 }
 
+/// The redactor reads `<id>` as a body's start and cuts the refusal there (#4220): it says how a
+/// tool is named without brackets.
+#[test]
+fn a_tab_entry_that_is_nothing_declared_says_how_tools_are_named_whole() {
+    let e = parse_tab(json!({"label": "T", "groups": [{"label": "G", "items": ["nope"]}]})).unwrap_err();
+    assert!(e.ends_with("tools (tool: followed by the tool's id) or its panel (panel)"), "{e}");
+    assert_eq!(rustgis_data::diagnostics::redact(&e), e);
+}
+
 #[test]
 fn plugin_tab_layout_defaults_and_overrides() {
     use crate::{ItemDecl, Layout};

@@ -2,6 +2,7 @@ use super::*;
 
 mod colorbar_labels;
 mod element_rotation;
+mod extent_fill;
 mod grid_fine_step;
 mod grid_halo;
 mod grid_labels_outside;
@@ -29,6 +30,9 @@ thread_local! {
     /// While a test counts them (`Some`): the column counts [`measure`] laid a legend's rows
     /// into on this thread, in turn.
     pub(super) static LAYOUTS_MEASURED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    /// While a test collects them (`Some`): each line of text a legend drew in ink on this
+    /// thread, with its size in pixels, as [`legend_line`] was given them.
+    pub(super) static LINES_DRAWN: std::cell::RefCell<Option<Vec<(String, f32)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `rows` at 1:`scale`, measured at `size` times the default as the drawing measures them
@@ -3462,6 +3466,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -3662,6 +3667,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -3744,6 +3750,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -3851,6 +3858,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -4036,6 +4044,7 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         extent_of,
         extent_color: color,
         extent_width: width,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -5105,6 +5114,7 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 border_color,
@@ -5170,6 +5180,7 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -5222,6 +5233,7 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -5279,6 +5291,7 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -5357,6 +5370,7 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -5404,6 +5418,7 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -5591,6 +5606,57 @@ fn a_ring_is_cut_at_its_maps_own_edge() {
     assert_eq!(ring_on_flat(&Map::new("m"), Some(Coord::new(0.0, 0.0)), &flat, false), flat.to_vec());
 }
 
+/// A filled outline is filled whole where the map cuts it (#4019): across a world projection's
+/// edge, and past a globe's horizon, where it runs along the limb.
+#[test]
+fn a_cut_outline_is_filled_whole() {
+    fn drawn(map: &Map, center: Coord, scale: f64, (w, s, e, n): (f64, f64, f64, f64)) -> impl Fn(f64, f64) -> bool + '_ {
+        let camera = rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0);
+        let view = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+        let side = |a: (f64, f64), b: (f64, f64)| {
+            (0..16).map(move |i| {
+                let t = f64::from(i) / 16.0;
+                Some(Coord::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+            })
+        };
+        let mut ring: Vec<Option<Coord>> =
+            side((w, s), (e, s)).chain(side((e, s), (e, n))).chain(side((e, n), (w, n))).chain(side((w, n), (w, s))).collect();
+        ring.push(ring[0]);
+        let mut canvas = Canvas::new(800, 600).unwrap();
+        fill_outline(&mut canvas, map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+        outline_lonlat(&mut canvas, map, &view, &ring, false, Rgba::rgb(255, 0, 0), 1.0);
+        let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&camera, 800.0, 600.0));
+        let pm = canvas.into_pixmap();
+        move |lon: f64, lat: f64| {
+            let c = Coord::new(lon, lat);
+            let (x, y) = match &globe {
+                Some(g) => g.forward(c),
+                None => map.to_map(c).and_then(|m| camera.try_to_screen(m, 800.0, 600.0)),
+            }
+            .unwrap();
+            pm.pixel(x as u32, y as u32).unwrap().blue() == 255
+        }
+    }
+    let mut robinson = Map::new("m");
+    robinson.set_projection(rustgis_map::Projection::Custom("robinson".into()));
+    let filled = drawn(&robinson, Coord::new(0.0, 0.0), 3e8, (150.0, -30.0, 210.0, 30.0));
+    for (lon, lat) in [(155.0, 25.0), (155.0, -25.0), (-155.0, 25.0), (-155.0, -25.0), (178.0, 0.0), (-178.0, 0.0)] {
+        assert!(filled(lon, lat), "({lon}, {lat})");
+    }
+    assert!(!filled(0.0, 0.0));
+    let mut globe = Map::new("m");
+    globe.set_projection(rustgis_map::Projection::from_code("globe").unwrap());
+    let filled = drawn(&globe, Coord::new(0.0, 0.0), 3e8, (60.0, -20.0, 120.0, 20.0));
+    assert!(filled(75.0, 0.0), "inside");
+    // Just inside the limb at the equator, beyond the straight chord between where its sides
+    // go behind the horizon.
+    let camera = rustgis_map::layout::frame_camera(&globe, Coord::new(0.0, 0.0), 3e8, 0.0, 0.0);
+    let seen = rustgis_map::globe::Globe::new(&camera, 800.0, 600.0);
+    let last = (60..90).map(f64::from).take_while(|&lon| seen.forward(Coord::new(lon, 0.0)).is_some()).last().unwrap();
+    assert!(filled(last - 2.0, 0.0), "up to the limb, at {last}");
+    assert!(!filled(0.0, 0.0));
+}
+
 /// A flat frame wider than the world, outlined on another flat frame, is drawn where it is
 /// (#2348): its first point past -180° doesn't move it a turn east, so both its sides show.
 #[test]
@@ -5606,6 +5672,7 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -6261,6 +6328,7 @@ fn colorbars_draw_the_raster_colour_scale() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -6388,6 +6456,7 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -6432,6 +6501,7 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -6691,6 +6761,7 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -6728,6 +6799,7 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -6895,7 +6967,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None).0;
+    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None, None).0;
     let (a, b) = (labels_pm.pixmap(), framed.pixmap());
     assert_ne!(a.data(), b.data(), "the credit is drawn");
     for (_, [x0, y0, x1, y1]) in &labels {
@@ -6961,7 +7033,7 @@ fn a_map_label_under_a_grid_label_is_left_out() {
                 recorded: None,
                 label_layers: layers,
             };
-            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None).0.into_pixmap()
+            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None, None).0.into_pixmap()
         };
     let finished = |labels, unplaced, grid: Option<&Grid>| finished_with(labels, unplaced, Default::default(), grid);
     let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -7042,7 +7114,7 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
                 );
             }
         }
-        let over = FrameOver { grid: Some((&grid, false)), sections: &[], shape: None };
+        let over = FrameOver { grid: Some((&grid, false)), sections: &[], fills: &[], shape: None };
         let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
     };
@@ -7069,7 +7141,7 @@ fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], Some(shape)).0;
+    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, Some(shape)).0;
     let pm = framed.pixmap();
     let mut mask = Mask::new(pm.width(), pm.height()).unwrap();
     let path = shape_path(shape, Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
@@ -7196,7 +7268,7 @@ fn credit_is_cut((w, h): (f32, f32), credit: &[String], shape: Option<&FrameShap
         recorded: None,
         label_layers: Default::default(),
     };
-    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], shape).1
+    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, shape).1
 }
 
 /// A frame says its credit is cut off exactly when no place in it holds all of it (#3474): a
@@ -8361,6 +8433,7 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
@@ -9377,7 +9450,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
     let blue = Rgba::rgb(0, 0, 255);
     let outlined =
         rustgis_map::Symbol { fill: red, stroke: blue, stroke_width: 12.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let solid = rustgis_map::fills::FillLayer { color: Some(red), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid = rustgis_map::fills::FillLayer { level: None, color: Some(red), pattern: rustgis_map::fills::FillPattern::Solid };
     // (The stacked one at the default size: a stack is always composited, and cut, as #2518 set.)
     for (fills, opts) in [(vec![], small), (vec![solid], LegendOptions { size: 1.0, text_size: 9.0, ..opts })] {
         let stacked = !fills.is_empty();
@@ -9487,6 +9560,7 @@ fn plain_stroke(color: Rgba, width: f32) -> rustgis_map::LineStroke {
 /// Hatch lines `spacing` points apart, a point wide, across.
 fn hatch(color: Rgba, spacing: f32) -> rustgis_map::fills::FillLayer {
     rustgis_map::fills::FillLayer {
+        level: None,
         color: Some(color),
         pattern: rustgis_map::fills::FillPattern::Hatch { angle: 0.0, spacing, width: 1.0, offset: 0.0 },
     }
@@ -9621,7 +9695,8 @@ fn a_legend_cuts_a_shifted_stroke_at_its_box() {
 #[test]
 fn a_legend_draws_a_polygons_stacked_fills() {
     let (black, red, white) = (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 0, 0), Rgba::rgb(255, 255, 255));
-    let solid = rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(0, 200, 0)), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid =
+        rustgis_map::fills::FillLayer { level: None, color: Some(Rgba::rgb(0, 200, 0)), pattern: rustgis_map::fills::FillPattern::Solid };
     let map = shape_legend_map(GeometryType::Polygon, |l| l.fill_layers = vec![solid, hatch(black, 3.0)]);
     let pm = point_legend(&map);
     assert!(inked(&pm, 1..15, 4..11, black) > 5, "the hatch");
@@ -9660,7 +9735,7 @@ fn a_legend_draws_a_polygons_stacked_fills() {
 fn a_legend_draws_a_polygons_outline_over_its_fills() {
     let (blue, green) = (Rgba::rgb(0, 0, 255), Rgba::rgb(0, 200, 0));
     let s = rustgis_map::Symbol { stroke: blue, stroke_width: 2.0, ..rustgis_map::Symbol::default_for(GeometryType::Polygon, 0) };
-    let solid = rustgis_map::fills::FillLayer { color: Some(green), pattern: rustgis_map::fills::FillPattern::Solid };
+    let solid = rustgis_map::fills::FillLayer { level: None, color: Some(green), pattern: rustgis_map::fills::FillPattern::Solid };
     let map = shape_legend_map(GeometryType::Polygon, |l| {
         l.renderer = rustgis_map::Renderer::Single(s);
         l.fill_layers = vec![solid];
@@ -10266,6 +10341,7 @@ fn section_lines_are_drawn_over_their_frame() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,

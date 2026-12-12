@@ -2081,7 +2081,7 @@ mod coverage_tests {
         let fam = Family {
             name: "Hack".into(),
             listed: true,
-            faces: vec![InstalledFace { path, index: 0, weight: 400, italic: false }],
+            faces: vec![InstalledFace { path, index: 0, weight: 400, italic: false, width: crate::families::NORMAL_WIDTH }],
             serif: false,
         };
         let (f, slanted) = family_font(&fam, Face::default()).unwrap();

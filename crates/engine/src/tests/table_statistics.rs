@@ -364,6 +364,25 @@ fn the_desktops_count_ahead_is_what_the_command_answers_and_a_changed_layer_is_r
     assert!(e.to_lowercase().contains("cancel") && control.looked() > 0, "{e}");
 }
 
+/// The rows a count still holds are counted in Undo's memory budget while an edit replaces them
+/// and the history is cleared (#4191).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_count_ahead_counts_its_rows_while_an_edit_replaces_them() {
+    use crate::cmd::reads::read_ahead;
+    use rustgis_analysis::control::Control;
+    let mut s = parcels();
+    s.undo_memory.memory = None;
+    let read =
+        read_ahead(&mut s, "table.statistics", &json!({"layer": "parcels", "field": "area"})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("edit.setValue", &json!({"layer": "parcels", "row": 0, "field": "name", "value": "y".repeat(4096)})).unwrap();
+    s.clear_history();
+    let with_read = s.undo_memory.held(&s.project, &[], &[]);
+    drop(read);
+    let without = s.undo_memory.held(&s.project, &[], &[]);
+    assert!(with_read > without, "the read's rows were counted: {with_read} with it, {without} without");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_unprepared_window_thread_refuses_statistics_but_a_prepared_read_lands() {

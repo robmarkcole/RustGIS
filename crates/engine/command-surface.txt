@@ -281,7 +281,7 @@ layer.select layer? mode?
 layer.selectable layer? on?
 layer.shadow layer? dx? dy? blur? color? opacity? off?
 layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
-layer.strokeLevels layer? on
+layer.strokeLevels layer? on? outlineLevel?
 layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
 layer.symbology layer? type field? expression? classes? maxClasses? method? breaks? ramp? min? max? minSize? maxSize?
@@ -528,7 +528,7 @@ s3.list url? bucket? prefix? connection? limit?
 script.run script
 select.all layer?
 select.atPoint lon lat tolerancePx? mode?
-select.byAttributes layer? where mode?
+select.byAttributes layer? table? where mode?
 select.byPolygon points mode?
 select.byRadius lon lat radius mode?
 select.byRect minLon minLat maxLon maxLat mode?

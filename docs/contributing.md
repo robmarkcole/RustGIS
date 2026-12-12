@@ -12,7 +12,8 @@ for the conventions.
    and ARM64); pushes to `main` test them all. `ci:full` also builds the release apps. The nightly
    workflow tests and release-builds them all when there are new commits, and opens an issue on
    failure.
-5. The docs workflow builds a site and web-app preview. A fork's preview needs a maintainer to
+5. The docs workflow builds a site preview when a pull request changes the docs, and the web app
+   in it too when a maintainer adds the `preview` label. A fork's preview needs a maintainer to
    add `preview` or re-run the workflow, for each new commit. Previews share one origin, so the
    preview app keeps its settings, including AI provider keys, only until the page closes.
 
@@ -130,8 +131,9 @@ to English until the catalogs are updated; see [Languages](i18n.md).
 RustGIS writes, separate from the application release version; `READ_FORMAT` is the newest it
 reads. Project, map, layer and style imports check a top-level `format`, and a top-level
 `requires` (the capabilities a document needs, `CAPABILITIES` listing those this RustGIS knows),
-before interpreting their payloads. Missing metadata remains supported legacy content;
-style files currently remain arrays. Current companion writers keep their existing output.
+before interpreting their payloads. Missing metadata remains supported legacy content. A style
+file is the bare array of styles unless a style uses a capability; then it is an object holding
+`format`, `requires` and the array as `styles`. Current companion writers keep their existing output.
 Every project serialization, including templates and packages, writes the current `FORMAT`,
 even when the project was loaded from an older supported file.
 These reader checks prepare for future writers; they do not protect already released readers
@@ -143,9 +145,8 @@ where it is read; a format beyond `READ_FORMAT` is for a change a capability can
 includes additive fields that parse successfully but disappear when an older writer saves. Task,
 presentation and notebook documents, and models inside a task's steps, don't check `requires` yet:
 a change to them that an older reader would lose needs that check first (see
-[maintaining](maintaining.md#saved-files-and-settings)). For a style file that needs metadata,
-the future writer must use an object rather than the legacy array; readers with this guard refuse
-its newer format before interpreting it.
+[maintaining](maintaining.md#saved-files-and-settings)). A style file needing
+metadata is written as that object, never as the legacy array, which can't hold it.
 A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
 readers and test that unsupported versions fail before typed deserialization, normalization or
 source reopening, including alternate import and package paths.
@@ -349,7 +350,7 @@ the checksums beside them, and run
 A test that runs GDAL or DuckDB is skipped where the program isn't installed. It starts with
 `if !gdal::test_runs().unwrap() { return; }` (or `duckdb::test_runs()`, or `raster::gdal::test_runs()`
 for GDAL's raster programs), not with `available()` or `usable()`. CI's `GDAL and DuckDB` step (in
-`Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
+`Test (ubuntu-latest)` or its shards) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
 so there a missing program fails the test instead of skipping it. The earlier test step runs before
 they are installed, so it keeps covering what a user without them sees. To run them the same way
 locally:

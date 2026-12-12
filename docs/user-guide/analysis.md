@@ -32,6 +32,17 @@ cyan and are highlighted in the attribute table, and the selection is synced bot
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
+**Standalone tables.** `select.byAttributes` also takes a standalone table (the output of Summary
+Statistics, say) by name or id: `{"table": "pts_Statistics", "where": "MEAN_v > 5"}`, or the name as
+`"layer"` when no layer has it. It takes the same clause and modes (`new`, `add`, `remove`, `subset`)
+and is undone and redone like a layer's. Tools that read the table by name or id (Summary Statistics,
+XY Table To Point, the join table of Join Field) use only its selected rows, as they do a layer's:
+with nothing selected (a query that matches no row leaves nothing selected) they read every row.
+`select.clear` clears the selection. Deleting rows of the table (`edit.delete`) moves the selection
+with the rows that stay. A table's selection is kept in memory only, so a saved project opens with
+nothing selected, and a table takes no definition query (`layer.definitionQuery` says so); the attribute table view does
+not show a table's selection yet.
+
 ### The attribute table
 
 ++ctrl+t++ (or **Home › Selection › Attributes**) docks the active layer's table under the map.
@@ -829,7 +840,11 @@ gp.run={"tool":"pointsAlongLines","params":{"input":"Rivers","distance":500,"uni
 **IDW Interpolation** works like the QGIS tool of the same name: every point weighs on every
 cell by 1/distanceᴾ, where P is the distance coefficient (2 by default). Lines and polygons
 contribute their vertices. Leave the extent empty to use the input's, or give it as
-`xmin,ymin,xmax,ymax`. `pixelSize` sets the cell size; when omitted it starts at 300 cells
+`xmin,ymin,xmax,ymax`, or as the name of a vector or raster layer on the map to make the raster
+over that layer's extent, as ArcGIS's Processing Extent does (Kriging too). The whole layer is
+used, not its selection or definition query; a layer held in another system has its box followed
+into the raster's, which can make it a little larger, and a layer read from its source as the map
+needs it is refused, since only the rows read so far are held. `pixelSize` sets the cell size; when omitted it starts at 300 cells
 across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. Features
 with no geometry, or whose field isn't a finite number, and coordinates that aren't finite numbers,
 are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
@@ -872,7 +887,7 @@ numeric `field`, then choose a `model`: **Spherical** (default), **Exponential**
 `neighbours` defaults to 12 (minimum 2, capped at 32). Optional `nugget`, `sill` and `range`
 override the defaults: zero nugget, the sample variance (1 for near-constant values), and a
 third of the extent's diagonal. `range`, `extent` and `pixelSize` are in the units of `crs`, or
-in degrees without it (see above). Points at the same location are averaged; multipoints
+in degrees without it (see above); an `extent` naming a layer is taken into them, as for IDW. Points at the same location are averaged; multipoints
 contribute their points, while lines and polygons contribute their bounding-box centres. At least
 two distinct locations with numeric values are needed. Features with no geometry or no numeric
 value, and coordinates that aren't finite numbers, are left out and said, as for IDW
@@ -1228,7 +1243,12 @@ polygons merged; records with no value form a feature of their own. A feature wi
 geometry, or a point or line in the polygon layer) is left out, with its values, and the tool says
 how many; if none has a polygon, it is an error. **Summarize Within**
 (`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
-its edge; a point where polygons overlap counts in each of them.
+its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
+point layer, and refuses others (a layer with no geometry at all is taken, and meets nothing): to
+share numeric fields' sums out to zones by area, use Tabulate Intersection. A line or polygon in
+the point layer (read from a file of mixed geometries), or a feature with no geometry, is left
+out, with its values, and the tool says how many. A zone with no geometry, or a point or line,
+holds no point: it keeps a `point_count` of 0, and the tool says how many such zones there are.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`
@@ -1750,6 +1770,15 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - Raster inputs are passed as their own files; vector layers (or their selection) are written
   in the first raster input's coordinate system, or, with no raster input, the UTM zone around
   the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
+  With no raster input, the run's messages name that system. A tool that measures on the plane
+  measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
+  of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
+  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths gain more than 0.5%,
+  the message also says how far, and by how much at most. To measure such data, make a layer of
+  the part within a few degrees of one zone with **Make Layer From Selected Features**
+  (`select.layerFromSelection`) and run the tool on it, since a selection alone is staged in its
+  whole layer's zone; or measure lengths and areas on the ellipsoid with **Calculate Geometry**
+  (`edit.calculateGeometry`).
 - The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
   **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
   code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
@@ -1812,7 +1841,7 @@ click them on the map:
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
 | Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
-| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction |
+| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |

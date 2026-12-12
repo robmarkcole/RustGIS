@@ -13,7 +13,8 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 - Input from files and command parameters is hostile: `get()` over indexing, clamp sizes,
   bound recursion. `Session::run` and `analysis::run` catch escaped panics as a last resort.
 - `crates/engine/src/tests.rs::hostile_params_never_panic` and the analysis equivalent run every
-  command/tool with junk parameters. Keep them green; every crash fix gets a regression test.
+  command/tool with junk parameters, failing on a panic `Session::run` or `analysis::run` caught too.
+  Keep them green; every crash fix gets a regression test.
 
 ## Never silent
 - A reader, writer, tool or command that drops, truncates or approximates data says what, how
@@ -171,9 +172,11 @@ the pull request which of these it reaches and why the rest don't apply:
 `cargo xtask test-hygiene` (also in CI) requires `// test-wait: reason` on timer waits in tests and
 `#[ignore = "reason"]` on ignored tests, and refuses an `assert_eq!` or `assert_ne!` (or `debug_assert_*`)
 whose two sides are the same tokens; prefer completion or progress signals, and a fixed expected value.
+CI's Linux tests warn of each test that takes 5 s or longer (`.github/scripts/slow-tests.sh`; the threshold
+is set in `test-rust.yml`).
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
-`Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
+`Test (ubuntu-latest)` or its shards) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
 so only then does a missing program fail it. On pull requests and in the merge queue, when
 `rustgis-data` or `rustgis-engine` is selected, it runs every `test_runs()` caller in the selected
 packages (found by `.github/scripts/gdal-duckdb-filter.py`), while pushes to `main` run the full

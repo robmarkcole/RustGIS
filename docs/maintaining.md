@@ -76,6 +76,8 @@ same files. New and changed code follows these rules; not every existing reader 
   writes it.
 - A project, map or layer file, a model or a web tool lists in `requires` each capability it needs
   that an older reader would lose or misread: a reader refuses one it doesn't know, naming it.
+  A style file does too: it stays a bare list of styles unless one uses a capability, and is then
+  `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
   graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
   don't check `requires` yet. A release reads
@@ -457,10 +459,10 @@ Projects with a map frame whose grid writes its labels outside the frame (`label
 written only then, and required even with the grid's labels off) require
 `layout-grid-labels-outside`, so an older reader refuses them instead
 of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
-grid (unless it turns the grid off), a saved `layout.update` with a `"grid"` object, and a saved
-script with either, require it when they give `"labelPosition": "outside"`; a saved
-`layout.import` or `report.existingTemplate` requires it when the layout text it carries inline
-holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
+grid (unless it turns the grid off), a saved `layout.update` or `layout.publication` with a `"grid"`
+object, and a saved script with any of them, require it when they give `"labelPosition": "outside"`;
+a saved `layout.import` or `report.existingTemplate` requires it when the layout text it carries
+inline holds `"label_position": "outside"`; one that names a file by `path` isn't read, and what it
 brings in requires the capability once it is in the project.
 
 Projects with a map frame whose grid has a step across of its own (`step_y`, written only then)
@@ -610,6 +612,14 @@ outlines without their numbers and saving the frame again without the setting (#
 nothing. A saved `layout.import` or `report.existingTemplate` carrying such a frame requires it as
 well, as does a saved `project.openText` whose project has one, and a layout file (`.rgislayout`)
 with one lists it in its header.
+
+Projects with a map frame whose extent indicator is filled (`extent_fill` on a map frame element, or
+`fill` on one of its `more_extents`) require `layout-extent-fill`, so an older reader refuses them
+instead of drawing the outlines unfilled and saving the frame again without the fill (#4019). A saved
+`layout.addElement` for an extent indicator, and a saved `layout.update` with an `"extentIndicator"`
+object, require it when they give `fill` (`null` doesn't); a saved `layout.import` or
+`report.existingTemplate` requires it when the layout text it carries inline holds a filled
+indicator, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving

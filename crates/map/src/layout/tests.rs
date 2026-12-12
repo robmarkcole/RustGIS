@@ -193,6 +193,80 @@ fn grouped_bars_count_every_row_and_gather_those_past_the_limit() {
     assert!(grouped_bars(&ds, None, "nowhere", "people", StatKind::Sum, 3).is_none());
 }
 
+/// A layer of `n` rows: a text `id` and a number `num` unique per row, `few` of three values, and a
+/// `people` to sum.
+fn many_values(n: usize) -> rustgis_data::Dataset {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let fields = vec![
+        Field::new("id", FieldType::Text),
+        Field::new("num", FieldType::Integer),
+        Field::new("few", FieldType::Text),
+        Field::new("people", FieldType::Double),
+    ];
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::None, fields);
+    for i in 0..n {
+        ds.push(None, vec![Value::Text(format!("id-{i}")), Value::Int(i as i64), Value::Text(format!("v{}", i % 3)), Value::Float(1.0)]);
+    }
+    ds
+}
+
+/// A grouped chart (#4191) tallies the distinct values of its group field, and of its stack field and
+/// their pairs, within what memory gives it: past that it reads no bars and says so, whatever the
+/// number of rows, so a field with a value per row is refused rather than held.
+#[test]
+fn a_grouped_chart_with_more_values_than_its_memory_holds_is_refused_not_cut() {
+    let ds = many_values(2000);
+    let small = Some(100 * chart::PER_GROUP);
+    let by = |group: &str| chart(serde_json::json!({"field": "people", "group": group, "statistic": "count"}));
+    // A text and a number of its own on every row.
+    for group in ["id", "num"] {
+        let d = by(group).chart_data_within(&ds, None, None, small).unwrap();
+        assert!(d.too_many_values && d.bars.is_empty(), "{group}: {d:?}");
+        let d = by(group).chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+        assert!(!d.too_many_values, "{group}");
+        assert_eq!(d.bars.len(), CHART_BARS, "{group}");
+    }
+    // The limit counts values, not rows: three values of 2,000 rows fit the same small limit.
+    let d = by("few").chart_data_within(&ds, None, None, small).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len()), (false, 3));
+    // Rows the query keeps are the ones tallied.
+    let kept: Vec<bool> = (0..2000).map(|i| i < 50).collect();
+    assert!(!by("id").chart_data_within(&ds, Some(&kept), None, small).unwrap().too_many_values);
+    // A stack field with a value per row: one group, a pair per row.
+    let stacked = chart(serde_json::json!({"field": "people", "group": "few", "statistic": "count", "stack": "id"}));
+    assert!(stacked.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+    assert!(!stacked.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap().too_many_values);
+    // The limit is never below its floor, so a layer of ordinary size is never refused.
+    assert!(tally_limit() >= TALLY_FLOOR);
+    assert_eq!(std::mem::size_of::<stats::Tally>(), 48);
+}
+
+/// Numbers that are written alike but differ in their bits are one group, as ever, and each one
+/// is still a key the tally holds (#4191): 2,000 of them past a small cap are refused, grouped or
+/// stacked, though the groups and the names stay at one.
+#[test]
+fn a_chart_charges_the_keys_of_values_that_read_alike() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let mut ds =
+        Dataset::new("t", rustgis_data::GeometryType::None, vec![Field::new("d", FieldType::Double), Field::new("s", FieldType::Text)]);
+    for i in 0..2000 {
+        ds.push(None, vec![Value::Float(1.0 + i as f64 * (-44.0_f64).exp2()), Value::Text("x".into())]);
+    }
+    let first = ds.value(0, 0).to_string();
+    assert!((1..2000).all(|i| ds.value(i, 0).to_string() == first), "the values must read alike");
+    let small = Some(100 * chart::PER_GROUP);
+    let grouped = chart(serde_json::json!({"field": "d", "group": "d", "statistic": "count"}));
+    // As many bits as keys: the one group they make is unchanged under a roomy cap.
+    let d = grouped.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len(), d.bars.first().map(|b| b.0)), (false, 1, Some(2000.0)));
+    assert!(grouped.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+    // The same as a stack field.
+    let stacked = chart(serde_json::json!({"field": "d", "group": "s", "statistic": "count", "stack": "d"}));
+    let d = stacked.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len()), (false, 1));
+    assert!(stacked.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+}
+
 /// A layer's colours as its map frame draws them (#2487 part 3): each feature by its own
 /// geometry (a line in a point layer by its stroke), one without by the layer's, and a colour
 /// that depends on `@map_scale` at the frame's scale.
@@ -888,6 +962,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
@@ -1400,6 +1475,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 border_color: FRAME_BORDER_COLOR,
@@ -2259,6 +2335,7 @@ fn a_profile_keeps_to_its_frames_side() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,

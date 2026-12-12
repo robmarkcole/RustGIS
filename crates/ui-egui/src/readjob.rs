@@ -1211,6 +1211,32 @@ mod tests {
         assert!(app.reads.job.is_none());
     }
 
+    /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
+    /// on the frame; other databases are added where the command runs.
+    #[test]
+    fn a_postgis_database_is_added_off_the_frame() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        // Nothing listens on port 1: the read fails, after the command has returned.
+        app.run("layer.addDatabase", json!({"database": "postgresql://u@127.0.0.1:1/gis"})).unwrap();
+        assert!(app.reads.job.is_some(), "read on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
+        assert!(app.reads.job.is_none());
+        // A read whose thread can't start isn't made on the frame instead: refused, to retry,
+        // without connecting (nothing listens there, so connecting would say so).
+        // The password in its address isn't remembered either.
+        app.reads.fail_spawn = true;
+        let address = "postgresql://u:refused-secret@127.0.0.1:1/refused";
+        let e = app.run("layer.addDatabase", json!({"database": address})).unwrap_err();
+        assert!(e.contains("worker could not start") && app.reads.job.is_none(), "{e}");
+        assert!(app.session.map().layers.is_empty());
+        use rustgis_engine::data::source::duckdb::{Database, has_explicit_password};
+        let Database::Postgres(public) = Database::parse_secret(address).0 else { panic!("a PostgreSQL address") };
+        assert!(!has_explicit_password(&public));
+    }
+
     #[test]
     fn a_read_without_a_name_is_called_by_its_own_command() {
         assert_eq!(called("model.run", "Flood"), "Flood");

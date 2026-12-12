@@ -124,13 +124,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     heading still says which step this is.
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
     two significant figures, rounded up so it still fits within the strips the graticule's labels
-    take inside the frame. A graticule's step follows the extent (2° for a state, 15′ for a city),
-    with labels on every edge of a sheet. With `crs`, the map's own coordinate system
-    (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that system's units, and the
-    frame fits the rectangle itself rather than the box in degrees around it, which is larger where
-    the projection curves. Any other system is refused, as are the globe, world projections other
-    than Web Mercator, local views, another body's map and a rectangle more than twice the Earth's
-    circumference across.
+    take inside the frame. With `"labelPosition": "outside"` there are no strips inside: the frame
+    is smaller instead, by a ring for the labels on each labelled edge, and a `labelSize` whose ring
+    would take more than half the frame is refused. A graticule's step follows the extent (2° for a
+    state, 15′ for a city), with labels on every edge of a sheet. With `crs`, the map's own
+    coordinate system (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that
+    system's units, and the frame fits the rectangle itself rather than the box in degrees around
+    it, which is larger where the projection curves. Any other system is refused, as are the globe,
+    world projections other than Web Mercator, local views, another body's map and a rectangle more
+    than twice the Earth's circumference across.
     The north arrow, the legend (sized to what it lists), the scale bar with the numeric scale
     under it (in a box the size of the bar) and the locator sit in the frame's corners, clear of
     the graticule's labels. The **arrangement** says which corner is each one's. `classic` (the default favourite) puts the
@@ -393,24 +395,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (the keys not given keep theirs; `null` gives the default back).
 - **Extent indicators**: an overview frame outlines up to 16 other frames, one added at a time with
   **Extent Indicator**, whose menu ticks the ones it outlines already. The **Extent Indicator**
-  section of its properties (**Extent Indicators** with more than one) sets each outline's
-  **Color** and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page,
-  and **Remove Extent Indicator** takes that one away. Scripts set the same with `color` and `width`
-  on `layout.addElement` (`kind` `extentIndicator`, with `of` the frame to outline), or
-  `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
-  indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
-  removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
-  centre of each outline, in its colour, so a key map points to numbered detail maps; the numbers of
-  outlines that would fall on one another (one centre, or close ones) go side by side in a row
-  there (where the whole row fits the frame and clears the other numbers; otherwise they keep
-  their places). Removing one renumbers the rest, and an outline centred off the frame has no
-  number (`layout.update` with `"extentNumbers": true`). The frame keeps the setting when all its
-  indicators are removed, so the next one added is numbered. An outline breaks where the other
-  frame's edge leaves the Earth (off a globe's disc, or past the edge of its projection's world)
-  and runs up to it there, and where the overview's own projection can't show
-  the place. An outline across the overview map's edge (on a world projection, the meridian
-  opposite its central one) is cut there, each piece on its side of the map, and so is a frame on
-  the globe around a pole outlined on Web Mercator, at ±180°.
+  section of its properties (**Extent Indicators** with more than one) sets each outline's **Color**
+  and **Line width** (red and 2 pt to begin with), so it can sit quietly on a muted page, and
+  **Remove Extent Indicator** takes that one away. **Fill** paints what the outline encloses, under
+  the outline and the map's credit, in a colour of its own (the outline's at a quarter of its
+  strength to begin with, so the map shows through); a fill with no opacity draws nothing. An outline with a gap, where an edge
+  of the outlined frame has no place on the Earth, is drawn without its fill. Scripts set the same
+  with `color`, `width` and `fill` on `layout.addElement` (`kind` `extentIndicator`, with `of` the
+  frame to outline), or `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1,
+  "fill": "#55555540"}` (`"fill": null` takes the fill away). With several indicators, `of` says
+  which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false` removes them all. **Number
+  them**, in the same section, draws 1, 2, 3… in their order at the centre of each outline, in its
+  colour, so a key map points to numbered detail maps; the numbers of outlines that would fall on
+  one another (one centre, or close ones) go side by side in a row there (where the whole row fits
+  the frame and clears the other numbers; otherwise they keep their places). Removing one renumbers
+  the rest, and an outline centred off the frame has no number (`layout.update` with
+  `"extentNumbers": true`). The frame keeps the setting when all its indicators are removed, so the
+  next one added is numbered. An outline breaks where the other frame's edge leaves the Earth (off a
+  globe's disc, or past the edge of its projection's world) and runs up to it there, and where the
+  overview's own projection can't show the place. An outline across the overview map's edge (on a
+  world projection, the meridian opposite its central one) is cut there, each piece on its side of
+  the map, and so is a frame on the globe around a pole outlined on Web Mercator, at ±180°.
 - **Grids**: the **Grid** section of a frame's properties turns the grid on and sets its
   **Interval** in degrees (**Auto** picks one from the frame's extent), its **Style** (full lines
   across the frame, ticks along its neatline only, or both, with the **Tick length**), its colour
@@ -422,13 +427,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Outside (`"labelPosition": "outside"`), on the page around it, where map labels and credits no
   longer keep clear of them (MGRS square names stay inside; the frame doesn't move to make room,
   so a profile on a labelled side may need a wider gap; an export says when labels run off the
-  page, and a publication refuses it), and their **Label size** (`"labelSize"`, 4 to 100
-  points, 8 by default; their room from the frame's edge and a measured grid's MGRS square names
-  follow in proportion, labels that would then touch, or that reach further in than the frame is
-  across, are left out, and `null` gives the default back). A map label that would fall under a
-  grid label, or under a halo of the grid's own round it, is left out too, except text graphics and
-  a label whose icon needs its text (section names aren't covered, nor MGRS square names with their
-  usual border).
+  page; `layout.publication` leaves a ring for them round its frame on the labelled edges, but an
+  edge sheet, whose map runs to the page's edges, refuses it), and their **Label size**
+  (`"labelSize"`, 4 to 100 points, 8 by default; their room from the frame's edge and a measured
+  grid's MGRS square names follow in proportion, labels that would then touch, or that reach further
+  in than the frame is across, are left out, and `null` gives the default back). A map label that
+  would fall under a grid label, or under a halo of the grid's own round it, is left out too, except
+  text graphics and a label whose icon needs its text (section names aren't covered, nor MGRS square
+  names with their usual border).
   From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names; `"stepY"` spaces the lines across, latitudes
@@ -652,10 +658,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layers change it follows them. A legend that can't fit even at 4 points or in the most columns
     its box takes says so, naming what it tried; one that fits says nothing.
   - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
-    not bold, at the rows' text size and in the legend's ink; without a title it is the first
+    not bold, at 17/18 of `"textSize"` (8.5 points at the default 9, the class labels' usual size;
+    `"labelSizeFactor"` doesn't change it) and in the legend's ink; without a title it is the first
     line. The rows start under it, so a box holds one row less, which the fit and its warnings
-    count; a fit shrinks the rows, not the subtitle. A line wider than the box
-    runs past it. `""` takes it away.
+    count; a fit shrinks the rows, not the subtitle. A line wider than the box runs past it. `""` takes it away.
   - **Sizes** (`"sizes"`, picked in the Format pane or set with a command): how the legend draws the rows that show a point
     layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
     after its classes. `"rows"`, the default, gives each its own row. `"nested"` draws a layer's
@@ -705,10 +711,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     opened by an older RustGIS.
   - **Their sizes** (`"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"`, 0.5 to 3;
     the percent in those rows, 50 to 300, or set with a command): how many times its usual size
-    each of the three is drawn at, on top of the legend's `"textSize"`, which a **Fit** still picks
-    for all of them together. A larger level's rows, and the room its title takes, grow with it; a
-    smaller one's keep their height. `null`, or 1, gives a level its usual size. A project with a
-    size set can't be opened by an older RustGIS.
+    each of the three is drawn at, on top of the legend's `"textSize"`. Usually the title is 4/3
+    of `"textSize"`, layer names are at it, and class labels are 17/18 of it, so a
+    `"labelSizeFactor"` of 18/17 (about 1.06) draws class labels at the text size itself. A
+    **Fit** still picks `"textSize"` for all of them together. A larger level's rows, and the room
+    its title takes, grow with it; a smaller one's keep their height. `null`, or 1, gives a level
+    its usual size. A project with a size set can't be opened by an older RustGIS.
   - **Font** (`"font"` and `"fallback"`, sans-serif by default; **Font** and **Fallback** in the
     Format pane): the family of all its texts, the title, subtitle, layer names, class labels and
     counts, chosen as a text's is (`"font":"serif"`, or a family's name, kept and drawn in its
@@ -774,7 +782,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     changes later, the legend lists that class again. A project or layout file with such a legend lists it in its
     `requires`.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
-    refused): the size of its layers' names and classes' labels. Its title, rows, indents and the
+    refused): the size of its layers' names. Its class labels and subtitle are drawn at 17/18 of
+    it (8.5 points at the default 9). Its title, rows, indents and the
     gap between columns follow in proportion, and so do a web layer's legend pictures and the length
     and height of line and polygon swatches, whose lines keep the width the map draws them at (a
     swatch's line or outline that reaches past its row is cut at the row's top and bottom, so it
@@ -1014,11 +1023,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Serif, so a figure can match the typeface a journal or a series names (Times New Roman, Arial,
   Garamond, a condensed face for long names). Type part of a name to find one. Its bold and italic
   come from the family's own faces, as for the serif, and characters it lacks from the sans. A
-  named family keeps a **Fallback**, Sans-serif or Serif, for a computer that doesn't have it (a
-  project opened elsewhere, the web app): there the text is drawn in the fallback, and the pane
-  and the commands say so. A family that is installed but whose file can't be read (too large,
-  damaged) is drawn in the fallback too, and the command that names it says so. The fallback
-  starts as the family's own class (a serif's is Serif).
+  family with faces of more than one width draws its normal-width ones. On Windows, Arial Narrow
+  is part of the family Arial, so `Arial` draws Arial, and `Arial Narrow`, listed on its own,
+  draws the narrow faces. A named family keeps a **Fallback**, Sans-serif or Serif, for a
+  computer that doesn't have it (a project opened elsewhere, the web app): there the text is
+  drawn in the fallback, and the pane and the commands say so. A family that is installed but
+  whose file can't be read (too large, damaged) is drawn in the fallback too, and the command that
+  names it says so. The fallback starts as the family's own class (a serif's is Serif).
   **Wrap to the box** breaks a text into lines at spaces to fit the width of its box, for a note,
   a source line or a caption: the lines follow the box when it is resized and the text when it is
   edited or its size changes, so there are no line breaks to put in by hand. It is off by default,
@@ -1191,7 +1202,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   in a last **Other bar**, its statistic over their features (their sum when not grouped), last
   whatever the order. A negative value is drawn the other way from a line at zero. Features
   with no number in the field are left out, and the chart says how many; a count counts them,
-  since it reads no number. From a command:
+  since it reads no number. A group or stack field with more distinct values than this computer can
+  tally (an id of its own on every feature, on a large layer) is not charted: the chart draws as a
+  placeholder and says to group by a field with fewer values, or filter first. From a command:
   `layout.update={"element":6,"group":"region","statistic":"mean","order":"category","bars":8,"other":true}`,
   and `"group":""` for a bar per feature again; `layout.addElement` takes them too.
 - **Chart look**: **Orientation** draws bars running across (the default) or **Vertical**

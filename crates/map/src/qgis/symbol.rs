@@ -34,6 +34,17 @@ pub(super) struct Converted {
     /// A fill symbol's stacked fills, bottom first: empty when its one fill is a colour (the
     /// symbol's own), as before patterns were read.
     pub fills: Vec<FillLayer>,
+    /// A fill symbol's outline, drawn in levels; `None` for a symbol with no outline, or not a
+    /// fill's.
+    pub outline_level: Option<Outline>,
+}
+
+/// A fill symbol's outline in levels: the pass it is drawn at, and its top fill's (level 0 with no
+/// stacked fills). At its top fill's pass it is drawn with that fill, over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outline {
+    pub pass: u8,
+    pub top: u8,
 }
 
 impl Converted {
@@ -144,11 +155,27 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
         }
     }
     let mut out = match sym.attribute("type") {
-        Some("fill") => fill(&layers, reference, layer, report),
+        Some("fill") => fill(&layers, reference, levels, layer, report),
         Some("line") => line(&layers, reference, levels, layer, report),
         _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
+    if sym.attribute("type") == Some("fill") {
+        // A fill kept alone for its symbol level, whose colour an expression sets: it takes the
+        // symbol's colour, as the plain fill it stands for does.
+        if by.fill.is_some()
+            && let [only] = out.fills.as_mut_slice()
+            && only.pattern == FillPattern::Solid
+            && only.color == Some(out.symbol.fill)
+        {
+            only.color = None;
+        }
+        // An outline keeps its level where it shows, or where an expression may show it.
+        let s = &out.symbol;
+        if !((s.stroke.a() > 0 || by.stroke.is_some()) && (s.stroke_width > 0.0 || by.stroke_width.is_some())) {
+            out.outline_level = None;
+        }
+    }
     let data_colours = by.fill.is_some() || by.stroke.is_some() || by.stroke_width.is_some();
     // A lone marker a mark only to keep its symbol level, whose colours an expression sets: the
     // symbol itself at level 0 (said), which takes them as a plain marker does.
@@ -353,7 +380,7 @@ fn brush_hatches(style: &str) -> Option<&'static [(f32, f32)]> {
     })
 }
 
-fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
+fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &str, report: &mut Report) -> Converted {
     let none = Rgba::new(0, 0, 0, 0);
     let (mut fill, mut stroke, mut width) = (None::<Rgba>, None::<Rgba>, 0.0f32);
     // Its fills, bottom first, as QGIS lists its layers; the symbol's fill stays the colour a
@@ -364,17 +391,28 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
     // layer that crosses the cap keeps its first fills but not its colour, unless no layer before
     // it set one). Outlines aren't fills, so every layer's outline still counts.
     let mut kept = fill;
+    // Drawn in levels: the pass of the layer that drew its outline last, and of the last one that
+    // shows (or an expression may show).
+    let (mut outline_pass, mut shown_pass, mut shown) = (None, None, false);
+    let shows = |l: Node, stroke: Option<Rgba>, width: f32| {
+        let by = |name: &str| active_properties_in(l, "data_defined_properties").iter().any(|(n, _)| *n == name);
+        (stroke.is_some_and(|c| c.a() > 0) || by("outlineColor")) && (width > 0.0 || by("outlineWidth"))
+    };
     for (l, p) in layers {
         if stack.len() <= crate::fills::MAX_FILLS {
             kept = fill;
         }
+        // Its level (QGIS's pass), in levels only: its fills take it.
+        // (A layer with no pass is at 0, as QGIS reads it.)
+        let pass = levels.then(|| pass_of(*l, true, layer, report).unwrap_or(0));
+        let before = stack.len();
         match l.attribute("class").unwrap_or_default() {
             "SimpleFill" => {
                 let c = prop(p, "color").and_then(color).unwrap_or(none);
                 let style = prop(p, "style").unwrap_or("solid");
                 fill = Some(match style {
                     "solid" => {
-                        stack.push(FillLayer { color: Some(c), pattern: FillPattern::Solid });
+                        stack.push(FillLayer { level: None, color: Some(c), pattern: FillPattern::Solid });
                         c
                     }
                     "no" => fill.unwrap_or(none),
@@ -388,7 +426,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                             // Qt's dense dot brushes.
                             None => {
                                 report.approximated(layer, "fills of dense dots, drawn as a light tint of their colour");
-                                stack.push(FillLayer { color: Some(tint(c)), pattern: FillPattern::Solid });
+                                stack.push(FillLayer { level: None, color: Some(tint(c)), pattern: FillPattern::Solid });
                             }
                         }
                         tint(c)
@@ -398,8 +436,21 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                     if dashed(prop(p, "outline_style")) {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
-                    stroke = prop(p, "outline_color").and_then(color).or(stroke);
-                    width = size(p, "outline_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4);
+                    let (s, w) = (
+                        prop(p, "outline_color").and_then(color).or(stroke),
+                        size(p, "outline_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4),
+                    );
+                    // One that doesn't show draws nothing over one that does.
+                    let on = shows(*l, s, w);
+                    if on || !shown {
+                        if on && shown {
+                            outline_over(shown_pass, pass, (stroke, width), (s, w), layer, report);
+                        }
+                        (stroke, width, shown, outline_pass) = (s, w, on, pass);
+                        if on {
+                            shown_pass = pass;
+                        }
+                    }
                 }
             }
             "SimpleLine" => {
@@ -407,13 +458,26 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                     if dashed(prop(p, "line_style")) || prop(p, "use_custom_dash") == Some("1") {
                         report.approximated(layer, "dashed polygon outlines, drawn solid");
                     }
-                    stroke = prop(p, "line_color").and_then(color).or(stroke);
-                    width = size(p, "line_width", reference, layer, report).unwrap_or(width);
+                    let (s, w) = (
+                        prop(p, "line_color").and_then(color).or(stroke),
+                        size(p, "line_width", reference, layer, report).unwrap_or(width),
+                    );
+                    // One that doesn't show draws nothing over one that does.
+                    let on = shows(*l, s, w);
+                    if on || !shown {
+                        if on && shown {
+                            outline_over(shown_pass, pass, (stroke, width), (s, w), layer, report);
+                        }
+                        (stroke, width, shown, outline_pass) = (s, w, on, pass);
+                        if on {
+                            shown_pass = pass;
+                        }
+                    }
                 }
             }
             class @ ("GradientFill" | "ShapeburstFill") => {
                 let (first, pattern) = gradient(class == "ShapeburstFill", *l, p, reference, layer, report);
-                stack.push(FillLayer { color: Some(first), pattern });
+                stack.push(FillLayer { level: None, color: Some(first), pattern });
                 fill = Some(first);
             }
             // Hatch lines: its line's colour and width, its angle and spacing.
@@ -440,7 +504,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                     let c = c.or_else(|| base.map(|s| s.stroke)).or_else(|| prop(p, "color").and_then(color)).unwrap_or(Rgba::rgb(0, 0, 0));
                     let w = w.or_else(|| base.map(|s| s.stroke_width)).unwrap_or(0.26 * 96.0 / 25.4);
                     let pattern = FillPattern::Hatch { angle, spacing, width: w, offset: shift };
-                    stack.push(FillLayer { color: Some(c), pattern }.clamped());
+                    stack.push(FillLayer { level: None, color: Some(c), pattern }.clamped());
                     fill = Some(tint(c));
                 }
             }
@@ -466,6 +530,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                 let outline = (m.stroke.a() > 0 && m.stroke_width > 0.0).then_some(m.stroke);
                 stack.push(
                     FillLayer {
+                        level: None,
                         color: Some(m.fill),
                         pattern: FillPattern::Dots {
                             marker: m.marker,
@@ -490,16 +555,20 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
                 let c = sub.map(|s| if s.symbol.stroke.a() > 0 && s.symbol.fill.a() == 0 { s.symbol.stroke } else { s.symbol.fill });
                 if let Some(c) = c.or_else(|| prop(p, "color").and_then(color)) {
                     fill = Some(tint(c));
-                    stack.push(FillLayer { color: Some(tint(c)), pattern: FillPattern::Solid });
+                    stack.push(FillLayer { level: None, color: Some(tint(c)), pattern: FillPattern::Solid });
                 }
                 report.approximated(layer, format!("{} fills, drawn as a light tint of their colour", pattern_name(class)));
             }
             "CentroidFill" => report.skipped(layer, "markers at polygon centroids (centroid fills)"),
             other => report.skipped(layer, format!("{other} symbol layers")),
         }
+        for f in stack.iter_mut().skip(before) {
+            f.level = pass;
+        }
     }
-    // One colour and nothing over it is the symbol's fill alone, as before fills were stacked.
-    if stack.len() <= 1 && stack.iter().all(|f| f.pattern == FillPattern::Solid) {
+    // One colour and nothing over it is the symbol's fill alone, as before fills were stacked
+    // (drawn at level 0: one at a level of its own stays a fill of the stack).
+    if stack.len() <= 1 && stack.iter().all(|f| f.pattern == FillPattern::Solid && f.level.unwrap_or(0) == 0) {
         stack.clear();
     }
     if stack.len() > crate::fills::MAX_FILLS {
@@ -514,7 +583,41 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, layer: &str, report: &
     }
     let symbol =
         Symbol { fill: fill.unwrap_or(none), stroke: stroke.unwrap_or(none), stroke_width: width, size: 0.0, marker: Marker::Circle };
-    Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack }
+    // Its outline's level, beside its top fill's (level 0 with no stacked fills): the renderer
+    // decides, over all its classes, whether outlines are drawn with their top fills.
+    let top = stack.iter().enumerate().map(|(i, f)| f.level_at(i)).max().unwrap_or(0);
+    // (Whether it shows, an expression's colour or width included, `read` decides.)
+    let outline_level = levels.then(|| Outline { pass: outline_pass.unwrap_or(top), top });
+    Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack, outline_level }
+}
+
+/// A shown polygon outline (at `pass` in levels, its colour and width `now`) over one shown
+/// before it (`had`): RustGIS draws one outline, the last, so a different one under it is said.
+fn outline_over(
+    had_pass: Option<u8>,
+    pass: Option<u8>,
+    had: (Option<Rgba>, f32),
+    now: (Option<Rgba>, f32),
+    layer: &str,
+    report: &mut Report,
+) {
+    if let (Some(a), Some(b)) = (had_pass, pass)
+        && a != b
+    {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "polygon outlines at different symbol levels in one symbol: drawn once, at the last one's level",
+        );
+    } else if had != now {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedSymbolLayers,
+            "polygon outlines of several symbol layers in one symbol, drawn as the last one",
+        );
+    }
 }
 
 /// A gradient fill's (or a shapeburst fill's, `burst`) first colour and the rest of it: its two
@@ -573,7 +676,7 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
         let blur = num("blur_radius").map_or(0, |b| b.clamp(0.0, f32::from(crate::fills::MAX_BURST_BLUR)).round() as u8);
         let ignore_rings = prop(p, "ignore_rings") == Some("1");
         let pattern = FillPattern::Shapeburst { color2, stops, discrete, distance, blur, ignore_rings };
-        return (first, FillLayer { color: None, pattern }.clamped().pattern);
+        return (first, FillLayer { level: None, color: None, pattern }.clamped().pattern);
     }
     let point = |k: &str, default: [f32; 2]| {
         if prop(p, &format!("{k}_iscentroid")) == Some("1") {
@@ -606,7 +709,7 @@ fn gradient(burst: bool, l: Node, p: &Props, reference: Option<f64>, layer: &str
         angle: num("angle").unwrap_or(0.0),
         in_view: prop(p, "coordinate_mode") == Some("1"),
     };
-    (first, FillLayer { color: None, pattern }.clamped().pattern)
+    (first, FillLayer { level: None, color: None, pattern }.clamped().pattern)
 }
 
 /// What [`read_gradient_stops`] read of a gradient's `stops`.
@@ -741,7 +844,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         }
         None => hidden(),
     };
-    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
+    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new(), outline_level: None }
 }
 
 /// A marker line (`hash` false) or hashed line as strokes of markers or hash marks along the line:
@@ -1039,7 +1142,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
             .iter()
             .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
-    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new() }
+    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new(), outline_level: None }
 }
 
 /// Whether `path` starts from a root (`/…`, `\\…`) or names a drive (`C:\…`, or `C:x`, as `is_relative` counts

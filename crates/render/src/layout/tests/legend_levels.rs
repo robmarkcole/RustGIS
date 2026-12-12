@@ -258,3 +258,68 @@ fn a_fit_picks_its_size_by_the_larger_rows() {
     assert_eq!(picked(LegendStyles::default()), 9.0);
     assert!(picked(LegendStyles { label: sized(1.5), ..Default::default() }) < 7.0);
 }
+
+/// The help and the user guide say a legend's layer names are drawn at its `textSize` and its
+/// class labels at 17/18 of it, so a `labelSizeFactor` of 18/17 brings the labels to it (#4210).
+/// Measured as the layout measures the rows, at a text size of 24 points; the next test checks the
+/// sizes they are drawn at.
+#[test]
+fn class_labels_are_drawn_at_17_18_of_the_text_size_as_documented() {
+    // A legend's rows are drawn `textSize` / 9 times their default size.
+    assert_eq!(rustgis_map::layout::LEGEND_TEXT_PT, 9.0);
+    let (size, look) = (24.0 / 9.0, with(LegendStyles::default()));
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3 * b.max(1.0);
+    let classes = classes_map(3);
+    let mut labels = 0;
+    for row in legend_rows(&classes, None, &opts(true)) {
+        if let LegendRow::Class(_, entry) = &row {
+            let want = text::measure_in(&entry.label, 24.0 * 17.0 / 18.0, Default::default());
+            assert!(near(row.text_width(size, look), want), "{}: {} for {want}", entry.label, row.text_width(size, look));
+            labels += 1;
+        }
+    }
+    assert_eq!(labels, 3);
+    // A one-symbol layer's name, drawn regular as a class label is, at the text size itself.
+    let polygons = shape_legend_map(GeometryType::Polygon, |_| {});
+    let rows = legend_rows(&polygons, None, &opts(true));
+    let want = text::measure_in(&polygons.layers[0].name, 24.0, Default::default());
+    assert!(near(rows[0].text_width(size, look), want), "{} for {want}", rows[0].text_width(size, look));
+}
+
+/// What a legend draws at a text size of 24 points, line by line: a layer's name at 24 points, its
+/// class labels and the subtitle at 17/18 of that, the title at 4/3, as the help and the user guide
+/// say (#4210).
+#[test]
+fn a_legend_draws_its_names_labels_and_subtitle_at_the_documented_sizes() {
+    let classes = classes_map(3);
+    let o = LegendOptions { size: 24.0 / 9.0, text_size: 24.0, ..opts(true) };
+    LINES_DRAWN.set(Some(Vec::new()));
+    let mut pm = Pixmap::new(600, 600).unwrap();
+    crate::canvas::with_canvas(&mut pm, |c| {
+        let r = Rect::from_xywh(0.0, 0.0, 600.0, 600.0).unwrap();
+        legend_missing(c, r, &classes, (("Legend", "Sub"), 1, LegendFit::Manual), None, o, BLUE, 1.0);
+    });
+    let lines = LINES_DRAWN.take().unwrap_or_default();
+    let px = |s: &str| lines.iter().find(|(t, _)| t == s).map(|l| l.1).unwrap_or_else(|| panic!("{s} not drawn: {lines:?}"));
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4 * b;
+    let name = px(&classes.layers[0].name);
+    let labels: Vec<_> = legend_rows(&classes, None, &o)
+        .into_iter()
+        .filter_map(|row| if let LegendRow::Class(_, entry) = row { Some(entry.label) } else { None })
+        .collect();
+    assert_eq!(labels.len(), 3);
+    for label in &labels {
+        assert!(near(px(label), name * 17.0 / 18.0), "{label}: {} with the name at {name}, want 17/18 of it", px(label));
+    }
+    assert!(near(px("Sub"), name * 17.0 / 18.0), "subtitle: {} with the name at {name}, want 17/18 of it", px("Sub"));
+    assert!(near(px("Legend"), name * 4.0 / 3.0), "title: {} with the name at {name}, want 4/3 of it", px("Legend"));
+    // At the default text size the layer name is drawn 9/24 as large: the size follows textSize.
+    LINES_DRAWN.set(Some(Vec::new()));
+    crate::canvas::with_canvas(&mut pm, |c| {
+        let r = Rect::from_xywh(0.0, 0.0, 600.0, 600.0).unwrap();
+        legend_missing(c, r, &classes, (("Legend", "Sub"), 1, LegendFit::Manual), None, opts(true), BLUE, 1.0);
+    });
+    let default = LINES_DRAWN.take().unwrap_or_default();
+    let at_9 = default.iter().find(|(t, _)| *t == classes.layers[0].name).map(|l| l.1).unwrap();
+    assert!(near(at_9, name * 9.0 / 24.0), "{at_9} against {name}");
+}

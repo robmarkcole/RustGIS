@@ -205,7 +205,7 @@ impl ShpSource {
         if table.rows != index.count {
             notes.push(format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows));
         }
-        let prj = if crs.is_none() { files.existing("prj").and_then(crate::raster::read_prj_file) } else { None };
+        let prj = if crs.is_none() { files.existing("prj").map(crate::raster::read_prj_file).transpose()?.flatten() } else { None };
         // A system given or in a `.prj` (even one that can't be used, said on its own) isn't one
         // RustGIS assumed, as for a Shapefile read whole.
         let declared = crs.is_some() || prj.is_some();

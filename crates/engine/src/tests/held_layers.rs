@@ -736,6 +736,40 @@ fn a_held_layer_is_rasterized_alike() {
     assert_eq!(ca, cb);
 }
 
+/// An interpolation's `extent` naming a layer takes its whole box, the layer held in UTM too
+/// though the run works in longitude/latitude, where the map hides it (#4071): its box followed
+/// into degrees, a little wider than the same layer's held there (UTM's grid is turned).
+#[test]
+fn an_interpolation_extent_naming_a_held_layer_takes_its_box() {
+    // Wells in longitude/latitude in both; Parcels held there, and held in UTM.
+    let parcels_in_utm = {
+        let mut s = Session::new(Project::default());
+        for mut ds in layers() {
+            if ds.name == "Parcels" {
+                ds.hold_in(UTM).unwrap();
+            }
+            s.map_mut().add_dataset(ds);
+        }
+        s
+    };
+    let mut ss = [session(Crs::LonLat), parcels_in_utm];
+    for tool in ["idwInterpolation", "kriging"] {
+        let p = json!({"tool": tool, "params": {"input": "Wells", "field": "n", "extent": "Parcels", "pixelSize": 0.001, "output": tool}});
+        run_both(&mut ss, "gp.run", &p);
+        let [a, b] = [&ss[0], &ss[1]].map(|s| s.map().layer_by_name(tool).unwrap().raster.as_ref().unwrap().data.clone().unwrap());
+        // Parcels reach 11.5..11.525 east, 48.7..48.725 north: 25 cells across, or 26 where the
+        // division lands a hair past 25.
+        assert_eq!(a.crs, Crs::LonLat, "{tool}");
+        assert!((25..=26).contains(&a.width) && (25..=26).contains(&a.height), "{tool}: {} × {}", a.width, a.height);
+        assert!((a.transform.origin_x - 11.5).abs() < 1e-9 && (a.transform.origin_y - 48.725).abs() < 1e-9, "{tool}: {:?}", a.transform);
+        assert_eq!(b.crs, Crs::LonLat, "{tool}");
+        let t = b.transform;
+        assert!(t.origin_x <= 11.5 + 1e-9 && t.origin_x > 11.497, "{tool}: {t:?}");
+        assert!(t.origin_y >= 48.725 - 1e-9 && t.origin_y < 48.727, "{tool}: {t:?}");
+        assert!((25..=29).contains(&b.width) && (25..=29).contains(&b.height), "{tool}: {} × {}", b.width, b.height);
+    }
+}
+
 /// Calculating a geometry property into a field, and `$area`/`$length` in a field calculation,
 /// give the same values.
 #[test]
@@ -2871,7 +2905,12 @@ fn a_moved_label_the_layers_system_cant_hold_is_said() {
         let mark = s.notice_mark();
         let made = s.run("labels.convert", &json!({"layer": "Wells"})).unwrap();
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices.iter().any(|n| n.contains("can't be placed in")), said, "{to:?}: {notices:?}");
+        assert_eq!(notices.iter().any(|n| n.contains("whose place can't be given in")), said, "{to:?}: {notices:?}");
+        let lost = s
+            .notices_since(mark)
+            .iter()
+            .any(|n| n.text.contains("whose place can't be given in") && n.loss == Some(rustgis_data::loss::LossCode::ChangedPosition));
+        assert_eq!(lost, said, "a loss exactly when said");
         let a = s.map().layer(made["layer"].as_u64().unwrap() as u32).unwrap();
         assert_eq!(a.dataset.coord_crs(), polar);
         if said {

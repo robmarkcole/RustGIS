@@ -46,6 +46,7 @@ fn style_of(layer: &Layer) -> StyleItem {
         renderer: layer.renderer.clone(),
         labels: layer.labels.clone(),
         transparency: layer.transparency,
+        levels_unread: 0,
     }
 }
 

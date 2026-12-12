@@ -149,7 +149,7 @@ impl GpkgUpload {
 const PAGE_CACHE_KIB: usize = 65_536;
 
 fn open_db(path: &Path) -> Result<Connection> {
-    crate::open_guard::check(path)?;
+    crate::open_guard::check_sqlite(path)?;
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
     crate::provenance::sqlite(path);
     // A cap on SQLite's page cache, so a huge database can't take all the memory; and the file is
@@ -737,7 +737,7 @@ impl GpkgSource {
         workspace_left: Option<&dyn Fn() -> usize>,
     ) -> Result<Batch> {
         let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
-        self.guard.check(path)?;
+        self.guard.check_sqlite(path)?;
         let same_file = || {
             // A missing file is an error of its own, not a replacement.
             std::fs::metadata(path)?;

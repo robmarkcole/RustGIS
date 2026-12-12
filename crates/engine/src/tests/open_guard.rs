@@ -1682,3 +1682,51 @@ fn open_guard_refuses_a_georeferenced_raster_swapped_after_the_users_approval() 
     let params = json!({"layer": "Dem", "transform": "similarity", "points": [[0, 0, 0, 1], [1, 1, 1, 0]]});
     saved_item_refused("a_georeferenced_raster", "raster.georeference", "g.tif", params);
 }
+
+/// A QGIS style beside a file, read under the run's guard once the file's folder is swapped for a
+/// link into the plugin folder, is refused, and that refusal is what stops Add Data.
+#[test]
+fn open_guard_refuses_a_style_beside_a_file_swapped_after_admission() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_style_beside_a_file_swapped_after_admission") {
+        return;
+    }
+    let swap = Swap::fresh("style-beside", "roads.geojson", GEOJSON.as_bytes());
+    for dir in [&swap.folder, &swap.protected] {
+        std::fs::write(dir.join("roads.qml"), "<qgis/>").unwrap();
+    }
+    let roots = vec![swap.protected.canonicalize().unwrap()];
+    let guard = rustgis_data::open_guard::Guard::new(roots, std::slice::from_ref(&swap.file), YOURSELF);
+    let path = swap.file.display().to_string();
+    let read = || crate::cmd::qgis::read_style_beside(&path).map(|beside| crate::cmd::qgis::style_refused(&beside));
+    assert_eq!(rustgis_data::open_guard::with_guard(Some(guard.clone()), read), Some(Ok(())));
+    swap.swap();
+    let style = swap.folder.join("roads.qml");
+    let refusal = format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {YOURSELF}",
+        style.display()
+    );
+    assert_eq!(rustgis_data::open_guard::with_guard(Some(guard), read), Some(Err(refusal)));
+}
+
+/// A QGIS style linked into the plugin folder after the user approved adding the file beside it
+/// stops the add, saying why: the file isn't added without it.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("style-linked", "roads.geojson", GEOJSON.as_bytes());
+    let style = swap.protected.join("roads.qml");
+    std::fs::write(&style, "<qgis/>").unwrap();
+    let scope = assistant(AssistantAccess::Full);
+    let call = Call::command("layer.addData", json!({"path": swap.file}));
+    let before = s.map().layers.len();
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file with its style doesn't ask") };
+    let linked = swap.folder.join("roads.qml");
+    std::os::unix::fs::symlink(&style, &linked).unwrap();
+    let error = s.run_permitted(scope, approved.allow(), &call).unwrap_err();
+    assert!(error.contains(&format!("{} is in, or links into", linked.display())), "{error}");
+    assert_eq!(s.map().layers.len(), before);
+}

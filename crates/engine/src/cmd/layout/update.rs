@@ -6,7 +6,7 @@ use super::*;
 pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "units", "divisions", "color", "fill", "textSize", "decimals"];
 
 /// Keys read by [`changed_indicators`] (`layout.update`'s `"extentIndicator"` object).
-const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "remove"];
+const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "fill", "remove"];
 
 /// A map frame's extent indicators with the one the object `v` names restyled, or removed with
 /// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
@@ -31,6 +31,7 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     if let Some(i) = list.get_mut(at) {
         // Read before a removal too: a bad colour or width is refused either way.
         (i.color, i.width) = indicator_style(v, (i.color, i.width))?;
+        i.fill = indicator_fill(v, i.fill)?;
     }
     if remove {
         list.remove(at);

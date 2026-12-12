@@ -5,8 +5,8 @@
 use super::surround::{HAIRLINE_PT, symbol_color, symbol_not_plain, symbol_number, symbol_prop};
 use super::*;
 use crate::layout::{
-    CoordFormat, GRID_LABEL_PT, Grid, GridEdges, GridKind, GridStyle, LAYOUT_TEXT_SIZE, MAX_GRATICULE_STEP, MAX_GRID_CRS, MAX_GRID_WIDTH,
-    MAX_MEASURED_STEP, MAX_TICK_MM, MIN_MEASURED_STEP, Orientation, PT_PER_MM,
+    CoordFormat, GRID_LABEL_PT, Grid, GridEdges, GridKind, GridStyle, LAYOUT_TEXT_SIZE, LabelPosition, MAX_GRATICULE_STEP, MAX_GRID_CRS,
+    MAX_GRID_WIDTH, MAX_MEASURED_STEP, MAX_TICK_MM, MIN_MEASURED_STEP, Orientation, PT_PER_MM,
 };
 
 /// What a map item's grids count in the layouts' notes, one count a grid.
@@ -59,7 +59,7 @@ impl Counts {
             (self.ticks_out, "map grids' ticks outside their map or across its edge, drawn inside it"),
             (self.tick_sides, "map grids' ticks on some sides only, or showing some coordinates only, drawn on all four for all"),
             (self.frame_pens, "map grids' ticks in a colour or width of their own, drawn as their lines"),
-            (self.outside, "map grids' annotations outside their map, drawn just inside its edge"),
+            (self.outside, "map grids' annotations outside their map on some edges and inside it on others, all drawn inside"),
             (
                 self.directions,
                 "map grids' annotations upright along the top or bottom, over, on or under their ticks, descending, or turned differently left and right, as RustGIS turns them",
@@ -367,8 +367,14 @@ fn annotations(g: Node, grid: &mut Grid, turn: f64, askew: bool, counts: &mut Co
         .into_iter()
         .filter_map(|(s, on)| on.then_some(s))
         .collect();
-    // Inside the map (0) or outside it (1, QGIS's default): RustGIS draws them inside.
-    counts.outside += usize::from(shown.iter().any(|s| side(s, "Position").unwrap_or(1) == 1));
+    // Inside the map (0) or outside it (1, QGIS's default). RustGIS writes a grid's labels all
+    // inside or all outside (#3847): outside when every edge shown has them there, else inside.
+    let outside = shown.iter().filter(|s| side(s, "Position").unwrap_or(1) == 1).count();
+    if outside == shown.len() && !shown.is_empty() {
+        grid.label_position = LabelPosition::Outside;
+    } else {
+        counts.outside += usize::from(outside > 0);
+    }
     // Their direction: across (0), up (1), down (2), along their side (3), or over, on or under
     // their ticks (4 to 6). RustGIS writes the top and bottom's across, and the left and right's
     // across or up, both alike.

@@ -324,7 +324,7 @@ pub(super) fn glyphs(
 
 /// The rings of the polygon `polys` near the view on the screen, thinned before they are projected
 /// (about [`MAX_VERTICES`] in all). On the globe they are cut at the horizon as its fill is
-/// ([`super::Ctx::globe_ring_vectors`], which draws them whole, so this never costs more): a
+/// ([`crate::globe_ring_vectors`], which draws them whole, so this never costs more): a
 /// polygon with its outer ring wholly behind is left out, holes and all, as is a hole wholly
 /// behind. `None` when none is left.
 pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<(f32, f32)>>> {
@@ -360,7 +360,7 @@ fn globe_outline(globe: &rustgis_map::Globe, mut ring: Vec<Coord>) -> Vec<(f32, 
     {
         ring.push(first);
     }
-    let seen = super::Ctx::globe_ring_vectors(globe, &ring);
+    let seen = super::globe_ring_vectors(globe, &ring);
     seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect()
 }
 

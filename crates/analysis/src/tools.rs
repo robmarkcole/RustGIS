@@ -905,7 +905,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Text,
                 required: false,
                 default: "",
-                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System); the input's extent when empty.",
+                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System), or the name of a layer on the map, whose whole extent is taken into that system; the input's extent when empty.",
             },
             P {
                 name: "pixelSize",
@@ -1079,7 +1079,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Text,
                 required: false,
                 default: "",
-                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System); the input's extent when empty.",
+                help: "xmin,ymin,xmax,ymax in the units of the system the raster is made in (see Coordinate System), or the name of a layer on the map, whose whole extent is taken into that system; the input's extent when empty.",
             },
             P {
                 name: "pixelSize",
@@ -1589,6 +1589,10 @@ fn input<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> Result<&'a Dataset, Stri
         return table.ok_or_else(|| format!("no standalone table with id {n}"));
     }
     let name = s(p, k);
+    // A raster's layer holds no rows or geometry: read here, it would run as an empty table.
+    if inp.is_raster(name) {
+        return Err(format!("'{name}' is a raster layer, and '{k}' doesn't take rasters"));
+    }
     inp.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))
 }
 
@@ -1598,9 +1602,18 @@ fn selected_rows(sel: &[usize], len: usize) -> impl Iterator<Item = usize> + '_ 
     sel.iter().copied().filter(move |r| *r < len).chain(all)
 }
 
+/// The selection of the input `k` names: a layer's or table's by name, or a standalone table's by the id a
+/// number gives (which [`input`] reads the table by).
+fn selection_of<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> &'a [usize] {
+    match p.get(k).filter(|v| v.is_number()).and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()) {
+        Some(id) => inp.table_selection(id),
+        None => inp.selection(s(p, k)),
+    }
+}
+
 /// Selected rows, or all rows when nothing is selected.
 fn rows(inp: &dyn Inputs, p: &Json, k: &str, ds: &Dataset) -> Vec<usize> {
-    selected_rows(inp.selection(s(p, k)), ds.features.len()).collect()
+    selected_rows(selection_of(inp, p, k), ds.features.len()).collect()
 }
 
 /// The features [`rows`] lists, walked in place: nothing is allocated, so a tool can count what
@@ -1637,7 +1650,7 @@ fn vector_to_pmtiles(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let output = s(p, "output").trim();
     let default_name = ds.name.rsplit(['/', '\\']).find(|name| !name.is_empty()).unwrap_or("output");
     let file_name = if output.is_empty() { format!("{default_name}.pmtiles") } else { output.to_string() };
-    let selected = inp.selection(s(p, "input"));
+    let selected = selection_of(inp, p, "input");
     let (bytes, messages) = inp.vector_to_pmtiles(ds, selected, min_zoom, max_zoom, source_layer, &file_name)?;
     Ok(ToolResult { losses: Vec::new(), output: Output::File { file_name, bytes }, messages })
 }
@@ -4864,7 +4877,7 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
         out.fields.push(field);
     }
     let (kept, width) = (ds.fields.len(), out.fields.len());
-    let sel = inp.selection(s(p, "input"));
+    let sel = selection_of(inp, p, "input");
     let feats = || selected_features(sel, ds);
     // Counted first, so the points are allocated once at their final size: growing the list would
     // copy it and briefly hold it twice. In the browser, whose memory has a ceiling, the points'
@@ -5259,7 +5272,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         out.fields.push(field);
     }
     let (kept, width) = (ds.fields.len(), out.fields.len());
-    let sel = inp.selection(s(p, "input"));
+    let sel = selection_of(inp, p, "input");
     let feats = || selected_features(sel, ds);
     // Counted first from each line's length bound, so the points are allocated once, and their
     // memory checked before anything is built; the bound counts about 0.5 % more
@@ -6188,18 +6201,20 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             why.as_deref(),
         ));
     }
-    let extent = match s(p, "extent").trim() {
+    let (extent, named) = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
             // Points in a row span no area: give the grid some.
-            if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
+            (if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }, false)
         }
-        t => interpolation_extent(t, crs)?,
+        t => interpolation_extent(inp, t, crs)?,
     };
     // Defaults only when a value is not given: a bad one is refused, not replaced.
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize"]);
+    // A layer's extent is taken into the grid's system, not read in its units.
+    let keys: &[&str] = if named { &["pixelSize"] } else { &["extent", "pixelSize"] };
+    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let cell = match num(p, "pixelSize") {
         Some(c) if c > 0.0 => c,
         _ if given("pixelSize") => return Err("the pixel size must be more than zero".into()),
@@ -6244,13 +6259,17 @@ pub fn beyond_degrees(e: &Extent) -> bool {
 pub const DEGREES_HOLD: &str = "latitude within -90..90, longitude within -360..360 and at most 360 across";
 
 /// The extent IDW Interpolation and Ordinary Kriging are given, `t` (xmin,ymin,xmax,ymax in the
-/// units of `crs`, the system the raster is made in). Every component must parse: dropping a bad
+/// units of `crs`, the system the raster is made in), and whether `t` named a layer instead, whose
+/// whole extent is taken ([`layer_extent_in`], #4071). Every component must parse: dropping a bad
 /// one would shift the rest. In degrees, an extent [`beyond_degrees`] is refused: it was made into
 /// a grid far past the pole, every cell near the points' mean, without a word (#4071).
-fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
+fn interpolation_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<(Extent, bool), String> {
     let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
     let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
-        return Err("the extent is xmin,ymin,xmax,ymax".into());
+        let e = layer_extent_in(inp, t, crs)?.ok_or_else(|| {
+            format!("the extent is xmin,ymin,xmax,ymax or the name of a layer whose extent can be read, and '{t}' is neither")
+        })?;
+        return Ok((e, true));
     };
     let e = Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
     if crs.is_geographic() && beyond_degrees(&e) {
@@ -6259,7 +6278,7 @@ fn interpolation_extent(t: &str, crs: Crs) -> Result<Extent, String> {
             crs.label()
         ));
     }
-    Ok(e)
+    Ok((e, false))
 }
 
 /// What a point [`beyond_degrees`] lies past: one point spans no width.
@@ -6381,16 +6400,17 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
 
-    let extent = match s(p, "extent").trim() {
+    let (extent, named) = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
-            if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }
+            (if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }, false)
         }
-        t => interpolation_extent(t, crs)?,
+        t => interpolation_extent(inp, t, crs)?,
     };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, &["extent", "pixelSize", "range"]);
+    let keys: &[&str] = if named { &["pixelSize", "range"] } else { &["extent", "pixelSize", "range"] };
+    let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let neighbours = match num(p, "neighbours") {
         Some(n) if n >= 2.0 => (n as usize).min(32),
         Some(_) => return Err("neighbours must be at least 2".into()),
@@ -6780,6 +6800,76 @@ fn beyond_note(crs: Crs, beyond: usize) -> Option<String> {
 /// degrees, or 1000 of a projected system's units (1 km in metres).
 pub fn min_pad(crs: Crs) -> f64 {
     if crs.is_geographic() { 0.01 } else { 1000.0 }
+}
+
+/// The whole extent of the layer named `name` in `crs`, the system an interpolation's grid is
+/// made in, as ArcGIS's Processing Extent and QGIS's "Calculate from layer" take one (#4071);
+/// `None` when there is no such layer. A vector layer's box is taken from all of its features in
+/// the system it holds them in, looking at Cancel every [`LOOK_EVERY`] rows; a raster's from
+/// its grid. In another system, that box's edges and inside are followed into `crs`
+/// ([`crate::warp::bounds_from`], as the Geostatistical Wizard takes the environment's extent),
+/// which can make it a little larger than the features'. In degrees, a box [`beyond_degrees`] is
+/// refused, as a layer of metres held as longitude/latitude gives it: a vector layer's in its own
+/// system before it is taken into another, which could clamp it, and in the grid's; a raster's
+/// cells' centres in its own system, as a global grid registered on them reaches half a cell past
+/// the poles at its edges, and its footprint in the grid's when that is another system.
+fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<Extent>, String> {
+    let placed =
+        |e: String| format!("the extent of '{name}' can't be placed in {}: {e}; give the extent as xmin,ymin,xmax,ymax", crs.label());
+    let in_degrees = |e: &Extent, held: Crs, whose: &str| {
+        if held.is_geographic() && beyond_degrees(e) {
+            return Err(format!(
+                "the extent of '{name}' reaches {},{},{},{}, which is not in degrees ({DEGREES_HOLD}), the units of {whose} ({}); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection",
+                e.min_x,
+                e.min_y,
+                e.max_x,
+                e.max_y,
+                held.label()
+            ));
+        }
+        Ok(())
+    };
+    // Held in the grid's system, the box is looked at there, below.
+    let held_in_degrees = |e: &Extent, held: Crs| if held == crs { Ok(()) } else { in_degrees(e, held, "the system it is held in") };
+    let e = if let Some(ds) = inp.own_dataset(name) {
+        let ds = ds?;
+        let mut e = Extent::EMPTY;
+        // Every row is counted, a place or not, so a long run without one is looked through.
+        for (n, r) in ds.features.rows().enumerate() {
+            if n % LOOK_EVERY == 0 {
+                crate::control::check()?;
+            }
+            if let Some(g) = r.geometry() {
+                e = e.union(&g.extent());
+            }
+        }
+        if e.is_empty() {
+            return Err(format!("'{name}' has no features with a place to give the extent"));
+        }
+        held_in_degrees(&e, ds.coord_crs())?;
+        let [x0, y0, x1, y1] = crate::warp::bounds_from([e.min_x, e.min_y, e.max_x, e.max_y], ds.coord_crs(), crs).map_err(placed)?;
+        let e = Extent::new(x0, y0, x1, y1);
+        in_degrees(&e, crs, "the system the raster is made in")?;
+        e
+    } else if let Some(r) = inp.raster(name) {
+        r.raster.require_coordinates()?;
+        let (t, w, h) = (r.raster.transform, f64::from(r.raster.width), f64::from(r.raster.height));
+        // Its cells' centres, where its values are: a global grid registered on them reaches half
+        // a cell past the poles and the antimeridian at its edges. They are looked at in its own
+        // system, the grid's or not; its footprint in another is looked at there too, as a
+        // projection such as Web Mercator doesn't wrap a longitude past the world.
+        let (p, q) = (t.to_world(0.5, 0.5), t.to_world(w - 0.5, h - 0.5));
+        in_degrees(&Extent::new(p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)), r.raster.crs, "the system it is held in")?;
+        let [x0, y0, x1, y1] = crate::warp::footprint_in(r.raster, crs).map_err(placed)?.0;
+        let e = Extent::new(x0, y0, x1, y1);
+        if r.raster.crs != crs {
+            in_degrees(&e, crs, "the system the raster is made in")?;
+        }
+        e
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(e))
 }
 
 /// `c` (longitude/latitude) in the projected `crs` through its transformer `to`, or `None` where
@@ -7202,7 +7292,9 @@ fn merc_extent(g: &impl geo::CoordsIter<Scalar = f64>) -> Extent {
 /// ([`crate::convert::plane`]), where the test runs: the analysis plane, which goes on past 85.05° to
 /// the poles (#1033), or a projected layer's own coordinates. The statistics
 /// asked for, of the point layer's fields, are over the same points, as `<STAT>_<field>` after
-/// `point_count`.
+/// `point_count`. A feature of the point layer with no geometry, or a line or polygon (one read
+/// from a file of mixed geometries), is left out, with its values, and the loss says how many
+/// (#4224).
 fn count_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     count_points_on(inp, p, None)
 }
@@ -7218,7 +7310,22 @@ const POINT_BATCH: usize = if cfg!(test) { 256 } else { 65_536 };
 /// Cancel is looked at, and progress counted, between points.
 fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let polys = input(inp, p, "polygons")?;
+    // A layer with no geometry at all (an empty file, or one of null geometries) is typed `None`:
+    // taken on either side, as before, its rows meet nothing, and a point row's loss is said below.
+    if !matches!(polys.geometry_type, GeometryType::Polygon | GeometryType::None) {
+        return Err(format!("'{}' is not a polygon layer", polys.name));
+    }
     let pts = input(inp, p, "points")?;
+    // A line or polygon feature would be counted, and its whole value summed, in every zone it
+    // meets: a layer of them is refused, and one in a point layer is left out below.
+    if !matches!(pts.geometry_type, GeometryType::Point | GeometryType::None) {
+        let shared = if pts.geometry_type == GeometryType::Polygon {
+            "; Tabulate Intersection shares numeric fields' sums out to the zones by area"
+        } else {
+            ""
+        };
+        return Err(format!("'{}' is not a point layer: Summarize Within counts points{shared}", pts.name));
+    }
     let (requests, separator) = summary_requests(pts, p)?;
     let mut out = polys.clone();
     out.name = out_name(p, format!("{}_Summarize", polys.name));
@@ -7238,6 +7345,9 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Some((row, mp, ext, poles(&g.extent())))
         })
         .collect();
+    // Zones with no geometry, or a point or line (a polygon layer read from a file of mixed
+    // geometries): kept, with 0, and said, as the overlays say a zone that covers nothing.
+    let no_polygon = out.features.len() - zones.len();
     let index = ExtentIndex::new(zones.iter().map(|(_, _, ext, _)| *ext));
     let at_poles = AtPoles::new(zones.iter().map(|(.., at)| *at));
     let mut counts = vec![0i64; out.features.len()];
@@ -7251,16 +7361,18 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     // grid), so that scratch bounds the threads too.
     let cand_bytes = zones.len().saturating_mul(std::mem::size_of::<usize>());
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(point_rows.len(), PARALLEL_FEATURES, cand_bytes));
+    // Line and polygon features of a point layer (one read from a file of mixed geometries): left
+    // out, each meeting no polygon, and counted as the batches are taken.
+    let mut not_points = 0usize;
     for batch in point_rows.chunks(POINT_BATCH) {
         // Each point's polygons, by their place in `zones`, in the order the index gives them.
         let met_by = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| {
-            let Some(g) = pts.features.geometry(r) else { return Ok::<_, String>(Vec::new()) };
+            let Some(g) = pts.features.geometry(r).filter(|g| is_points(g)) else { return Ok::<_, String>(Vec::new()) };
             let pg = to_geo(g);
             let ext = merc_extent(&pg);
             index.candidates_into(&ext, cand_buf);
-            // A point at a pole touches a polygon reaching it, at whatever longitude (a line or
-            // polygon passed as points, meeting one only there, has no part in it).
-            let at = if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) { poles(&g.extent()) } else { (false, false) };
+            // A point at a pole touches a polygon reaching it, at whatever longitude.
+            let at = poles(&g.extent());
             at_poles.add_to(at, cand_buf);
             // Grown fallibly, one match at a time: a point in very many overlapping polygons is an
             // error, as the polygons' lists of points below are, not an abort, and the list holds
@@ -7278,6 +7390,7 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Ok(met)
         })?;
         for (&r, met_zones) in batch.iter().zip(met_by) {
+            not_points += usize::from(!pts.features.geometry(r).is_some_and(is_points));
             let mut met = false;
             for zi in met_zones {
                 let Some((row, ..)) = zones.get(zi) else { continue };
@@ -7321,9 +7434,29 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
     }
     let mut messages = vec![format!("Summarize Within: {total} points counted")];
-    let (said, losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
+    if no_polygon > 0 {
+        messages.push(format!(
+            "Summarize Within: {no_polygon} feature(s) of '{}' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon",
+            polys.name
+        ));
+    }
+    let (said, mut losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
     messages.extend(said);
+    if not_points > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedFeature,
+            text: format!(
+                "Summarize Within: {not_points} feature(s) of '{}' left out, with their values: no geometry, or a line or polygon rather than a point",
+                pts.name
+            ),
+        });
+    }
     Ok(ToolResult { losses, output: Output::Layer(out), messages })
+}
+
+/// Whether a feature of Summarize Within's point layer is a point, or several (a multipoint).
+fn is_points(g: &Geometry) -> bool {
+    matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_))
 }
 
 /// A lon/lat line or ring as a `geo` line string, in degrees.
@@ -10191,7 +10324,7 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 
     let mut messages = Vec::new();
 
-    let target_sel = inp.selection(s(p, "target"));
+    let target_sel = selection_of(inp, p, "target");
     let target_subset = SelectedSubset::from_selection(target, target_sel)?;
     if !target_sel.is_empty() {
         if target_subset.is_empty() {
@@ -10210,7 +10343,7 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
 
-    let source_sel = inp.selection(s(p, "joinTable"));
+    let source_sel = selection_of(inp, p, "joinTable");
     let source_subset = SelectedSubset::from_selection(source, source_sel)?;
     if !source_sel.is_empty() {
         if source_subset.is_empty() {
@@ -13234,35 +13367,37 @@ mod tests {
         Geodesic.distance(Point::new(a.x, a.y), Point::new(b.x, b.y))
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every `step` metres along it.
-    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
-    /// whose distances are within 0.6% of the sphere's.
+    /// Points every `step` metres along a line, for [`km_to_every`]: taken once for all the
+    /// vertices measured from it.
     #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
-    fn km_to_every(c: Coord, line: &[Coord], step: f64) -> f64 {
-        let samples: Vec<(Coord, f64)> = line
-            .windows(2)
+    fn samples_every(line: &[Coord], step: f64) -> Vec<Coord> {
+        line.windows(2)
             .flat_map(|w| {
                 let n = (rustgis_geom::haversine_m(w[0], w[1]) / step).ceil().max(1.0) as usize;
                 (0..=n).map(move |i| rustgis_geom::geodesic_interpolate(w[0], w[1], i as f64 / n as f64))
             })
-            .map(|p| (p, rustgis_geom::haversine_m(c, p)))
-            .collect();
-        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
+            .collect()
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every 500 m along it.
-    fn km_to(c: Coord, line: &[Coord]) -> f64 {
-        km_to_every(c, line, 500.0)
+    /// The distance on WGS 84 (km) from `c` to a line, by its `samples` ([`samples_every`]).
+    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
+    /// whose distances are within 0.6% of the sphere's.
+    #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
+    fn km_to_every(c: Coord, samples: &[Coord]) -> f64 {
+        let samples: Vec<(Coord, f64)> = samples.iter().map(|p| (*p, rustgis_geom::haversine_m(c, *p))).collect();
+        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
     }
 
     /// Every vertex of every ring is `km` from `line`, within 0.2%. Where the arcs of two pieces
     /// cross, the vertex sits inside both circles by up to their chord's sag (0.5% with `geo`'s
     /// 0.2 rad steps), as anywhere between a planar buffer's vertices.
     fn all_at(polys: &[Vec<Vec<Coord>>], line: &[Coord], km: f64) {
+        // Sampled every 500 m along the line.
+        let samples = samples_every(line, 500.0);
         // A cap closed along a pole has corners on the pole, which aren't on the buffer's edge.
         for c in polys.iter().flatten().flatten().filter(|c| c.y.abs() < 90.0) {
-            let d = km_to(*c, line);
+            let d = km_to_every(*c, &samples);
             assert!(d < km * 1.002 && d > km * 0.994, "{c:?} is {d:.2} km away, not {km} km");
         }
     }
@@ -13281,9 +13416,10 @@ mod tests {
         let a = Coord::new(10.5, 46.5);
         for azimuth in [90.0, 0.0, 45.0] {
             let line = [a, rustgis_geom::geodesic_destination(a, azimuth, 2_000.0)];
+            // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
+            let samples = samples_every(&line, 0.5);
             for c in buffered(Geometry::Line(vec![line.to_vec()]), 1.0).iter().flatten().flatten() {
-                // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
-                let d = km_to_every(*c, &line, 0.5) * 1000.0;
+                let d = km_to_every(*c, &samples) * 1000.0;
                 assert!((d - 1_000.0).abs() < 1e-3, "{azimuth}: {c:?} is {d} m away");
             }
         }
@@ -13967,6 +14103,205 @@ mod tests {
         assert_eq!(rustgis_data::raster::Crs::parse(&on_wgs84), Ok(Crs::LonLat), "{on_wgs84}");
         assert_eq!(coded(&on_wgs84, 0.001), 1);
         assert_eq!(coded("EPSG:4326", 0.001), 0);
+    }
+
+    /// #4071: an `extent` naming a layer, vector or raster, takes its whole extent in the system
+    /// the grid is made in: as it is in the same system, followed into another one, refused in
+    /// degrees past what they hold (naming Define Projection), and refused with what `extent`
+    /// takes when no layer gives one. Its box is read with a look at Cancel.
+    #[test]
+    fn an_extent_naming_a_layer_takes_its_whole_extent_in_the_grids_system() {
+        use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, y0),
+                Coord::new(x1, y0),
+                Coord::new(x1, y1),
+                Coord::new(x0, y1),
+                Coord::new(x0, y0),
+            ]]])
+        };
+        let area = |name: &str, g: Geometry| {
+            let mut d = Dataset::new(name, GeometryType::Polygon, vec![]);
+            d.push(Some(g), vec![]);
+            d.crs = Some(Crs::LonLat);
+            d
+        };
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (x, y, v) in [(-43.94, -19.92, 6.0), (-42.54, -19.47, 9.0), (-46.87, -17.22, 16.0), (-43.62, -19.71, 33.0)] {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(v)]);
+        }
+        pts.crs = Some(Crs::LonLat);
+        // The same points, read in EPSG:5880: a grid is made there when no crs is given.
+        let mut read_in_5880 = pts.clone();
+        read_in_5880.name = "read_in_5880".into();
+        read_in_5880.crs = Some(Crs::Epsg(5880));
+        // The state, a box from -48,-21 to -41,-16; the same held in EPSG:5880; and metres held
+        // as degrees.
+        let state = area("state", rect(-48.0, -21.0, -41.0, -16.0));
+        let mut state_5880 = area("state_5880", rect(-48.0, -21.0, -41.0, -16.0));
+        state_5880.hold_in(Crs::Epsg(5880)).unwrap_or_else(|e| panic!("{e}"));
+        let own = state_5880.extent();
+        let metres = area("metres", rect(5_303_000.0, 7_394_000.0, 6_526_000.0, 8_424_000.0));
+        // Latitudes past the pole held as degrees: Web Mercator would clamp them to its edge.
+        let past_pole = area("past_pole", rect(0.0, 95.0, 1.0, 96.0));
+        // Many features, for Cancel; and one with a place followed by many without one.
+        let mut many = Dataset::new("many", GeometryType::Point, vec![]);
+        for i in 0..10_000 {
+            many.push(Some(Geometry::Point(Coord::new(-48.0 + f64::from(i) * 0.0007, -20.0))), vec![]);
+        }
+        let mut sparse = Dataset::new("sparse", GeometryType::Point, vec![]);
+        sparse.push(Some(Geometry::Point(Coord::new(-48.0, -20.0))), vec![]);
+        for _ in 0..5_000 {
+            sparse.push(None, vec![]);
+        }
+        let dem = Raster::new(
+            "dem",
+            14,
+            10,
+            vec![vec![1.0; 140]],
+            GeoTransform { origin_x: -48.0, origin_y: -16.0, pixel_width: 0.5, pixel_height: -0.5 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // Millimetres held as Web Mercator: past one world, in degrees well past 360.
+        let mut mm_as_mercator = dem.clone();
+        mm_as_mercator.name = "mm_as_mercator".into();
+        mm_as_mercator.crs = Crs::WebMercator;
+        mm_as_mercator.transform =
+            GeoTransform { origin_x: 0.0, origin_y: 5_000_000.0, pixel_width: 10_000_000.0, pixel_height: -500_000.0 };
+        let mut dem_past_pole = dem.clone();
+        dem_past_pole.name = "dem_past_pole".into();
+        dem_past_pole.transform.origin_y = 96.0;
+        // The whole world registered on its cells' centres: its edges reach 15° past the poles
+        // and the antimeridian.
+        let global = Raster::new(
+            "global",
+            13,
+            7,
+            vec![vec![1.0; 91]],
+            GeoTransform { origin_x: -195.0, origin_y: 105.0, pixel_width: 30.0, pixel_height: -30.0 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let m = RasterMap {
+            datasets: [pts, read_in_5880, state, state_5880, metres, past_pole, many, sparse]
+                .into_iter()
+                .map(|d| (d.name.clone(), d))
+                .collect(),
+            rasters: HashMap::from([
+                ("dem".into(), &dem),
+                ("dem_past_pole".into(), &dem_past_pole),
+                ("global".into(), &global),
+                ("mm_as_mercator".into(), &mm_as_mercator),
+            ]),
+        };
+        let grid = |tool: &str, p: serde_json::Value| {
+            let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
+            let Output::Layers(out) = &r.output else { panic!("{tool}: expected layers") };
+            let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{tool}: expected a raster") };
+            (rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}")), r.messages)
+        };
+        let near = |a: f64, b: f64, by: f64| (a - b).abs() <= by;
+        for tool in ["idwInterpolation", "kriging"] {
+            // In the same system, a vector layer's box and a raster's grid are taken as they are.
+            for layer in ["state", "dem"] {
+                let (g, _) = grid(tool, serde_json::json!({"input": "pts", "field": "v", "extent": layer, "pixelSize": 0.5}));
+                let t = g.transform;
+                assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 14, 10), "{tool}: {layer}");
+                assert!(near(t.origin_x, -48.0, 1e-9) && near(t.origin_y, -16.0, 1e-9), "{tool}: {layer}: {t:?}");
+            }
+            // Held in EPSG:5880, its own box is the grid's there.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "state_5880", "crs": "EPSG:5880", "pixelSize": 10000});
+            let (g, _) = grid(tool, p);
+            let t = g.transform;
+            assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
+            assert!(near(t.origin_x, own.min_x, 1e-6) && near(t.origin_y, own.max_y, 1e-6), "{tool}: {t:?} {own:?}");
+            assert_eq!((g.width, g.height), ((own.width() / 10000.0).ceil() as u32, (own.height() / 10000.0).ceil() as u32), "{tool}");
+            // In another system, its box is followed there: it holds the state and reaches little
+            // past it.
+            let (g, _) = grid(tool, serde_json::json!({"input": "pts", "field": "v", "extent": "state_5880", "pixelSize": 0.1}));
+            let t = g.transform;
+            assert_eq!(g.crs, Crs::LonLat, "{tool}");
+            assert!(t.origin_x <= -48.0 + 1e-6 && t.origin_x > -49.0, "{tool}: {t:?}");
+            assert!(t.origin_y >= -16.0 - 1e-6 && t.origin_y < -15.0, "{tool}: {t:?}");
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "state", "crs": "EPSG:5880", "pixelSize": 10000});
+            let (g, _) = grid(tool, p);
+            let t = g.transform;
+            assert!(t.origin_x <= own.min_x + 1e-6 && t.origin_x > own.min_x - 100_000.0, "{tool}: {t:?} {own:?}");
+            assert!(t.origin_y >= own.max_y - 1e-6 && t.origin_y < own.max_y + 100_000.0, "{tool}: {t:?} {own:?}");
+            // Made in the layer's own system, the note names the sizes read in its units, not the
+            // extent, which was taken into it.
+            let (g, said) = grid(tool, serde_json::json!({"input": "read_in_5880", "field": "v", "extent": "state", "pixelSize": 10000}));
+            assert_eq!(g.crs, Crs::Epsg(5880), "{tool}");
+            assert!(said.iter().any(|m| m.contains("(pixelSize as given, in its units)")), "{tool}: {said:?}");
+            assert!(!said.iter().any(|m| m.contains("extent, pixelSize as given")), "{tool}: {said:?}");
+            // Metres held as degrees give a box past them: refused, naming Define Projection.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "metres", "pixelSize": 0.5});
+            assert_eq!(
+                crate::run(tool, &m, &p).err().as_deref(),
+                Some(
+                    "the extent of 'metres' reaches 5303000,7394000,6526000,8424000, which is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across), the units of the system the raster is made in (EPSG:4326); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection"
+                ),
+                "{tool}"
+            );
+            // Held as degrees past what they hold, the box is refused before it is taken into a
+            // projected system, which would clamp it.
+            for (layer, reach) in [("past_pole", "0,95,1,96"), ("dem_past_pole", "-47.75,91.25,-41.25,95.75")] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": layer, "crs": "EPSG:3857", "pixelSize": 10000});
+                let want = format!(
+                    "the extent of '{layer}' reaches {reach}, which is not in degrees (latitude within -90..90, longitude within -360..360 and at most 360 across), the units of the system it is held in (EPSG:4326); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection"
+                );
+                assert_eq!(crate::run(tool, &m, &p).err(), Some(want), "{tool}");
+            }
+            // A global grid registered on its cells' centres, its edges past the poles, gives
+            // a grid in degrees over the same cells.
+            let (g, _) = grid(tool, serde_json::json!({"input": "pts", "field": "v", "extent": "global", "pixelSize": 30}));
+            let t = g.transform;
+            assert_eq!((g.crs, g.width, g.height), (Crs::LonLat, 13, 7), "{tool}");
+            assert!(near(t.origin_x, -195.0, 1e-9) && near(t.origin_y, 105.0, 1e-9), "{tool}: {t:?}");
+            // A raster from another system that lands past degrees is refused in the grid's.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "mm_as_mercator", "pixelSize": 0.5});
+            let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+            assert!(
+                e.starts_with("the extent of 'mm_as_mercator' reaches ") && e.contains("the system the raster is made in (EPSG:4326)"),
+                "{tool}: {e}"
+            );
+            // A raster in degrees is taken into another system: its cells' centres are in them.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "dem", "crs": "EPSG:5880", "pixelSize": 10000});
+            assert_eq!(grid(tool, p).0.crs, Crs::Epsg(5880), "{tool}");
+            // No layer by that name, and not four numbers.
+            for t in ["nowhere", "1,2,3"] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": t, "pixelSize": 0.5});
+                let want =
+                    format!("the extent is xmin,ymin,xmax,ymax or the name of a layer whose extent can be read, and '{t}' is neither");
+                assert_eq!(crate::run(tool, &m, &p).err(), Some(want), "{tool}");
+            }
+        }
+        // A global grid registered on its cells' centres is taken into Web Mercator, clamped at
+        // its limit.
+        let e = layer_extent_in(&m, "global", Crs::WebMercator).unwrap_or_else(|e| panic!("{e}"));
+        assert!(e.is_some_and(|e| e.max_y > 19_000_000.0), "{e:?}");
+        // Its rows are read with a look at Cancel every 4,096, at rows 0, 4,096 and 8,192:
+        // cancelled at the third, it stops there.
+        let cancelled = crate::control::Control::cancelled_at_look(3);
+        let _installed = crate::control::install(Some(cancelled.clone()));
+        let e = layer_extent_in(&m, "many", Crs::LonLat).unwrap_err();
+        assert!(e.contains("cancel"), "{e}");
+        assert_eq!(cancelled.looked(), 3);
+        // Rows without a place are counted too: a long run of them is looked through, not read
+        // to its end.
+        let cancelled = crate::control::Control::cancelled_at_look(2);
+        let _installed = crate::control::install(Some(cancelled.clone()));
+        let e = layer_extent_in(&m, "sparse", Crs::LonLat).unwrap_err();
+        assert!(e.contains("cancel"), "{e}");
+        assert_eq!(cancelled.looked(), 2);
     }
 
     #[test]
@@ -15501,6 +15836,144 @@ mod tests {
             .map(|f| (f.attrs[0].as_f64().unwrap(), if let Value::Text(t) = &f.attrs[1] { t.as_str() } else { "" }))
             .collect();
         assert_eq!(rows, [(1.0, "a"), (2.0, "a"), (2.0, "a")]);
+    }
+
+    /// Summarize Within refuses zones that aren't polygons and summary features that aren't points
+    /// (#4224): a polygon or line was counted as a point, its whole value summed in every zone it
+    /// met, and points as zones gave none counted, each without a word.
+    #[test]
+    fn count_points_refuses_layers_of_another_kind() {
+        let square = |x: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x, 0.0),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x, 1.0),
+                Coord::new(x, 0.0),
+            ]]])
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(square(0.0)), vec![]);
+        zones.push(Some(square(1.0)), vec![]);
+        let mut lakes = Dataset::new("lakes", GeometryType::Polygon, vec![Field::new("capacity", FieldType::Double)]);
+        lakes.push(Some(square(0.5)), vec![Value::Float(30.0)]);
+        let mut roads = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        roads.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![]);
+        let mut wells = Dataset::new("wells", GeometryType::Point, vec![]);
+        wells.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        // Layers with no geometry at all, typed `None`: one empty, one of a row with none.
+        let census = Dataset::new("census", GeometryType::None, vec![]);
+        let mut unplaced = Dataset::new("unplaced", GeometryType::None, vec![Field::new("capacity", FieldType::Double)]);
+        unplaced.push(None, vec![Value::Float(4.0)]);
+        // A polygon layer read from a file of mixed geometries: a zone that is a point, or has no
+        // geometry, holds no point, and its 0 is said rather than taken for a count.
+        let mut plots = Dataset::new("plots", GeometryType::Polygon, vec![]);
+        plots.push(Some(square(0.0)), vec![]);
+        plots.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        plots.push(None, vec![]);
+        let m = Map([zones, lakes, roads, wells, census, unplaced, plots].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let not_points = "is not a point layer: Summarize Within counts points";
+        let cases = [
+            ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares numeric fields' sums out to the zones by area")),
+            ("zones", "roads", format!("'roads' {not_points}")),
+            ("wells", "wells", "'wells' is not a polygon layer".to_string()),
+            ("roads", "wells", "'roads' is not a polygon layer".to_string()),
+        ];
+        for (polygons, points, refused) in cases {
+            let p = serde_json::json!({"polygons": polygons, "points": points, "statistics": [{"field": "capacity", "statistic": "SUM"}]});
+            assert_eq!(count_points(&m, &p).unwrap_err(), refused, "{p}");
+        }
+        // Points in polygons are counted, as before, and nothing is said lost.
+        let counted = count_points(&m, &serde_json::json!({"polygons": "zones", "points": "wells"})).unwrap();
+        assert_eq!(counted.messages, ["Summarize Within: 1 points counted"]);
+        assert!(counted.losses.is_empty(), "{:?}", counted.losses);
+        // A layer with no geometry is taken on either side, as before this check: nothing in it
+        // meets anything, and a point row left out is said.
+        let run = |polygons: &str, points: &str| {
+            let p = serde_json::json!({"polygons": polygons, "points": points});
+            let r = count_points(&m, &p).unwrap();
+            let Output::Layer(out) = &r.output else { panic!("a layer") };
+            let counts: Vec<_> = (0..out.features.len()).map(|row| out.features.value(row, out.fields.len() - 1).clone()).collect();
+            (r.messages, r.losses.iter().map(|l| (l.code, l.text.clone())).collect::<Vec<_>>(), counts)
+        };
+        let none_counted = vec!["Summarize Within: 0 points counted".to_string()];
+        assert_eq!(run("zones", "census"), (none_counted.clone(), vec![], vec![Value::Int(0), Value::Int(0)]));
+        let unplaced_lost = (
+            rustgis_data::loss::LossCode::DroppedFeature,
+            "Summarize Within: 1 feature(s) of 'unplaced' left out, with their values: no geometry, or a line or polygon rather than a point"
+                .to_string(),
+        );
+        assert_eq!(run("zones", "unplaced"), (none_counted.clone(), vec![unplaced_lost], vec![Value::Int(0), Value::Int(0)]));
+        assert_eq!(run("census", "wells"), (none_counted.clone(), vec![], vec![]));
+        let no_polygon = |n: usize, layer: &str| {
+            format!(
+                "Summarize Within: {n} feature(s) of '{layer}' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon"
+            )
+        };
+        assert_eq!(run("unplaced", "wells"), (vec![none_counted[0].clone(), no_polygon(1, "unplaced")], vec![], vec![Value::Int(0)]));
+        let plots = run("plots", "wells");
+        assert_eq!(plots.0, ["Summarize Within: 1 points counted".to_string(), no_polygon(2, "plots")]);
+        assert_eq!(plots.2, [Value::Int(1), Value::Int(0), Value::Int(0)]);
+    }
+
+    /// A line or polygon feature in a point layer (read from a file of mixed geometries) is left
+    /// out of Summarize Within, with its values, and said, rather than counted and summed whole in
+    /// every zone it meets (#4224); so is one with no geometry, which no zone counts.
+    #[test]
+    fn count_points_leaves_out_lines_and_polygons_of_a_point_layer() {
+        let square = |x: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x, 0.0),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x, 1.0),
+                Coord::new(x, 0.0),
+            ]]])
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(square(0.0)), vec![]);
+        zones.push(Some(square(1.0)), vec![]);
+        let mut mixed = Dataset::new("mixed", GeometryType::Point, vec![Field::new("capacity", FieldType::Double)]);
+        mixed.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Float(10.0)]);
+        mixed.push(Some(Geometry::MultiPoint(vec![Coord::new(1.5, 0.5), Coord::new(1.6, 0.5)])), vec![Value::Float(5.0)]);
+        // Across both zones: counted, its whole 30 would have gone to each.
+        mixed.push(Some(square(0.5)), vec![Value::Float(30.0)]);
+        mixed.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![Value::Float(7.0)]);
+        // A row with no geometry, as a file may have: its 4 goes to no zone either.
+        mixed.push(None, vec![Value::Float(4.0)]);
+        let m = Map([zones, mixed].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let p = serde_json::json!({"polygons": "zones", "points": "mixed", "statistics": [{"field": "capacity", "statistic": "SUM"}]});
+        let r = count_points(&m, &p).unwrap();
+        assert_eq!(r.messages, ["Summarize Within: 2 points counted"]);
+        let lost: Vec<_> = r.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+        assert_eq!(
+            lost,
+            [(
+                rustgis_data::loss::LossCode::DroppedFeature,
+                "Summarize Within: 3 feature(s) of 'mixed' left out, with their values: no geometry, or a line or polygon rather than a point"
+            )]
+        );
+        let Output::Layer(out) = r.output else { panic!("a layer") };
+        let column = |name: &str| {
+            let i = out.fields.iter().position(|f| f.name == name).unwrap();
+            (0..out.features.len()).map(|row| out.features.value(row, i).clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(column("point_count"), [Value::Int(1), Value::Int(1)]);
+        assert_eq!(column("SUM_capacity"), [Value::Float(10.0), Value::Float(5.0)]);
+        // Only the rows read are counted: with the point and the multipoint selected, nothing is
+        // left out, and the same is counted.
+        struct Picked(Map, Vec<usize>);
+        impl Inputs for Picked {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.0.dataset(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                if layer == "mixed" { &self.1 } else { &[] }
+            }
+        }
+        let picked = count_points(&Picked(m, vec![0, 1, 1]), &p).unwrap();
+        assert_eq!(picked.messages, ["Summarize Within: 2 points counted"]);
+        assert!(picked.losses.is_empty(), "{:?}", picked.losses);
     }
 
     /// Summarize Within, through its index, counts what testing every point against every polygon

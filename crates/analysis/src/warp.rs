@@ -405,10 +405,16 @@ pub fn footprint_in(r: &Raster, crs: Crs) -> Result<([f64; 4], f64), String> {
 /// The bounds in `crs` of a longitude/latitude box `[west, south, east, north]`, its edges
 /// followed (a projection bends them).
 pub fn bounds_in(lonlat: [f64; 4], crs: Crs) -> Result<[f64; 4], String> {
-    let [west, south, east, north] = lonlat;
-    let re = Reproject::new(Crs::LonLat, crs)?;
+    bounds_from(lonlat, Crs::LonLat, crs)
+}
+
+/// The bounds in `to` of a box `[xmin, ymin, xmax, ymax]` in `from`, its edges and inside
+/// followed (a projection bends them): as it is when the two are one system.
+pub fn bounds_from(b: [f64; 4], from: Crs, to: Crs) -> Result<[f64; 4], String> {
+    let [west, south, east, north] = b;
+    let re = Reproject::new(from, to)?;
     let place = |u: f64, v: f64| re.forward(west + u * (east - west), north - v * (north - south));
-    footprint(1.0, 1.0, &place).ok_or_else(|| format!("the area can't be placed in {}", crs.label()))
+    footprint(1.0, 1.0, &place).ok_or_else(|| format!("the area can't be placed in {}", to.label()))
 }
 
 /// How [`project`] fills a cell: sampled at its centre, or from every source pixel whose centre

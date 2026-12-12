@@ -4380,6 +4380,10 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
+            // A PostGIS database is connected to and its tables probed off the frame.
+            if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
+                return readjob::run(self, "layer.addDatabase", params);
+            }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);

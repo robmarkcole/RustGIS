@@ -432,8 +432,9 @@ Each layer keeps its look:
   as stacked fills, its brush patterns (horizontal, vertical, diagonal, cross) and line pattern
   fills as hatch lines, point pattern fills as markers on their grid, gradient and shapeburst
   fills with their colours or colour ramp, and the fills not drawn yet (dense brushes, SVG, raster
-  and random fills as a tint of their colour). A polygon layer's stacked fills in symbol levels
-  are drawn a feature at a time, noted.
+  and random fills as a tint of their colour). In symbol levels, a fill symbol's layers keep their
+  rendering passes as their fills' levels, and its outline's pass as the layer's outline level
+  (classes whose outlines are at different passes all drawn at the highest, noted).
 - **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
@@ -537,12 +538,13 @@ colour and width, and its annotations' sides (following a map turned a quarter),
 and size. A grid with no step in either direction, unless fitted to the page, draws no lines in QGIS and
 isn't read (a zebra, line border or nautical frame it has, which QGIS still draws, is noted): the
 next grid shown is taken instead. Further grids, zebra, line border and nautical frames, crosses
-and markers (drawn as lines), ticks or annotations outside the map (drawn inside), offsets,
-different steps across and up, a step on the page (drawn at round map coordinates and labelled with
-them), annotations' own fonts, decimals and formats RustGIS writes otherwise, a side of latitudes
-or longitudes only on a map turned other than a quarter or half turn or with grid lines running
-askew across it, steps finer than RustGIS draws (or unchecked, when the map's extent doesn't
-convert to the grid's coordinate system), a step fitted to the page and a coordinate system that
+and markers (drawn as lines), ticks outside the map (drawn inside) and annotations outside it on
+some edges only (all drawn inside), offsets, different steps across and up, a step on the page
+(drawn at round map coordinates and labelled with them), annotations' own fonts, decimals and
+formats RustGIS writes otherwise, a side of latitudes or longitudes only on a map turned other than
+a quarter or half turn or with grid lines running askew across it, steps finer than RustGIS draws
+(or unchecked, when the map's extent doesn't convert to the grid's coordinate system), a step fitted
+to the page and a coordinate system that
 doesn't read are noted. An attribute table's first frame becomes a table of the layer it lists,
 showing its page's first map: its columns of fields (an expression, or a field RustGIS doesn't read
 as one such as a GeoPackage's fid, left out), its first sort column (by an expression, in the
@@ -856,7 +858,14 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       tools' outputs are refused.
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
-  on desktop.
+  on desktop. Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
+  `height` (64 to 1080) each change one side, the other keeping its default. A frame shows the map
+  view at its current size, at each keyframe's centre and scale, fitted into the frame as an
+  exported map is: a frame of another shape shows more ground on both sides of one axis, and a
+  frame smaller than the view is drawn at a smaller scale, which layer and label scale ranges
+  follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
+  view already zoomed out near the farthest shows only the middle of the view, cut on one side
+  or both, which the export says, and a frame larger than a view at the closest zoom shows more ground round it.
 - **Time Slider** (View › Time) shows data through time, in a timeline docked under the map.
 
     <figure markdown="span">
@@ -903,11 +912,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
   field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
   over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
-  largest first; with more values than that, the tenth is one **Other** bar for the rest. A chart
-  belongs to its map: it stays in the pane's Charts section while that map moves, hides while
-  another map is shown, and goes when its own close button removes it or another project opens;
-  **Edit chart** changes one. They aren't saved with the project (`info.chart` reads one
-  chart's bars).
+  largest first; with more values than that, the tenth is one **Other** bar for the rest. A field
+  with more distinct values than this computer can tally is refused: group by a field with fewer
+  values, or filter first. A chart belongs to its map: it stays in the pane's Charts section while
+  that map moves, hides while another map is shown, and goes when its own close button removes it
+  or another project opens; **Edit chart** changes one. They aren't saved with the project
+  (`info.chart` reads one chart's bars).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a

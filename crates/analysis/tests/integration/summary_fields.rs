@@ -426,12 +426,16 @@ fn summarize_within_adds_statistics_of_the_points_in_each_polygon() {
     let res =
         rustgis_analysis::run("countPoints", &layers, &json!({"polygons": "zones", "points": "sites", "statistics": site_statistics()}))
             .unwrap();
-    // SUM and MAX of `big` near i64::MAX are rounded in west and east, and the tool says so.
+    // SUM and MAX of `big` near i64::MAX are rounded in west and east, and the tool says so; p5,
+    // with no geometry, is in no zone, and its 1000 is left out, said too, as is `nowhere`, a zone
+    // with no geometry, whose 0 is no count (#4224).
     assert_eq!(
         said(&res),
         [
             "Summarize Within: 8 points counted",
-            "ChangedRounded: 4 results rounded in SUM_big, MAX_big: a decimal field holds whole numbers exactly only up to 2^53 (9007199254740992)"
+            "Summarize Within: 1 feature(s) of 'zones' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon",
+            "ChangedRounded: 4 results rounded in SUM_big, MAX_big: a decimal field holds whole numbers exactly only up to 2^53 (9007199254740992)",
+            "DroppedFeature: Summarize Within: 1 feature(s) of 'sites' left out, with their values: no geometry, or a line or polygon rather than a point"
         ]
     );
     let out = layer(res);
@@ -609,7 +613,13 @@ fn a_record_selected_twice_counts_once() {
     let statistics = json!([{"field": "val", "statistic": "COUNT"}, {"field": "val", "statistic": "SUM"}]);
     let res =
         rustgis_analysis::run("countPoints", &layers, &json!({"polygons": "zones", "points": "sites", "statistics": statistics})).unwrap();
-    assert_eq!(said(&res), ["Summarize Within: 3 points counted"]);
+    assert_eq!(
+        said(&res),
+        [
+            "Summarize Within: 3 points counted",
+            "Summarize Within: 1 feature(s) of 'zones' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon"
+        ]
+    );
     let out = layer(res);
     assert_eq!(column(&out, "point_count"), [&int(2), &int(1), &int(0), &int(0)]);
     assert_eq!(column(&out, "COUNT_val"), [&int(2), &int(1), &int(0), &int(0)]);
@@ -834,6 +844,7 @@ fn a_rounded_text_in_overlapping_polygons_is_counted_once() {
         said(&res),
         [
             "Summarize Within: 4 points counted".to_string(),
+            "Summarize Within: 1 feature(s) of 'zones' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon".to_string(),
             one(1),
             "ChangedRounded: 2 results rounded in MIN_n: a decimal field holds whole numbers exactly only up to 2^53 (9007199254740992)"
                 .to_string()
@@ -849,11 +860,22 @@ fn a_rounded_text_in_overlapping_polygons_is_counted_once() {
     let layers = Layers::default().with(zones()).with(pts.clone());
     let res = rustgis_analysis::run("countPoints", &layers, &p("sites")).unwrap();
     assert_eq!(said(&res)[0], "Summarize Within: 5 points counted");
-    assert_eq!(said(&res)[1], many(2));
+    assert_eq!(
+        said(&res)[1],
+        "Summarize Within: 1 feature(s) of 'zones' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon"
+    );
+    assert_eq!(said(&res)[2], many(2));
     assert_eq!(column(&layer(res), "COUNT_n"), [&int(3), &int(2), &int(0), &int(0)]);
-    // Without statistics nothing is read, and nothing said.
+    // Without statistics nothing is read, and nothing said of it: only `nowhere`, a zone with no
+    // geometry.
     let res = rustgis_analysis::run("countPoints", &layers, &json!({"polygons": "zones", "points": "sites"})).unwrap();
-    assert_eq!(said(&res), ["Summarize Within: 5 points counted"]);
+    assert_eq!(
+        said(&res),
+        [
+            "Summarize Within: 5 points counted",
+            "Summarize Within: 1 feature(s) of 'zones' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon"
+        ]
+    );
 
     // Dissolve: records 0 and 2 in zone A, 1 and 3 in zone B, with the same values; each is in one
     // group, and the count is the same by zone and as one group. Zone B's MAX, 2^53 + 1, is the one

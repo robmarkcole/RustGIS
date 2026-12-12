@@ -592,7 +592,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     // none, absent or null, is the default dark grey. The other kinds read "color" as their own.
     let ink = given_color(p, "color")?;
     let shape = matches!(kind, "northArrow" | "rectangle" | "ellipse" | "circle");
-    if gives(p, "fill") && !shape && kind != "scaleBar" {
+    if gives(p, "fill") && !shape && !matches!(kind, "scaleBar" | "extentIndicator") {
         return Err(ONLY_FILL.into());
     }
     if kind == "scaleBar" && gives(p, "outline") {
@@ -1119,8 +1119,21 @@ pub(in crate::cmd::layout) fn indicator_style(p: &Value, current: (Rgba, f64)) -
     outline_style(p, current, (rustgis_map::layout::MIN_INDICATOR_WIDTH, rustgis_map::layout::MAX_INDICATOR_WIDTH))
 }
 
+/// An extent indicator's fill from `fill` in `p`: `current` when not given, none for `null`, else
+/// a colour; one given but not a colour is an error, not left as it was (#4019).
+pub(in crate::cmd::layout) fn indicator_fill(p: &Value, current: Option<Rgba>) -> Result<Option<Rgba>, String> {
+    match p.get("fill") {
+        None => Ok(current),
+        Some(Value::Null) => Ok(None),
+        Some(v) => {
+            v.as_str().and_then(Rgba::from_hex).map(Some).ok_or_else(|| "fill must be #RRGGBB or #RRGGBBAA, or null for none".into())
+        }
+    }
+}
+
 /// A map frame's extent indicators with `of` outlined as `p` says: restyled when outlined
-/// already, else added after the others (#3394).
+/// already, else added after the others (#3394). A frame's first takes the colour and width of one
+/// removed before it.
 fn with_indicator(kind: &ElementKind, of: u32, p: &Value) -> Result<Vec<ExtentIndicator>, String> {
     let mut list = kind.extent_indicators();
     let at = list.iter().position(|i| i.of == of);
@@ -1128,13 +1141,13 @@ fn with_indicator(kind: &ElementKind, of: u32, p: &Value) -> Result<Vec<ExtentIn
         return Err(format!("a map frame outlines at most {} other frames", rustgis_map::layout::MAX_EXTENT_INDICATORS));
     }
     let current = match (at.and_then(|i| list.get(i)), kind) {
-        (Some(i), _) => (i.color, i.width),
-        // A frame's first keeps the look of one removed before it.
-        (None, ElementKind::MapFrame { extent_color, extent_width, .. }) if list.is_empty() => (*extent_color, *extent_width),
-        _ => (rustgis_map::layout::INDICATOR_COLOR, rustgis_map::layout::INDICATOR_WIDTH),
+        (Some(i), _) => (i.color, i.width, i.fill),
+        (None, ElementKind::MapFrame { extent_color, extent_width, .. }) if list.is_empty() => (*extent_color, *extent_width, None),
+        _ => (rustgis_map::layout::INDICATOR_COLOR, rustgis_map::layout::INDICATOR_WIDTH, None),
     };
-    let (color, width) = indicator_style(p, current)?;
-    let new = ExtentIndicator { of, color, width };
+    let (color, width) = indicator_style(p, (current.0, current.1))?;
+    let fill = indicator_fill(p, current.2)?;
+    let new = ExtentIndicator { of, color, width, fill };
     match at.and_then(|i| list.get_mut(i)) {
         Some(i) => *i = new,
         None => list.push(new),
@@ -1303,7 +1316,8 @@ pub(in crate::cmd::layout) const ONLY_COLOR_UPDATED: &str =
 /// A refusal that names the keys the kind does take (#3393), ahead of the general ones.
 pub(in crate::cmd::layout) const NORTH_ARROW_NO_COLOR: &str = "a north arrow takes fill and outline, not color";
 pub(in crate::cmd::layout) const SCALE_BAR_NO_OUTLINE: &str = "a scale bar takes color and fill, not outline";
-pub(in crate::cmd::layout) const ONLY_FILL: &str = "only north arrows, rectangles, ellipses, circles and scale bars take a fill";
+pub(in crate::cmd::layout) const ONLY_FILL: &str =
+    "only north arrows, rectangles, ellipses, circles, scale bars and extent indicators take a fill";
 pub(in crate::cmd::layout) const ONLY_OUTLINE: &str = "only north arrows, rectangles, ellipses and circles take an outline";
 
 /// Whether `p` gives `k`: `null` is not given.
@@ -1312,7 +1326,7 @@ pub(in crate::cmd::layout) fn gives(p: &Value, k: &str) -> bool {
 }
 
 /// Keys read by `layout.addElement` for an extent indicator (#2890).
-pub(in crate::cmd::layout) const ADD_EXTENT_INDICATOR_KEYS: &[&str] = &["layout", "kind", "frame", "of", "color", "width"];
+pub(in crate::cmd::layout) const ADD_EXTENT_INDICATOR_KEYS: &[&str] = &["layout", "kind", "frame", "of", "color", "width", "fill"];
 
 /// Keys read by [`grid_params`] (`layout.update`'s `"grid"` object and `layout.publication`'s).
 pub(in crate::cmd::layout) const GRID_OPTION_KEYS: &[&str] = &[
@@ -1765,7 +1779,7 @@ mod tests {
             let err = s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": inset, "of": frame, key: val})).unwrap_err();
             assert_eq!(
                 err,
-                format!("layout.addElement: an extent indicator takes no \"{key}\" (it reads layout, kind, frame, of, color, width)"),
+                format!("layout.addElement: an extent indicator takes no \"{key}\" (it reads layout, kind, frame, of, color, width, fill)"),
                 "{key}: {err}"
             );
             assert_eq!(s.project.layouts[0], before_layout, "{key} mutated layout");
@@ -1779,7 +1793,7 @@ mod tests {
                 &json!({"kind": "extentIndicator", "frame": inset, "of": frame, "x": 10, "w": 50, "text": "hi", "step": 5, "bold": true}),
             )
             .unwrap_err();
-        assert_eq!(err, "layout.addElement: an extent indicator takes no \"bold\" (it reads layout, kind, frame, of, color, width)");
+        assert_eq!(err, "layout.addElement: an extent indicator takes no \"bold\" (it reads layout, kind, frame, of, color, width, fill)");
         assert_eq!(s.project.layouts[0], before_layout);
         assert_eq!(s.undo_depth(), before_undo);
     }
@@ -2122,11 +2136,11 @@ mod tests {
         // extentIndicator: unknown keys warn; valid keys emit nothing; failing calls emit nothing.
         let mark = s.notice_mark();
         s.run("layout.update", &json!({"element": inset, "extentIndicator": {"widht": 5}})).unwrap();
-        assert_eq!(ignores(&s, mark), ["layout.update extentIndicator ignores 'widht' (it reads of, color, width, remove)"]);
+        assert_eq!(ignores(&s, mark), ["layout.update extentIndicator ignores 'widht' (it reads of, color, width, fill, remove)"]);
 
         let mark = s.notice_mark();
         s.run("layout.update", &json!({"element": inset, "extentIndicator": {"of": frame, "remvoe": true}})).unwrap();
-        assert_eq!(ignores(&s, mark), ["layout.update extentIndicator ignores 'remvoe' (it reads of, color, width, remove)"]);
+        assert_eq!(ignores(&s, mark), ["layout.update extentIndicator ignores 'remvoe' (it reads of, color, width, fill, remove)"]);
         assert_eq!(s.project.layouts[0].element(inset).unwrap().kind.extent_indicators().len(), 1);
 
         let mark = s.notice_mark();

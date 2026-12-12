@@ -374,7 +374,28 @@ pub(super) fn stacked_swatch(
     } else {
         if let Some(points) = swatch_corners(cell, across) {
             let ring: Vec<Coord> = points.iter().chain(points.first()).copied().map(at).collect();
-            ctx.filled(pm, &[vec![ring]], s, fills);
+            if l.draws_fill_levels() {
+                // Level by level, as the map draws a feature's fills in levels: those at or below
+                // its outline's level, the outline, then those above.
+                let ordered: Vec<(u8, rustgis_map::fills::FillLayer)> = {
+                    let mut v: Vec<_> = fills.iter().enumerate().map(|(i, f)| (f.level_at(i), *f)).collect();
+                    v.sort_by_key(|(lv, _)| *lv);
+                    v
+                };
+                let top = ordered.last().map_or(0, |(lv, _)| *lv);
+                let outline = l.fill_outline_level.unwrap_or(top);
+                let none = rustgis_map::Rgba::new(0, 0, 0, 0);
+                let (under, over): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|(lv, _)| *lv <= outline);
+                let under: Vec<_> = under.into_iter().map(|(_, f)| f).collect();
+                let over: Vec<_> = over.into_iter().map(|(_, f)| f).collect();
+                let polys = [vec![ring]];
+                ctx.filled(pm, &polys, s, &under);
+                if !over.is_empty() {
+                    ctx.filled(pm, &polys, &rustgis_map::Symbol { stroke: none, ..*s }, &over);
+                }
+            } else {
+                ctx.filled(pm, &[vec![ring]], s, fills);
+            }
         }
         false
     }

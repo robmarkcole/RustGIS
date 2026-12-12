@@ -1110,7 +1110,8 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let (mut m, _) = town();
     let v = view();
     let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
-    for i in 0..20_000 {
+    // 2,000 lines against a limit of 5,000 (set below): the proportion 20,000 lines had to 50,000.
+    for i in 0..2_000 {
         let (x0, y0) = ((i % 200) as f32 * 4.0 - 50.0, (i / 200) as f32 * 6.0 - 50.0);
         let part: Vec<Coord> = (0..50).map(|k| at(&v, (x0 + k as f32 * 20.0, y0 + (k % 3) as f32 * 5.0))).collect();
         d.push(Some(Geometry::Line(vec![part])), vec![Value::Null]);
@@ -1119,7 +1120,7 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let l = m.layer_mut(id).unwrap();
     l.labels.enabled = false;
     l.labels.obstacle_weight = 5;
-    OBSTACLE_LIMIT.with(|l| l.set(Some(50_000)));
+    OBSTACLE_LIMIT.with(|l| l.set(Some(5_000)));
     approximations::take();
     render(&mut m, &v).unwrap();
     let said = approximations::take();
@@ -2135,7 +2136,7 @@ fn a_fill_keeps_off_as_far_as_it_is_painted() {
     let stacked = |colour: Option<Rgba>, pattern: FillPattern| {
         move |m: &mut Map, id: u32| {
             fill_of(m, id, clear);
-            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: colour, pattern }];
+            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: colour, pattern }];
         }
     };
     assert!(!stays_in_a_lake(about, stacked(red, FillPattern::Solid)), "a stacked fill");

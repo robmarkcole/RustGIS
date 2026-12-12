@@ -27,6 +27,11 @@ pub enum ElementKind {
         extent_color: Rgba,
         #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
         extent_width: f64,
+        /// The first extent indicator's fill (#4019), as [`ExtentIndicator::fill`]: read and set
+        /// with [`ElementKind::extent_indicators`] and [`ElementKind::set_extent_indicators`].
+        /// Left out when none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extent_fill: Option<Rgba>,
         /// The further frames it outlines (#3394), after `extent_of`'s: read and set the whole
         /// list with [`ElementKind::extent_indicators`] and
         /// [`ElementKind::set_extent_indicators`]. The first stays in the fields above, and this
@@ -183,8 +188,9 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
-        /// The size of its layers' names and its classes' labels, in points, within
-        /// [`LAYOUT_TEXT_SIZE`] (#2581): its title, rows, swatches and gaps follow in proportion,
+        /// The size of its layers' names, in points, within [`LAYOUT_TEXT_SIZE`] (#2581); its
+        /// classes' labels and subtitle are drawn at 17/18 of it (#4210). Its title, rows, swatches
+        /// and gaps follow in proportion,
         /// a point symbol keeping the size the map draws it at. [`LEGEND_TEXT_PT`] unless set,
         /// and left out then, so layouts saved before keep their bytes.
         #[serde(default = "legend_text_pt", skip_serializing_if = "is_legend_text_pt")]
@@ -1033,22 +1039,32 @@ impl ElementKind {
 
     /// The frames a map frame outlines, in order; none for another kind.
     pub fn extent_indicators(&self) -> Vec<ExtentIndicator> {
-        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return Vec::new() };
-        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width });
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else {
+            return Vec::new();
+        };
+        let first = extent_of.map(|of| ExtentIndicator { of, color: *extent_color, width: *extent_width, fill: *extent_fill });
         first.into_iter().chain(more_extents.iter().copied()).collect()
     }
 
-    /// Sets the frames a map frame outlines. Emptied, the first one's look is kept for the next
-    /// one added.
+    /// Sets the frames a map frame outlines. Emptied, the first one's colour and width are kept
+    /// for the next one added, and its fill is not: a file saves no fill the project doesn't
+    /// require a reader to know (#4019).
     pub fn set_extent_indicators(&mut self, indicators: Vec<ExtentIndicator>) {
-        let ElementKind::MapFrame { extent_of, extent_color, extent_width, more_extents, .. } = self else { return };
+        let ElementKind::MapFrame { extent_of, extent_color, extent_width, extent_fill, more_extents, .. } = self else { return };
         let mut rest = indicators.into_iter();
         let first = rest.next();
         *extent_of = first.map(|i| i.of);
+        *extent_fill = first.and_then(|i| i.fill);
         if let Some(i) = first {
             (*extent_color, *extent_width) = (i.color, i.width);
         }
         *more_extents = rest.collect();
+    }
+
+    /// Whether it is a map frame holding an extent indicator's fill (#4019), which an older
+    /// reader would drop on saving. A file can hold the first one's with no frame outlined.
+    pub fn has_extent_fill(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { extent_fill: Some(_), .. }) || self.extent_indicators().iter().any(|i| i.fill.is_some())
     }
 
     /// Whether it is a map frame that outlines more than one other frame (#3394).
@@ -1232,7 +1248,9 @@ impl ElementKind {
     /// It holds a value and an index per feature with a number (16 bytes) ungrouped. Grouped, it
     /// holds a 48-byte tally and an index per value, with the value's name once: at most the
     /// group field's own text again when every feature has a value of its own; a number or a
-    /// yes/no value also has its key and index. Labels are read only for the bars drawn, except
+    /// yes/no value also has its key and index. That is bounded (#4191): past [`tally_limit`] bytes
+    /// for its values, their names, its stack's values and their pairs it reads no bars and says
+    /// [`ChartData::too_many_values`]. Labels are read only for the bars drawn, except
     /// sorted by label: then, while it sorts, a label and its lowercase copy are held for every
     /// bar not yet cut to its limit (every feature with a number, ungrouped), about the label
     /// field's own text twice over.
@@ -1283,6 +1301,27 @@ impl ElementKind {
         kept: Option<&[bool]>,
         colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
     ) -> Option<ChartData> {
+        self.chart_data_within(ds, kept, colour, None)
+    }
+
+    /// [`ElementKind::chart_data_with`] with the tally held to `tally_cap` bytes (#4191); `None` holds it
+    /// to [`tally_limit`], asked only once the tally passes [`TALLY_FLOOR`], so an ordinary chart,
+    /// drawn on every frame, never asks the system for its free memory. Grouped, past the cap the
+    /// read stops with no bars and [`ChartData::too_many_values`], rather than hold a tally in step
+    /// with the rows: the group values, the stack values and their pairs are measured as each row is
+    /// read, so it holds at most one row's more than the cap.
+    pub(super) fn chart_data_within(
+        &self,
+        ds: &rustgis_data::Dataset,
+        kept: Option<&[bool]>,
+        colour: Option<&dyn Fn(usize) -> Option<Rgba>>,
+        tally_cap: Option<usize>,
+    ) -> Option<ChartData> {
+        let planned = std::cell::OnceCell::new();
+        let too_big = |bytes: usize| match tally_cap {
+            Some(cap) => bytes > cap,
+            None => bytes > TALLY_FLOOR && bytes > *planned.get_or_init(tally_limit),
+        };
         let ElementKind::Chart { field, label, group, statistic, order, bars, other, .. } = self else { return None };
         let fi = ds.field_index(field)?;
         let gi = match group {
@@ -1360,6 +1399,10 @@ impl ElementKind {
                         if let Some(shade) = shades.get_mut(at).filter(|s| !matches!(s, Shade::Mixed)) {
                             shade.add(colour(row));
                         }
+                    }
+                    // Past what memory gives the tally, no bars: the chart says so, never a cut tally.
+                    if too_big(tally_bytes(&index, &stacks, cells.len())) {
+                        return Some(ChartData { too_many_values: true, ..ChartData::default() });
                     }
                 }
                 if let Some((pair, cell)) = run.take() {
@@ -1520,6 +1563,7 @@ impl ElementKind {
             left_out,
             out_of_range,
             no_number,
+            too_many_values: false,
             title,
             colors,
             mixed,

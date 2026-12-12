@@ -514,6 +514,16 @@ their ids between views: the table's integer primary key, else the row's place i
 rows of a view or a partitioned table without a key are numbered as read, so theirs can change
 between views).
 
+A definition query ([expression](expressions.md)) on a layer read a view at a time is sent to the server with
+each view, for the part of it that means exactly the same there: comparisons of whole-number,
+decimal and text fields with a value, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL` and `LIKE`
+(text compared ignoring case, as the expression does, for values in ASCII). Only the rows
+matching what the server takes cross the network, and a sample of a crowded view is a sample of
+those. When it takes all of the query, they are the matches; the layer still checks a `LIKE`
+again, as the expression can answer a very long one differently. The rest of a query (functions,
+arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
+A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
+
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
 whatever the server's or database's time zone. Values a date field can't hold (`infinity`, a
@@ -2407,6 +2417,11 @@ RustGIS saves pieces of a project as files you can share and reuse:
 | Task (guided command steps) | `.rgistask` | Analyze › Task, Publish › Save As › Task Item | Analyze › Task › Import Task |
 | Bookmarks (as longitude, latitude and scale) | `.rgisbookmarks` | Home › Navigate › Bookmarks › Export Bookmarks | Home › Navigate › Bookmarks › Import Bookmarks |
 | Layout | `.rgislayout` | Publish › Save Layout File | Home › New Layout › Import Layout |
+
+A style file whose styles use something an older RustGIS would apply them without (picture or
+SVG markers, classes kept in order or switched off, fill levels, label settings such as guide
+lines, weights or stacking) says so in the file: an older release refuses it instead of applying
+the styles without what they use. Other style files are written as before.
 
 Packages are zip files. Project and map packages can newly embed a combined 512 MiB of linked
 raster files on the desktop (128 MiB in the web app); a raster that doesn't fit stays linked.

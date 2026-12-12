@@ -432,8 +432,14 @@ fn menus(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) -> 
     for c in openers {
         let popup = c.id.with("popup");
         egui::Popup::open_id(h.ctx(), popup);
+        // A popup no control showed is forgotten at the end of the second frame, and stays so:
+        // most controls open none, so they are told apart then, not after four frames.
+        h.run_steps(2);
+        if !egui::Popup::is_id_open(h.ctx(), popup) {
+            continue;
+        }
         // Opened, a long menu takes a few frames to settle: its first is laid out to measure it.
-        h.run_steps(4);
+        h.run_steps(2);
         if !egui::Popup::is_id_open(h.ctx(), popup) {
             continue;
         }

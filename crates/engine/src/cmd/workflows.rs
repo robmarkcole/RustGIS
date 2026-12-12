@@ -427,9 +427,13 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
     }
 }
 
+/// The 1-based `band` as a 0-based index, the first when it isn't given. One that isn't a whole
+/// number from 1 to the raster's bands (2.5, -1, a bool) is refused, not read as band 1 (#4221).
 fn band_of(p: &Value, r: &Raster) -> Result<usize, String> {
-    let b = p.get("band").and_then(Value::as_u64).unwrap_or(1) as usize;
-    if b == 0 || b > r.band_count() { Err(format!("{} has bands 1 to {}", r.name, r.band_count())) } else { Ok(b - 1) }
+    if r.band_count() == 0 {
+        return Err(format!("{} has no bands", r.name));
+    }
+    Ok(super::raster::band(p, "band", r).map_err(|e| format!("{}: {e}", r.name))?.unwrap_or(0))
 }
 
 fn point(p: &Value, k: &str) -> Result<Coord, String> {
@@ -1810,7 +1814,7 @@ fn apply_function(
     }
     match function {
         "ndvi" => {
-            let (nir, red) = (p.get("nir").and_then(Value::as_u64).unwrap_or(4), p.get("red").and_then(Value::as_u64).unwrap_or(3));
+            let (nir, red) = (super::raster::band_number(p, "nir", 4)?, super::raster::band_number(p, "red", 3)?);
             let (cells, past) = rasterops::band_math_reported(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))?;
             remaps.past_f32.push((r.name.clone(), past, at_most));
             Ok(cells)
@@ -2324,13 +2328,45 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
 /// in place from a file is read from the overview it holds.
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
-    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?.held;
+    let input = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
+    let (dem, dem_name) = (input.held, input.layer_name);
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
     let band = band_of(p, &dem)?;
     let (seen, prof) =
         rasterops::line_of_sight(&dem, band, a, b2, f(p, "observerHeight").unwrap_or(1.7), f(p, "targetHeight").unwrap_or(0.0), 400)
             .ok_or("the observer is outside the raster or on no-data")?;
+    // The ground is read at least once a cell, up to the profile's cap: a line more cells long on
+    // the grid, as its points run, says how far apart they are, and so does one whose points the
+    // cap leaves more than a cell apart where the grid's scale changes along it (Web Mercator
+    // toward a pole), since a ridge between two of them can be missed (#4248). A hundredth of a cell
+    // over is the scale's own drift along a line read at the cap (across a UTM zone, about a
+    // thousandth), not a cell stepped over.
+    let pts: Vec<_> = prof.iter().map(|p| p.1).collect();
+    let cap = rasterops::MAX_PROFILE_SAMPLES;
+    // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
+    // meridian on the equator) has no ground there, so it counts as hidden, and the points along
+    // it can't be measured on the grid: said too.
+    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
+        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+        prof.len()
+    )), |(cells, widest)| {
+        if cells >= cap as u64 {
+            let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
+            Some(format!(
+                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it: they are {apart:.0} m apart, so a ridge narrower than that can be missed"
+            ))
+        } else {
+            (widest > 1.01).then(|| {
+                format!(
+                    "{dem_name}: Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
+                )
+            })
+        }
+    });
+    if let Some(said) = said {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, said.into());
+    }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);
     let mut run: Vec<Coord> = Vec::new();

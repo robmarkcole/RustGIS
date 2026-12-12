@@ -576,7 +576,7 @@ impl Crs {
             Ok(c) if known => Crs::from_epsg(c)
                 .or_else(|| (t.bytes().all(|b| b.is_ascii_digit()) && bare_number_is_esri(c)).then(|| esri_crs(c)).flatten())
                 .ok_or_else(|| format!("unknown coordinate system EPSG:{c}")),
-            _ => Err(format!("'{t}': give a coordinate system as EPSG:<code>, WKT, or +proj string")),
+            _ => Err(format!("'{t}': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string")),
         }
     }
 
@@ -2869,6 +2869,15 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal that names the form to give doesn't use `<code>`, which the redactor reads as the
+    /// start of a body and cuts the notice at (#4220).
+    #[test]
+    fn a_refused_system_says_how_to_give_one_whole() {
+        let said = Crs::parse("Mercator").unwrap_err();
+        assert_eq!(said, "'Mercator': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string");
+        assert_eq!(crate::diagnostics::redact(&said), said);
+    }
 
     /// The length of a system's unit, as PROJ 9.9.0 gives its axes' `LENGTHUNIT`
     /// (`projinfo -o WKT2_2019 EPSG:2227`: "US survey foot",0.304800609601219; EPSG:3361: "foot",

@@ -193,9 +193,13 @@ impl Host for Messages<'_> {
     }
 }
 
-/// The layer `name` as a GeoJSON FeatureCollection: its selected features when it has a
-/// selection (tools honour a selection like the built-in ones do).
-fn layer_geojson(inputs: &dyn Inputs, name: &str) -> Result<Value, String> {
+/// The layer `name`, given as the parameter `key`, as a GeoJSON FeatureCollection: its selected
+/// features when it has a selection (tools honour a selection like the built-in ones do).
+fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str) -> Result<Value, String> {
+    // A raster's layer holds no features: given, it would reach the tool as an empty collection.
+    if inputs.is_raster(name) {
+        return Err(format!("'{name}' is a raster layer, and '{key}' doesn't take rasters"));
+    }
     let ds = inputs.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))?;
     let sel = inputs.selection(name);
     // GeoJSON is longitude/latitude, whatever system the layer holds its coordinates in.
@@ -280,7 +284,7 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
         if let Some(name) = params.get(&p.name).and_then(Value::as_str).filter(|n| !n.is_empty())
             && !layers.contains_key(name)
         {
-            layers.insert(name.to_string(), layer_geojson(inputs, name)?);
+            layers.insert(name.to_string(), layer_geojson(inputs, &p.name, name)?);
         }
     }
     let request = request(decl, params, layers)?;
@@ -568,14 +572,36 @@ mod tests {
             let c = &v["geometry"]["coordinates"];
             (c[0].as_f64().unwrap() - lon).abs() < 1e-9 && (c[1].as_f64().unwrap() - lat).abs() < 1e-9
         };
-        let whole = layer_geojson(&Held(ds.clone(), vec![]), "Wells").unwrap();
+        let whole = layer_geojson(&Held(ds.clone(), vec![]), "input", "Wells").unwrap();
         let f = whole["features"].as_array().unwrap();
         assert_eq!(f.len(), 2);
         assert!(near(&f[0], 11.5, 48.7) && near(&f[1], 11.6, 48.8), "{whole}");
-        let picked = layer_geojson(&Held(ds, vec![1]), "Wells").unwrap();
+        let picked = layer_geojson(&Held(ds, vec![1]), "input", "Wells").unwrap();
         let f = picked["features"].as_array().unwrap();
         assert_eq!(f.len(), 1);
         assert!(near(&f[0], 11.6, 48.8), "{picked}");
+    }
+
+    /// A raster layer named where a plugin tool takes a layer is refused, as a raster, rather than
+    /// given to it as an empty collection (#4242).
+    #[test]
+    fn a_raster_layer_is_refused_where_a_plugin_tool_takes_a_layer() {
+        struct Raster(Dataset);
+        impl Inputs for Raster {
+            fn dataset(&self, l: &str) -> Option<&Dataset> {
+                (l == "dem").then_some(&self.0)
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn is_raster(&self, l: &str) -> bool {
+                l == "dem"
+            }
+        }
+        // As the map holds a raster's layer: no rows, no geometry.
+        let inputs = Raster(Dataset::new("dem", GeometryType::None, vec![]));
+        let refused = layer_geojson(&inputs, "zones", "dem").unwrap_err();
+        assert_eq!(refused, "'dem' is a raster layer, and 'zones' doesn't take rasters");
     }
 
     /// GeoJSON loss notices from plugin tool outputs (layers and tables) reach `ToolResult.losses`

@@ -278,7 +278,7 @@ fn a_map_overview_outlines_its_maps_frame() {
     let shown = frames[0].kind.extent_indicators();
     assert_eq!(shown.len(), 1);
     assert!(frames[1].kind.extent_indicators().is_empty());
-    let ExtentIndicator { of, color, width } = shown[0];
+    let ExtentIndicator { of, color, width, .. } = shown[0];
     assert_eq!((of, color), (frames[1].id, Rgba::rgb(0, 0, 200)));
     assert!(width > 0.0);
     assert!(report.notes.is_empty(), "{:?}", report.notes);

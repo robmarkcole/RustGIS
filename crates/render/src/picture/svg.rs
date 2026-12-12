@@ -241,13 +241,11 @@ pub(super) fn read(text: &str, cap: u64, matched: &mut u64) -> Result<usvg::Tree
         let (_, by_sheet) = elements(&doc, sheet, cap, matched)?;
         if nested_markers(&doc, &by_sheet) { Err(Refusal::TooMuch) } else { Ok(()) }
     })?;
-    let opt = usvg::Options {
-        resources_dir: None,
-        max_depth: DEPTH,
-        image_href_resolver: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _| None), resolve_string: Box::new(|_, _| None) },
-        ..Default::default()
+    let opt = usvg::Options { resources_dir: None, max_depth: DEPTH, ..Default::default() };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _, _| None), resolve_string: Box::new(|_, _, _| None) },
     };
-    usvg::Tree::from_xmltree(&doc, &opt).map_err(|e| match e {
+    usvg::Tree::from_xmltree(&doc, &opt, &resolvers).map_err(|e| match e {
         usvg::Error::ElementsLimitReached => Refusal::TooMuch,
         // usvg checks the depth of every node, a comment or a line break too, which the count
         // doesn't walk.

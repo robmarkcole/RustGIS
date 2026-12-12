@@ -55,8 +55,8 @@ encoding_rs = "0.8"
 csv = "1"
 tiny-skia = "0.12"
 # Picture markers drawn from SVG (opengeos/RustGIS#2266): no text, fonts, compressed SVG or raster
-# images, so an SVG reads no files and passes no image caps. 0.50 bounds how deep it nests.
-resvg = { version = "0.50", default-features = false }
+# images, so an SVG reads no files and passes no image caps. 0.51 bounds how deep it nests.
+resvg = { version = "0.51", default-features = false }
 # What resvg's reader (usvg) builds an SVG's paths and arcs with and matches its style sheets with,
 # read ahead to bound it (crates/render/src/picture/svg.rs): the versions it already brings in.
 svgtypes = "0.16"
@@ -75,9 +75,9 @@ unicode-segmentation = "1.13"
 # Zstandard decoder `rustgis-data` turns on, C that clang compiles for the browser build too).
 tiff = "0.11"
 # Reading PDF pages (GeoPDFs, and plain PDFs as scans) on the desktop (#2336).
-hayro = "0.9"
+hayro = "0.10"
 # The version hayro reads fonts with: to tell a font program in the file it can't load.
-hayro-font = "0.5"
+hayro-font = "0.6"
 # LZW chunks the tiff crate fails on (issue #350), decoded with the version it uses.
 weezl = "0.2"
 # The tests' Zstandard-compressed GeoTIFFs (the version the tiff crate decodes with).
@@ -110,7 +110,7 @@ parquet = { version = "60", default-features = false, features = ["snap", "lz4",
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 bytes = "1"
-flatgeobuf = { version = "6.1", default-features = false }
+flatgeobuf = { version = "7.1", default-features = false }
 geozero = { version = "0.15", default-features = false, features = ["with-wkb"] }
 rusqlite = { version = "0.43", features = ["bundled", "functions", "hooks"] }
 # PostgreSQL/PostGIS, in pure Rust: the client, and TLS through rustls (ring, as ureq has it).

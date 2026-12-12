@@ -19,12 +19,13 @@
 //! definition query or the scope is the view, besides what a layout's grouped chart holds: a tally
 //! per value of the group field. The rows are shared with the layer, not copied, unless the layer
 //! is edited while a read ahead runs: the edit then copies them and the read keeps the rows it
-//! began with until it ends, as `table.statistics`' read does.
+//! began with until it ends, as `table.statistics`' read does, and Undo's memory budget counts them
+//! meanwhile ([`crate::undo_memory::ReadRows`]).
 
 use rustgis_data::Dataset;
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_geom::Extent;
-use rustgis_map::layout::{CHART_BARS, MAX_CHART_BARS, grouped_bars};
+use rustgis_map::layout::{CHART_BARS, MAX_CHART_BARS, TOO_MANY_VALUES, grouped_bars_within};
 use rustgis_map::report::StatKind;
 use serde_json::{Value, json};
 
@@ -123,6 +124,12 @@ struct Done {
 /// marks the rows it counts (with progress), then as a layout's chart does while it tallies them.
 /// Ordering the bars once they are read is one step, without a look.
 fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
+    gather_within(ds, t, None)
+}
+
+/// [`gather`] with the chart's tally held to `tally_cap` bytes (`None`: what memory gives it): a group field with more distinct values
+/// than that holds is refused, with the way out (#4191).
+fn gather_within(ds: &Dataset, t: &Target, tally_cap: Option<usize>) -> Result<Done, String> {
     let rows = ds.features.len();
     // A query that doesn't read keeps every feature, as the map draws them all then.
     let (query, query_error) = match rustgis_data::rows::Query::compile(t.query.as_deref(), ds) {
@@ -150,7 +157,10 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
     // A count reads no number: its field is only looked up, so the group's own stands in.
     let field = t.field.as_deref().unwrap_or(&t.group);
     // The fields were checked against these rows, so no bars is a read stopped by Cancel.
-    let data = grouped_bars(ds, kept.as_deref(), &t.group, field, t.statistic, t.bars).ok_or(CANCELLED)?;
+    let data = grouped_bars_within(ds, kept.as_deref(), &t.group, field, t.statistic, t.bars, tally_cap).ok_or(CANCELLED)?;
+    if data.too_many_values {
+        return Err(format!("{}: '{}' {TOO_MANY_VALUES}", t.layer, t.group));
+    }
     let bars: Vec<Value> = data.bars.iter().map(|(value, label)| json!({"label": label, "value": value})).collect();
     let mut notices = Vec::new();
     if data.no_number > 0 {
@@ -190,6 +200,8 @@ struct ChartAhead {
     dataset: Dataset,
     target: Target,
     done: Result<Done, String>,
+    /// Keeps the rows counted in Undo's memory budget while the read holds them.
+    _retained: crate::undo_memory::ReadRows,
 }
 
 impl ChartAhead {
@@ -214,9 +226,10 @@ impl ChartAhead {
 pub(crate) fn chart_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let target = resolve(s, p).ok()?;
     let dataset = s.map().layer(target.id)?.dataset.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     Some(super::reads::ahead("Chart a Layer", ahead_key(target.id), move || {
         let done = gather(&dataset, &target);
-        ChartAhead { dataset, target, done }
+        ChartAhead { dataset, target, done, _retained: retained }
     }))
 }
 
@@ -248,4 +261,51 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     Ok(done.answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::{Field, FieldType, GeometryType, Value as Data};
+
+    /// A layer of `n` features, each with an `id` of its own and one of three `kind`s.
+    fn parcels(n: usize) -> Dataset {
+        let fields = vec![Field::new("id", FieldType::Text), Field::new("kind", FieldType::Text)];
+        let mut ds = Dataset::new("Parcels", GeometryType::None, fields);
+        for i in 0..n {
+            ds.push(None, vec![Data::Text(format!("id-{i}")), Data::Text(format!("k{}", i % 3))]);
+        }
+        ds
+    }
+
+    fn target(group: &str) -> Target {
+        Target {
+            id: 1,
+            layer: "Parcels".into(),
+            group: group.into(),
+            field: None,
+            statistic: StatKind::Count,
+            bars: CHART_BARS,
+            view: None,
+            query: None,
+        }
+    }
+
+    /// A group field with a value for every feature is refused past the tally's limit, with the way
+    /// out and nothing said of bars; a field with a few values is not, however many features (#4191).
+    #[test]
+    fn a_chart_past_the_tally_limit_is_refused_with_the_way_out() {
+        let ds = parcels(2000);
+        let limit = Some(100 * 192);
+        let Err(error) = gather_within(&ds, &target("id"), limit) else { panic!("a value per feature was charted") };
+        assert_eq!(
+            error,
+            "Parcels: 'id' has more distinct values than this computer can tally now: group by a field with fewer values, or filter first"
+        );
+        let done = gather_within(&ds, &target("kind"), limit).unwrap();
+        assert_eq!(done.answer["bars"].as_array().map(Vec::len), Some(3));
+        assert!(done.notices.is_empty());
+        let roomy = gather_within(&ds, &target("id"), Some(1 << 30)).unwrap();
+        assert_eq!(roomy.answer["bars"].as_array().map(Vec::len), Some(CHART_BARS));
+    }
 }

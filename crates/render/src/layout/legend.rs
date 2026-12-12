@@ -277,6 +277,10 @@ pub(super) fn legend_line(
     face: text::Face,
     (pass, halo, ppp): (Pass, TextHalo, f32),
 ) {
+    #[cfg(test)]
+    if pass != Pass::Halos {
+        tests::LINES_DRAWN.with_borrow_mut(|d| d.as_mut().map(|d| d.push((s.to_string(), px))));
+    }
     if pass == Pass::Halos {
         if let Some(halo) = halo.drawn(color) {
             text::styled_halo_at(pm, s, x, y, px, face, 0.0, halo, ppp);
