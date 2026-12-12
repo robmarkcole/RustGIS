@@ -1143,6 +1143,12 @@ into a `target` table or layer based on matching key values:
   rejected with a clear message (`the target layer is streamed; load all features first`) so incomplete
   results are never committed as a whole layer. Rows with attribute counts exceeding the schema definition
   are rejected with a clear error rather than silently truncated. Unmatched target records receive null values.
+- **Unmatched keys and near misses:** matching stays exact, and the notes say what did not match.
+  One line names the target records with no match, and one the join-table rows that matched no
+  target, each with its first 10 keys (an empty key shows as `(empty)`) and `… and N more`. A third
+  line lists up to 10 pairs of unmatched text keys, one from each side, that would match if edge
+  spaces, upper/lower case or Unicode composition were ignored (`'Delta ' ~ 'Delta' (trailing space)`),
+  so a name that looks the same in both tables but does not join can be fixed.
 
 ```text
 gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id","joinTable":"owners","fields":["name","phone"],"duplicates":"First"}}

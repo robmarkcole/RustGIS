@@ -10428,6 +10428,9 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         crate::attribute_join::join_field_prepared(&target_ref, &source_ref, &opts, keys, crate::attribute_join::JoinProgress::Continue)?;
     messages.push(report.message(&target.name));
     messages.extend(report.leading_zero_notice());
+    messages.extend(report.unmatched_target_notice());
+    messages.extend(report.unmatched_join_notice());
+    messages.extend(report.near_miss_notice());
 
     let output = if out.geometry_type == rustgis_data::GeometryType::None { Output::Table(out) } else { Output::Layer(out) };
 
@@ -21651,7 +21654,7 @@ mod tests {
             "joinField": "id"
         });
 
-        // Shared progress total across target subset (3), source subset (2), source index (2), and target join (3) = 10.
+        // Shared progress total: target subset (3), source subset (2), source index (2), target join (3), unmatched-keys pass (2) = 12.
         let counting = Control::cancelled_at_look(u64::MAX);
         let res = crate::run_with("joinField", &inp, &params, &counting).unwrap();
         let Output::Table(out) = res.output else { panic!("expected Output::Table") };
@@ -21659,28 +21662,28 @@ mod tests {
         assert_eq!(out.features[0].attrs[1], Value::Int(0));
         assert_eq!(out.features[1].attrs[1], Value::Int(10));
         assert_eq!(out.features[2].attrs[1], Value::Null);
-        assert_eq!(counting.progress(), Some((10, 10)));
+        assert_eq!(counting.progress(), Some((12, 12)));
 
         // Cancel mid-target subset (look 1 before alloc, look 2 row 0 -> advance 1, look 3 row 1).
         let cancel_target = Control::cancelled_at_look(3);
         let err = crate::run_with("joinField", &inp, &params, &cancel_target).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_target.looked(), 3);
-        assert_eq!(cancel_target.progress(), Some((1, 10)));
+        assert_eq!(cancel_target.progress(), Some((1, 12)));
 
         // Cancel mid-source subset (4 looks in target subset -> 3 done; look 5 before alloc, look 6 row 0 -> 4 done, look 7 row 1).
         let cancel_source = Control::cancelled_at_look(7);
         let err = crate::run_with("joinField", &inp, &params, &cancel_source).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_source.looked(), 7);
-        assert_eq!(cancel_source.progress(), Some((4, 10)));
+        assert_eq!(cancel_source.progress(), Some((4, 12)));
 
         // Cancel mid-join (7 subset looks -> 5 done; look 8 pre-index, look 9 source row 0 -> 6 done, look 10 source row 1).
         let cancel_join = Control::cancelled_at_look(10);
         let err = crate::run_with("joinField", &inp, &params, &cancel_join).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert_eq!(cancel_join.looked(), 10);
-        assert_eq!(cancel_join.progress(), Some((6, 10)));
+        assert_eq!(cancel_join.progress(), Some((6, 12)));
 
         // Duplicate selection indices deduplicate before reporting counts and copy work.
         let inp_dup = SelectedInputs {
@@ -21691,15 +21694,15 @@ mod tests {
         let res_dup = crate::run_with("joinField", &inp_dup, &params, &counting_dup).unwrap();
         assert!(res_dup.messages.iter().any(|m| m.contains("Processing 3 selected feature(s) from target 'target' (out of 4)")));
         assert!(res_dup.messages.iter().any(|m| m.contains("Joining against 2 selected record(s) from source 'source' (out of 4)")));
-        assert_eq!(counting_dup.progress(), Some((10, 10)));
+        assert_eq!(counting_dup.progress(), Some((12, 12)));
 
-        // Unselected join skips subsetting work completely: progress counts only source (4) + target (4) = 8.
+        // Unselected join skips subsetting work completely: progress counts source (4) + target (4) + unmatched-keys pass (4) = 12.
         let inp_all = SelectedInputs { datasets: inp.datasets, selections: HashMap::new() };
         let counting_all = Control::cancelled_at_look(u64::MAX);
         let res_all = crate::run_with("joinField", &inp_all, &params, &counting_all).unwrap();
         let Output::Table(out_all) = res_all.output else { panic!("expected Output::Table") };
         assert_eq!(out_all.features.len(), 4);
-        assert_eq!(counting_all.progress(), Some((8, 8)));
+        assert_eq!(counting_all.progress(), Some((12, 12)));
         assert_eq!(counting_all.looked(), 9);
     }
 }

@@ -18,6 +18,7 @@ s2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+unicode-normalization = "0.1"
 
 [features]
 # `Control::cancelled_at_look`, for the tests of crates that run the tools (not built otherwise).
