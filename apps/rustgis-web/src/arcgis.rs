@@ -290,7 +290,7 @@ async fn token_request(endpoint: &str, body: &Secret, still: &cache::Still) -> R
                 }
                 let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(failed)?);
                 if bytes.len() + value.length() as usize > arcgis_token::MAX_ANSWER {
-                    let _ = reader.cancel();
+                    crate::body::cancel(reader.cancel());
                     return Err(arcgis_token::TOO_LARGE.to_string());
                 }
                 let at = bytes.len();

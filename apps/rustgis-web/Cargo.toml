@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "rustgis-web"
+
+# Built with the app in CI, then packaged separately for real-browser regression checks.
+# A bin shares the app's dependency features; an example enables test-only dev-dependencies.
+[[bin]]
+name = "range-body"
+path = "smoke/range-body.rs"
 
 [lints]
 workspace = true
