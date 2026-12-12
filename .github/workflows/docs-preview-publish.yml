@@ -308,7 +308,7 @@ jobs:
             const app = process.env.APP === 'outdated'
               ? 'not published: this branch predates preview marking; merge main into it'
               : process.env.APP === 'skipped'
-                ? 'not built (no web/UI/render changes; add the `preview` label to build)'
+                ? 'not built (a maintainer can add the `preview` label to build it)'
                 : `${url}app/`;
             const body = process.env.MODE === 'awaiting'
               ? `${marker}\n### 📖 Docs preview\n\nCommit \`${sha}\` from a fork built, but isn't published until ${approve}`

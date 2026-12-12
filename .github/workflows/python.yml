@@ -1,13 +1,15 @@
 name: Python package
 
-# The `rustgis` package on PyPI (apps/rustgis-python): tested on every change to it or the
-# engine; wheels for every platform built on each published release, attached to it and
+# The `rustgis` package on PyPI (apps/rustgis-python): tested on every push to main and on pull
+# requests that change it (see below); wheels for every platform built on each published release, attached to it and
 # uploaded to PyPI with trusted publishing (the `pypi` environment, no token). The package's
 # version is the workspace's, so each release's wheels carry its tag's version.
 #
-# Pull requests test on Linux; macOS and Windows on main, by hand and for releases, and for a
-# pull request labelled `ci:macos`, `ci:windows` or `ci:full` (adding the label runs that platform
-# straight away, in ci-label.yml; later pushes include it here).
+# Pull requests test on Linux, and only when they change the package, a Cargo manifest or this
+# workflow (CI's lint job compiles the bindings on every pull request; main tests every change).
+# macOS and Windows test on main, by hand and for releases, and for a pull request labelled
+# `ci:macos`, `ci:windows` or `ci:full`, which also tests it whatever it changes (adding the label
+# runs that platform straight away, in ci-label.yml; later pushes include it here).
 
 on:
   push:
@@ -48,6 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.os.outputs.os }}
+      run_tests: ${{ steps.scope.outputs.run_tests }}
       pr_fast: ${{ steps.scope.outputs.pr_fast }}
       run_sdist: ${{ steps.scope.outputs.run_sdist }}
     steps:
@@ -64,13 +67,17 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: echo "os=$(.github/scripts/platforms.sh)" >> "$GITHUB_OUTPUT"
       - id: scope
-        name: Check if Python packaging files changed
+        name: Check if Python package files changed
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
+          # An unlabelled pull request tests only when it changes the package (its bindings' source
+          # and tests take the fast path), and builds the sdist only when it changes packaging or
+          # test_session.py, which the sdist job runs.
+          run_tests=true
           pr_fast=false
           if [ "$EVENT" = pull_request ] && ! jq -e 'any(.[]; . == "ci:macos" or . == "ci:windows" or . == "ci:full")' <<<"${LABELS:-[]}" >/dev/null; then
             base="origin/${BASE_REF:-main}"
@@ -78,22 +85,27 @@ jobs:
               changed_file="$(mktemp)"
               trap 'rm -f "$changed_file"' EXIT
               if git diff -z --no-renames --name-only "$fork_point" HEAD >"$changed_file" 2>/dev/null; then
-                if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
+                if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
+                  run_tests=false
+                fi
+                if ! grep -zqE '^(apps/rustgis-python/(pyproject\.toml|build\.rs|README\.md|LICENSE|THIRD-PARTY-LICENSES\.txt|tests/test_session\.py)$|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
                   pr_fast=true
                 fi
               fi
             fi
           fi
           run_sdist=true
-          if [ "$pr_fast" = true ]; then
+          if [ "$pr_fast" = true ] || [ "$run_tests" = false ]; then
             run_sdist=false
           fi
+          echo "run_tests=$run_tests" >> "$GITHUB_OUTPUT"
           echo "pr_fast=$pr_fast" >> "$GITHUB_OUTPUT"
           echo "run_sdist=$run_sdist" >> "$GITHUB_OUTPUT"
-          echo "Python scope: pr_fast=$pr_fast run_sdist=$run_sdist"
+          echo "Python scope: run_tests=$run_tests pr_fast=$pr_fast run_sdist=$run_sdist"
 
   test:
     needs: plan
+    if: needs.plan.outputs.run_tests == 'true'
     uses: ./.github/workflows/test-python.yml
     with:
       os: ${{ needs.plan.outputs.os }}

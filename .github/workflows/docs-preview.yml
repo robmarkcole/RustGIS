@@ -1,5 +1,9 @@
-# Builds the docs and the web app on every pull request, forks included. This workflow runs the
-# pull request's code with no secrets and a read-only token, and hands its output over as artifacts:
+# Builds the docs on a pull request that changes them, forks included, and the web app as well when
+# the pull request has the `preview` label. CI's wasm job builds and smoke-tests a dev build of the
+# app on every pull request that changes it or its dependencies; the release build here (the `web`
+# profile and wasm-opt, as web-deploy.yml ships from main) costs several runner minutes, so a
+# problem only it shows surfaces on main unless the label is added. This workflow runs the pull
+# request's code with no secrets and a read-only token, and hands its output over as artifacts:
 #
 #   preview-pr   - the pull request's number (every run, closed ones too)
 #   preview-site - the built site (open pull requests)
@@ -39,7 +43,7 @@ jobs:
           filter: blob:none
           persist-credentials: false
       - id: scope
-        name: Check if docs or web/UI files changed
+        name: Check if docs files changed
         env:
           BASE_REF: ${{ github.base_ref }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -63,17 +67,11 @@ jobs:
                 if grep -zqE '^(docs/|overrides/|zensical\.toml$|requirements_docs\.txt$|README\.md$|ROADMAP\.md$|CONTRIBUTING\.md$|\.github/workflows/docs-preview\.yml$)' "$changed_file"; then
                   build_docs=true
                 fi
-                if grep -zqE '^(apps/rustgis-web/|crates/(ui-egui|ui-touch|render|map|tiles)/)' "$changed_file"; then
-                  build_docs=true
-                  build_app=true
-                fi
               else
                 build_docs=true
-                build_app=true
               fi
             else
               build_docs=true
-              build_app=true
             fi
           fi
           echo "build_docs=$build_docs" >> "$GITHUB_OUTPUT"
@@ -92,7 +90,7 @@ jobs:
           # The preview is not the production site.
           rm -f site/CNAME
       # Production serves the app from web.rustgis.app (web-deploy.yml); previews include it
-      # at /app/ when web/UI files change or the `preview` label is added.
+      # at /app/ when the `preview` label is added.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: steps.scope.outputs.build_app == 'true'
         with:
