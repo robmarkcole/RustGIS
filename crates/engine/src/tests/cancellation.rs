@@ -599,7 +599,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "map.repairTiles", &json!({"index": 0, "path": out("moved.pmtiles")}));
 
     // Reads made ahead that aren't run here, and why.
-    let exempt: [(&str, &str); 0] = [];
+    let exempt = [(
+        "layer.addDatabase",
+        "it reads a PostGIS server, which CI doesn't run; its probe looks at Cancel between tables (postgis_live tests in rustgis-engine)",
+    )];
     let covered = covered.into_inner();
     for (command, why) in exempt {
         assert!(!covered.contains(command), "{command} is run here: take it out of the exemptions ({why})");

@@ -496,6 +496,12 @@ fn live() -> &'static Mutex<Vec<Live>> {
     L.get_or_init(Default::default)
 }
 
+/// How many clients a server's reads share: the most of its tables read at once that don't wait
+/// for one.
+pub fn read_clients() -> usize {
+    Pool::<PgClient>::read_size()
+}
+
 /// Connects to a database (`dsn`: a libpq connection string or `postgresql://` address, as
 /// [`super::duckdb::Database::Postgres`] holds it, without its password), or shares a connection
 /// already open to it.
@@ -540,9 +546,20 @@ fn finish_live(live: &mut Vec<Live>, dsn: &str, password: Option<String>, writab
     conn
 }
 
+/// Connects to a database as the user adding it ([`connect`] with `ask`), with `password` when
+/// given: one typed for this add, not whatever was remembered for the address since (another
+/// add of it may have been asked for meanwhile).
+pub fn connect_given(dsn: &str, password: Option<&str>) -> Result<Arc<Conn>> {
+    connect_with(dsn, true, false, password)
+}
+
 fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
+    connect_with(dsn, ask, writable, None)
+}
+
+fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let (mut config, tls) = config(dsn)?;
-    let password = super::duckdb::remembered_password(dsn).or_else(|| {
+    let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
         if !ask {
             return None;
         }

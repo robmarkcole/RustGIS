@@ -44580,3 +44580,116 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     assert!(said(&mut s, 1200, 720).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The desktop app connects to a PostGIS database and probes its tables on a thread of its own
+/// before `layer.addDatabase` runs: what fails there is the command's failure, said as it would
+/// be, without the password. Other databases are read where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_database_reads_postgis_ahead() {
+    use rustgis_analysis::control::Control;
+    let mut s = Session::new(Project::default());
+    let p = json!({"database": "postgresql://u:s3cret@127.0.0.1:1/gis", "password": "pw"});
+    let read = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &p).unwrap();
+    assert!(read.reads());
+    let read = read.run(&Control::new()).unwrap();
+    let ahead = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    let here = s.run("layer.addDatabase", &p).unwrap_err();
+    assert_eq!(ahead, here);
+    assert!(ahead.starts_with("gis: ") && !ahead.contains("s3cret") && !ahead.contains(":pw"), "{ahead}");
+    assert!(s.map().layers.is_empty());
+    let mysql = json!({"database": "mysql://me@127.0.0.1:1/gis"});
+    assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &mysql).unwrap().reads());
+}
+
+/// A live PostGIS database added through the read the desktop app makes ahead: the same layers
+/// as added where the command runs, and nothing added when it is cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with geometry tables in RUSTGIS_TEST_POSTGIS"]
+fn postgis_live_added_ahead() {
+    use rustgis_analysis::control::Control;
+    let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+    let p = json!({"database": dsn});
+    let layers = |s: &Session| s.map().layers.iter().map(|l| (l.name.clone(), l.feature_count())).collect::<Vec<_>>();
+    let mut here = Session::new(Project::default());
+    let r = here.run("layer.addDatabase", &p).unwrap();
+    let mut ahead = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut ahead, "layer.addDatabase", &p).unwrap();
+    let read = read.run(&Control::new()).unwrap();
+    let r2 = crate::cmd::reads::read_land(&mut ahead, read).unwrap();
+    assert_eq!(r["features"], r2["features"]);
+    assert!(layers(&here).len() > 1, "{:?}", layers(&here));
+    assert_eq!(layers(&here), layers(&ahead));
+    // Cancelled once it has started (at its first check, after connecting): nothing added,
+    // nothing to undo.
+    let mut cancelled = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut cancelled, "layer.addDatabase", &p).unwrap();
+    let e = read.run(&Control::cancelled_once_started()).err().unwrap_or_default();
+    assert!(e.contains("cancelled") && !e.contains("before it started"), "{e}");
+    assert!(cancelled.map().layers.is_empty() && cancelled.undo.is_empty());
+}
+
+/// Two adds of one database queued before either connects each connect with the password they
+/// were given, not the one given last.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn queued_database_reads_keep_their_own_passwords() {
+    use rustgis_analysis::control::Control;
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sent, given) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().take(4).flatten() {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut length = [0; 4];
+            if stream.read_exact(&mut length).is_err() {
+                continue;
+            }
+            let n = u32::from_be_bytes(length);
+            if !(4..=65536).contains(&n) {
+                continue;
+            }
+            let mut startup = vec![0; (n - 4) as usize];
+            // Asks for the password in the clear, and reads it.
+            if stream.read_exact(&mut startup).is_err() || stream.write_all(b"R\0\0\0\x08\0\0\0\x03").is_err() {
+                continue;
+            }
+            let mut kind = [0];
+            if stream.read_exact(&mut kind).is_err() || kind[0] != b'p' || stream.read_exact(&mut length).is_err() {
+                continue;
+            }
+            let n = u32::from_be_bytes(length);
+            if !(4..=65536).contains(&n) {
+                continue;
+            }
+            let mut password = vec![0; (n - 4) as usize];
+            if stream.read_exact(&mut password).is_err() {
+                continue;
+            }
+            let _ = sent.send(String::from_utf8_lossy(password.strip_suffix(&[0]).unwrap_or(&password)).into_owned());
+            let body = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed for user \"me\"\0\0";
+            let _ = stream.write_all(b"E");
+            let _ = stream.write_all(&((body.len() + 4) as u32).to_be_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let dsn = format!("postgres:host=127.0.0.1 port={port} dbname=queued_reads user=me sslmode=disable");
+    let mut s = Session::new(Project::default());
+    let first = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": dsn, "password": "first"})).unwrap();
+    let _second = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": dsn, "password": "second"})).unwrap();
+    let _ = first.run(&Control::new());
+    assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
+    // So with the password in the address; and nothing is remembered before the command runs.
+    let inline = |pw: &str| format!("postgres:host=127.0.0.1 port={port} dbname=queued_inline user=me password={pw} sslmode=disable");
+    let first = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": inline("first")})).unwrap();
+    let _second = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": inline("second")})).unwrap();
+    let rustgis_data::source::duckdb::Database::Postgres(stored) = rustgis_data::source::duckdb::Database::parse_secret(&inline("x")).0
+    else {
+        panic!("a PostgreSQL address")
+    };
+    assert!(!rustgis_data::source::duckdb::has_explicit_password(&stored));
+    let _ = first.run(&Control::new());
+    assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
+}

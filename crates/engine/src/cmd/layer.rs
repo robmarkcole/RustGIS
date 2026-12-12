@@ -47,7 +47,9 @@ pub fn commands() -> Vec<C> {
             .params(
                 r#"{"sql": "one DuckDB SELECT; DuckDB Spatial's ST_ functions, read_parquet('…'), web addresses", "name"?: string, "database"?: "a .duckdb file or a PostgreSQL connection (postgres:host=… dbname=…) whose tables the query names", "password"?: "the connection's, kept for this session only", "crs"?: "EPSG:… of a geometry that doesn't say", "stream"?: bool, "ran"?: "a result the app ran (the SQL pane)"}"#,
             ),
-        C::new("layer.addDatabase", "Add Data From Database", "Home › Add › Add Data", add_database).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files)).params(
+        C::new("layer.addDatabase", "Add Data From Database", "Home › Add › Add Data", add_database).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
+            .read_ahead("Add Data From Database", true, add_database_ahead)
+            .params(
             r#"{"database": "postgres:host=… dbname=… user=… (or a postgresql:// address; PostGIS tables are read live), a mysql://user@host:port/database address (MySQL or MariaDB, read live; mariadb:// too), an mssql://user@host:1433/database address (SQL Server or Azure SQL, read live; ?encrypt=strict|false, ?trust-server-certificate=true for a self-signed certificate, ?instance=NAME; on Windows DOMAIN\\user or no user signs in with Windows), or a .duckdb file", "password"?: "kept for this session only, never saved", "layer"?: "a table, as table or schema.table (table:column for one of several geometry columns; default: every table with a geometry column). On a SQL Server enterprise geodatabase, a feature class by name, alias-less short name, schema.table or Pro's db.schema.table, and a registered non-spatial table becomes a standalone table; without layer every class is added and registered tables are not", "crs"?: "EPSG:… of a geometry that doesn't say", "name"?: string, "stream"?: bool}"#,
         ),
         C::new("info.databaseTables", "List Database Tables", "Home › Add › Add Data › Database", database_tables).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network).with(crate::policy::Effect::Files))
@@ -4720,8 +4722,74 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let db = database_param(p).ok_or("database is required")?;
+        // Probed on a thread of its own by the desktop app ([`add_database_ahead`]).
+        if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
+            let (live, listed, probed) = prepared?;
+            return land_live(s, p, &db, &live, probed, listed);
+        }
         add_tables(s, p, &db)
     }
+}
+
+/// A PostGIS database's tables listed and probed ahead: the connection, the tables kept and
+/// each probed, or the add's error.
+#[cfg(not(target_arch = "wasm32"))]
+type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>), String>;
+
+/// The key of `layer.addDatabase`'s read made ahead.
+#[cfg(not(target_arch = "wasm32"))]
+fn database_key(p: &Value) -> String {
+    format!("database:{}", json!([ps(p, "database"), ps(p, "layer"), ps(p, "crs")]))
+}
+
+/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
+/// connected to and its tables probed there ([`add_database_ahead`]), others where it runs. Only
+/// the address is read: nothing is remembered before the command is let run.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reads_database_ahead(p: &Value) -> bool {
+    let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else { return false };
+    matches!(rustgis_data::source::duckdb::Database::parse_secret(d).0, rustgis_data::source::duckdb::Database::Postgres(_))
+}
+
+/// What `layer.addDatabase` reads of a PostGIS database, made by the desktop app on a thread of
+/// its own: connecting, listing its tables and probing each (its geometry types, SRID, extent,
+/// count and columns), several tables at once; a database of many tables over a slow link held
+/// the window for as long (#4302). The layers are added where the command runs. Other
+/// databases, and a script or the command line, read where the command runs. Cancel is looked
+/// at after connecting, after listing and between tables; connecting (its timeout, 10 seconds
+/// unless the connection says) and listing (one statement, within the statement timeout) are
+/// single steps without a check. It connects with the password this add was given (kept with
+/// the read, as another add of the database may be queued behind it), which the command then
+/// remembers for the session as it lands.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    use rustgis_data::source::duckdb::Database;
+    let Some((db @ Database::Postgres(_), inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret)
+    else {
+        return Ok(super::reads::Preparation::default());
+    };
+    // As `database_param` takes them: the `password` given over one in the address.
+    let password = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
+    let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {
+        let label = db.short();
+        let err = |e: rustgis_data::DataError| format!("{label}: {e}");
+        let Database::Postgres(dsn) = &db else { return Err(format!("{label}: not a database read live")) };
+        let live = LiveDb::Postgis(rustgis_data::source::postgis::connect_given(dsn, password.as_deref()).map_err(err)?);
+        rustgis_data::progress::check().map_err(err)?;
+        let tables = list_live(&live, wanted.as_deref()).map_err(err)?;
+        rustgis_data::progress::check().map_err(err)?;
+        let mut listed = Listed::new(tables, 0, Vec::new(), &label)?;
+        let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs.as_deref()).map_err(err)?;
+        Ok((live, listed, probed))
+    });
+    Ok(Some(work).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn add_database_ahead(s: &mut Session, p: &Value, c: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    super::reads::no_read(s, p, c)
 }
 
 /// Adds the tables of a database that have a geometry column (or the one `layer` names): a
@@ -5136,9 +5204,7 @@ fn named_fallback(
 /// whole. A column of mixed geometry types becomes a layer per type.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, live: rustgis_data::Result<LiveDb>) -> CmdResult {
-    use rustgis_data::source::duckdb::MAX_TABLES;
     let label = db.short();
-    let original = db.label();
     let err = |e: rustgis_data::DataError| format!("{label}: {e}");
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let live = live.map_err(err)?;
@@ -5148,7 +5214,7 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
     // A class that can't be read, or is read from another column than its shape column, is said.
     let mut unadded = 0;
     let mut said: Vec<String> = Vec::new();
-    let mut tables = match (&live, wanted) {
+    let tables = match (&live, wanted) {
         (LiveDb::Sqlserver(conn), Some(l)) => {
             let table = rustgis_data::source::sqlserver::geodatabase(conn)
                 .and_then(|catalog| catalog.find(l).filter(|i| i.kind == rustgis_data::source::geodatabase::ItemKind::Table).cloned());
@@ -5176,24 +5242,145 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
             }
             None => live.tables().map_err(err)?,
         },
-        (_, Some(l)) => vec![live.find(l).map_err(err)?],
-        (_, None) => live.tables().map_err(err)?,
+        _ => list_live(&live, wanted).map_err(err)?,
     };
-    if unadded > 0 {
-        said.push(unadded_note(unadded));
+    let mut listed = Listed::new(tables, unadded, said, &label)?;
+    let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
+    land_live(s, p, db, &live, probed, listed)
+}
+
+/// The tables of a database named `wanted`, or all of them with a geometry column.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_live(live: &LiveDb, wanted: Option<&str>) -> rustgis_data::Result<Vec<LiveTable>> {
+    match wanted {
+        Some(l) => Ok(vec![live.find(l)?]),
+        None => live.tables(),
     }
-    // Said once the add succeeds; a failed command's notices are withdrawn, so a failure carries
-    // them in its error.
-    if tables.is_empty() {
-        return Err(with_left(format!("{label}: no tables with a geometry column"), &said));
+}
+
+/// The tables an add of a live database reads, at most [`rustgis_data::source::duckdb::MAX_TABLES`],
+/// and what it says once they are in.
+#[cfg(not(target_arch = "wasm32"))]
+struct Listed {
+    tables: Vec<LiveTable>,
+    /// What the add left or reads another way, said once it succeeds.
+    said: Vec<String>,
+    /// The tables there were, before the cap.
+    total: usize,
+    /// The labels of those past the cap.
+    skipped: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Listed {
+    /// The tables kept of `tables`: none is the add's error, carrying what it left.
+    fn new(mut tables: Vec<LiveTable>, unadded: usize, mut said: Vec<String>, label: &str) -> Result<Listed, String> {
+        use rustgis_data::source::duckdb::MAX_TABLES;
+        if unadded > 0 {
+            said.push(unadded_note(unadded));
+        }
+        // Said once the add succeeds; a failed command's notices are withdrawn, so a failure carries
+        // them in its error.
+        if tables.is_empty() {
+            return Err(with_left(format!("{label}: no tables with a geometry column"), &said));
+        }
+        let total = tables.len();
+        let skipped: Vec<String> =
+            if total > MAX_TABLES { tables.split_off(MAX_TABLES).iter().map(|t| t.label()).collect() } else { Vec::new() };
+        Ok(Listed { tables, said, total, skipped })
     }
-    let total = tables.len();
-    let skipped: Vec<String> =
-        if total > MAX_TABLES { tables.split_off(MAX_TABLES).iter().map(|t| t.label()).collect() } else { Vec::new() };
-    let single = tables.len() == 1;
+}
+
+/// A table of a live database, probed: its geometry families, each opened (its SRID, extent,
+/// count and columns asked of the server), or why not.
+#[cfg(not(target_arch = "wasm32"))]
+struct Probed {
+    table: LiveTable,
+    families: rustgis_data::Result<Vec<(rustgis_data::source::Family, rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>)>>,
+}
+
+/// Probes `tables` on a few threads at once, in their order. Cancel stops it between tables; a
+/// probe already asked of the server runs until the server answers or its statement times out.
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_live(live: &LiveDb, tables: Vec<LiveTable>, crs: Option<&str>) -> rustgis_data::Result<Vec<Probed>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = tables.len();
+    rustgis_data::progress::begin(n);
+    let probe = |t: &LiveTable| {
+        live.families(t).map(|mut families| {
+            families.sort_by_key(|f| bottom_first(*f));
+            families.into_iter().map(|family| (family, live.open(t, family, crs))).collect()
+        })
+    };
+    let slots: Vec<Mutex<Option<Probed>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let tables: Vec<Mutex<Option<LiveTable>>> = tables.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let next = AtomicUsize::new(0);
+    // Takes the next table until none is left or Cancel; each thread its own.
+    let work = || -> rustgis_data::Result<()> {
+        loop {
+            rustgis_data::progress::check()?;
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(t) = tables.get(i).and_then(|t| t.lock().unwrap_or_else(|e| e.into_inner()).take()) else { return Ok(()) };
+            let families = probe(&t);
+            if let Some(slot) = slots.get(i) {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Probed { table: t, families });
+            }
+            rustgis_data::progress::step(1)?;
+        }
+    };
+    let (progress, guard, still, capture) = (
+        rustgis_data::progress::current(),
+        rustgis_data::open_guard::current(),
+        rustgis_data::source::remote::current_still(),
+        rustgis_data::diagnostics::Capture::current(),
+    );
+    let helper = || {
+        let _diagnostics = capture.enter();
+        let _progress = rustgis_data::progress::install(progress.clone());
+        rustgis_data::open_guard::with_guard(guard.clone(), || rustgis_data::source::remote::with_optional_still(still.clone(), work))
+    };
+    let mut done = Ok(());
+    std::thread::scope(|scope| {
+        // A thread the system refuses costs speed: this one probes too.
+        // As many PostGIS tables at once as the server's pool of clients holds. A MySQL or SQL
+        // Server connection runs one statement at a time, so its tables go one after another.
+        let at_once = if matches!(live, LiveDb::Postgis(_)) { rustgis_data::source::postgis::read_clients() } else { 1 };
+        let helpers: Vec<_> = (1..at_once.min(rustgis_data::threads::for_items(n)))
+            .filter_map(|_| std::thread::Builder::new().name("rustgis-database-probe".into()).spawn_scoped(scope, helper).ok())
+            .collect();
+        done = work();
+        for h in helpers {
+            // A bug in a reader is raised again here, where the command's own catch reports it.
+            let r = h.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            if done.is_ok() {
+                done = r;
+            }
+        }
+    });
+    done?;
+    Ok(slots.into_iter().filter_map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner())).collect())
+}
+
+/// Adds the probed tables of a live database as layers (see [`add_live`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn land_live(
+    s: &mut Session,
+    p: &Value,
+    db: &rustgis_data::source::duckdb::Database,
+    live: &LiveDb,
+    probed: Vec<Probed>,
+    listed: Listed,
+) -> CmdResult {
+    use rustgis_data::source::duckdb::MAX_TABLES;
+    let label = db.short();
+    let original = db.label();
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
+    let Listed { said, total, skipped, .. } = listed;
+    let single = probed.len() == 1;
     let empty_before = super::map_is_empty(s);
     let (mut ids, mut features, mut streamed, mut empty) = (Vec::new(), 0u64, false, 0usize);
-    for t in tables {
+    for Probed { table: t, families } in probed {
         // A table that fails doesn't stop the others.
         let fail = |s: &mut Session, e: String| -> Result<(), String> {
             if single {
@@ -5203,7 +5390,7 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
             s.notify(format!("{label}: {}: {e}", t.label()), true);
             Ok(())
         };
-        let mut families = match live.families(&t) {
+        let families = match families {
             Ok(f) => f,
             Err(e) => {
                 fail(s, e.to_string())?;
@@ -5211,11 +5398,10 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
             }
         };
         let mixed = families.len() > 1;
-        families.sort_by_key(|f| bottom_first(*f));
         // A table is empty when none of its families has rows, not when they failed.
         let (mut added, mut failed) = (false, false);
-        for family in families {
-            let src = match live.open(&t, family, crs) {
+        for (family, src) in families {
+            let src = match src {
                 Ok(src) => src,
                 Err(e) => {
                     failed = true;

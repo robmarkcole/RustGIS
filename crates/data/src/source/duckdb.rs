@@ -72,18 +72,22 @@ impl Database {
     /// `postgresql://`, `mysql://`, `mariadb://` or `mssql://` address, or a file path.
     /// A password in it is taken out and remembered for the session.
     pub fn parse(s: &str) -> Database {
+        let (db, password) = Self::parse_secret(s);
+        if let (Database::Postgres(public) | Database::Mysql(public) | Database::Sqlserver(public), Some(p)) = (&db, password) {
+            remember_password(public, &p);
+        }
+        db
+    }
+
+    /// [`Database::parse`] without remembering anything: the database, and the password its
+    /// address held, if any.
+    pub fn parse_secret(s: &str) -> (Database, Option<String>) {
         let t = s.trim();
         if let Some((public, password)) = super::msconn::split_password(t) {
-            if let Some(p) = password {
-                remember_password(&public, &p);
-            }
-            return Database::Sqlserver(public);
+            return (Database::Sqlserver(public), password);
         }
         if let Some((public, password)) = super::myconn::split_password(t) {
-            if let Some(p) = password {
-                remember_password(&public, &p);
-            }
-            return Database::Mysql(public);
+            return (Database::Mysql(public), password);
         }
         let lower = t.to_ascii_lowercase();
         let dsn = if let Some(rest) =
@@ -98,12 +102,9 @@ impl Database {
         match dsn {
             Some(d) => {
                 let (public, password) = split_password(&d);
-                if let Some(p) = password {
-                    remember_password(&public, &p);
-                }
-                Database::Postgres(public)
+                (Database::Postgres(public), password)
             }
-            None => Database::File(PathBuf::from(t)),
+            None => (Database::File(PathBuf::from(t)), None),
         }
     }
 
