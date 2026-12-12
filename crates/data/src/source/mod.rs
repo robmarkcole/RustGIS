@@ -8,6 +8,8 @@
 //! Sources are hostile input: malformed rows are skipped and counted, never a panic.
 
 pub mod arcgis;
+#[cfg(not(target_arch = "wasm32"))]
+mod client_pool;
 pub mod credentials;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod duckdb;
