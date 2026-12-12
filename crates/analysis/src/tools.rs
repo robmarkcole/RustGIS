@@ -3,6 +3,7 @@
 mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
+mod contour;
 mod flowpath;
 mod geometry;
 mod network_analysis;
@@ -1218,6 +1219,65 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output point layer name." },
         ],
         run: check_dem::run,
+    },
+    ToolSpec {
+        id: "contour",
+        name: "Contour",
+        toolbox: "Analysis › Terrain",
+        summary: "Writes the contour lines of a raster band, or contour polygons: the bands between two levels, with the lower and upper value of each. Lines and bands come from the same marching squares on the cell centres, so a band's edges are the lines. Squares with a cell with no value are left out.",
+        params: &[
+            P {
+                name: "input",
+                label: "Input Raster",
+                kind: K::RasterLayer,
+                required: true,
+                default: "",
+                help: "The raster to contour, such as an elevation model.",
+            },
+            P { name: "band", label: "Band", kind: K::Number, required: false, default: "1", help: "1-based band to contour." },
+            P {
+                name: "interval",
+                label: "Interval",
+                kind: K::Number,
+                required: false,
+                default: "",
+                help: "More than 0: the distance between levels, counted from Base (levels at Base plus whole numbers of the interval, in the values times the Z Factor). Give this or Levels. At most 10,000 levels are made.",
+            },
+            P {
+                name: "base",
+                label: "Base",
+                kind: K::Number,
+                required: false,
+                default: "0",
+                help: "The level that Interval counts from, such as 5 for levels at 5, 15, 25 with an interval of 10. It goes with Interval only: a Base other than 0 given with Levels is refused.",
+            },
+            P {
+                name: "levels",
+                label: "Levels",
+                kind: K::Text,
+                required: false,
+                default: "",
+                help: "Fixed levels instead of an interval: numbers separated by commas, or a list such as [100, 250, 500]. Sorted, repeats dropped; levels outside the values make nothing.",
+            },
+            P {
+                name: "outputType",
+                label: "Output Type",
+                kind: K::Choice(&["Lines", "Polygons"]),
+                required: false,
+                default: "\"Lines\"",
+                help: "Lines: one line per contour, with its level in ELEV. Polygons: one multipolygon per band between two levels, with the lower value in ELEV_MIN and the upper in ELEV_MAX (not part of the band, except the last band, which includes the highest value); the first band starts at the lowest value and the last ends at the highest.",
+            },
+            P {
+                name: "zFactor",
+                label: "Z Factor",
+                kind: K::Number,
+                required: false,
+                default: "1",
+                help: "The values are multiplied by this before the levels are applied, to change their unit (3.28084 from metres to feet); ELEV, ELEV_MIN and ELEV_MAX are in the result's unit.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output layer name." },
+        ],
+        run: contour::run,
     },
     ToolSpec {
         id: "flowpathCharacteristics",
@@ -13142,11 +13202,11 @@ mod tests {
             if !spec.params.iter().any(|p| p.name.eq_ignore_ascii_case("output") && matches!(p.kind, K::Text)) {
                 continue;
             }
-            // Check DEM and Texture Shading read only a raster, which `inputs()` doesn't hold, so
-            // they stop before they make anything: they are still run, to write nothing, but
-            // aren't counted among those expected to run (with them, fewer than half would).
+            // Check DEM, Texture Shading and Contour read only a raster, which `inputs()` doesn't
+            // hold, so they stop before they make anything: they are still run, to write nothing,
+            // but aren't counted among those expected to run (with them, fewer than half would).
             // Flowpath Characteristics also needs an elevation raster, so it stops there too.
-            tested += usize::from(!matches!(spec.id, "checkDem" | "flowpathCharacteristics" | "textureShading"));
+            tested += usize::from(!matches!(spec.id, "checkDem" | "contour" | "flowpathCharacteristics" | "textureShading"));
             let mut p = serde_json::Map::new();
             for param in spec.params {
                 let value = match serde_json::from_str::<serde_json::Value>(param.default) {

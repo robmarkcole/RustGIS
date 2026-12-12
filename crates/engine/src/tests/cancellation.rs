@@ -545,6 +545,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("checkDem", json!({"input": dem})),
         ("flowpathCharacteristics", json!({"flowpath": "Rivers", "input": dem, "basins": "Countries"})),
         ("textureShading", json!({"input": dem})),
+        ("contour", json!({"input": dem, "interval": 20})),
+        ("contour", json!({"input": dem, "interval": 20, "outputType": "Polygons"})),
         ("tabulateIntersection", json!({"zones": "Countries", "classes": "Squares", "includeEmptyZones": true})),
         ("serviceArea", json!({"network": "Rivers", "facilities": "Cities", "breaks": "50", "snapDistance": 100000})),
         ("odCostMatrix", json!({"network": "Rivers", "origins": "Cities", "destinations": "Cities", "count": 1, "snapDistance": 100000})),
