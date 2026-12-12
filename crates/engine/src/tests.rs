@@ -1619,6 +1619,51 @@ fn a_constraint_rule_that_no_longer_reads_is_said_when_an_edit_skips_it() {
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("no longer read")), "{:?}", s.notices_since(mark));
 }
 
+/// A symbol's point is 1/96 inch, not a text point's 1/72: a 72 pt marker is 72 pixels wide in a
+/// map exported at 96 dpi, and the command help names that point for the sizes it covers (#4205).
+#[test]
+fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
+    let mut s = numbered_points(&[1]);
+    s.run("map.basemap", &json!({"name": "blank", "color": "#FFFFFF"})).unwrap();
+    s.run("layer.marker", &json!({"shape": "circle", "size": 72})).unwrap();
+    s.run("layer.color", &json!({"color": "#000000FF"})).unwrap();
+    s.run("layer.outline", &json!({"width": 0})).unwrap();
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 50_000_000})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-symbol-point-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("map.png");
+    s.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 300, "height": 200, "dpi": 96})).unwrap();
+    let bytes = std::fs::read(&png);
+    std::fs::remove_dir_all(&dir).ok();
+    let img = crate::render::decode_png(&bytes.unwrap()).unwrap();
+    let dark = |x: u32, y: u32| img.pixel(x, y).is_some_and(|p| p.red() < 128);
+    let widest = (0..img.height()).map(|y| (0..img.width()).filter(|&x| dark(x, y)).count()).max().unwrap_or(0);
+    let tallest = (0..img.width()).map(|x| (0..img.height()).filter(|&y| dark(x, y)).count()).max().unwrap_or(0);
+    assert!((71..=73).contains(&widest) && (71..=73).contains(&tallest), "{widest} × {tallest} pixels");
+    // The help names the point for the symbol sizes people type.
+    let entry = |cmd: &str, key: &str| {
+        let help = s.registry.get(cmd).map(|c| c.params).unwrap_or_default();
+        crate::param_list(help).unwrap_or_default().iter().find(|p| p.key == key).map(|p| p.text.to_string()).unwrap_or_default()
+    };
+    for (cmd, key) in [
+        ("layer.marker", "size"),
+        ("layer.outline", "width"),
+        ("layer.symbology", "minSize"),
+        ("layer.symbology", "maxSize"),
+        ("layer.sizeBy", "minSize"),
+        ("layout.addElement", "width"),
+        ("layout.update", "width"),
+    ] {
+        let text = entry(cmd, key);
+        assert!(text.contains("1/96 inch"), "{cmd} {key}: {text:?}");
+    }
+    // Inside layer.lineStrokes' strokes, its widths and offsets name it.
+    let strokes = entry("layer.lineStrokes", "strokes");
+    for named in [r#""width"?: points|null (1/96 inch;"#, r#""offset"?: points (1/96 inch;"#] {
+        assert!(strokes.contains(named), "{named} in {strokes:?}");
+    }
+}
+
 /// A layer of points read from GeoJSON, one for each value given, in that order: the integer
 /// field `n` holds it, the text field `code` its digits, the text field `name` "h" and them.
 fn numbered_points(values: &[i64]) -> Session {
