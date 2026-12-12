@@ -1778,7 +1778,8 @@ impl Layer {
     }
 
     /// Prepares a bounded Mercator display copy without filling the exact projection cache.
-    /// Callers needing labels, selection or other exact positions must use `thinned_in` instead.
+    /// Callers needing selection or other exact positions must use `thinned_in` instead; labels may
+    /// use this copy when they project each feature's exact geometry as they place it.
     /// `whole_layer_eligible` applies the complete source's LOD decision to each streamed chunk.
     /// Returns false for unsupported projections, small layers, weak savings or a full budget.
     /// Every failure clears the active display; recent reusable levels may remain cached.

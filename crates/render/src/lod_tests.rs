@@ -149,8 +149,15 @@ fn lod_landcover_matches_full_geometry_at_several_zooms_and_densities() {
                 got.pixmap.save_png(format!("{dir}/lod-{across}-{ppp}.png")).unwrap();
                 expected.pixmap.save_png(format!("{dir}/full-{across}-{ppp}.png")).unwrap();
             }
-            // Enabling an exact consumer restores full projection, while the fill stays identical.
+            // Labels alone project each polygon as it is labelled (#4178): the fill stays identical
+            // and the full projection stays lazy.
             map.layers[0].labels.enabled = true;
+            let labelled = render(&mut map, &view).unwrap();
+            assert_eq!(got.pixmap.data(), labelled.pixmap.data());
+            assert!(map.layers[0].projected_cache().is_empty());
+            // Another exact consumer (labels that are obstacles) restores full projection, while the
+            // fill stays identical.
+            map.layers[0].labels.obstacle_weight = 1;
             let exact = render(&mut map, &view).unwrap();
             assert_eq!(got.pixmap.data(), exact.pixmap.data());
             assert!(!map.layers[0].projected_cache().is_empty());
@@ -224,7 +231,8 @@ fn lod_landcover_whole_frame_benchmark() {
     };
     let mut full = unthinned(&base);
     let mut exact = base.clone();
-    exact.layers[0].labels.enabled = true; // No label field: forces full projection without labels.
+    exact.layers[0].labels.enabled = true;
+    exact.layers[0].labels.obstacle_weight = 1; // Forces the full projection: labels alone no longer do.
     let mut fast = base.clone();
     for (name, map) in [("unthinned", &mut full), ("labelled exact projection cache", &mut exact), ("preprojection LOD", &mut fast)] {
         let start = web_time::Instant::now();
