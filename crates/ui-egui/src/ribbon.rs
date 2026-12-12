@@ -5857,8 +5857,20 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
             if layer.geometry_type() == GeometryType::Point {
                 let mut s = layer.renderer.base_symbol().size;
                 ui.horizontal(|ui| {
-                    let resp = ui.add(egui::DragValue::new(&mut s).update_while_editing(false).range(1.0..=60.0).speed(0.1).suffix(" pt"));
-                    if crate::widgets::changed(&resp) {
+                    // The range `layer.marker` takes: a narrower one would pull a larger size
+                    // back into it as soon as the tab is shown (#4207).
+                    use rustgis_engine::map::symbology::{MAX_MARKER_SIZE, MIN_MARKER_SIZE};
+                    let was = s;
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut s)
+                            .update_while_editing(false)
+                            .range(MIN_MARKER_SIZE..=MAX_MARKER_SIZE)
+                            .speed(0.1)
+                            .suffix(" pt"),
+                    );
+                    // egui adds an arrow key's step after it clamps to the range: kept in it here.
+                    let s = s.clamp(MIN_MARKER_SIZE, MAX_MARKER_SIZE);
+                    if crate::widgets::changed(&resp) && s != was {
                         crate::widgets::one_step_per_press(app, &resp);
                         let _ = app.run("layer.marker", json!({"size": s}));
                     }
@@ -6651,6 +6663,20 @@ mod tests {
         );
         h.run();
         h
+    }
+
+    /// The Style tab's marker Size box takes the 1 to 80 points `layer.marker` takes. Stopping at
+    /// 60, it pulled a size of 80 back to 60 as soon as the tab was shown, without a word (#4207).
+    #[test]
+    fn the_style_tab_keeps_a_marker_size_up_to_80() {
+        use rustgis_engine::map::symbology::MAX_MARKER_SIZE;
+        let mut app = cities();
+        app.run("layer.symbology", json!({"layer": "Cities", "type": "single"})).unwrap();
+        app.run("layer.marker", json!({"layer": "Cities", "size": MAX_MARKER_SIZE})).unwrap();
+        let mut h = tab_harness(app, style_tab);
+        h.run_steps(3);
+        let size = h.state().session.map().layer_by_name("Cities").unwrap().renderer.base_symbol().size;
+        assert_eq!(size, MAX_MARKER_SIZE);
     }
 
     /// The tab strip's tool indicator is a button named with its text, which stops the tool; with

@@ -5,12 +5,11 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::symbology::{ClassMethod, Dash, LineStroke, MAX_PICTURE_BYTES, MAX_STROKE_WIDTH, Marker, OTHER_FILL, Picture, normalize_label};
+use crate::symbology::{
+    ClassMethod, Dash, LineStroke, MAX_MARKER_SIZE, MAX_PICTURE_BYTES, MAX_STROKE_WIDTH, Marker, OTHER_FILL, Picture, normalize_label,
+};
 use crate::{Layer, Ramp, Renderer, Rgba, Symbol};
 use rustgis_data::{FieldType, GeometryType};
-
-/// The largest marker, in points, as Style › Marker sizes one.
-const MAX_MARKER_SIZE: f32 = 80.0;
 
 /// The most classes a service's renderer brings, as many as a QGIS style's.
 const MAX_CLASSES: usize = 4096;

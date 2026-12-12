@@ -6769,9 +6769,19 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
                 let input_label = ui.label(tl!("Size"));
                 let mut sz = s.size;
                 let resp = ui
-                    .add(egui::DragValue::new(&mut sz).update_while_editing(false).range(1.0..=60.0).speed(0.1).suffix(" pt"))
+                    .add(
+                        egui::DragValue::new(&mut sz)
+                            .update_while_editing(false)
+                            // The range `layer.marker` takes (#4207).
+                            .range(rustgis_engine::map::symbology::MIN_MARKER_SIZE..=rustgis_engine::map::symbology::MAX_MARKER_SIZE)
+                            .speed(0.1)
+                            .suffix(" pt"),
+                    )
                     .labelled_by(input_label.id);
-                if crate::widgets::changed(&resp) {
+                // egui adds an arrow key's step after it clamps to the range: kept in it here, so
+                // a step past an end sends the end, not a size the command sets back with a notice.
+                let sz = sz.clamp(rustgis_engine::map::symbology::MIN_MARKER_SIZE, rustgis_engine::map::symbology::MAX_MARKER_SIZE);
+                if crate::widgets::changed(&resp) && sz != s.size {
                     crate::widgets::one_step_per_press(app, &resp);
                     let _ = app.run("layer.marker", json!({"size": sz}));
                 }
@@ -10031,6 +10041,55 @@ pub(crate) mod tests {
         let dem = app.session.map_mut().layer_mut(id).unwrap();
         (dem.shadow, dem.glow) = (Some(Default::default()), Some(Default::default()));
         assert!(painted(&app, "dem", None).is_empty());
+    }
+
+    /// The marker Size box steps within the 1 to 80 points `layer.marker` takes: egui adds an arrow
+    /// key's step after it clamps to the range, so a step up from 80 would ask for 80.1, which the
+    /// command sets to 80 with a notice (#4207).
+    #[test]
+    fn the_marker_size_box_steps_within_the_commands_range() {
+        use egui::accesskit::{Action, ActionRequest, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::map::symbology::{MAX_MARKER_SIZE, MIN_MARKER_SIZE};
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"layer": id, "type": "single"})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 1400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let size = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(id).unwrap().renderer.base_symbol().size;
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, action: Action| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Size").accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: tree, target_node: node, data: None }));
+            h.run_steps(3);
+        };
+        // A step one inside each end moves the size, so the steps below reach the box.
+        for (from, action) in [(MAX_MARKER_SIZE - 1.0, Action::Increment), (MIN_MARKER_SIZE + 1.0, Action::Decrement)] {
+            h.state_mut().run("layer.marker", json!({"layer": id, "size": from})).unwrap();
+            h.run_steps(3);
+            step(&mut h, action);
+            assert_ne!(size(&h), from, "{action:?} from {from}");
+        }
+        for (from, action) in [(MAX_MARKER_SIZE, Action::Increment), (MIN_MARKER_SIZE, Action::Decrement)] {
+            h.state_mut().run("layer.marker", json!({"layer": id, "size": from})).unwrap();
+            h.run_steps(3);
+            let mark = h.state().session.notice_mark();
+            step(&mut h, action);
+            assert_eq!(size(&h), from, "{action:?} from {from}");
+            let said: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.text.contains("Marker size")).collect();
+            assert!(said.is_empty(), "{action:?} from {from}: {said:?}");
+        }
     }
 
     /// A point layer given an image by `layer.marker` shows it in its patch (the Layers row and the

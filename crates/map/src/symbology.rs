@@ -586,6 +586,10 @@ impl Default for LineStroke {
     }
 }
 
+/// The smallest and largest point marker (`layer.marker`'s `size`), in points. A size outside is
+/// drawn at the nearer end; the command says so, as the ArcGIS style importer does.
+pub const MIN_MARKER_SIZE: f32 = 1.0;
+pub const MAX_MARKER_SIZE: f32 = 80.0;
 /// The largest marker or hash mark along a line, in points.
 pub const MAX_LINE_MARKER_SIZE: f32 = 100.0;
 /// The shortest and longest interval between markers along a line, in points.
