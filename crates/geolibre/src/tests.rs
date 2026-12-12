@@ -567,6 +567,7 @@ fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder()
         outputs: Vec::new(),
         crs: Crs::LonLat,
         notes: Vec::new(),
+        staging: None,
     };
     let error = stage(&inputs, "preview", Data::Raster, &tf, &mut job).unwrap_err();
     assert!(error.contains("no longer there"), "{error}");
@@ -636,6 +637,7 @@ fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing()
             outputs: Vec::new(),
             crs: Crs::LonLat,
             notes: Vec::new(),
+            staging: None,
         };
         let staged = stage(&inputs, layer, data, &tf, &mut job);
         let names: Vec<&str> = job.files.iter().map(|(name, _)| name.as_str()).collect();
@@ -959,6 +961,7 @@ fn packed_colour_outputs_come_back_as_rgb_bands() {
         outputs: vec![("output.tif".into(), "Sharpened".into())],
         crs: Crs::from_epsg(32723).unwrap(),
         notes: Vec::new(),
+        staging: None,
     };
     let returned = |tiff: &[u8]| {
         let r = finish(&job, &mut [("output.tif".into(), tiff.to_vec())], &[], None);
@@ -1117,6 +1120,7 @@ fn a_json_read_from_a_tif_is_named_as_written() {
         outputs: vec![("output.tif".into(), "Flowpaths".into())],
         crs: Crs::from_epsg(32632).unwrap(),
         notes: Vec::new(),
+        staging: None,
     };
     let city = br#"{"type":"CityJSON","version":"2.0","CityObjects":{},"vertices":[]}"#;
     let r = finish(&job, &mut [("output.tif".into(), city.to_vec())], &[], None);
@@ -1138,6 +1142,7 @@ fn a_vector_written_into_a_tif_comes_back_as_a_vector() {
         outputs: vec![("output.tif".into(), "Flowpaths".into())],
         crs: Crs::from_epsg(32632).unwrap(),
         notes: Vec::new(),
+        staging: None,
     };
     // As GeoLibre writes it, in longitude/latitude (here after a line break).
     let lines = "\n{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"BASIN\":1,\"LENGTH\":512.5},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[9.002,46.953],[9.002,46.952],[9.003,46.951]]}}]}";
@@ -1273,6 +1278,7 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
         outputs: vec![("output.geojson".into(), "PR".into())],
         crs: Crs::from_epsg(31983).unwrap(),
         notes: Vec::new(),
+        staging: None,
     };
     let said = ["Polygonize: the output 'PR' has no features, so no layer is added"];
     let empty = br#"{"type":"FeatureCollection","features":[]}"#;
@@ -1396,6 +1402,7 @@ fn reproject_job(epsg: Value) -> Job {
         outputs: vec![("output.geojson".into(), "points_3035".into())],
         crs: Crs::from_epsg(32630).unwrap(),
         notes: Vec::new(),
+        staging: None,
     }
 }
 
@@ -1512,6 +1519,7 @@ fn features_passed_without_geometry_keep_their_code_to_the_result() {
         outputs: Vec::new(),
         crs,
         notes: Vec::new(),
+        staging: None,
     };
     stage(&f, "pts", Data::Vector, &tf, &mut job).unwrap();
     assert!(job.notes.is_empty(), "a clean layer says nothing: {:?}", job.notes);
@@ -1558,6 +1566,7 @@ fn polygons_job(file: &str) -> Job {
         outputs: vec![(file.into(), "polys".into())],
         crs: Crs::LonLat,
         notes: Vec::new(),
+        staging: None,
     }
 }
 
@@ -1807,6 +1816,186 @@ fn assign_projection_vector_is_refused_for_define_projection() {
     let [(name, bytes)] = job.files.as_slice() else { panic!("{:?}", job.files.iter().map(|(n, _)| n).collect::<Vec<_>>()) };
     let staged = rustgis_data::raster::read_bytes(name, bytes).unwrap();
     assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
+}
+
+/// A run says which system the map's vector layers were staged in, and by how much a tool that measures
+/// on the plane measures too large where the data reach far from the zone's meridian (#4195).
+#[test]
+fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
+    let e = |min_x, min_y, max_x, max_y| Extent { min_x, min_y, max_x, max_y };
+    let staged_as = |x: Extent| {
+        let crs = working_crs(&[], &[x]);
+        staging_note(crs, &x, &crs.transformer().unwrap())
+    };
+    let note = |x: Extent| staged_as(x).map(|n| n.text);
+    // The loss code each says with, for `--strict`, Python and MCP.
+    let code = |x: Extent| staged_as(x).map(|n| n.loss);
+    let staged = "the map's vector layers are staged in WGS 84 / UTM zone";
+    // The issue's zones and lakes, 69°E to 94°E at 22°N–23°N: zone 44N, 13° from its meridian.
+    // Lengths there come out 2.22% too large and areas 4.49% (Snyder's series for the ellipsoid's
+    // transverse Mercator scale), said rounded up.
+    assert_eq!(
+        note(e(69.0, 22.0, 94.0, 23.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
+        ))
+    );
+    assert_eq!(code(e(69.0, 22.0, 94.0, 23.0)), Some(Some(LossCode::ApproximatedStagingScale)));
+    // The west zone alone is in its own zone, near its meridian: only the zone is said, as no loss.
+    assert_eq!(note(e(69.0, 22.0, 70.0, 23.0)).as_deref(), Some(&*format!("{staged} 42N (EPSG:32642), the zone around their centre")));
+    assert_eq!(code(e(69.0, 22.0, 70.0, 23.0)), Some(None));
+    // On the equator, 5.5° from the meridian (75°W) is within half a percent (0.43%); 6° isn't
+    // (0.51%, areas 1.03%).
+    assert_eq!(note(e(-80.5, -1.0, -75.0, 1.0)).as_deref(), Some(&*format!("{staged} 18N (EPSG:32618), the zone around their centre")));
+    assert_eq!(
+        note(e(-81.0, -1.0, -75.0, 1.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 18N (EPSG:32618), the zone around their centre; the data reach 6.0° from its central meridian (75°W), where a tool that measures on the plane measures lengths up to 0.6% and areas up to 1.1% too large"
+        ))
+    );
+    // Measured at the latitude nearest the equator: 10°, not 40° (2.52%, 5.11%).
+    assert_eq!(
+        note(e(68.0, 10.0, 94.0, 40.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.6% and areas up to 5.2% too large"
+        ))
+    );
+    // South of the equator, likewise.
+    assert_eq!(
+        note(e(68.0, -30.0, 94.0, -22.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
+        ))
+    );
+    // Across the equator, measured on it (2.61%, 5.28%).
+    assert_eq!(
+        note(e(68.0, -30.0, 94.0, 22.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.7% and areas up to 5.3% too large"
+        ))
+    );
+    // Wider than 40° of longitude, longitude/latitude; no data, nothing.
+    assert_eq!(
+        note(e(-100.0, 0.0, -50.0, 10.0)).as_deref(),
+        Some(
+            "the map's vector layers are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees"
+        )
+    );
+    assert_eq!(code(e(-100.0, 0.0, -50.0, 10.0)), Some(None));
+    assert_eq!(note(Extent::EMPTY), None);
+    // Latitudes past 90°, from a file that isn't longitude/latitude, can't be converted: the scale
+    // is said to be unknown, as no loss.
+    assert_eq!(
+        note(e(69.0, 91.0, 70.0, 95.0)).as_deref(),
+        Some(&*format!(
+            "{staged} 42N (EPSG:32642), the zone around their centre; the zone's scale where the data reach farthest from its central meridian couldn't be measured, so a tool that measures on the plane may measure them too large"
+        ))
+    );
+    assert_eq!(code(e(69.0, 91.0, 70.0, 95.0)), Some(None));
+
+    // A run's messages start with it, under the tool's name; with a raster input, the vector
+    // layers are staged in the raster's own system, and nothing is said. It says how the run was
+    // set up, not what it gave, so a run that gives nothing else still says it gave no output.
+    let f = Fixture::new();
+    let manifest = json!({
+        "id": "extract_values", "display_name": "Extract Values", "category": "Raster", "summary": "",
+        "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster", "schema": {"kind": "input"}},
+            {"name": "points", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}},
+            {"name": "output", "io_role": "output", "data_kind": "vector", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let run = |inputs: &Fixture, params: Value, lines: &[&str]| {
+        let params = rustgis_analysis::resolve_params(&spec, &params).unwrap();
+        let job = prepare_with(&spec, &meta, inputs, &params).unwrap();
+        finish(&job, &mut [], &lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), None)
+    };
+    let zone = format!("Extract Values: {staged} 17N (EPSG:32617), the zone around their centre");
+    let nothing = "Extract Values finished without output";
+    assert_eq!(run(&f, json!({"points": "pts"}), &[]).messages, [zone.as_str(), nothing]);
+    assert_eq!(run(&f, json!({"points": "pts"}), &["Done."]).messages, [zone.as_str(), "Done."]);
+    assert_eq!(run(&f, json!({"points": "pts", "raster": "dem"}), &[]).messages, [nothing]);
+    assert_eq!(run(&f, json!({"points": "pts", "raster": "dem"}), &["Done."]).messages, ["Done."]);
+    // A layer given as a table is written as CSV in longitude/latitude, not staged in a zone, so
+    // nothing is said of it.
+    let table = json!({
+        "id": "join_table", "display_name": "Join Table", "category": "Data", "summary": "",
+        "params": [
+            {"name": "rows", "io_role": "input", "data_kind": "table", "required": true, "schema": {"kind": "input"}},
+            {"name": "output", "io_role": "output", "data_kind": "table", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (table_spec, table_meta) = spec_of(&table).unwrap();
+    let params = rustgis_analysis::resolve_params(&table_spec, &json!({"rows": "pts"})).unwrap();
+    let job = prepare_with(&table_spec, &table_meta, &f, &params).unwrap();
+    assert!(job.files.iter().any(|(n, _)| n.ends_with(".csv")), "{:?}", job.files.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    assert_eq!(finish(&job, &mut [], &[], None).messages, ["Join Table finished without output"]);
+    // Nor does it pull the zone: a table layer 60° east of the points leaves them in 17N, around
+    // their own centre, as the note says, not in longitude/latitude for both.
+    struct Two {
+        points: Dataset,
+        far: Dataset,
+    }
+    impl Inputs for Two {
+        fn dataset(&self, layer: &str) -> Option<&Dataset> {
+            match layer {
+                "pts" => Some(&self.points),
+                "far" => Some(&self.far),
+                _ => None,
+            }
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, _: &str) -> Option<RasterInput<'_>> {
+            None
+        }
+    }
+    let Some(Geometry::Point(near)) = f.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
+    let mut far = Dataset::new("far", rustgis_data::GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    let place = Coord::new(near.x + 60.0, near.y);
+    far.features.push_row(Feature { id: 1, geometry: Some(Geometry::Point(place)), attrs: vec![rustgis_data::Value::Int(1)] });
+    let two = Two { points: f.points.clone(), far };
+    let both = json!({
+        "id": "join_points", "display_name": "Join Points", "category": "Data", "summary": "",
+        "params": [
+            {"name": "rows", "io_role": "input", "data_kind": "table", "required": true, "schema": {"kind": "input"}},
+            {"name": "points", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}},
+            {"name": "output", "io_role": "output", "data_kind": "vector", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (both_spec, both_meta) = spec_of(&both).unwrap();
+    let params = rustgis_analysis::resolve_params(&both_spec, &json!({"rows": "far", "points": "pts"})).unwrap();
+    let job = prepare_with(&both_spec, &both_meta, &two, &params).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32617).unwrap());
+    assert_eq!(
+        finish(&job, &mut [], &[], None).messages,
+        [format!("Join Points: {staged} 17N (EPSG:32617), the zone around their centre"), "Join Points finished without output".into()]
+    );
+    // A second point 20° east of the first: zone 19N, 12° from its meridian at 42°N. The warning
+    // keeps its loss code under the tool's name, and isn't taken for output either.
+    let mut wide = Fixture::new();
+    let Some(Geometry::Point(first)) = wide.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
+    let east = Coord::new(first.x + 20.0, first.y);
+    wide.points.features.push_row(Feature { id: 2, geometry: Some(Geometry::Point(east)), attrs: vec![rustgis_data::Value::Int(2)] });
+    let r = run(&wide, json!({"points": "pts"}), &[]);
+    let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
+    assert!(loss.text.starts_with(&format!("Extract Values: {staged} 19N (EPSG:32619)")), "{}", loss.text);
+    assert_eq!(loss.code, LossCode::ApproximatedStagingScale);
+    assert_eq!(r.messages, [nothing]);
+    // It comes before what staging found, which, as before, counts as something said.
+    let job = Job {
+        tool: "extract_values".into(),
+        name: "Extract Values".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: Vec::new(),
+        crs: Crs::LonLat,
+        notes: vec![Note::plain("pts: 1 feature left out")],
+        staging: Some(Note::plain("staged")),
+    };
+    assert_eq!(finish(&job, &mut [], &[], None).messages, ["staged", "pts: 1 feature left out"]);
 }
 
 /// Mosaic's summary from runner 1.8.3 says it blends where its inputs overlap, but it keeps one

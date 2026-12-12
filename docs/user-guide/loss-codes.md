@@ -559,6 +559,14 @@ A line of sight read the ground at points more than a cell apart, because it rea
 
 **What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
 
+### `approximated.staging-scale` { #approximated.staging-scale }
+
+A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.
+
+**Where you see it:** a run of a [GeoLibre tool](analysis.md#geolibre-tools) with vector layers from the map and no raster input, whose data reach far enough from the zone's meridian that lengths there come out more than 0.5% too large (about 6° from it at the equator, farther at higher latitudes). The notice names the zone, how far the data reach, and by how much at most lengths and areas come out too large. RustGIS can't tell which tools measure, so every such run says it.
+
+**What to do:** Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`).
+
 ### `approximated.style` { #approximated.style }
 
 A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.

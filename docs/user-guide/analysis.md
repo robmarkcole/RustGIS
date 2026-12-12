@@ -1770,6 +1770,15 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - Raster inputs are passed as their own files; vector layers (or their selection) are written
   in the first raster input's coordinate system, or, with no raster input, the UTM zone around
   the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
+  With no raster input, the run's messages name that system. A tool that measures on the plane
+  measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
+  of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
+  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths gain more than 0.5%,
+  the message also says how far, and by how much at most. To measure such data, make a layer of
+  the part within a few degrees of one zone with **Make Layer From Selected Features**
+  (`select.layerFromSelection`) and run the tool on it, since a selection alone is staged in its
+  whole layer's zone; or measure lengths and areas on the ellipsoid with **Calculate Geometry**
+  (`edit.calculateGeometry`).
 - The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
   **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
   code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
