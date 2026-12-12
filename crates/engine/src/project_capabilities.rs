@@ -5254,7 +5254,9 @@ mod tests {
         // A notebook cell is cut at `MAX_SOURCE` on load: the task and history containers cover the oversized graphs.
         all(nodes_with_last(MAX_NODES, h3()), Some(json!(["dggs-system"])), "as many nodes as a run takes, the last one needing it");
         all(nodes_with_last(MAX_NODES + 1, h3()), None, "one more is refused");
-        all(nodes_with_last(100_000, h3()), None, "far more is refused");
+        // Ten times as many: each is saved and read whole in four containers, so a hundred thousand
+        // took most of the time.
+        all(nodes_with_last(10 * MAX_NODES, h3()), None, "far more is refused");
         let mut edges = nodes_with_last(2, h3());
         edges["graph"]["edges"] = json!(vec![json!({"from": "j", "to": "h", "toPort": "input"}); MAX_EDGES + 1]);
         all(edges, None, "more connections than a run takes");

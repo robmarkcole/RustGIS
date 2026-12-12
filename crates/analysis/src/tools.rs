@@ -13367,35 +13367,37 @@ mod tests {
         Geodesic.distance(Point::new(a.x, a.y), Point::new(b.x, b.y))
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every `step` metres along it.
-    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
-    /// whose distances are within 0.6% of the sphere's.
+    /// Points every `step` metres along a line, for [`km_to_every`]: taken once for all the
+    /// vertices measured from it.
     #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
-    fn km_to_every(c: Coord, line: &[Coord], step: f64) -> f64 {
-        let samples: Vec<(Coord, f64)> = line
-            .windows(2)
+    fn samples_every(line: &[Coord], step: f64) -> Vec<Coord> {
+        line.windows(2)
             .flat_map(|w| {
                 let n = (rustgis_geom::haversine_m(w[0], w[1]) / step).ceil().max(1.0) as usize;
                 (0..=n).map(move |i| rustgis_geom::geodesic_interpolate(w[0], w[1], i as f64 / n as f64))
             })
-            .map(|p| (p, rustgis_geom::haversine_m(c, p)))
-            .collect();
-        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
+            .collect()
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every 500 m along it.
-    fn km_to(c: Coord, line: &[Coord]) -> f64 {
-        km_to_every(c, line, 500.0)
+    /// The distance on WGS 84 (km) from `c` to a line, by its `samples` ([`samples_every`]).
+    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
+    /// whose distances are within 0.6% of the sphere's.
+    #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
+    fn km_to_every(c: Coord, samples: &[Coord]) -> f64 {
+        let samples: Vec<(Coord, f64)> = samples.iter().map(|p| (*p, rustgis_geom::haversine_m(c, *p))).collect();
+        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
     }
 
     /// Every vertex of every ring is `km` from `line`, within 0.2%. Where the arcs of two pieces
     /// cross, the vertex sits inside both circles by up to their chord's sag (0.5% with `geo`'s
     /// 0.2 rad steps), as anywhere between a planar buffer's vertices.
     fn all_at(polys: &[Vec<Vec<Coord>>], line: &[Coord], km: f64) {
+        // Sampled every 500 m along the line.
+        let samples = samples_every(line, 500.0);
         // A cap closed along a pole has corners on the pole, which aren't on the buffer's edge.
         for c in polys.iter().flatten().flatten().filter(|c| c.y.abs() < 90.0) {
-            let d = km_to(*c, line);
+            let d = km_to_every(*c, &samples);
             assert!(d < km * 1.002 && d > km * 0.994, "{c:?} is {d:.2} km away, not {km} km");
         }
     }
@@ -13414,9 +13416,10 @@ mod tests {
         let a = Coord::new(10.5, 46.5);
         for azimuth in [90.0, 0.0, 45.0] {
             let line = [a, rustgis_geom::geodesic_destination(a, azimuth, 2_000.0)];
+            // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
+            let samples = samples_every(&line, 0.5);
             for c in buffered(Geometry::Line(vec![line.to_vec()]), 1.0).iter().flatten().flatten() {
-                // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
-                let d = km_to_every(*c, &line, 0.5) * 1000.0;
+                let d = km_to_every(*c, &samples) * 1000.0;
                 assert!((d - 1_000.0).abs() < 1e-3, "{azimuth}: {c:?} is {d} m away");
             }
         }

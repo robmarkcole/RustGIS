@@ -6535,12 +6535,14 @@ mod tests {
     }
 
     /// A new sun from the same owner stops the work for its last one, unless it is done; another
-    /// owner's (a copy on another map) goes on.
+    /// owner's (a copy on another map) goes on. The work is held before it traces until the end,
+    /// so each sun left is still under way, whatever the computer's speed.
     #[test]
     fn a_new_sun_supersedes_the_owners_last_work() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 30.0, pixel_height: -30.0 };
-        let data: Vec<f32> = (0..1200 * 1200).map(|i| (((i % 1200) as f32 / 7.0).sin() * 300.0) + (i / 1200) as f32).collect();
-        let r = Raster::new("hills", 1200, 1200, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let data: Vec<f32> = (0..120 * 120).map(|i| (((i % 120) as f32 / 7.0).sin() * 300.0) + (i / 120) as f32).collect();
+        let r = Raster::new("hills", 120, 120, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let hold = hold_cast_shadows();
         let mut rl = RasterLayer::from_path(r, "hills.tif");
         let lit = |rl: &mut RasterLayer, az: f64| {
             rl.style.renderer = grey_relief(az, 10.0, 1.0, 1.0, 0.0);
@@ -6579,6 +6581,7 @@ mod tests {
         lit(&mut rl, 30.0);
         rl.cast_shadows(false, (0, 1), || {});
         assert!(left.is_done() || (left.stop.load(std::sync::atomic::Ordering::SeqCst) && work_of(&rl, 40.0).is_none()));
+        drop(hold);
         assert!(matches!(copy.cast_shadows(true, (9, 1), || {}), CastShadows::Ready(_)));
         // Waited for, the latest is drawn.
         assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Ready(_)));
@@ -6627,8 +6630,8 @@ mod tests {
     #[test]
     fn who_joins_work_under_way_is_told_when_it_lands() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 30.0, pixel_height: -30.0 };
-        let data: Vec<f32> = (0..800 * 800).map(|i| ((i % 800) as f32 * 0.01) + ((i / 800) as f32 * 0.01)).collect();
-        let r = Raster::new("plain", 800, 800, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let data: Vec<f32> = (0..100 * 100).map(|i| ((i % 100) as f32 * 0.01) + ((i / 100) as f32 * 0.01)).collect();
+        let r = Raster::new("plain", 100, 100, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         let mut rl = RasterLayer::from_path(r, "plain.tif");
         rl.style.renderer = grey_relief(135.0, 3.0, 1.0, 1.0, 0.0);
         let (sent, landings) = std::sync::mpsc::channel::<&'static str>();

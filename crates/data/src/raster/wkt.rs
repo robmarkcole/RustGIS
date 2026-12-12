@@ -5826,7 +5826,9 @@ pub(crate) mod tests {
     #[test]
     fn a_long_name_from_the_file_is_cut_short_in_what_is_said() {
         use crate::raster::planetary;
-        let long = "x".repeat(20_000);
+        // Well past the 400 characters what is said holds. Not longer: reading a datum samples its
+        // shift at thousands of places, each going over the whole name.
+        let long = "x".repeat(1_000);
         let said = |m: &str, ends: &str| {
             let head: String = m.chars().take(200).collect();
             assert!(m.chars().count() < 400 && m.contains('…') && m.ends_with(ends), "{head}");

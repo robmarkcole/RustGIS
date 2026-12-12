@@ -672,18 +672,11 @@ impl Kind {
 /// bits retain NaNs and signed zero. Include streamed rows omitted by project serialization;
 /// normalize GP record timestamps/durations and geometry cache generations, which naturally
 /// differ on a successful retry or Undo/Redo. All features, pixels and layer settings remain.
-pub(super) fn contents(project: &Project) -> Value {
-    let pixels: Vec<_> = project
-        .maps
-        .iter()
-        .flat_map(|m| &m.layers)
-        .map(|l| {
-            l.raster
-                .as_ref()
-                .and_then(|r| r.data.as_ref())
-                .map(|r| r.bands.iter().map(|b| b.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>())
-        })
-        .collect();
+pub(super) fn contents(project: &Project) -> Contents {
+    // Kept as they are and compared as bits (see `Pixels`), not as a JSON number each: the sweep
+    // takes these several times at each check, and a raster's numbers were most of its time.
+    let pixels: Vec<_> =
+        project.maps.iter().flat_map(|m| &m.layers).map(|l| l.raster.as_ref().and_then(|r| r.data.clone()).map(Pixels)).collect();
     let windows: Vec<_> =
         project.maps.iter().flat_map(|m| &m.layers).map(|l| l.dataset.windowed.then(|| json!(&l.dataset.features))).collect();
     let mut saved = serde_json::to_value(project).unwrap();
@@ -696,17 +689,37 @@ pub(super) fn contents(project: &Project) -> Value {
         record["at"] = json!(0);
         record["millis"] = json!(0);
     }
-    json!({"project": saved, "pixels": pixels, "windows": windows})
+    Contents { project: saved, pixels, windows }
+}
+
+/// What [`contents`] compares.
+#[derive(PartialEq)]
+pub(super) struct Contents {
+    project: Value,
+    pixels: Vec<Option<Pixels>>,
+    windows: Vec<Option<Value>>,
+}
+
+/// A raster's pixels as they were: the same when shared (a change copies them first) or equal bit
+/// for bit, NaNs and signed zeros told apart.
+pub(super) struct Pixels(std::sync::Arc<rustgis_data::raster::Raster>);
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Pixels) -> bool {
+        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.bands.len() == other.0.bands.len() && self.0.bands.iter().zip(&other.0.bands).all(|(a, b)| bits(&a.data, &b.data)))
+    }
 }
 
 /// Includes both history branches' contents, labels, actors and state identities, so a cancelled
 /// command cannot leave a hidden undo entry or discard Redo while appearing to preserve the map.
-fn history(s: &Session) -> Value {
-    let steps =
-        |steps: &[crate::Step]| steps.iter().map(|step| json!([contents(&step.0), step.1, step.2, step.3, step.4])).collect::<Vec<_>>();
-    json!([
-        steps(&s.undo),
-        steps(&s.redo),
+fn history(s: &Session) -> (Vec<Contents>, Vec<Contents>, Value) {
+    let contents_of = |steps: &[crate::Step]| steps.iter().map(|step| contents(&step.0)).collect::<Vec<_>>();
+    let rest = |steps: &[crate::Step]| steps.iter().map(|step| json!([step.1, step.2, step.3, step.4])).collect::<Vec<_>>();
+    let state = json!([
+        rest(&s.undo),
+        rest(&s.redo),
         s.state(),
         s.dirty(),
         s.active_layer,
@@ -714,7 +727,8 @@ fn history(s: &Session) -> Value {
         s.pending.len(),
         s.plugin_runs.len(),
         s.raster_runs.len()
-    ])
+    ]);
+    (contents_of(&s.undo), contents_of(&s.redo), state)
 }
 
 /// A fresh session with meaningful Undo and Redo, on the same fixture, for each boundary.
@@ -897,9 +911,9 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
             // (`table_remove_takes_a_standalone_table_out_of_the_project` in tests.rs). Checked so,
             // then set back, so only the counter is excused.
             let mut undone = contents(&s.project);
-            let id = |v: &Value| v["project"]["next_table_id"].as_u64();
+            let id = |v: &Contents| v.project["next_table_id"].as_u64();
             assert!(id(&undone) >= id(&before), "{what}: undo lowered next_table_id");
-            undone["project"]["next_table_id"] = before["project"]["next_table_id"].clone();
+            undone.project["next_table_id"] = before.project["next_table_id"].clone();
             assert!(undone == before, "{what}: undo didn't restore the map");
             assert!(!s.dirty(), "{what}: undo didn't return to the saved state");
         }

@@ -19,6 +19,39 @@ pub const MAX_INPUTS: usize = 64;
 /// run that can be cancelled takes any amount ([`crate::control::uncapped`]).
 pub const MAX_WORK: f64 = 5e9;
 
+/// [`MAX_WORK`], or the limit a test set on this thread ([`WorkLimit`]).
+fn max_work() -> f64 {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(work) = WORK_LIMIT.with(std::cell::Cell::get) {
+        return work;
+    }
+    MAX_WORK
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static WORK_LIMIT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The trainings this thread runs take `work` as their limit in place of [`MAX_WORK`] until it is
+/// dropped: for tests of what the limit does, which needn't do that much work to reach it.
+#[cfg(any(test, feature = "testing"))]
+pub struct WorkLimit(Option<f64>);
+
+#[cfg(any(test, feature = "testing"))]
+impl WorkLimit {
+    pub fn at(work: f64) -> WorkLimit {
+        WorkLimit(WORK_LIMIT.with(|c| c.replace(Some(work))))
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for WorkLimit {
+    fn drop(&mut self) {
+        WORK_LIMIT.with(|c| c.set(self.0));
+    }
+}
+
 /// One dense layer: `out × inp` weights (row per output) and `out` biases.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dense {
@@ -394,7 +427,7 @@ pub fn train(
     // Too many samples for even one epoch: a random subset (they're shuffled) is fitted. A run
     // that can be cancelled fits them all, for every epoch asked.
     let per_sample = 3.0 * layers.iter().map(|l| l.w.len() + l.b.len()).sum::<usize>() as f64;
-    let max_work = if crate::control::uncapped() { f64::INFINITY } else { MAX_WORK };
+    let max_work = if crate::control::uncapped() { f64::INFINITY } else { max_work() };
     let mut fit = fit;
     let training = fit.len();
     fit.truncate(((max_work / per_sample).min(usize::MAX as f64) as usize).max(1));
@@ -704,8 +737,11 @@ mod tests {
         bad.std[0] = 0.0;
         assert!(bad.validate().is_err());
         assert!(train(&[0], vec!["a".into()], &samples, &[4], 1).is_err(), "one class");
-        // The largest network for every epoch would pass the work cap: fewer epochs run.
-        let big = train(&[0, 1], vec!["out".into(), "in".into()], &samples, &[MAX_UNITS; MAX_LAYERS], MAX_EPOCHS).unwrap();
+        // Every epoch asked would pass the work cap: fewer epochs run. (A lower cap than the
+        // real one, which takes seconds of work to reach.)
+        let limit = WorkLimit::at(5e7);
+        let big = train(&[0, 1], vec!["out".into(), "in".into()], &samples, &[16, 16], MAX_EPOCHS).unwrap();
+        assert_eq!(big.fitted, big.training, "every sample is fitted, for fewer epochs");
         assert!(big.epochs < MAX_EPOCHS, "{} epochs", big.epochs);
         // ...and it says so, with what it ran of what was asked.
         let said = big.limited().expect("a capped run says what it left out");
@@ -718,6 +754,7 @@ mod tests {
         assert!(cut.fitted < cut.training && cut.epochs == 1, "{} of {}", cut.fitted, cut.training);
         let said = cut.limited().expect("a cut sample set is said");
         assert!(said.contains(&format!("on {} of {} training samples for 1 of 1 epochs", cut.fitted, cut.training)), "{said}");
+        drop(limit);
         // Run so it can be cancelled, it fits every sample for every epoch and says nothing.
         let control = crate::control::Control::stoppable();
         let whole = crate::run_under("Train", &control, || train(&[0, 1], vec!["out".into(), "in".into()], &samples, &[8], 3)).unwrap();
