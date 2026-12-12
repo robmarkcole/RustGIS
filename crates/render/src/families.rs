@@ -11,20 +11,28 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// One face of an installed family: its file, its index in a collection, its weight (100–900)
-/// and whether it is an italic (or oblique) face.
+/// One face of an installed family: its file, its index in a collection, its weight (100–900),
+/// whether it is an italic (or oblique) face, and its width class (`OS/2` `usWidthClass`, 1
+/// ultra-condensed to 9 ultra-expanded, [`NORMAL_WIDTH`] normal).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledFace {
     pub path: PathBuf,
     pub index: u32,
     pub weight: u16,
     pub italic: bool,
+    pub width: u16,
 }
+
+/// The width class of a face of normal width, which [`pick`] prefers (and a face whose `OS/2`
+/// gives none, or one out of range, is taken to be).
+pub const NORMAL_WIDTH: u16 = 5;
 
 /// An installed family: its name, and its faces. A face is listed under its typographic family
 /// ("Noto Sans") and under its legacy one ("Noto Sans Light") when they differ, so either name
-/// finds it; only the first kind is `listed` in a font picker. `serif` says whether its first
-/// face is classed as a serif (see [`FaceInfo`]), for the generic family it falls back to.
+/// finds it; only the first kind is `listed` in a font picker, and the second where the face is
+/// narrow or wide ("Arial Narrow"), as [`pick`] draws a family's normal width. `serif` says
+/// whether its first face is classed as a serif (see [`FaceInfo`]), for the generic family it
+/// falls back to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Family {
     pub name: String,
@@ -130,12 +138,16 @@ fn cmp_names(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// The face of `family` that draws `bold` and `italic` text, and whether it has to be slanted by
-/// hand (an italic asked of a family with no italic face): the nearest weight to 400, or 700 for
-/// bold, among the faces of the right slope, else among the upright ones.
+/// hand (an italic asked of a family with no italic face): among the faces of the width nearest
+/// normal (a family that has Arial and Arial Narrow draws Arial, #4211), the nearest weight to
+/// 400, or 700 for bold, among those of the right slope, else among the upright ones.
 pub fn pick(family: &Family, bold: bool, italic: bool) -> Option<(&InstalledFace, bool)> {
+    // The width first, as CSS settles font-stretch before style and weight. Here the width nearest
+    // to normal wins, and at a tie the narrower; CSS would try every narrower width first.
+    let width = family.faces.iter().map(|f| f.width).min_by_key(|w| (w.abs_diff(NORMAL_WIDTH), *w > NORMAL_WIDTH))?;
     let target: i32 = if bold { 700 } else { 400 };
     let best = |slope: bool| {
-        family.faces.iter().filter(|f| f.italic == slope).min_by_key(|f| {
+        family.faces.iter().filter(|f| f.width == width && f.italic == slope).min_by_key(|f| {
             let w = i32::from(f.weight);
             // At a tie, a regular takes the lighter face and a bold the heavier, as CSS does.
             ((w - target).abs(), if bold { w < target } else { w > target })
@@ -233,7 +245,7 @@ fn index(dirs: &[PathBuf]) -> Vec<Family> {
         for (index, face) in read_faces(&path).into_iter().enumerate() {
             let Some(face) = face else { continue };
             let Ok(index) = u32::try_from(index) else { continue };
-            let installed = InstalledFace { path: path.clone(), index, weight: face.weight, italic: face.italic };
+            let installed = InstalledFace { path: path.clone(), index, weight: face.weight, italic: face.italic, width: face.width };
             for (n, name) in face.names.iter().enumerate() {
                 let fam = by_name.entry(name.to_lowercase()).or_insert_with(|| Family {
                     name: name.clone(),
@@ -241,9 +253,13 @@ fn index(dirs: &[PathBuf]) -> Vec<Family> {
                     faces: Vec::new(),
                     serif: face.serif,
                 });
-                fam.listed |= n == 0;
-                // One face per weight and slope: the first file's.
-                if !fam.faces.iter().any(|f| f.weight == installed.weight && f.italic == installed.italic) {
+                // A legacy name is listed too where its face isn't of normal width, which the
+                // typographic family never draws (Arial Narrow, in the family Arial, #4211).
+                fam.listed |= n == 0 || face.width != NORMAL_WIDTH;
+                // One face per weight, slope and width: the first file's. A family keeps its narrow
+                // faces beside its normal ones (Arial Narrow is in the family Arial), and `pick`
+                // takes the normal (#4211).
+                if !fam.faces.iter().any(|f| f.weight == installed.weight && f.italic == installed.italic && f.width == installed.width) {
                     fam.faces.push(installed.clone());
                 }
             }
@@ -284,14 +300,15 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, seen: &mut HashSet<Pat
 }
 
 /// What indexing reads of a face: its family names (the typographic one first), weight, slope,
-/// and whether it is a serif: its `OS/2` `sFamilyClass` is one of the serif classes (oldstyle,
-/// transitional, modern, Clarendon, slab or freeform serifs), or, unclassed, its name says
-/// "Serif" without "Sans".
+/// width class, and whether it is a serif: its `OS/2` `sFamilyClass` is one of the serif classes
+/// (oldstyle, transitional, modern, Clarendon, slab or freeform serifs), or, unclassed, its name
+/// says "Serif" without "Sans".
 #[derive(Debug, PartialEq, Eq)]
 struct FaceInfo {
     names: Vec<String>,
     weight: u16,
     italic: bool,
+    width: u16,
     serif: bool,
 }
 
@@ -329,13 +346,14 @@ fn face_info(r: &mut (impl Read + Seek), start: u32) -> Option<FaceInfo> {
     let family = read_name(1)?;
     let typographic = read_name(16);
     let style = read_name(17).or_else(|| read_name(2)).unwrap_or_default().to_lowercase();
-    let (weight, selection, class) = match table(b"OS/2") {
+    let (weight, width, selection, class) = match table(b"OS/2") {
         Some((at, len)) => {
             // An unreadable `OS/2` (cut short, past the end) keeps the face, at the defaults.
             let os2 = read_at(r, at, len.min(64)).unwrap_or_default();
-            (u16_at(&os2, 4).unwrap_or(400), u16_at(&os2, 62).unwrap_or(0), u16_at(&os2, 30).map_or(0, |c| c >> 8))
+            let width = u16_at(&os2, 6).filter(|w| (1..=9).contains(w)).unwrap_or(NORMAL_WIDTH);
+            (u16_at(&os2, 4).unwrap_or(400), width, u16_at(&os2, 62).unwrap_or(0), u16_at(&os2, 30).map_or(0, |c| c >> 8))
         }
-        None => (400, 0, 0),
+        None => (400, NORMAL_WIDTH, 0, 0),
     };
     // fsSelection's ITALIC or OBLIQUE bit, or a style that says so.
     let italic = selection & 0x0201 != 0 || style.contains("italic") || style.contains("oblique");
@@ -346,7 +364,7 @@ fn face_info(r: &mut (impl Read + Seek), start: u32) -> Option<FaceInfo> {
     if !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&family)) {
         names.push(family);
     }
-    Some(FaceInfo { names, weight: weight.clamp(1, 1000), italic, serif })
+    Some(FaceInfo { names, weight: weight.clamp(1, 1000), italic, width, serif })
 }
 
 /// Name `id` of a `name` table, in English where it has it: a Windows (UTF-16) record first, then
@@ -431,6 +449,8 @@ mod tests {
         assert!(names.contains(&"Hack"), "{names:?}");
         let ubuntu = fams.iter().find(|f| f.name.to_lowercase().starts_with("ubuntu")).expect("ubuntu indexed");
         assert_eq!(ubuntu.faces.len(), 1);
+        // Its legacy name finds it too, but isn't listed in a font picker: the face is of normal width.
+        assert!(!fams[usize::from(find_in(&fams, "Ubuntu Light").unwrap())].listed);
         assert!(ubuntu.faces[0].weight < 400 && !ubuntu.faces[0].italic, "{ubuntu:?}");
         // Neither is classed as a serif (a layout text in either falls back to the sans).
         assert!(fams.iter().all(|f| !f.serif), "{fams:?}");
@@ -455,6 +475,59 @@ mod tests {
         let b = bytes(face).unwrap();
         assert!(std::ptr::eq(b, bytes(face).unwrap()), "kept, not read again");
         assert!(find_in(&fams, "No Such Family").is_none() && find_in(&fams, "  ").is_none());
+    }
+
+    /// Ubuntu Light (typographic family "Ubuntu", legacy family "Ubuntu Light"), its `OS/2`
+    /// `usWidthClass` set to `width`, and its legacy name cut to its first `legacy` characters.
+    fn ubuntu_light(width: u16, legacy: usize) -> Vec<u8> {
+        let mut font = epaint_default_fonts::UBUNTU_LIGHT.to_vec();
+        let tables = usize::from(u16_at(&font, 4).unwrap());
+        let table = |font: &[u8], tag: &[u8; 4]| {
+            let r = (0..tables).map(|i| 12 + i * 16).find(|r| font.get(*r..r + 4) == Some(tag)).unwrap();
+            u32_at(font, r + 8).unwrap() as usize
+        };
+        let os2 = table(&font, b"OS/2");
+        font[os2 + 6..os2 + 8].copy_from_slice(&width.to_be_bytes());
+        let name = table(&font, b"name");
+        for i in 0..usize::from(u16_at(&font, name + 2).unwrap()) {
+            let rec = name + 6 + i * 12;
+            if u16_at(&font, rec + 6) == Some(1) {
+                // UTF-16 on the Unicode and Windows platforms, one byte a character on the Mac.
+                let units = if u16_at(&font, rec) == Some(1) { legacy } else { legacy * 2 } as u16;
+                font[rec + 8..rec + 10].copy_from_slice(&units.to_be_bytes());
+            }
+        }
+        font
+    }
+
+    #[test]
+    fn a_family_draws_in_its_normal_width_face_and_a_narrow_one_by_its_own_name() {
+        // As Arial and Arial Narrow on Windows (#4211): the narrow face's typographic family is
+        // the regular one's, and its file sorts first (ARIALN.TTF before arial.ttf).
+        let dir = tempfile::tempdir().unwrap();
+        let (narrow, normal) = (dir.path().join("A-narrow.ttf"), dir.path().join("b-normal.ttf"));
+        std::fs::write(&narrow, ubuntu_light(3, "Ubuntu Light".len())).unwrap();
+        std::fs::write(&normal, ubuntu_light(5, "Ubuntu".len())).unwrap();
+        let fams = index(&[dir.path().to_path_buf()]);
+        let drawn = |name: &str, bold: bool, italic: bool| {
+            let fam = &fams[usize::from(find_in(&fams, name).unwrap())];
+            pick(fam, bold, italic).map(|(f, _)| f.path.clone()).unwrap()
+        };
+        let ubuntu = &fams[usize::from(find_in(&fams, "Ubuntu").unwrap())];
+        // The narrow face's legacy name is listed in a font picker, as the family's own is.
+        let narrow_family = &fams[usize::from(find_in(&fams, "Ubuntu Light").unwrap())];
+        assert!(ubuntu.listed && narrow_family.listed);
+        let mut widths: Vec<u16> = ubuntu.faces.iter().map(|f| f.width).collect();
+        widths.sort_unstable();
+        assert_eq!(widths, [3, 5], "both faces kept");
+        // A width class out of range is read as normal.
+        for (given, read) in [(0, 5), (10, 5), (9, 9), (1, 1)] {
+            assert_eq!(faces_of(&mut std::io::Cursor::new(ubuntu_light(given, 6)))[0].as_ref().unwrap().width, read);
+        }
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(drawn("Ubuntu", bold, italic), normal, "the family's own name: its normal width");
+            assert_eq!(drawn("Ubuntu Light", bold, italic), narrow, "the narrow face's legacy name: it");
+        }
     }
 
     #[cfg(unix)]
@@ -490,7 +563,13 @@ mod tests {
 
     #[test]
     fn a_family_draws_in_its_nearest_face() {
-        let face = |weight, italic| InstalledFace { path: PathBuf::from(format!("{weight}{italic}")), index: 0, weight, italic };
+        let face = |weight, italic| InstalledFace {
+            path: PathBuf::from(format!("{weight}{italic}")),
+            index: 0,
+            weight,
+            italic,
+            width: NORMAL_WIDTH,
+        };
         let fam = Family {
             name: "F".into(),
             listed: true,
@@ -503,6 +582,13 @@ mod tests {
         assert_eq!(w(true, false), (800, false, false));
         assert_eq!(w(false, true), (400, true, false));
         assert_eq!(w(true, true), (400, true, false), "the only italic, not a slanted bold");
+        // The width nearest normal before the weight: a light face of normal width over a regular
+        // condensed one; at a tie, the narrower, as CSS does.
+        let wide = |weight, width| InstalledFace { width, ..face(weight, false) };
+        let widths = |faces| pick(&Family { faces, ..fam.clone() }, false, false).map(|(f, _)| (f.weight, f.width)).unwrap();
+        assert_eq!(widths(vec![wide(400, 3), wide(300, 5), wide(400, 7)]), (300, 5));
+        assert_eq!(widths(vec![wide(400, 6), wide(400, 4)]), (400, 4));
+        assert_eq!(widths(vec![wide(400, 2), wide(400, 9)]), (400, 2));
         let upright = Family { faces: vec![face(400, false)], ..fam.clone() };
         assert_eq!(pick(&upright, false, true).map(|(f, s)| (f.weight, s)), Some((400, true)));
         assert!(pick(&Family { faces: Vec::new(), ..fam }, false, false).is_none());

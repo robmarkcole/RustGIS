@@ -1023,11 +1023,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Serif, so a figure can match the typeface a journal or a series names (Times New Roman, Arial,
   Garamond, a condensed face for long names). Type part of a name to find one. Its bold and italic
   come from the family's own faces, as for the serif, and characters it lacks from the sans. A
-  named family keeps a **Fallback**, Sans-serif or Serif, for a computer that doesn't have it (a
-  project opened elsewhere, the web app): there the text is drawn in the fallback, and the pane
-  and the commands say so. A family that is installed but whose file can't be read (too large,
-  damaged) is drawn in the fallback too, and the command that names it says so. The fallback
-  starts as the family's own class (a serif's is Serif).
+  family with faces of more than one width draws its normal-width ones. On Windows, Arial Narrow
+  is part of the family Arial, so `Arial` draws Arial, and `Arial Narrow`, listed on its own,
+  draws the narrow faces. A named family keeps a **Fallback**, Sans-serif or Serif, for a
+  computer that doesn't have it (a project opened elsewhere, the web app): there the text is
+  drawn in the fallback, and the pane and the commands say so. A family that is installed but
+  whose file can't be read (too large, damaged) is drawn in the fallback too, and the command that
+  names it says so. The fallback starts as the family's own class (a serif's is Serif).
   **Wrap to the box** breaks a text into lines at spaces to fit the width of its box, for a note,
   a source line or a caption: the lines follow the box when it is resized and the text when it is
   edited or its size changes, so there are no line breaks to put in by hand. It is off by default,
