@@ -2277,6 +2277,95 @@ impl SourceLayer {
         handles && openings && self.path == other.path && self.table == other.table
     }
 
+    /// Whether `other` (this source in another version of the project, before or after an Undo)
+    /// reads what this one reads: the same opening ([`SourceLayer::same_opening`]) with the same
+    /// settings. Its definition query isn't one of them: a view's rows are filtered by the query
+    /// as it is drawn, and a source given another one takes it as when it is changed
+    /// ([`SourceLayer::set_query`]).
+    pub fn reads_as(&self, other: &SourceLayer) -> bool {
+        // Every field named, so a new setting is compared here or said to be the view's own.
+        let SourceLayer {
+            path: _,
+            file_name,
+            table: _,
+            shapefile_crs,
+            lidar_crs,
+            dbf_encoding,
+            columns,
+            embedded,
+            handle: _,
+            conversion_info: _,
+            conversion_fallback: _,
+            conversion_notes_unsaid: _,
+            unread_dates: _,
+            rounded_dates: _,
+            unread_dates_said: _,
+            rounded_dates_said: _,
+            null_text: _,
+            null_text_said: _,
+            not_utf8: _,
+            not_utf8_in: _,
+            not_utf8_said: _,
+            read_notes: _,
+            read_note_kinds: _,
+            window: _,
+            row_order: _,
+            row_order_refused: _,
+            render_lod: _,
+            render_view: _,
+            render_projection: _,
+            render_drawn: _,
+            pending: _,
+            projection: _,
+            ready_cache: _,
+            byte_budget: _,
+            estimated_row_bytes: _,
+            full_read: _,
+            saved_selection: _,
+            grids: _,
+            window_fields: _,
+            query: _,
+            opening: _,
+            error: _,
+            schema_refused: _,
+            error_said: _,
+            login: _,
+            reconnect_required,
+            limit,
+            reads: _,
+            display_read_said: _,
+            noted_window: _,
+            recovered: _,
+            shared: _,
+            area_counts: _,
+            area_features: _,
+            gdal,
+            duckdb,
+            postgis,
+            mysql,
+            sqlserver,
+        } = self;
+        let embedded_same = match (embedded, &other.embedded) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.same_opening(other)
+            && embedded_same
+            && *file_name == other.file_name
+            && *shapefile_crs == other.shapefile_crs
+            && *lidar_crs == other.lidar_crs
+            && *dbf_encoding == other.dbf_encoding
+            && *columns == other.columns
+            && *reconnect_required == other.reconnect_required
+            && *limit == other.limit
+            && *gdal == other.gdal
+            && *duckdb == other.duckdb
+            && *postgis == other.postgis
+            && *mysql == other.mysql
+            && *sqlserver == other.sqlserver
+    }
+
     /// On a copy made to be drawn elsewhere: leaves to the layer it was copied from what that one
     /// had still to say, so [`SourceLayer::take_noted`] gives back only what the copy's own reads
     /// noted, and nothing the layer has said or got over since.

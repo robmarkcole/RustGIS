@@ -1458,16 +1458,11 @@ pub(crate) struct PendingRun {
     pub(crate) crs_used: Vec<(String, String)>,
 }
 
-/// Empties the windows of a project's streamed layers (they are read again from their sources).
+/// Empties the windows of a project's streamed layers (they are read again from their sources, or
+/// take the rows read since, [`rustgis_map::Layer::take_read_rows`]).
 fn strip_windows(p: &mut Project) {
     for l in p.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
-        if let Some(src) = &mut l.source {
-            src.reset();
-            src.hold_read_notes();
-            l.dataset.features = Vec::new().into();
-            l.selection.clear();
-            l.touch_geometry();
-        }
+        l.empty_read_rows();
     }
 }
 
@@ -4678,7 +4673,7 @@ impl Session {
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
-        let cur = std::mem::replace(&mut self.project, p);
+        let mut cur = std::mem::replace(&mut self.project, p);
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),
@@ -4703,6 +4698,7 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
+        let kept = self.keep_read_rows(&mut cur);
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
@@ -4715,7 +4711,7 @@ impl Session {
             old_constructions,
             allocations,
         ));
-        self.touch_all_geometry();
+        self.touch_geometry_except(&kept);
         true
     }
 
@@ -4724,7 +4720,7 @@ impl Session {
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
         let (open, was) = (self.open_layout_name(), self.active_layout);
-        let cur = std::mem::replace(&mut self.project, p);
+        let mut cur = std::mem::replace(&mut self.project, p);
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),
@@ -4749,6 +4745,7 @@ impl Session {
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
+        let kept = self.keep_read_rows(&mut cur);
         let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
@@ -4761,7 +4758,7 @@ impl Session {
             old_constructions,
             allocations,
         ));
-        self.touch_all_geometry();
+        self.touch_geometry_except(&kept);
         true
     }
 
@@ -4940,12 +4937,38 @@ impl Session {
     }
 
     fn touch_all_geometry(&mut self) {
-        for m in &mut self.project.maps {
-            for l in &mut m.layers {
-                l.touch_geometry();
-            }
+        self.touch_geometry_except(&[]);
+    }
+
+    /// Marks the geometry of every layer changed but those (by instance id) that kept the rows
+    /// they were drawn from ([`Self::keep_read_rows`]).
+    fn touch_geometry_except(&mut self, kept: &[u64]) {
+        for l in self.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| !kept.contains(&l.instance_id())) {
+            l.touch_geometry();
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// After undo or redo swaps the project: a layer read in place whose source reads as it did
+    /// before the swap keeps the rows read for the view, and what drawing made of them
+    /// ([`rustgis_map::Layer::take_read_rows`]), rather than reading its view again from the
+    /// source. A command that edits the rows of a layer read in place is undone
+    /// ([`edited_streamed`]), so rows read since are still the source's. `before` is the project
+    /// swapped out: the layers whose rows were taken are left emptied there, as an Undo step holds
+    /// them; another layer read in place keeps there the rows it had. Returns the instance ids of
+    /// the layers that kept their rows.
+    fn keep_read_rows(&mut self, before: &mut Project) -> Vec<u64> {
+        let mut kept = Vec::new();
+        for l in self.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| l.is_streamed()) {
+            let id = l.instance_id();
+            let live = before.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).find(|o| o.instance_id() == id);
+            if let Some(live) = live
+                && l.take_read_rows(live)
+            {
+                kept.push(id);
+            }
+        }
+        kept
     }
 
     /// Drops the extent history when the map has switched projection since it was recorded (by a

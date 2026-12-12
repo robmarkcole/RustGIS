@@ -98,6 +98,9 @@ mod permission_policy;
 #[path = "tests/open_guard.rs"]
 pub(crate) mod open_guard;
 
+#[path = "tests/undo_read_rows.rs"]
+mod undo_read_rows;
+
 #[path = "tests/review_boundaries.rs"]
 mod review_boundaries;
 
