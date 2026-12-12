@@ -8030,6 +8030,17 @@ mod tests {
         let moved = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(id).unwrap().labels.default.moved.clone();
         let none = egui::Modifiers::NONE;
         let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, escape: bool| {
+            // A press while a frame still settles on the worker for an older revision is dropped,
+            // as it is for a user, so a slow runner waits for that frame to land first. Landing, it
+            // can be followed by one for the current revision, so wait on each in turn.
+            for _ in 0..5 {
+                if !h.state().map.tilt_settle.busy() {
+                    break;
+                }
+                h.state_mut().map.tilt_settle.wait_for_result().expect("settling frame");
+                h.step();
+            }
+            assert!(!h.state().map.tilt_settle.busy(), "no frame settles at the grab");
             let at = grab(h);
             selection_pointer(h, at, None, none);
             selection_pointer(h, at, Some(true), none);
