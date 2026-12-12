@@ -2418,6 +2418,11 @@ RustGIS saves pieces of a project as files you can share and reuse:
 | Bookmarks (as longitude, latitude and scale) | `.rgisbookmarks` | Home › Navigate › Bookmarks › Export Bookmarks | Home › Navigate › Bookmarks › Import Bookmarks |
 | Layout | `.rgislayout` | Publish › Save Layout File | Home › New Layout › Import Layout |
 
+A style file whose styles use something an older RustGIS would apply them without (picture or
+SVG markers, classes kept in order or switched off, fill levels, label settings such as guide
+lines, weights or stacking) says so in the file: an older release refuses it instead of applying
+the styles without what they use. Other style files are written as before.
+
 Packages are zip files. Project and map packages can newly embed a combined 512 MiB of linked
 raster files on the desktop (128 MiB in the web app); a raster that doesn't fit stays linked.
 Already embedded uploads are retained. Local streamed vector files, databases and web layers

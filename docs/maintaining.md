@@ -76,6 +76,8 @@ same files. New and changed code follows these rules; not every existing reader 
   writes it.
 - A project, map or layer file, a model or a web tool lists in `requires` each capability it needs
   that an older reader would lose or misread: a reader refuses one it doesn't know, naming it.
+  A style file does too: it stays a bare list of styles unless one uses a capability, and is then
+  `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
   graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
   don't check `requires` yet. A release reads

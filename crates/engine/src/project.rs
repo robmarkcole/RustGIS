@@ -16,7 +16,8 @@ mod capabilities;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
 pub(crate) use capabilities::{
-    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities,
+    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, style_file_items, style_file_within,
+    task_capabilities,
 };
 #[cfg(test)]
 pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};

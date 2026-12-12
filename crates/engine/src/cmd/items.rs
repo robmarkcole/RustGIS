@@ -123,8 +123,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "name"?: string}"#),
         C::new("style.add", "Add Style", "Style › Styles", |s, p| {
             let text = read_text(p)?;
-            crate::project::check_format(&text, "style file")?;
-            let items: Vec<StyleItem> = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS style file: {e}"))?;
+            let items = crate::project::style_file_items(&text)?;
             for notice in crate::project::picture_notices([], items.iter().map(|i| (i.name.as_str(), &i.renderer))) {
                 s.notify_text(notice, false);
             }
@@ -2050,7 +2049,7 @@ fn item_output_within(
             if s.project.styles.is_empty() {
                 return Err("the project has no styles; make one with New Style".into());
             }
-            ("styles".to_string(), out.json(&s.project.styles)?)
+            ("styles".to_string(), crate::project::style_file_within(&s.project.styles, out)?)
         }
         "ramps" => {
             if s.project.ramps.is_empty() {
