@@ -71,7 +71,9 @@ export function startChrome(chrome, profile, limit) {
       close("Chrome cleanup finished");
     }
   };
-  return { browser, send, listeners, exited, stop };
+  // True once Chrome has stopped or its pipe broke: nothing more will answer.
+  const isStopped = () => closed;
+  return { browser, send, listeners, exited, stop, isStopped };
 }
 
 // A stuck or suspended browser must not defeat a smoke test's request deadline. Wait briefly

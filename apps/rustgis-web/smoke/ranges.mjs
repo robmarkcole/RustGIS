@@ -17,7 +17,7 @@ const opt = (name, fallback) => {
 };
 let dist, chrome;
 try {
-  dist = resolve(opt('dist', '../../../dist/ranges'));
+  dist = resolve(opt('dist', join(import.meta.dirname, '../../../dist/ranges')));
   chrome = opt('chrome', process.env.CHROME || 'google-chrome');
 } catch (e) {
   console.error(`ranges: FAILED: ${e.message}`);

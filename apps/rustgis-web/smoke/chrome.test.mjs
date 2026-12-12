@@ -66,6 +66,7 @@ test('a suspended child is killed rather than hanging cleanup', { skip: process.
     const deadline = Date.now() + 2000;
     // Wait for the OS's stopped state, rather than assume the child has handled SIGSTOP.
     for (;;) {
+      await new Promise(ok => setTimeout(ok, 10)); // test-wait: polling the child's stopped state
       const state = spawnSync('ps', ['-o', 'state=', '-p', String(child.pid)], { encoding: 'utf8' });
       if (state.stdout.trim().startsWith('T')) break;
       assert.ok(Date.now() < deadline, 'child did not enter the stopped state');
