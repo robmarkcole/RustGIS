@@ -1811,6 +1811,13 @@ table can't hold (GDAL drops it too). Either file is classic TIFF when it would 
 uncompressed and BigTIFF when it might not.
 Exported to a file, a cloud-optimised one is written tile by tile, never held whole in memory (the
 browser builds it in memory to download it).
+Which band a plain GeoTIFF holds is the command's `band` (the first by default); `"all"` writes
+every band of a multiband raster that isn't a colour one (a browser download of it is held to the download room):
+
+```
+rustgis-cli run --data Reflectance.tif --cmd 'share.exportRaster={"layer":"Reflectance","path":"reflectance_all.tif","band":"all"}'
+```
+
 GeoTIFFs may be regular or cloud-optimised: grey, RGB(A), palette (coloured by the file's colour
 table, as land cover such as the NLCD is) or multiband, of any pixel type, tiled or striped, and
 compressed with Deflate, LZW, PackBits, JPEG, Zstandard or LERC (alone, or wrapped in Deflate or

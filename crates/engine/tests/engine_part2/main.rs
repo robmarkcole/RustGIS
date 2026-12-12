@@ -498,7 +498,7 @@ fn raster_export_review_tool_notice_preserves_path_and_band_guidance() {
     let note = &notes.iter().find(|n| n.text.starts_with("Exported ")).unwrap().text;
     assert!(note.starts_with(&format!("Exported {}", path.display())), "{note}");
     assert!(note.contains("1 of its 2 bands written"), "{note}");
-    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another";
+    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another, or \"all\"";
     assert_eq!(note.matches(instruction).count(), 1, "{note}");
     std::fs::remove_dir_all(dir).unwrap();
 }

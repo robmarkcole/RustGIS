@@ -2754,6 +2754,42 @@ pub fn write_all(r: &Raster) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// [`write_all`] within `limit`: refused as soon as the file would pass it.
+pub fn write_all_within(r: &Raster, limit: &Limit) -> Result<Vec<u8>> {
+    let mut out = limit.buffer();
+    let made = encode(r, 0, true, &mut out);
+    limit.whole(made.map(|()| out.into_inner()))
+}
+
+/// Whether [`write_all`] writes `r`'s bands as bytes: an 8-bit raster whose every valid value is a
+/// whole number in 0–255, with an empty cell only where no-data can mark it. Only an 8-bit raster:
+/// a float one holding byte-range values keeps its type and range. One pass over every cell of
+/// every band (only for a `UInt8` raster whose bands fit bytes), with no look at Cancel inside it;
+/// [`all_writes_nodata_as_nan`] makes it again for the export's note.
+fn every_in_bytes(r: &Raster) -> bool {
+    let in_bytes = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
+    let marked = |v: &f32| r.nodata.is_some() || r.is_valid(*v);
+    r.data_type == "UInt8"
+        && (0..r.bands.len()).all(|b| fits_bytes(r, b))
+        && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)))
+}
+
+/// Whether [`write_all`] writes `r`'s no-data as NaN (tagged `nan`) where the layer's is a number:
+/// a raster with an integer alpha band past what [`write`] keeps, written as floats, whose valid
+/// alpha divided by its opaque value would come to its no-data value ([`alpha_hits_no_data`]), so
+/// the file can't keep that number as its marker. For the export to say so, of a raster that isn't
+/// a colour one.
+pub fn all_writes_nodata_as_nan(r: &Raster) -> bool {
+    if r.nodata.is_none() || written_bands(r, 0).len() >= r.bands.len() {
+        return false;
+    }
+    // Only a grey raster's alpha: `share.exportRaster` writes every band of a raster that isn't a
+    // colour one, so a colour raster's alpha never reaches this.
+    let alpha_band = matches!(r.color, ColorHint::GrayAlpha).then_some(1);
+    let opaque = super::alpha_max(&r.data_type);
+    alpha_band.and_then(|a| r.bands.get(a)).is_some_and(|b| alpha_hits_no_data(r, opaque, &b.data)) && !every_in_bytes(r)
+}
+
 /// Writes `data` (samples interleaved as `img` lays them out, a row after another) as `img`'s
 /// strips, at the end of `out`.
 fn put<T: Copy + Sync, const N: usize>(
@@ -2875,12 +2911,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // Decided from the values, not the statistics (a raster read in part has none): every
         // valid value a whole number in 0–255, and an empty cell only where no-data can mark it.
         // An 8-bit raster can hold fractions after resampling; those stay floats.
-        let in_bytes = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
-        let marked = |v: &f32| r.nodata.is_some() || r.is_valid(*v);
-        // Only an 8-bit raster: a float one holding byte-range values keeps its type and range.
-        let as_bytes = r.data_type == "UInt8"
-            && all.iter().all(|b| fits_bytes(r, *b))
-            && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)));
+        let as_bytes = every_in_bytes(r);
         macro_rules! wide {
             ($sample:expr, $kind:expr, $le:expr) => {{
                 super::cogwrite::write_strips(image(&all, $kind, extras)?, out, |rows, buf| {

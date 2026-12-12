@@ -35724,7 +35724,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     let mark = s.notice_mark();
     s.run("share.exportRaster", &json!({"layer": "Paired", "path": out.display().to_string()})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|n| n.contains("; 1 of its 2 bands written (give \"band\" for another)")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("; 1 of its 2 bands written (give \"band\" for another, or \"all\")")), "{said:?}");
     // A colour raster of five bands writes its colour ones, whatever `band` is: not pointed to it.
     let mut five = rustgis_data::raster::Raster::new(
         "Five",
@@ -35778,6 +35778,196 @@ fn a_cog_window_comes_in_as_a_raster() {
     let cover = raster(&s, "Cover");
     assert!(matches!(cover.color, ColorHint::Palette(_)));
     assert_eq!(cover.bands[0].class_name(15.0), Some("Pasture"));
+}
+
+/// `share.exportRaster` with `"band": "all"` writes every band of a raster that isn't a colour one
+/// (#4064); without `band` it still writes the first, and a band it can't use is refused.
+#[test]
+fn export_raster_band_all_writes_every_band() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-all-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |name: &str, color: ColorHint| {
+        let bands: Vec<Vec<f32>> =
+            (0..3).map(|b| (0..16).map(|i| if i == 5 { -9999.0 } else { i as f32 * 1.5 + b as f32 * 100.25 }).collect()).collect();
+        let mut r = Raster::new(name, 4, 4, bands, gt, Crs::LonLat, Some(-9999.0), color, "Float32").unwrap();
+        for (b, n) in r.bands.iter_mut().zip(["Red", "Green", "Blue"]) {
+            b.name = n.into();
+        }
+        r
+    };
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, r: Raster| {
+        let name = r.name.clone();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(s, &name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    };
+    add(&mut s, make("Reflectance", ColorHint::Gray));
+    let notes = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<String>>();
+    // "all": three bands, the same values, type, no-data, names, CRS and transform.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("all.tif"), "band": "all"})).unwrap();
+    assert!(notes(&s, mark).iter().any(|n| n.ends_with("; all 3 bands written")), "{:?}", notes(&s, mark));
+    assert!(notes(&s, mark).iter().all(|n| !n.contains("as NaN")), "{:?}", notes(&s, mark));
+    let (want, got) = (make("Reflectance", ColorHint::Gray), read_path(&dir.join("all.tif")).unwrap());
+    assert_eq!(got.band_count(), 3);
+    assert!(got.bands.iter().zip(&want.bands).all(|(g, w)| g.data == w.data));
+    assert_eq!(got.bands.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Red", "Green", "Blue"]);
+    assert_eq!((got.data_type.as_str(), got.nodata, got.transform, got.crs.label()), ("Float32", Some(-9999.0), gt, want.crs.label()));
+    // Without `band`: band 1 only, with the hint now naming "all".
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("default.tif")})).unwrap();
+    assert!(
+        notes(&s, mark).iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another, or \"all\")")),
+        "{:?}",
+        notes(&s, mark)
+    );
+    let one = read_path(&dir.join("default.tif")).unwrap();
+    assert_eq!((one.band_count(), one.bands[0].data == want.bands[0].data), (1, true));
+    // A number picks one band.
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("two.tif"), "band": 2})).unwrap();
+    let two = read_path(&dir.join("two.tif")).unwrap();
+    assert_eq!((two.band_count(), two.bands[0].data == want.bands[1].data), (1, true));
+    // Anything else is refused, with no file written; so is "all" with a cloud-optimised file.
+    let whole = "a band is a whole number; the raster has bands 1–3";
+    for (bad, want) in [
+        (json!("blue"), format!(r#"band "blue": {whole}"#)),
+        (json!(true), format!("band true: {whole}")),
+        (json!([1, 2]), format!("band [1,2]: {whole}")),
+        (json!(1.5), format!("band 1.5: {whole}")),
+        (json!(2.9), format!("band 2.9: {whole}")),
+        (json!(0), "band 0: the raster has bands 1–3".to_string()),
+        (json!(4), "band 4: the raster has bands 1–3".to_string()),
+    ] {
+        let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": bad})).unwrap_err();
+        assert_eq!(e, want, "{bad}");
+    }
+    assert!(!dir.join("bad.tif").exists());
+    let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": "all", "cog": true})).unwrap_err();
+    assert!(e.contains("cloud-optimised"), "{e}");
+    // A colour raster keeps writing its colour bands.
+    add(&mut s, make("Colour", ColorHint::Rgb { alpha: false }));
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Colour", "path": at("colour.tif"), "band": "all"})).unwrap();
+    assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written")), "{:?}", notes(&s, mark));
+    let colour = read_path(&dir.join("colour.tif")).unwrap();
+    assert_eq!((colour.band_count(), &colour.color), (3, &ColorHint::Rgb { alpha: false }));
+    // So does one with five bands: "all" is not read as every band, and with "cog" it is accepted.
+    let five_bands: Vec<Vec<f32>> = (0..5).map(|b| (0..16).map(|i| (i + b) as f32).collect()).collect();
+    let five = Raster::new("Five", 4, 4, five_bands, gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "Byte").unwrap();
+    add(&mut s, five);
+    for (name, cog) in [("five.tif", false), ("five-cog.tif", true)] {
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Five", "path": at(name), "band": "all", "cog": cog})).unwrap();
+        assert!(notes(&s, mark).iter().any(|n| n.contains("; 3 of its 5 bands written (its colour bands)")), "{:?}", notes(&s, mark));
+        assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written") || !n.contains("all 5")), "{:?}", notes(&s, mark));
+        assert_eq!(read_path(&dir.join(name)).unwrap().band_count(), 3, "{name}");
+    }
+    // A cloud-optimised file of a multiband raster writes one band and does not offer "all", which
+    // it would refuse.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("cog.tif"), "cog": true})).unwrap();
+    let said = notes(&s, mark);
+    assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another)")), "{said:?}");
+    assert!(said.iter().all(|n| !n.contains("or \"all\"")), "{said:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An export of every band says when the file marks no-data as NaN where the layer's is a number
+/// (a UInt16 grey-alpha raster whose opaque alpha scaled to 1 would equal its no-data 1), and says
+/// nothing of it where the no-data is kept; a file of every band past the memory the plan allows
+/// is refused, not buffered whole (#4064).
+#[test]
+fn export_raster_band_all_says_nodata_written_as_nan_and_holds_to_memory() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-all-nan-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let grey_alpha = |name: &str, nodata: Option<f64>| {
+        let grey: Vec<f32> = (0..16).map(|i| 100.0 + i as f32 * 7.0).collect();
+        let alpha = vec![65535.0; 16];
+        Raster::new(name, 4, 4, vec![grey, alpha], gt, Crs::LonLat, nodata, ColorHint::GrayAlpha, "UInt16").unwrap()
+    };
+    let mut s = Session::new(Project::default());
+    for (name, nodata) in [("Hits", Some(1.0)), ("Clear", Some(7.0)), ("Unset", None)] {
+        let r = grey_alpha(name, nodata);
+        let bytes = rustgis_data::raster::geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    }
+    let say = |s: &mut Session, name: &str| {
+        let mark = s.notice_mark();
+        let path = dir.join(format!("{name}.tif")).display().to_string();
+        s.run("share.exportRaster", &json!({"layer": name, "path": path, "band": "all"})).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<String>>()
+    };
+    let said = say(&mut s, "Hits");
+    assert!(said.iter().any(|n| n.contains("; all 2 bands written; no-data 1 written as NaN")), "{said:?}");
+    assert_ne!(read_path(&dir.join("Hits.tif")).unwrap().nodata, Some(1.0));
+    for name in ["Clear", "Unset"] {
+        let said = say(&mut s, name);
+        assert!(said.iter().any(|n| n.contains("; all 2 bands written")), "{name}: {said:?}");
+        assert!(said.iter().all(|n| !n.contains("as NaN")), "{name}: {said:?}");
+    }
+    // The file of every band is held to what memory allows: refused past it, whole within it.
+    let r = grey_alpha("Hits", Some(7.0));
+    let at = dir.join("limited.tif").display().to_string();
+    let e = crate::cmd::raster::every_band_bytes(&r, &at, 10).unwrap_err();
+    assert!(e.starts_with(&at) && e.contains("would take more than the 1 MiB there is memory for"), "{e}");
+    let bytes = crate::cmd::raster::every_band_bytes(&r, &at, 1 << 20).unwrap();
+    assert_eq!(bytes, rustgis_data::raster::geotiff::write_all(&r).unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `"band": "all"` where files are downloaded (the browser): `share.exportRaster` and
+/// `geotiff_bytes` both write every band within the room a download has (#4064), and the note says
+/// so; with too little room both are refused as such, lossy or clean.
+#[test]
+fn export_raster_band_all_downloads_every_band_within_the_room() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let bands: Vec<Vec<f32>> = (0..3).map(|b| (0..16).map(|i| i as f32 * 1.5 + b as f32 * 100.25).collect()).collect();
+    let want = Raster::new("Reflectance", 4, 4, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let expected = geotiff::write_all(&want).unwrap();
+    let session = || {
+        let mut s = Session::new(Project::default());
+        s.queue_gp_files = true;
+        let bytes = geotiff::write_all(&want).unwrap();
+        crate::cmd::raster::add_raster(&mut s, "Reflectance", rustgis_map::RasterLayer::from_bytes(want.clone(), "Reflectance.tif", bytes))
+            .unwrap();
+        s
+    };
+    // Room enough: the browser download holds every band, and says so.
+    let mut s = session();
+    // The note is in the pending answer's messages, and said again once the download is taken.
+    let answer = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "all.tif", "band": "all"})).unwrap();
+    let said: Vec<&str> = answer["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    assert!(said.iter().any(|n| n.ends_with("; all 3 bands written")), "{answer}");
+    let files = s.take_gp_files();
+    assert_eq!(files.len(), 1, "{:?}", files.iter().map(|f| &f.1).collect::<Vec<_>>());
+    assert_eq!(files[0].2.as_slice(), expected.as_slice());
+    // Without `band`: band 1 only, as the file path does.
+    let answer = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "one.tif"})).unwrap();
+    let said: Vec<&str> = answer["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another, or \"all\")")), "{answer}");
+    // `geotiff_bytes` writes the same bytes, with the same note.
+    let mut s = session();
+    let mark = s.notice_mark();
+    let (name, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": "Reflectance", "band": "all"})).unwrap();
+    assert_eq!((name.as_str(), bytes.as_slice()), ("Reflectance", expected.as_slice()));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.ends_with("; all 3 bands written")), "{said:?}");
+    // Too little room: stopped as the file passes it, by both.
+    let mut small = session();
+    small.download_cap = Some(10);
+    let e = small.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "all.tif", "band": "all"})).unwrap_err();
+    assert!(e.contains("all.tif: stopped once the file passed the"), "{e}");
+    assert!(small.take_gp_files().is_empty());
+    let e = crate::cmd::raster::geotiff_bytes(&mut small, &json!({"layer": "Reflectance", "band": "all"})).unwrap_err();
+    assert!(e.contains("Reflectance.tif: stopped once the file passed the"), "{e}");
 }
 
 /// Exporting to a GeoPackage says which field names it changed to be unique ignoring case, as
