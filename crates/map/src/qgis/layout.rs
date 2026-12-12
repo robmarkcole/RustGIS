@@ -942,6 +942,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         scale: 1.0,
         shape: Default::default(),
         grid,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of: None,
         extent_color: INDICATOR_COLOR,

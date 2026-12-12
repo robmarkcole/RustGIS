@@ -27,6 +27,7 @@ fn frame_kind(sections: Vec<Section>, bearing: f64, pitch: f64) -> ElementKind {
         scale: 200_000.0,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections,
         extent_of: None,
         extent_color: INDICATOR_COLOR,

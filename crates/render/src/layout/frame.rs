@@ -24,8 +24,9 @@ pub(super) type ExtentFill<'a> = (&'a [Option<Coord>], bool, Rgba);
 /// What a page draws over a map frame's map, under its attribution.
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrameOver<'a> {
-    /// The grid, and whether the layout writes a decimal comma.
-    pub(super) grid: Option<(&'a Grid, bool)>,
+    /// The grids, in drawing order, and whether the layout writes a decimal comma.
+    pub(super) grids: &'a [Grid],
+    pub(super) comma: bool,
     /// The section lines drawn, each with its ends ([`section_ends`]).
     pub(super) sections: &'a [(&'a Section, SectionEnds)],
     /// Its extent indicators' fills, over the grid and sections.
@@ -63,8 +64,8 @@ pub(super) fn frame_canvas(
         }
     }
     *pending |= img.tiles_pending || img.data_pending || shadows;
-    let grid = over.grid.map(|(g, comma)| (&*map, view, g, comma));
-    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grid, over.sections, Some((view, over.fills)), over.shape);
+    let grids = (!over.grids.is_empty()).then_some((&*map, view, over.grids, over.comma));
+    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grids, over.sections, Some((view, over.fills)), over.shape);
     *cut |= cut_here;
     Ok(Some(canvas))
 }
@@ -90,25 +91,38 @@ pub(super) fn finish_frame(
     img: crate::Rendered,
     map: &Map,
     ppp: f64,
-    grid: Option<(&Map, &View, &Grid, bool)>,
+    grids: Option<(&Map, &View, &[Grid], bool)>,
     sections: &[(&Section, SectionEnds)],
     fills: Option<(&View, &[ExtentFill])>,
     shape: Option<&FrameShape>,
 ) -> (Canvas, bool) {
     let crate::Rendered { pixmap, recorded, mut labels, mut unplaced, mut label_layers, attribution, .. } = img;
     let mut pm = recorded.unwrap_or_else(|| Canvas::from_pixmap(pixmap));
-    // The grid's labels are worked out before the map's are drawn: a map label that would fall
+    // The grids' labels are worked out before the map's are drawn: a map label that would fall
     // under one is left out, as any label without room is (#3359).
     let size = (pm.width() as f32, pm.height() as f32);
-    let plan = grid.and_then(|(map, view, g, comma)| plan_grid(size, map, view, g, comma));
-    let mut kept_clear = plan.as_ref().map(GridPlan::boxes).unwrap_or_default();
-    let covered = plan.as_ref().map(|p| p.covered(&kept_clear)).unwrap_or_default();
+    let mut taken = Taken::default();
+    let plans: Vec<GridPlan> = grids
+        .into_iter()
+        .flat_map(|(map, view, list, comma)| list.iter().map(move |g| (map, view, g, comma)))
+        .filter_map(|(map, view, g, comma)| plan_grid(size, map, view, g, comma, &mut taken))
+        .collect();
+    let mut kept_clear = Vec::new();
+    let mut covered = Vec::new();
+    for plan in &plans {
+        let boxes = plan.boxes();
+        covered.extend(plan.covered(&boxes));
+        kept_clear.extend(boxes);
+    }
     crate::leave_out_labels_over(&mut labels, &mut unplaced, &mut label_layers, &covered);
     crate::draw_labels(&mut pm, (&unplaced, &labels, &label_layers), map, ppp as f32);
     // The grid is a layer of its own (#1815).
-    pm.layer(grid.is_some().then_some("Grid"));
-    if let Some(plan) = &plan {
-        plan.paint(&mut pm);
+    pm.layer(grids.is_some().then_some("Grid"));
+    // Every grid's lines before any one's labels, so a later grid's lines cross none of them.
+    plans.iter().for_each(|p| p.paint_lines(&mut pm));
+    // (A grid's own halo goes before every grid's letters, not only its own.)
+    for halos in [true, false] {
+        plans.iter().for_each(|p| p.paint_text(&mut pm, halos));
     }
     // So are the section lines (#2863).
     pm.layer((!sections.is_empty()).then_some("Section lines"));

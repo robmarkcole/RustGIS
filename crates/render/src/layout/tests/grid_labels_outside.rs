@@ -122,7 +122,7 @@ fn an_own_halo_widens_what_the_labels_reach() {
                 camera: frame_camera(&map, Coord::new(0.0, 0.0), 1e8, 0.0, 0.0),
                 sky: false,
             };
-            plan_grid((400.0, 400.0), &map, &view, &g, false).unwrap().outside_reach((0.0, 0.0), 0.0).unwrap()
+            plan_grid((400.0, 400.0), &map, &view, &g, false, &mut Taken::default()).unwrap().outside_reach((0.0, 0.0), 0.0).unwrap()
         };
         let usual = reach(Grid::default().halo);
         let wide = reach(rustgis_map::layout::TextHalo { on: true, color: None, width: 10.0, damaged: false });

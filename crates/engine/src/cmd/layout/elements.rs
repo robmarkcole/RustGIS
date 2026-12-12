@@ -960,15 +960,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             only_add_keys(p, "a grid", ADD_GRID_KEYS, &[])?;
             let frame = frame_of(l, p)?;
             unlocked(l, frame)?;
-            // Options not given keep the frame's grid's, or the defaults for a new grid.
-            let base = match l.element(frame).map(|e| &e.kind) {
-                Some(ElementKind::MapFrame { grid: Some(g), .. }) => g.clone(),
-                _ => Grid::default(),
-            };
-            let new = if b(p, "off").unwrap_or(false) { None } else { Some(grid_params(p, base)?) };
+            let kind = &l.element(frame).ok_or("no such map frame")?.kind;
+            let new = grids_changed(kind, p, b(p, "off").unwrap_or(false))?;
             let l = active(s, p)?;
-            if let Some(ElementKind::MapFrame { grid, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
-                *grid = new;
+            if let Some(e) = l.element_mut(frame) {
+                e.kind.set_grid_list(new);
             }
             if !b(p, "off").unwrap_or(false)
                 && let Some(text) = ps(p, "crs")
@@ -1360,6 +1356,34 @@ pub(in crate::cmd::layout) fn nested_ignored_keys(name: &str, v: &Value, known: 
     crate::ignored_keys(name, unknown, known)
 }
 
+/// A map frame's grids after the one at `p`'s `"index"` (the first without one) is changed by
+/// `p`'s grid options, added as the next one, or (`off`) removed, the later ones moving up (#4019).
+/// Options not given keep that grid's, or the defaults for a new one.
+pub(in crate::cmd::layout) fn grids_changed(kind: &ElementKind, p: &Value, off: bool) -> Result<Vec<Grid>, String> {
+    let mut list: Vec<Grid> = kind.grid_list().cloned().collect();
+    let index = match p.get("index").filter(|v| !v.is_null()) {
+        None => 0,
+        // Saturates: a plain cast would wrap a huge index into range on wasm32.
+        Some(v) => usize::try_from(v.as_u64().ok_or("a grid's \"index\" is a whole number from 0")?).unwrap_or(usize::MAX),
+    };
+    if index >= rustgis_map::layout::MAX_GRIDS {
+        return Err(format!("a frame has at most {} grids", rustgis_map::layout::MAX_GRIDS));
+    }
+    if off {
+        // Past the end there is nothing to remove, whichever place it is.
+        if index < list.len() {
+            list.remove(index);
+        }
+    } else if let Some(g) = list.get_mut(index) {
+        *g = grid_params(p, g.clone())?;
+    } else if index == list.len() {
+        list.push(grid_params(p, Grid::default())?);
+    } else {
+        return Err(format!("this frame's next grid is \"index\" {}", list.len()));
+    }
+    Ok(list)
+}
+
 /// Keys read by `layout.addElement` for a grid (#2890).
 pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
     "layout",
@@ -1383,6 +1407,7 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
     "labelOrientation",
     "labelPosition",
     "off",
+    "index",
     "halo",
     "haloColor",
     "haloWidth",
@@ -2170,7 +2195,7 @@ mod tests {
         assert_eq!(
             ignores(&s, mark),
             [
-                "layout.update grid ignores 'stpe' (it reads type, crs, step, stepY, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth)"
+                "layout.update grid ignores 'stpe' (it reads type, crs, step, stepY, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth, index)"
             ]
         );
 

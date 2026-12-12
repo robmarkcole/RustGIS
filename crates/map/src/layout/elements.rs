@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// The most grids a map frame takes by command and draws (#4019); a file's further ones are
+/// saved again but not drawn.
+pub const MAX_GRIDS: usize = 4;
+
 /// What an element is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ElementKind {
@@ -15,6 +19,10 @@ pub enum ElementKind {
         shape: FrameShape,
         #[serde(default)]
         grid: Option<Grid>,
+        /// The grids drawn over `grid`, in order (#4019). Left out with none, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        grids: Vec<Grid>,
         /// The section lines drawn over the frame (#2863). Left out with none, so layouts saved
         /// before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1026,7 +1034,7 @@ impl ElementKind {
         match self {
             ElementKind::Legend { text_size, .. } => !is_legend_text_pt(text_size),
             ElementKind::ScaleBar { text_size, .. } => !is_scale_bar_text_pt(text_size),
-            ElementKind::MapFrame { grid: Some(g), .. } => !is_grid_label_pt(&g.label_size),
+            ElementKind::MapFrame { .. } => self.grid_list().any(|g| !is_grid_label_pt(&g.label_size)),
             _ => false,
         }
     }
@@ -1114,27 +1122,44 @@ impl ElementKind {
             | ElementKind::ScaleBar { halo, .. }
             | ElementKind::NorthArrow { halo, .. }
             | ElementKind::Legend { halo, .. } => Some(halo),
-            ElementKind::MapFrame { grid: Some(g), .. } => Some(&mut g.halo),
             _ => None,
+        }
+    }
+
+    /// A map frame's grids, in drawing order; none for another kind.
+    pub fn grid_list(&self) -> impl Iterator<Item = &Grid> {
+        let (grid, rest) = match self {
+            ElementKind::MapFrame { grid, grids, .. } => (grid.as_ref(), grids.as_slice()),
+            _ => (None, &[][..]),
+        };
+        grid.into_iter().chain(rest)
+    }
+
+    /// Sets a map frame's grids: the first in `grid`, the others in `grids`.
+    pub fn set_grid_list(&mut self, list: Vec<Grid>) {
+        if let ElementKind::MapFrame { grid, grids, .. } = self {
+            let mut list = list.into_iter();
+            *grid = list.next();
+            *grids = list.collect();
         }
     }
 
     /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
+        self.grid_list().any(Grid::has_own_halo)
     }
 
     /// Whether this is a frame whose grid has a step across of its own (#4019): an older reader
     /// would draw one step both ways and save the grid again without it.
     pub fn grid_has_step_y(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.step_y.is_some())
+        self.grid_list().any(|g| g.step_y.is_some())
     }
 
     /// Whether this is a frame whose grid's labels are set outside it, drawn or off (#3847): an
     /// older reader would draw them inside and save it again without.
     pub fn grid_has_outside_position(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.label_position == LabelPosition::Outside)
+        self.grid_list().any(|g| g.label_position == LabelPosition::Outside)
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it

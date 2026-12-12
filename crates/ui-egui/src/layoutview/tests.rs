@@ -5669,3 +5669,127 @@ fn a_grids_halo_is_set_in_the_format_pane() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(halo(&h), GRID_HALO);
 }
+
+/// A map frame's grids each have rows of their own (#4019): added, changed and removed there.
+#[test]
+fn several_grids_are_set_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"step": 40}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let steps = |app: &RustGisApp| {
+        app.session.project.layouts[li].element(frame).unwrap().kind.grid_list().map(|g| (g.step, g.labels)).collect::<Vec<_>>()
+    };
+    h.get_by_label("Add Grid").click();
+    h.run_steps(5);
+    assert_eq!(steps(h.state()), [(40.0, true), (0.0, true)]);
+    // The second grid's own Labels box changes it alone.
+    h.get_all_by_role_and_label(egui::accesskit::Role::CheckBox, "Labels").nth(1).unwrap().click();
+    h.run_steps(3);
+    assert_eq!(steps(h.state()), [(40.0, true), (0.0, false)]);
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(3);
+    assert_eq!(steps(h.state()), [(0.0, false)]);
+}
+
+/// A coordinate system the command refused stays with its grid, to be corrected, when an earlier
+/// grid is removed (#4019), whether it was refused just now or frames ago.
+#[test]
+fn removing_a_grid_keeps_a_refused_coordinate_system_for_the_next() {
+    for earlier in [false, true] {
+        a_refused_coordinate_system_after_a_removal(earlier);
+    }
+}
+
+fn a_refused_coordinate_system_after_a_removal(refused_frames_ago: bool) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"type": "measured", "step": 1000}})).unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"index": 1, "type": "measured", "step": 500}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("not a coordinate system");
+    h.run_steps(3);
+    if refused_frames_ago {
+        // Focus moves to the first box: the second one's text is sent, refused and kept.
+        h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().focus();
+        h.run_steps(5);
+    }
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(5);
+    let shown = h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().value();
+    assert_eq!(shown.as_deref(), Some("not a coordinate system"));
+}
+
+/// A coordinate system being typed goes to its own grid when another one is removed (#4019).
+#[test]
+fn removing_a_grid_keeps_what_is_typed_for_another() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"type": "measured", "step": 1000}})).unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"index": 1, "type": "measured", "step": 500}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("EPSG:25832");
+    h.run_steps(3);
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(5);
+    let grids: Vec<_> =
+        h.state().session.project.layouts[li].element(frame).unwrap().kind.grid_list().map(|g| (g.step, g.crs.clone())).collect();
+    assert_eq!(grids, [(500.0, Some("EPSG:25832".to_string()))]);
+}

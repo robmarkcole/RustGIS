@@ -409,6 +409,7 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                     scale,
                     shape: FrameShape::Rectangle,
                     grid: None,
+                    grids: Vec::new(),
                     sections: Vec::new(),
                     extent_of: None,
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,

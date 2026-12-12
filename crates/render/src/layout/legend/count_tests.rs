@@ -380,6 +380,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             pitch: 0.0,
             shape: Default::default(),
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,

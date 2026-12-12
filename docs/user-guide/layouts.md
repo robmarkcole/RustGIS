@@ -449,6 +449,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   turned off they have none, and given a **Halo color** or **Halo width** (0 to 10 points) they get
   a halo all round, every one drawn before any label, which moves none of them. PDF and SVG keep it
   as vector.
+
+  A frame holds up to four grids, drawn in order (a graticule under a measured grid, say). **Add
+  Grid** adds one, and each then has its own rows and **Remove Grid**. Every grid's lines are drawn
+  before any label; a later grid's edge label that would touch an earlier one's, on the same edge
+  and the same side of the frame, is left out. From a command, `"index"` (0 to 3, the first without
+  it) says which grid is changed; an index equal to the number of grids the frame has adds one:
+  `layout.addElement={"kind":"grid","index":1,"type":"measured","labelPosition":"outside"}`
+  (`"off": true` removes that one, the later ones moving up, and `layout.update` with
+  `"grid": false` removes them all). A publication takes one grid.
 - **Section lines**: the **Section Lines** section of a frame's properties draws the traces of
   cross-sections over its map, up to 26 a frame. **Add Horizontal** and **Add Vertical** add one
   across the whole frame, straight on the page, through the place at the frame's centre, its name in

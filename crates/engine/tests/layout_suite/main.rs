@@ -25,6 +25,7 @@ mod layout_legend_row;
 mod layout_legend_sizes;
 mod layout_legend_subtitle;
 mod layout_line_length;
+mod layout_multi_grid;
 mod layout_north_font;
 mod layout_north_halo;
 mod layout_open;

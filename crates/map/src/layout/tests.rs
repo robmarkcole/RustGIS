@@ -958,6 +958,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             scale: 1e8,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: INDICATOR_COLOR,
@@ -1471,6 +1472,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 scale: 25_000.0,
                 shape: FrameShape::Rectangle,
                 grid: Some(Grid { crs: crs.map(Into::into), kind, ..g.clone() }),
+                grids: Vec::new(),
                 sections: Vec::new(),
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
@@ -2331,6 +2333,7 @@ fn a_profile_keeps_to_its_frames_side() {
             scale: 1e6,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: vec![Section::new("A".into(), SectionLine::Horizontal(Coord::new(0.0, 0.0)))],
             extent_of: None,
             extent_color: INDICATOR_COLOR,
@@ -2973,4 +2976,45 @@ fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
     }
     let (saved, _, cut) = load(&json!({"a": many}));
     assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
+}
+
+/// A grid's damaged halo is said once, as a halo, not as an adjusted element too; a file's `grids`
+/// without a `grid` are read as the frame's grids, the first one first (#4019).
+#[test]
+fn a_frames_grids_are_repaired_on_load() {
+    let frame = |kind: &str| -> Layout {
+        serde_json::from_str(&format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":1,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000,{kind}}}}}}}]}}"#
+        ))
+        .unwrap()
+    };
+    for kind in [r#""grid":{"color":[0,0,0,255],"halo":5}"#, r#""grid":{"color":[0,0,0,255]},"grids":[{"color":[0,0,0,255],"halo":5}]"#] {
+        let repairs = frame(kind).clamp();
+        assert_eq!((repairs.elements_adjusted, repairs.halos_unread), (0, 1), "{kind}");
+    }
+    // Two damaged halos in one frame are one element, as the notice counts elements.
+    let two = r#""grid":{"color":[0,0,0,255],"halo":5},"grids":[{"color":[0,0,0,255],"halo":5}]"#;
+    assert_eq!(frame(two).clamp().halos_unread, 1);
+    let mut l = frame(r#""grids":[{"color":[0,0,0,255],"step":7},{"color":[0,0,0,255],"step":3}]"#);
+    l.clamp();
+    let ElementKind::MapFrame { grid, grids, .. } = &l.elements[0].kind else { panic!("a frame") };
+    assert_eq!((grid.as_ref().map(|g| g.step), grids.len()), (Some(7.0), 1));
+}
+
+/// A file's grids past the fourth are kept but not drawn: said as a cut, as a section or an extent
+/// indicator past its limit is (#4019).
+#[test]
+fn a_frames_grids_past_the_limit_are_counted_as_cut() {
+    let cut = |count: usize| {
+        let grids = vec![r#"{"color":[0,0,0,255]}"#; count].join(",");
+        let mut l: Layout = serde_json::from_str(&format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":1,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000,"grids":[{grids}]}}}}}}]}}"#
+        ))
+        .unwrap();
+        let repairs = l.clamp();
+        let held = l.elements[0].kind.grid_list().count();
+        (repairs.elements_cut, held)
+    };
+    assert_eq!(cut(4), (0, 4));
+    assert_eq!(cut(5), (1, 5));
 }

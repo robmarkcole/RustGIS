@@ -2220,6 +2220,7 @@ pub(crate) mod tests {
                 scale: 500_000.0,
                 shape: FrameShape::Rectangle,
                 grid: None,
+                grids: Vec::new(),
                 sections: Vec::new(),
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,

@@ -184,6 +184,7 @@ pub(super) fn add_panels(
                     scale,
                     shape: FrameShape::Rectangle,
                     grid: None,
+                    grids: Vec::new(),
                     sections: Vec::new(),
                     extent_of: None,
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,

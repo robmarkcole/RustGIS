@@ -252,5 +252,5 @@ fn finished(map: &Map, view: &View, labels: Vec<crate::PlacedLabel>, g: &Grid) -
         recorded: None,
         label_layers: Default::default(),
     };
-    finish_frame(img, map, ppp, Some((map, view, g, false)), &[], None, None).0.into_pixmap()
+    finish_frame(img, map, ppp, Some((map, view, std::slice::from_ref(g), false)), &[], None, None).0.into_pixmap()
 }

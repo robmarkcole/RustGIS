@@ -91,13 +91,28 @@ pub(super) fn section_place(field: &Field) -> Option<usize> {
     }
 }
 
+/// The coordinate system boxes of a frame's grids, by the grid's place (#4019).
+pub(super) const GRID_CRS: [&str; rustgis_engine::map::layout::MAX_GRIDS] = ["crs", "crs1", "crs2", "crs3"];
+
+/// A grid's place among its frame's, for the coordinate system box `field` is.
+pub(super) fn grid_place(field: &Field) -> Option<usize> {
+    match field {
+        Field::Own(f) => GRID_CRS.iter().position(|n| n == f),
+        Field::Label { .. } => None,
+    }
+}
+
 /// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
 pub(super) fn field_change(field: &Field, current: &str, text: String) -> Value {
+    let grid = grid_place(field);
     match field {
         // A section line is told by its name; a grid's coordinate system is as the box sends it.
         Field::Own(_) if section_place(field).is_some() => json!({"section": {"name": current, "newName": text}}),
         // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
-        Field::Own("crs") => json!({"grid": {"crs": text.trim()}}),
+        Field::Own(_) if grid.is_some() => match grid {
+            Some(n @ 1..) => json!({"grid": {"crs": text.trim(), "index": n}}),
+            _ => json!({"grid": {"crs": text.trim()}}),
+        },
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
         Field::Own(key) => json!({*key: text}),

@@ -513,6 +513,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-grid-halo", command_uses_grid_halo),
     ("layout-grid-labels-outside", command_puts_grid_labels_outside),
     ("layout-grid-step-y", command_gives_grid_step_y),
+    ("layout-multi-grid", command_gives_grid_index),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -2247,6 +2248,27 @@ fn command_gives_grid_step_y(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether the frame holds anything in `grids`, which an older reader doesn't have: also a text
+/// whose only grid is there (`grid` absent), as the project reads it into `grid` on load.
+fn several_grids(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { grids, .. } if !grids.is_empty())
+}
+
+/// A layout command that names a grid by `index` (in a grid's own keys or a `"grid"` object): an
+/// older reader refuses it, or changes the only grid it has. Any value but `null` counts.
+fn command_gives_grid_index(id: &str, params: &Value) -> bool {
+    let gives = |p: &Value| p.get("index").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && gives(params)
+        }
+        "layout.update" => params.get("grid").is_some_and(gives),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"grids\""], several_grids),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_grid_index)),
+        _ => false,
+    }
+}
+
 fn grids_with_labels_outside(e: &rustgis_map::layout::Element) -> bool {
     e.kind.grid_has_outside_position()
 }
@@ -3244,6 +3266,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(grids_with_halo), "layout-grid-halo"),
         (elements().any(grids_with_labels_outside), "layout-grid-labels-outside"),
         (elements().any(grids_with_step_y), "layout-grid-step-y"),
+        (elements().any(several_grids), "layout-multi-grid"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -3904,6 +3927,10 @@ mod tests {
             "layout-grid-labels-outside" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "labelPosition": "outside"})).unwrap();
             }
+            "layout-multi-grid" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "grid", "index": 0})).unwrap();
+                s.run("layout.addElement", &json!({"kind": "grid", "index": 1, "step": 5})).unwrap();
+            }
             "layout-grid-step-y" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "step": 10, "stepY": 5})).unwrap();
             }
@@ -3946,6 +3973,7 @@ mod tests {
             "layout-grid-halo",
             "layout-grid-labels-outside",
             "layout-grid-step-y",
+            "layout-multi-grid",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -4834,6 +4862,7 @@ mod tests {
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
+            (&["layout-multi-grid"], "layout.addElement", json!({"kind": "grid", "index": 1})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {

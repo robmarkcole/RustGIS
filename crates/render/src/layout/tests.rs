@@ -18,6 +18,7 @@ mod legend_patch;
 mod legend_patch_shape;
 mod legend_row;
 mod legend_wrap;
+mod multi_grid;
 mod scale_bar_labels;
 mod statistic_passes;
 mod text_halo;
@@ -3462,6 +3463,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
             scale: 1e8,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -3663,6 +3665,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             scale: 1e7,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -3746,6 +3749,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             scale: 2.5e6,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -3854,6 +3858,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             scale: 2.5e6,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -4040,6 +4045,7 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: color,
@@ -5110,6 +5116,7 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 scale: 1e7,
                 shape,
                 grid: None,
+                grids: Vec::new(),
                 sections: Vec::new(),
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
@@ -5176,6 +5183,7 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
@@ -5229,6 +5237,7 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
@@ -5287,6 +5296,7 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
@@ -5366,6 +5376,7 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
@@ -5414,6 +5425,7 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
@@ -5668,6 +5680,7 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         scale,
         shape: FrameShape::Rectangle,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of,
         extent_color: INDICATOR_COLOR,
@@ -6324,6 +6337,7 @@ fn colorbars_draw_the_raster_colour_scale() {
             scale: 1e8,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -6452,6 +6466,7 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             scale: 2e8,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -6497,6 +6512,7 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             scale: 25_000.0,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -6757,6 +6773,7 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             scale: 2e8,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -6795,6 +6812,7 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             scale: 2e8,
             shape: FrameShape::Rectangle,
             grid: Some(grid),
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -6967,7 +6985,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None, None).0;
+    let framed = finish_frame(img, &map, ppp, Some((&map, &view, std::slice::from_ref(&all), false)), &[], None, None).0;
     let (a, b) = (labels_pm.pixmap(), framed.pixmap());
     assert_ne!(a.data(), b.data(), "the credit is drawn");
     for (_, [x0, y0, x1, y1]) in &labels {
@@ -7033,7 +7051,7 @@ fn a_map_label_under_a_grid_label_is_left_out() {
                 recorded: None,
                 label_layers: layers,
             };
-            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, g, false)), &[], None, None).0.into_pixmap()
+            finish_frame(img, &map, ppp, grid.map(|g| (&map, &view, std::slice::from_ref(g), false)), &[], None, None).0.into_pixmap()
         };
     let finished = |labels, unplaced, grid: Option<&Grid>| finished_with(labels, unplaced, Default::default(), grid);
     let over = label("Trinidad and Tobago", (x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -7114,7 +7132,7 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
                 );
             }
         }
-        let over = FrameOver { grid: Some((&grid, false)), sections: &[], fills: &[], shape: None };
+        let over = FrameOver { grids: std::slice::from_ref(&grid), comma: false, sections: &[], fills: &[], shape: None };
         let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
     };
@@ -8429,6 +8447,7 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             scale: 10_000_000.0,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
@@ -8858,12 +8877,14 @@ fn graticule_labels_keep_clear_of_each_other() {
         label(Edge::Top, 4.0, "44°W", true),
         label(Edge::Right, 15.0, "2°S", false),
     ];
-    let kept: Vec<String> =
-        kept_labels(labels.clone(), (600.0, 500.0), (along, |_: Edge, _: &str| 20.0), 10.0, 1.0).into_iter().map(|(.., s)| s).collect();
+    let kept: Vec<String> = kept_labels(labels.clone(), (600.0, 500.0), (along, |_: Edge, _: &str| 20.0), 10.0, 1.0, &mut Vec::new())
+        .into_iter()
+        .map(|(.., s)| s)
+        .collect();
     assert_eq!(kept, ["6°S", "42°W", "34°W"]);
     // Labels reaching further in than a short frame is across are left out, not cut by it:
     // on a frame 30 pixels tall, the top's; the sides', 600 wide, keep theirs.
-    let kept: Vec<String> = kept_labels(labels, (600.0, 30.0), (along, |_: Edge, _: &str| 40.0), 10.0, 1.0)
+    let kept: Vec<String> = kept_labels(labels, (600.0, 30.0), (along, |_: Edge, _: &str| 40.0), 10.0, 1.0, &mut Vec::new())
         .into_iter()
         .filter(|(edge, ..)| *edge == Edge::Top)
         .map(|(.., s)| s)
@@ -8872,8 +8893,8 @@ fn graticule_labels_keep_clear_of_each_other() {
     // And on a frame 15 pixels wide, the sides' labels, whose flat labels reach their width in.
     let across = |edge: Edge, s: &str| if matches!(edge, Edge::Left | Edge::Right) { s.len() as f32 * 5.0 + 6.0 } else { 6.0 };
     let side = vec![label(Edge::Right, 200.0, "6°S", false), label(Edge::Left, 250.0, "8°S", false)];
-    assert_eq!(kept_labels(side.clone(), (600.0, 500.0), (along, across), 10.0, 1.0).len(), 2, "a wide frame keeps them");
-    assert!(kept_labels(side, (15.0, 500.0), (along, across), 10.0, 1.0).is_empty(), "a narrow one leaves them out");
+    assert_eq!(kept_labels(side.clone(), (600.0, 500.0), (along, across), 10.0, 1.0, &mut Vec::new()).len(), 2, "a wide frame keeps them");
+    assert!(kept_labels(side, (15.0, 500.0), (along, across), 10.0, 1.0, &mut Vec::new()).is_empty(), "a narrow one leaves them out");
 }
 
 /// A text's layer statistics (#2853) fill in from the frame's map, written as a chart's values
@@ -10337,6 +10358,7 @@ fn section_lines_are_drawn_over_their_frame() {
             scale: 1e7,
             shape,
             grid: None,
+            grids: Vec::new(),
             sections,
             extent_of: None,
             extent_color: INDICATOR_COLOR,
