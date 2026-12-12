@@ -158,6 +158,17 @@ pub fn named(text: &str) -> Option<Incident> {
     lock(&RECENT).iter().rev().find(|i| text.contains(&format!("{})", i.id))).cloned()
 }
 
+/// The panic `text` says was caught (an error or notice made by [`message`]): its message and where
+/// it happened, or, when its details are no longer kept, its reference. `None` when `text` names no
+/// incident. For tests that run junk through code that catches panics, which would otherwise pass
+/// over them.
+pub fn caught_in(text: &str) -> Option<String> {
+    if let Some(i) = named(text) {
+        return Some(format!("{} at {}", i.message, i.location.as_deref().unwrap_or("an unknown place")));
+    }
+    named_in(text).map(|id| format!("a panic (incident {id}) whose details were no longer kept"))
+}
+
 /// The reference a message from [`message`] names, if it names one.
 pub fn named_in(text: &str) -> Option<&str> {
     let (_, rest) = text.split_once("(incident ")?;

@@ -13,7 +13,8 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 - Input from files and command parameters is hostile: `get()` over indexing, clamp sizes,
   bound recursion. `Session::run` and `analysis::run` catch escaped panics as a last resort.
 - `crates/engine/src/tests.rs::hostile_params_never_panic` and the analysis equivalent run every
-  command/tool with junk parameters. Keep them green; every crash fix gets a regression test.
+  command/tool with junk parameters, failing on a panic `Session::run` or `analysis::run` caught too.
+  Keep them green; every crash fix gets a regression test.
 
 ## Never silent
 - A reader, writer, tool or command that drops, truncates or approximates data says what, how

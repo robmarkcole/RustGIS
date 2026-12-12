@@ -1515,6 +1515,7 @@ fn junk_login_parameters_never_panic() {
         json!({"id":id,"apiKey":"\u{7f}","allowInsecure":true}),
         json!({"id":[id],"connection":{"id":id}}),
     ];
+    let mut panics = Panics::new();
     for cmd in [
         "connection.new",
         "connection.edit",
@@ -1526,9 +1527,10 @@ fn junk_login_parameters_never_panic() {
         "service.add",
     ] {
         for p in &junk {
-            let _ = s.run(cmd, p);
+            let _ = run_seeing_panics(&mut s, cmd, p, &mut panics, || format!("with {p}"));
         }
     }
+    assert_no_panics(&panics);
 }
 
 #[test]
@@ -2955,11 +2957,13 @@ fn query_login_parameters_never_panic() {
         json!({"id":id,"apiKey":"x".repeat(5000)}),
         json!({"kind":"wms","address":"https://junkquery757.example.org/?;;&&=%zz#","auth":"query","keyName":"junk_key_757"}),
     ];
+    let mut panics = Panics::new();
     for cmd in ["connection.new", "connection.edit", "connection.login", "connection.logout", "connection.test", "map.addTiles"] {
         for p in &junk {
-            let _ = s.run(cmd, p);
+            let _ = run_seeing_panics(&mut s, cmd, p, &mut panics, || format!("with {p}"));
         }
     }
+    assert_no_panics(&panics);
 }
 
 #[test]

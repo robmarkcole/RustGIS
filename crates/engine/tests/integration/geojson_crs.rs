@@ -128,14 +128,29 @@ fn a_crs_of_any_shape_never_panics() {
         json!({"type": "link", "properties": {"href": "http://127.0.0.1:9/crs", "type": "ogcwkt"}}),
         json!({"type": ["name"], "properties": {"name": "EPSG:28992"}}),
     ];
+    // A panic `Session::run` caught is an error or notice that names its incident: listed, all of them.
+    let mut panics = Vec::new();
+    let short = |v: &Value| v.to_string().chars().take(200).collect::<String>();
+    let mut seen = |what: String, s: &Session, mark: u64, r: Result<Value, String>| {
+        let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
+        for caught in r.err().as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::caught_in) {
+            panics.push(format!("{what}: {caught}"));
+        }
+    };
     for (n, crs) in crs.iter().enumerate() {
         let p = file(&format!("junk{n}.geojson"), &rd(crs));
         for stream in [false, true] {
             let mut s = Session::new(Project::default());
-            if let Ok(id) = add(&mut s, &p, stream) {
+            let mark = s.notice_mark();
+            let added = s.run("layer.addData", &json!({"path": p, "stream": stream}));
+            let id = added.as_ref().ok().and_then(|r| r["layer"].as_u64());
+            seen(format!("adding a CRS of {}, stream {stream}", short(crs)), &s, mark, added);
+            if let Some(id) = id {
                 // Added, drawn and described.
-                let _ = s.map().layer(id).map(|l| l.extent());
-                let _ = s.run("info.project", &Value::Null);
+                let _ = s.map().layer(id as u32).map(|l| l.extent());
+                let mark = s.notice_mark();
+                let described = s.run("info.project", &Value::Null);
+                seen(format!("describing a CRS of {}, stream {stream}", short(crs)), &s, mark, described);
             }
         }
     }
@@ -148,9 +163,12 @@ fn a_crs_of_any_shape_never_panics() {
         let p = file("odd.geojson", text);
         for stream in [false, true] {
             let mut s = Session::new(Project::default());
-            let _ = add(&mut s, &p, stream);
+            let mark = s.notice_mark();
+            let added = s.run("layer.addData", &json!({"path": p, "stream": stream}));
+            seen(format!("adding {text}, stream {stream}"), &s, mark, added);
         }
     }
+    assert!(panics.is_empty(), "{} panic(s) caught:\n{}", panics.len(), panics.join("\n"));
 }
 
 #[test]
