@@ -75,9 +75,9 @@ unicode-segmentation = "1.13"
 # Zstandard decoder `rustgis-data` turns on, C that clang compiles for the browser build too).
 tiff = "0.11"
 # Reading PDF pages (GeoPDFs, and plain PDFs as scans) on the desktop (#2336).
-hayro = "0.9"
+hayro = "0.10"
 # The version hayro reads fonts with: to tell a font program in the file it can't load.
-hayro-font = "0.5"
+hayro-font = "0.6"
 # LZW chunks the tiff crate fails on (issue #350), decoded with the version it uses.
 weezl = "0.2"
 # The tests' Zstandard-compressed GeoTIFFs (the version the tiff crate decodes with).
