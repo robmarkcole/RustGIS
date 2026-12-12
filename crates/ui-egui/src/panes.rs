@@ -11389,6 +11389,10 @@ pub(crate) mod tests {
                     }
                     let original: Vec<_> = app.session.map().layers.iter().map(|l| l.id).collect();
                     let undo = app.session.undo_depth();
+                    // Close over open ocean, the map draws next to nothing: drawing the world was most
+                    // of the time. The Layers pane is the same.
+                    use rustgis_engine::geom::{Coord, lonlat_to_merc};
+                    app.session.map_mut().camera = rustgis_engine::map::Camera::new(lonlat_to_merc(Coord::new(-150.0, 0.0)), 10.0);
                     let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
                         |ui, app: &mut RustGisApp| {
                             let ctx = ui.ctx().clone();
