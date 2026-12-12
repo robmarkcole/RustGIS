@@ -170,7 +170,7 @@ the pull request which of these it reaches and why the rest don't apply:
 whose two sides are the same tokens; prefer completion or progress signals, and a fixed expected value.
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
-`Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
+`Test (ubuntu-latest)` or its shards) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
 so only then does a missing program fail it. On pull requests and in the merge queue, when
 `rustgis-data` or `rustgis-engine` is selected, it runs every `test_runs()` caller in the selected
 packages (found by `.github/scripts/gdal-duckdb-filter.py`), while pushes to `main` run the full

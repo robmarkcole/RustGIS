@@ -350,7 +350,7 @@ the checksums beside them, and run
 A test that runs GDAL or DuckDB is skipped where the program isn't installed. It starts with
 `if !gdal::test_runs().unwrap() { return; }` (or `duckdb::test_runs()`, or `raster::gdal::test_runs()`
 for GDAL's raster programs), not with `available()` or `usable()`. CI's `GDAL and DuckDB` step (in
-`Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
+`Test (ubuntu-latest)` or its shards) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
 so there a missing program fails the test instead of skipping it. The earlier test step runs before
 they are installed, so it keeps covering what a user without them sees. To run them the same way
 locally:
