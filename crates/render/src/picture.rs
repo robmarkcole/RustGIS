@@ -8,6 +8,7 @@ use rustgis_map::qgis::SvgColours;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Canvas;
@@ -23,13 +24,15 @@ const MAX_SIDE: u32 = 4096;
 pub(crate) const MAX_DECLARED: u32 = 20_000;
 /// Most memory a picture's decoder may allocate.
 pub(crate) const MAX_ALLOC: u64 = 512 << 20;
-/// Decoded pictures kept between frames, and the most memory they may hold together (their pixels
-/// and the base64 each keeps).
+/// Decoded pictures kept between frames by each thread, and the most memory they may hold together
+/// on every thread of the process (their pixels and the base64 each keeps): the interface's, the
+/// layout page's and an export's caches share it ([`DECODED_HELD`]), so a thread lets its own
+/// pictures go when the others hold much.
 const CACHE: usize = 32;
 const CACHE_BYTES: usize = 256 << 20;
 /// Picture markers are drawn from at most this many pixels per side: an 80 pt marker printed at
 /// 600 dpi.
-const MARKER_SIDE: u32 = 700;
+pub(crate) const MARKER_SIDE: u32 = 700;
 /// The most pixels a picture marker's image may declare (2048 × 2048, by area, so a long strip
 /// passes): past it, it isn't decoded and is drawn as a circle. What a marker costs to check and
 /// draw is its pixels (decoding and scaling one takes some 19 ns a pixel), not its bytes: a PNG of
@@ -65,7 +68,7 @@ const MARKER_CHARGE: u64 = 64 * 64;
 /// An SVG is drawn with at least this many pixels on its longer side (more where it says so, up
 /// to [`MARKER_SIDE`]): it scales without loss, and an icon saying 16 px would blur at a 40 pt
 /// marker.
-const SVG_SIDE: f32 = 256.0;
+pub(crate) const SVG_SIDE: f32 = 256.0;
 /// What reading an SVG is charged a byte, in [`svg::work`]'s units, before it is read (measured:
 /// some 34 ns a byte), so SVGs read and refused still spend the run's budget.
 const SVG_READ: u64 = 3;
@@ -152,13 +155,62 @@ refusal_phrases! {
     PastRunPixels => "is past what RustGIS decodes of marker images until it restarts (256 megapixels, 128 MiB)",
 }
 
+/// The bytes every thread's cache of decoded pictures holds together ([`held`]), each cache adding
+/// what it holds ([`Cache::count`]) and giving it back when its thread ends. Only accounting, with
+/// nothing else read or written through it, so every access is `Relaxed`: a thread that reads a
+/// figure a moment old lets go a picture too late or too early, no worse.
+static DECODED_HELD: AtomicUsize = AtomicUsize::new(0);
+
 /// Decoded pictures (with the base64 they came from, compared on every hit so pictures whose
 /// cheap keys collide never swap), and their keys drawn longest ago first (for eviction).
-#[derive(Default)]
 struct Cache {
     /// Shared, so a frame drawn in bands keeps the picture, not a copy ([`Canvas::draw_shared`]).
     images: HashMap<u64, (String, Option<Arc<Pixmap>>)>,
     order: std::collections::VecDeque<u64>,
+    /// What this cache has added to `pool`: the bytes it held when it last counted ([`Cache::count`]).
+    counted: usize,
+    /// What every thread's cache holds together: [`DECODED_HELD`] (a test's own, to be alone).
+    pool: &'static AtomicUsize,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self { images: HashMap::new(), order: std::collections::VecDeque::new(), counted: 0, pool: counting_pool() }
+    }
+}
+
+impl Cache {
+    /// The bytes the caches of the other threads hold.
+    fn others(&self) -> usize {
+        self.pool.load(Ordering::Relaxed).saturating_sub(self.counted)
+    }
+
+    /// Brings what the pool counts of this cache to what it holds now.
+    fn count(&mut self) {
+        let now = held(self);
+        if now >= self.counted {
+            self.pool.fetch_add(now - self.counted, Ordering::Relaxed);
+        } else {
+            self.pool.fetch_sub(self.counted - now, Ordering::Relaxed);
+        }
+        self.counted = now;
+    }
+}
+
+impl Drop for Cache {
+    /// A thread that ends, or forgets its pictures, gives back what its cache held.
+    fn drop(&mut self) {
+        self.pool.fetch_sub(self.counted, Ordering::Relaxed);
+    }
+}
+
+/// What the caches of every thread count together in: [`DECODED_HELD`].
+fn counting_pool() -> &'static AtomicUsize {
+    #[cfg(test)]
+    if let Some(own) = TEST_POOL.with(std::cell::Cell::get) {
+        return own;
+    }
+    &DECODED_HELD
 }
 
 thread_local! {
@@ -166,6 +218,10 @@ thread_local! {
     /// The pictures [`decoded`] has decoded on this thread ([`decodes`]).
     #[cfg(test)]
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A test's own pool for this thread's cache, so what other tests' threads hold isn't counted
+    /// with it ([`isolate`]).
+    #[cfg(test)]
+    static TEST_POOL: std::cell::Cell<Option<&'static AtomicUsize>> = const { std::cell::Cell::new(None) };
     /// The picture markers this thread has met, each with its image in the [`Store`] or why it is
     /// drawn as a circle, so a frame finds it with no lock. Never emptied: only pictures a run keeps
     /// ([`rustgis_map::symbology::MAX_PICTURES`]) are met, and each entry shares the store's image.
@@ -318,6 +374,38 @@ fn marker_in(store: &mut Store, b64: &str) -> Marker {
     found
 }
 
+/// The pixmap size an SVG `tree` is drawn at (at least [`SVG_SIDE`] pixels on its longer side, at
+/// most [`MARKER_SIDE`]) and the transform that scales it there; [`MarkerRefusal::SvgTooSmall`]
+/// for one too small to scale up to a pixmap (its size near 0).
+fn svg_raster(tree: &resvg::usvg::Tree) -> Result<((u32, u32), Transform), MarkerRefusal> {
+    let size = tree.size();
+    let (w, h) = (size.width(), size.height());
+    let long = w.max(h);
+    let k = long.clamp(SVG_SIDE, MARKER_SIDE as f32) / long;
+    let side = |v: f32| ((v * k).round() as u32).clamp(1, MARKER_SIDE);
+    let (pw, ph) = (side(w), side(h));
+    let (sx, sy) = (pw as f32 / w, ph as f32 / h);
+    if !(k.is_finite() && sx.is_finite() && sy.is_finite()) {
+        return Err(MarkerRefusal::SvgTooSmall);
+    }
+    Ok(((pw, ph), Transform::from_scale(sx, sy)))
+}
+
+/// A north arrow's SVG `text`, its `param(…)` values set, read and drawn within the marker caps
+/// (`svg::read`'s, [`svg::work`]'s [`MARKER_PIXELS`]) but charged to no run: each colour of one is
+/// another image, and a colour picker dragged over it would spend what every picture marker in
+/// the app shares ([`RUN_MARKER_BYTES`]). What a call costs is bounded by those caps, and
+/// [`north_svg`] keeps a few of the results on the thread.
+fn north_drawn(text: &str, colours: &SvgColours) -> Result<Pixmap, MarkerRefusal> {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let set = svg::with_params(text, colours)?;
+    let text = set.as_deref().unwrap_or(text);
+    let tree = svg::read(text, svg::CSS_STEPS, &mut 0)?;
+    let ((pw, ph), at) = svg_raster(&tree)?;
+    svg::work(&tree, (pw, ph), at, MARKER_PIXELS)?;
+    svg::draw(&tree, (pw, ph), at).ok_or(MarkerRefusal::NotAnImage)
+}
+
 /// [`marker_in`] for SVG `bytes` (`id` in the store). Its reading is charged first, by its length.
 /// Matching its style sheets is charged once read, by the steps it took ([`svg::CSS_STEPS`]), a
 /// pixel each (a step takes some 11 ns, a pixel some 19 ns) and at least [`MARKER_CHARGE`] as every
@@ -346,18 +434,7 @@ fn svg_in(store: &mut Store, id: u128, bytes: &[u8]) -> Marker {
     // refuses it for the run first, before its later checks (nested markers) run: finding its
     // own cause would take that matching.
     let found = tree.and_then(|tree| {
-        let size = tree.size();
-        let (w, h) = (size.width(), size.height());
-        let long = w.max(h);
-        let k = long.clamp(SVG_SIDE, MARKER_SIDE as f32) / long;
-        let side = |v: f32| ((v * k).round() as u32).clamp(1, MARKER_SIDE);
-        let (pw, ph) = (side(w), side(h));
-        let (sx, sy) = (pw as f32 / w, ph as f32 / h);
-        // One too small to scale up to a pixmap (its size near 0) can't be drawn.
-        if !(k.is_finite() && sx.is_finite() && sy.is_finite()) {
-            return Err(SvgTooSmall);
-        }
-        let at = Transform::from_scale(sx, sy);
+        let ((pw, ph), at) = svg_raster(&tree)?;
         let work = svg::work(&tree, (pw, ph), at, MARKER_PIXELS)?;
         // Charged once its own checks pass: one too small or with too much to draw says so.
         matching_charge?;
@@ -499,14 +576,17 @@ pub fn draw(pm: &mut Canvas, ds: &Dataset, row: usize, (x0, y0, x1, y1): (f32, f
 /// decoded on the first look, and again only after the cache let it go. The cache keeps each
 /// picture's base64 with its pixels, or with none for one that doesn't decode (so that one isn't
 /// tried again either), at most [`CACHE`] of them, the one drawn longest ago let go first. It
-/// holds at most [`CACHE_BYTES`] ([`held`]: the base64 kept counts with the pixels), or the newest
-/// picture alone where that one holds more, so a picture past the budget isn't decoded on every
-/// draw. Graphics pictures and layout pictures share it.
+/// holds at most [`CACHE_BYTES`] ([`held`]: the base64 kept counts with the pixels) less what the
+/// other threads' caches hold ([`DECODED_HELD`]), or the newest picture alone where that one holds
+/// more, so a picture past the budget isn't decoded on every draw. The budget is the process's,
+/// not each thread's, but a thread lets go only its own pictures: where the others hold it all, it
+/// keeps the one it draws. Graphics pictures and layout pictures share it.
 pub(crate) fn decoded(b64: &str) -> Option<Arc<Pixmap>> {
     decoded_within(b64, CACHE_BYTES)
 }
 
-/// [`decoded`], the cache holding at most `budget` bytes or the newest picture alone.
+/// [`decoded`], the caches of all threads holding at most `budget` bytes, or this thread's the
+/// newest picture alone.
 fn decoded_within(b64: &str, budget: usize) -> Option<Arc<Pixmap>> {
     let key = key(b64);
     DECODED.with(|cache| {
@@ -514,11 +594,15 @@ fn decoded_within(b64: &str, budget: usize) -> Option<Arc<Pixmap>> {
         let hit = cache.images.get(&key).is_some_and(|(src, _)| src.as_str() == b64);
         if !hit {
             // The pictures drawn longest ago let go (not all of them) to make room within the
-            // count, and a picture held alone past the budget before this one is decoded.
-            while cache.images.len() >= CACHE || (!cache.images.is_empty() && held(&cache) > budget) {
+            // count, and a picture held alone past what the other threads leave of the budget
+            // before this one is decoded.
+            let room = budget.saturating_sub(cache.others());
+            while cache.images.len() >= CACHE || (!cache.images.is_empty() && held(&cache) > room) {
                 let Some(old) = cache.order.pop_front() else { break };
                 cache.images.remove(&old);
             }
+            // Counted before the decoding, which takes a while, so the others see the room.
+            cache.count();
             #[cfg(test)]
             DECODES.with(|n| n.set(n.get() + 1));
             cache.images.insert(key, (b64.to_string(), decode(b64).map(Arc::new)));
@@ -531,22 +615,27 @@ fn decoded_within(b64: &str, budget: usize) -> Option<Arc<Pixmap>> {
             }
             cache.order.push_back(key);
         }
-        if !hit {
+        // A hit fits too where the threads together hold past the budget: two threads missing at
+        // once can each fit in room the other had already taken, and that excess would otherwise
+        // stay until this thread's next miss.
+        if !hit || cache.pool.load(Ordering::Relaxed) > budget {
             fit(&mut cache, key, budget);
         }
         cache.images.get(&key).and_then(|(_, img)| img.clone())
     })
 }
 
-/// Lets the pictures drawn longest ago, but `newest`, go while `cache` holds more than `budget`
-/// bytes.
+/// Lets the pictures drawn longest ago, but `newest`, go while `cache` and the other threads' caches
+/// hold more than `budget` bytes, and counts what `cache` holds then.
 fn fit(cache: &mut Cache, newest: u64, budget: usize) {
-    while held(cache) > budget {
+    let room = budget.saturating_sub(cache.others());
+    while held(cache) > room {
         let Some(i) = cache.order.iter().position(|k| *k != newest) else { break };
         if let Some(old) = cache.order.remove(i) {
             cache.images.remove(&old);
         }
     }
+    cache.count();
 }
 
 /// The bytes `cache` holds: each picture's pixels and the base64 it keeps.
@@ -560,10 +649,24 @@ pub(crate) fn decodes() -> usize {
     DECODES.with(std::cell::Cell::get)
 }
 
-/// Lets go every decoded picture this thread keeps ([`decoded`]): a picture drawn again is
-/// decoded again, once.
+/// Lets go every decoded picture this thread keeps ([`decoded`]), giving its bytes back to the
+/// budget the threads share: a picture drawn again is decoded again, once.
 pub(crate) fn forget_decoded() {
+    // The old cache is dropped, which gives back what it counted.
     DECODED.with(|cache| *cache.borrow_mut() = Cache::default());
+    NORTH_SVG.with(|kept| kept.borrow_mut().clear());
+}
+
+/// How many north arrows' drawn SVGs this thread keeps ([`north_svg`]).
+#[cfg(test)]
+pub(crate) fn north_svg_kept() -> usize {
+    NORTH_SVG.with(|kept| kept.borrow().len())
+}
+
+/// The bytes of drawn pixels this thread keeps for north arrows ([`north_svg`]).
+#[cfg(test)]
+pub(crate) fn north_svg_kept_bytes() -> usize {
+    NORTH_SVG.with(|kept| kept.borrow().iter().filter_map(|(_, _, d)| d.as_ref().ok()).map(|pm| pm.data().len()).sum())
 }
 
 /// The bytes this thread's cache of decoded pictures holds ([`held`]).
@@ -651,6 +754,91 @@ pub fn check(b64: &str) -> Result<f32, MarkerRefusal> {
         Some(kept) => marker_drawn(kept),
         None => marker(b64).map(|found| found.aspect),
     }
+}
+
+/// The most north arrows' drawn SVGs a thread keeps ([`NORTH_SVG`]): a layout has a few at most,
+/// and a frame that draws more than are kept reads each of them again, so it is the bytes below
+/// that bound what is held, as 24 arrows at the smallest size they are drawn come to under them.
+pub(crate) const NORTH_SVG_KEPT: usize = 24;
+/// The bytes of drawn pixels a thread keeps for them: a few at the largest size they are drawn.
+const NORTH_SVG_KEPT_BYTES: usize = 8 << 20;
+/// The most text an arrow's SVG may have: a north arrow is a small drawing, and what a colour
+/// picker dragged over it costs a frame is its reading, which this bounds below a marker's.
+pub const NORTH_SVG_BYTES: usize = 256 << 10;
+/// An arrow's SVG by where its text is, and its two colours.
+type NorthKey = (usize, [u8; 8]);
+/// Least recently used first; each holds its text, so the address in its key is never another text's.
+type NorthKept = Vec<(NorthKey, Arc<str>, Result<Arc<Pixmap>, MarkerRefusal>)>;
+
+thread_local! {
+    /// The answers [`north_svg`] gave on this thread, so a frame drawn again reads no XML; let go
+    /// with the decoded pictures ([`forget_decoded`]), as they are on the thread that calls it.
+    /// Each holds its text, so the address in its key is never another text's.
+    static NORTH_SVG: RefCell<NorthKept> = const { RefCell::new(Vec::new()) };
+}
+
+/// Which of an arrow's colours its SVG takes ([`north_svg_takes_colours`]): a colour reaches an SVG
+/// only through its `param(fill)` and `param(outline)`, and the colour's opacity only through
+/// `param(fill-opacity)` and `param(outline-opacity)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NorthSvgParams {
+    pub fill: bool,
+    pub fill_opacity: bool,
+    pub outline: bool,
+    pub outline_opacity: bool,
+}
+
+impl NorthSvgParams {
+    /// Every one, as an SVG that can't be read is taken to have them (it draws no differently).
+    pub const ALL: Self = Self { fill: true, fill_opacity: true, outline: true, outline_opacity: true };
+}
+
+/// What an arrow's SVG `text` takes of its colours ([`north_svg`]), read as it reads them.
+pub fn north_svg_takes_colours(text: &str) -> NorthSvgParams {
+    // Read as the drawing reads it: past a byte order mark and the spaces before the text.
+    svg::takes_colours(text.trim_start_matches('\u{feff}').trim_start())
+}
+
+/// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
+/// `param(outline)` set from `fill` and `outline`, read within the same caps ([`north_drawn`]) and
+/// kept for the next frame by where `text` is, so a frame hashes nothing: the element and its
+/// copies share the one text. It refuses with the reason the text can't be drawn, `NotAnImage` for text
+/// that isn't an SVG.
+pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba) -> Result<Arc<Pixmap>, MarkerRefusal> {
+    // Refused before it is parsed, so a refusal costs a frame nothing.
+    if text.len() > NORTH_SVG_BYTES {
+        return Err(MarkerRefusal::TooManyBytes);
+    }
+    let key: NorthKey = (
+        Arc::as_ptr(text).cast::<u8>() as usize,
+        [fill.r(), fill.g(), fill.b(), fill.a(), outline.r(), outline.g(), outline.b(), outline.a()],
+    );
+    // A hit moves to the back, so what goes first is the one drawn longest ago.
+    let hit = NORTH_SVG.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let at = kept.iter().position(|(k, ..)| *k == key)?;
+        let entry = kept.remove(at);
+        let found = entry.2.clone();
+        kept.push(entry);
+        Some(found)
+    });
+    if let Some(found) = hit {
+        return found;
+    }
+    // `param(outline-width)` is the marker default (0.8 pt of a 24 pt box): no setting of the arrow gives it yet.
+    let colours = SvgColours { fill, outline, outline_width: 0.8, size: 24.0 };
+    let found = north_drawn(text, &colours).map(Arc::new);
+    NORTH_SVG.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let bytes = |kept: &NorthKept| kept.iter().filter_map(|(.., drawn)| drawn.as_ref().ok()).map(|pm| pm.data().len()).sum::<usize>();
+        let added = found.as_ref().map_or(0, |pm| pm.data().len());
+        // The least recently drawn goes, one at a time: a ninth colour must not make every other arrow be read again.
+        while !kept.is_empty() && (kept.len() >= NORTH_SVG_KEPT || bytes(&kept) + added > NORTH_SVG_KEPT_BYTES) {
+            drop(kept.remove(0));
+        }
+        kept.push((key, text.clone(), found.clone()));
+    });
+    found
 }
 
 /// Base64 `b64`, an SVG marker's image, with its `param(…)` values set from `colours`
@@ -1157,6 +1345,7 @@ mod tests {
     #[test]
     fn decoded_pictures_are_kept_within_the_budget_or_the_newest_alone() {
         std::thread::spawn(|| {
+            isolate(new_pool());
             let size = |b64: &str| b64.len() + decode(b64).unwrap().data().len();
             let (a, b, c, big) = (png(4, 4), png(5, 5), png(6, 6), png(40, 40));
             let budget = size(&a) + size(&b) + size(&c);
@@ -1185,6 +1374,161 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Makes this thread's cache count with `pool` rather than with every thread's, so what the
+    /// tests running beside this one hold doesn't count against its budget. Before its first picture.
+    fn isolate(pool: &'static AtomicUsize) {
+        TEST_POOL.with(|own| own.set(Some(pool)));
+    }
+
+    /// A pool of its own, left for the process to end: a test's.
+    fn new_pool() -> &'static AtomicUsize {
+        Box::leak(Box::new(AtomicUsize::new(0)))
+    }
+
+    /// A thread counting in `pool` that decodes `pictures` within `budget` and keeps them until the
+    /// returned sender sends (or is dropped), once they are decoded.
+    fn holder(
+        pool: &'static AtomicUsize,
+        pictures: Vec<String>,
+        budget: usize,
+    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            isolate(pool);
+            for p in &pictures {
+                assert!(decoded_within(p, budget).is_some());
+            }
+            ready_tx.send(()).unwrap();
+            let _ = done.recv();
+        });
+        ready.recv().unwrap();
+        (thread, done_tx)
+    }
+
+    /// The threads share one budget: a thread decoding pictures beside another that holds some lets
+    /// its own oldest go to keep the two within it, and keeps the newest alone where the other holds
+    /// it all, never letting go the other's.
+    #[test]
+    fn threads_share_one_budget_of_decoded_pictures() {
+        let pool = new_pool();
+        let size = |b64: &str| b64.len() + decode(b64).unwrap().data().len();
+        let (a, b, c, d, e) = (png(4, 4), png(5, 5), png(6, 6), png(7, 7), png(8, 8));
+        let budget = size(&a) + size(&b) + size(&c) + size(&d);
+        let (other, release) = holder(pool, vec![a.clone(), b.clone()], budget);
+        let other_holds = size(&a) + size(&b);
+        assert_eq!(pool.load(Ordering::Relaxed), other_holds);
+        // What is left of the budget holds this thread's next two, not a third.
+        std::thread::spawn({
+            let (c, d, e) = (c.clone(), d.clone(), e.clone());
+            move || {
+                isolate(pool);
+                for p in [&c, &d] {
+                    assert!(decoded_within(p, budget).is_some());
+                }
+                assert_eq!(held_here(), size(&c) + size(&d), "both fit what the other leaves");
+                assert_eq!(pool.load(Ordering::Relaxed), budget);
+                let n = decodes();
+                assert!(decoded_within(&e, budget).is_some());
+                assert!(pool.load(Ordering::Relaxed) <= budget, "the threads together hold within the budget");
+                assert!(held_here() >= size(&e) && held_here() < size(&c) + size(&d) + size(&e), "its oldest went");
+                assert_eq!(pool.load(Ordering::Relaxed), other_holds + held_here());
+                assert!(decoded_within(&e, budget).is_some());
+                assert_eq!(decodes(), n + 1, "the newest is kept");
+                assert!(decoded_within(&c, budget).is_some());
+                assert_eq!(decodes(), n + 2, "the oldest was let go, so is decoded again");
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pool.load(Ordering::Relaxed), other_holds, "the other thread's pictures were never let go");
+        release.send(()).unwrap();
+        other.join().unwrap();
+        assert_eq!(pool.load(Ordering::Relaxed), 0);
+    }
+
+    /// Where the other threads hold the whole budget, a thread still keeps the picture it draws (a
+    /// page is drawn, if over the budget), and no more.
+    #[test]
+    fn a_thread_keeps_its_newest_picture_where_the_others_hold_the_budget() {
+        let pool = new_pool();
+        let size = |b64: &str| b64.len() + decode(b64).unwrap().data().len();
+        let (a, b, c) = (png(4, 4), png(5, 5), png(6, 6));
+        let budget = size(&a) + size(&b);
+        let (other, release) = holder(pool, vec![a, b], budget);
+        std::thread::spawn(move || {
+            isolate(pool);
+            let n = decodes();
+            for p in [&c, &c] {
+                assert!(decoded_within(p, budget).is_some());
+            }
+            assert_eq!((held_here(), decodes()), (size(&c), n + 1), "the newest alone, decoded once");
+            let d = png(7, 7);
+            assert!(decoded_within(&d, budget).is_some());
+            assert_eq!(held_here(), size(&d), "the next replaces it");
+        })
+        .join()
+        .unwrap();
+        release.send(()).unwrap();
+        other.join().unwrap();
+        assert_eq!(pool.load(Ordering::Relaxed), 0);
+    }
+
+    /// Where the threads together hold past the budget, as after two threads missed at once, a
+    /// hit lets this thread's oldest pictures go, keeping the one it draws.
+    #[test]
+    fn a_hit_lets_pictures_go_where_the_threads_hold_past_the_budget() {
+        let pool = new_pool();
+        std::thread::spawn(move || {
+            isolate(pool);
+            let size = |b64: &str| b64.len() + decode(b64).unwrap().data().len();
+            let (a, b) = (png(4, 4), png(5, 5));
+            let budget = size(&a) + size(&b);
+            for p in [&a, &b] {
+                assert!(decoded_within(p, budget).is_some());
+            }
+            assert_eq!(held_here(), budget, "both fit");
+            // Another thread's miss counted after this thread's: the two now hold past the budget.
+            pool.fetch_add(size(&a), Ordering::Relaxed);
+            let n = decodes();
+            assert!(decoded_within(&b, budget).is_some());
+            assert_eq!((held_here(), decodes()), (size(&b), n), "the oldest went on a hit, the newest kept");
+            assert_eq!(pool.load(Ordering::Relaxed), budget);
+            pool.fetch_sub(size(&a), Ordering::Relaxed);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pool.load(Ordering::Relaxed), 0);
+    }
+
+    /// A thread that ends gives back the bytes its cache held; one that forgets its pictures does
+    /// too. Without a pool of its own, a thread counts in the process's.
+    #[test]
+    fn a_thread_gives_back_the_bytes_it_held() {
+        let pool = new_pool();
+        let held = std::thread::spawn(move || {
+            isolate(pool);
+            let (a, b) = (png(4, 4), png(5, 5));
+            for p in [&a, &b] {
+                assert!(decoded(p).is_some());
+            }
+            assert!(held_here() > 0);
+            assert_eq!(pool.load(Ordering::Relaxed), held_here());
+            let held = held_here();
+            forget_decoded();
+            assert_eq!((held_here(), pool.load(Ordering::Relaxed)), (0, 0), "forgotten, given back");
+            assert!(decoded(&a).is_some());
+            assert_eq!(pool.load(Ordering::Relaxed), held_here(), "counted again");
+            held
+        })
+        .join()
+        .unwrap();
+        assert!(held > 0);
+        assert_eq!(pool.load(Ordering::Relaxed), 0, "the thread's end gave back its bytes");
+        let process = std::thread::spawn(|| std::ptr::eq(counting_pool(), &DECODED_HELD)).join().unwrap();
+        assert!(process, "decoded pictures count in the process's pool");
     }
 
     /// A picture drawn between each of more pictures than the cache holds is decoded once: the

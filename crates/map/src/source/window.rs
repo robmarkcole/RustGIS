@@ -136,7 +136,7 @@ pub(super) fn read_mode(
         first.1.row_order_refused = !first.0.complete || (first.1.row_order.is_none() && !first.0.features.is_empty());
         return Ok(first);
     }
-    if first.0.complete || !source.visits_chunks() {
+    if first.0.complete || !source.walks_views() {
         return Ok(first);
     }
     drop(first);
@@ -161,10 +161,11 @@ pub(super) fn narrows(source: &dyn FeatureSource, query: &Query) -> Option<Appli
 }
 
 /// What a sampled view of `source` is walked with, keeping the matches: the parsed `query` and a
-/// dataset of its fields to hold each chunk. `None` when the source can't be read a chunk at a
-/// time, the query doesn't parse, or a spatial walk cannot number every matching row in the layer.
+/// dataset of its fields to hold each chunk. `None` when the source doesn't walk a view
+/// ([`FeatureSource::walks_views`]), the query doesn't parse, or a spatial walk cannot number
+/// every matching row in the layer.
 pub(super) fn walked(source: &dyn FeatureSource, query: &Query) -> Option<(Dataset, Expr)> {
-    if !source.visits_chunks() {
+    if !source.walks_views() {
         return None;
     }
     parsed_query(source, query).filter(|_| !rustgis_data::query::reads_row_number(&query.text))
@@ -253,6 +254,44 @@ fn read_filtered(
         },
         areas,
     ))
+}
+
+/// Why the extent of the features `query` keeps can't be measured on `source`: `None` when it
+/// can, by a source that applies every term of the query as it reads (a database), or when the
+/// query doesn't parse (it shows every feature). A file isn't read whole to find them (#4301).
+/// Reads nothing.
+pub(super) fn unmeasured(source: &dyn FeatureSource, query: &Query) -> Option<&'static str> {
+    if rustgis_data::query::reads_row_number(&query.text) {
+        return Some("a query using @row_number");
+    }
+    if rustgis_data::query::reads_series_page(&query.text) {
+        return Some("a query using the map series page");
+    }
+    let (_, expr) = parsed_query(source, query)?;
+    match source.narrowed(&expr, &query.fields).map(|n| n.applied) {
+        Some(Applied::Exactly | Applied::Rechecked) => None,
+        Some(Applied::Part) => Some("the database applies only part of the query"),
+        None => Some("only a database that applies the whole query measures the features it shows"),
+    }
+}
+
+/// The extent in longitude/latitude of the features of `source` that `query` keeps, measured by
+/// the source where it applies every term of the query as it reads
+/// ([`FeatureSource::measured_extent`]; one request, which doesn't stop for Cancel), else refused
+/// ([`unmeasured`]). A query that doesn't parse shows every feature ([`super::Measured::Whole`]).
+pub(super) fn shown_extent(source: &dyn FeatureSource, query: &Query) -> Result<super::Measured> {
+    if let Some(why) = unmeasured(source, query) {
+        return Ok(super::Measured::Refused(why.into()));
+    }
+    let Some((_, expr)) = parsed_query(source, query) else { return Ok(super::Measured::Whole) };
+    // A query rechecked for a LIKE is measured by the source too: the expression only gives up on a
+    // LIKE (unknown, so the row isn't shown) where the source decides it, so the source matches
+    // every row the layer shows and perhaps a few more, and its extent holds every one shown.
+    let narrowed = source.narrowed(&expr, &query.fields).filter(|n| n.applied != Applied::Part);
+    match narrowed.and_then(|n| n.source.measured_extent()) {
+        Some(measured) => measured.map(super::Measured::Extent),
+        None => Ok(super::Measured::Refused("the database couldn't measure it".into())),
+    }
 }
 
 /// An expression parsed against source metadata still needs validation against decoded geometry.
@@ -535,6 +574,9 @@ mod tests {
         fn read(&self, req: &Request) -> Result<Batch> {
             self.0.read(req)
         }
+        fn measured_extent(&self) -> Option<Result<Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
     }
 
     impl FeatureSource for Narrowing {
@@ -547,6 +589,42 @@ mod tests {
         fn narrowed(&self, _: &Expr, _: &[Field]) -> Option<rustgis_data::source::Narrowed> {
             Some(rustgis_data::source::Narrowed { source: Box::new(Unwalked(points(|w| w == 1))), applied: self.applied })
         }
+    }
+
+    /// A source a whole read walks (a database's) but a view doesn't.
+    struct Loaded(Narrowing);
+    impl FeatureSource for Loaded {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> Result<Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+            let n = self.0.narrowed(query, fields)?;
+            Some(rustgis_data::source::Narrowed {
+                source: Box::new(Loaded(Narrowing { whole: n.source, applied: n.applied })),
+                applied: n.applied,
+            })
+        }
+        fn visits_chunks(&self) -> bool {
+            true
+        }
+        fn walks_views(&self) -> bool {
+            false
+        }
+    }
+
+    /// A sampled view of a source that applies part of the query keeps its sample when the
+    /// source doesn't walk views, though it can be walked whole.
+    #[test]
+    fn a_source_that_doesnt_walk_views_keeps_its_sample() {
+        let query = Query { text: "week = 1".into(), fields: vec![Field::new("week", FieldType::Integer)], env: Default::default() };
+        let req = Request { extent: None, limit: 50, own: None };
+        let source = Loaded(Narrowing { whole: points(|_| true), applied: Applied::Part });
+        let (batch, cache) = read_mode(&source, &req, usize::MAX, &crate::Projection::WebMercator, 0, true, None, Some(&query)).unwrap();
+        assert_eq!((batch.matched, cache.filtered, cache.narrowed), (100, false, Some(Applied::Part)));
+        assert!(source.visits_chunks() && walked(&source, &query).is_none());
     }
 
     /// A view of a source that applies the query as it reads is a sample of the matches, counted,
@@ -580,6 +658,36 @@ mod tests {
         // A row number reads the whole layer's order: never narrowed.
         let numbered = Query { text: "week = 1 AND @row_number > 0".into(), ..query.clone() };
         assert_eq!(narrows(&Narrowing { whole: points(|_| true), applied: Applied::Exactly }, &numbered), None);
+    }
+
+    /// The extent of a query's features: measured by a source that applies every term of it, and
+    /// refused, saying why, by one that applies part of it or none (a file isn't walked).
+    #[test]
+    fn the_extent_of_a_querys_features_is_measured_by_a_database_that_applies_it() {
+        use super::super::Measured;
+        let query = Query { text: "week = 1".into(), fields: vec![Field::new("week", FieldType::Integer)], env: Default::default() };
+        // Week 1 is every fourth point from the second: 0.01 to 3.97 east.
+        let matches = Measured::Extent(Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
+        for applied in [Applied::Exactly, Applied::Rechecked] {
+            assert_eq!(shown_extent(&Narrowing { whole: points(|_| true), applied }, &query).unwrap(), matches, "{applied:?}");
+        }
+        let refused = |source: &dyn FeatureSource, query: &Query| match shown_extent(source, query).unwrap() {
+            Measured::Refused(why) => why,
+            other => panic!("measured {other:?}"),
+        };
+        assert_eq!(
+            refused(&Narrowing { whole: points(|_| true), applied: Applied::Part }, &query),
+            "the database applies only part of the query"
+        );
+        assert_eq!(
+            refused(points(|_| true).as_ref(), &query),
+            "only a database that applies the whole query measures the features it shows"
+        );
+        let numbered = Query { text: "week = 1 AND @row_number > 0".into(), ..query.clone() };
+        assert_eq!(refused(points(|_| true).as_ref(), &numbered), "a query using @row_number");
+        // A query that doesn't parse shows every feature.
+        let broken = Query { text: "week =".into(), ..query.clone() };
+        assert_eq!(shown_extent(points(|_| true).as_ref(), &broken).unwrap(), Measured::Whole);
     }
 
     fn source() -> Box<dyn FeatureSource> {
@@ -739,6 +847,59 @@ mod tests {
         settle(&mut map, &extent);
         assert!(map.layers.iter().all(|l| l.is_cached(&map.projection.code())));
     }
+    /// [`Narrowing`] for a table without a key: its ids are the rows' numbers as read.
+    struct Numbered(Narrowing);
+    impl FeatureSource for Numbered {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> Result<Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+            self.0.narrowed(query, fields)
+        }
+        fn numbers_rows(&self) -> bool {
+            true
+        }
+    }
+
+    /// A new definition query on a source that numbers its rows and applies the query as it reads
+    /// gives its features other ids: the selection is let go, with a notice. One with ids of its own
+    /// keeps it.
+    #[test]
+    fn a_new_query_lets_go_of_a_selection_by_numbered_ids() {
+        let extent = Extent::new(-10.0, -10.0, 10.0, 10.0);
+        for numbered in [true, false] {
+            let narrowing = Narrowing { whole: points(|_| true), applied: Applied::Exactly };
+            let source: Box<dyn FeatureSource> = if numbered { Box::new(Numbered(narrowing)) } else { Box::new(narrowing) };
+            let mut map = crate::Map::new("numbered");
+            let id = map.add_streamed("weeks", super::super::SourceLayer::from_path("weeks.fgb", None, source));
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            let rows = &layer.dataset.features;
+            let row = (0..rows.len()).find(|&r| rows.value(r, 0) == &Value::Int(1)).unwrap();
+            layer.selection.push(row);
+            layer.definition_query = Some("week = 1".into());
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
+            assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "numbered: {numbered}");
+            // A second clearing, after the first notice was taken, is said again.
+            let rows = &layer.dataset.features;
+            if let Some(row) = (0..rows.len()).find(|&r| rows.value(r, 0) == &Value::Int(1)) {
+                layer.selection.push(row);
+            }
+            layer.definition_query = Some("week >= 1".into());
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
+            assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "again, numbered: {numbered}");
+        }
+    }
+
     fn settle(map: &mut crate::Map, extent: &Extent) {
         map.sync_sources(extent, 1000.0, false);
         for layer in map.layers.iter_mut().filter(|l| l.visible) {

@@ -227,6 +227,13 @@ pub fn database_key(address: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// Whether a window opens this saved database layer off the frame: one
+/// ([`rustgis_map::source::SourceLayer::reopens_database`]) whose database has a key to group and
+/// log in by. One without (an address read as a file's) opens in place as it is read.
+pub(crate) fn defers_database(src: &rustgis_map::source::SourceLayer) -> bool {
+    src.reopens_database() && layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))).is_some()
+}
+
 /// The kind and database address a streamed layer reads.
 pub fn layer_database(src: &rustgis_map::source::SourceLayer) -> Option<(&'static str, &str)> {
     if let Some(origin) = &src.postgis {
@@ -1181,6 +1188,9 @@ pub struct DatabaseLogins {
     /// as set by a login or the project's resolution: what is set again when the driver's
     /// passwords were cleared around reading a project's text.
     activations: BTreeMap<String, String>,
+    /// How many times a password was put in use for each database address (driver key)
+    /// ([`DatabaseLogins::activation`]).
+    activated: BTreeMap<String, u64>,
     requests: Vec<LoginRequest>,
 }
 
@@ -1395,6 +1405,14 @@ impl DatabaseLogins {
     /// Notes that `id`'s password is the one in use for a database address.
     pub fn note_activation(&mut self, key: &str, id: &str) {
         self.activations.insert(key.to_string(), id.to_string());
+        *self.activated.entry(key.to_string()).or_default() += 1;
+    }
+
+    /// Which putting in use of a password for a database address (driver key) is the latest: a
+    /// refusal of an earlier one doesn't reject the password given since.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn activation(&self, key: &str) -> u64 {
+        self.activated.get(key).copied().unwrap_or(0)
     }
 
     /// Notes that no connection's password is in use for a database address.

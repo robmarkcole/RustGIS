@@ -623,6 +623,18 @@ pub trait FeatureSource: Send + Sync {
     fn narrowed(&self, _query: &crate::query::Expr, _fields: &[Field]) -> Option<Narrowed> {
         None
     }
+    /// The extent in longitude/latitude of every feature this source reads, measured by the
+    /// source itself in one request (a database, over the rows it keeps): for a source
+    /// [`FeatureSource::narrowed`] to a definition query, the extent of its matches. Empty when
+    /// none is located. `None` where the source doesn't measure it so.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        None
+    }
+    /// Whether its ids are the rows' numbers as a read gives them (a table without a key), so a
+    /// read of other rows, as under another definition query, can give a feature another's id.
+    fn numbers_rows(&self) -> bool {
+        false
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -634,6 +646,13 @@ pub trait FeatureSource: Send + Sync {
     /// leaves drawing alone.
     fn visits_chunks(&self) -> bool {
         self.streams_chunks()
+    }
+    /// Whether a view the source reads only a sample of, under a definition query the source
+    /// doesn't apply whole, is walked ([`FeatureSource::visit_chunks`]) for the matches. A view's
+    /// read has no Cancel, so a source whose walk would go on after the view moved on (a
+    /// database) draws its sample instead.
+    fn walks_views(&self) -> bool {
+        self.visits_chunks()
     }
     /// Whether a read by area ([`FeatureSource::visit_chunks`] with an extent) gives every
     /// feature of a whole read whose shape meets the area: false where some can't be placed by
@@ -663,7 +682,9 @@ pub trait FeatureSource: Send + Sync {
     /// extent) besides. Callback errors stop traversal. Success returns an empty, complete
     /// summary batch. Its `matched` is the provider's count of matches: the features visited for
     /// GeoPackage, FlatGeobuf and GeoParquet, the records the index matched for Shapefile (which
-    /// may include rows skipped or deleted).
+    /// may include rows skipped or deleted). The callback must not read a source of the same
+    /// database server: a MySQL, PostGIS or SQL Server walk can hold that connection's only
+    /// client until it ends, so such a read would wait for it for good.
     fn visit_chunks(&self, _extent: Option<Extent>, _bytes: usize, _visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         Err(DataError::Unsupported("a source that can't be read a chunk at a time".into()))
     }

@@ -485,3 +485,147 @@ fn a_nested_blocks_labels_take_the_halo_and_its_markers_none() {
         assert!(!inked(before) || before == after, "{before:?} became {after:?}");
     }
 }
+
+/// A see-through block of nested sizes whose picture can't be allocated draws none of its markers
+/// and says so once for the layer with `DroppedLegendSwatch` (#4127); when allocation succeeds, or the
+/// layer has no opacity, it says nothing.
+#[test]
+fn a_see_through_nested_block_without_memory_says_so_once() {
+    use rustgis_data::loss::LossCode;
+    let run = |transparency: f32, record: bool, fail: bool| {
+        let mut map = circles(10.0, 40.0, 1.0);
+        map.layers[0].transparency = transparency;
+        let _ = crate::approximations::take();
+        let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+        if record {
+            let mut c = Canvas::recording(200, 200).unwrap();
+            legend_missing(&mut c, r, &map, (("", ""), 1, LegendFit::Manual), None, options(LegendSizes::Nested), INK, 1.0);
+            let (_, _, items) = c.into_drawing().unwrap().finish();
+            crate::vector::replay(&items, &mut pm, Transform::identity());
+        } else {
+            crate::canvas::with_canvas(&mut pm, |c| {
+                legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, options(LegendSizes::Nested), INK, 1.0);
+            });
+        }
+        drop(_cap);
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+        let has_red = pm.pixels().iter().any(|p| p.red() > p.green().saturating_add(40));
+        (has_red, said)
+    };
+    let want =
+        [(Some(LossCode::DroppedLegendSwatch), "Towns: its legend swatch isn't drawn, as there isn't memory for its picture".to_string())];
+    for record in [false, true] {
+        let (has_red, said) = run(50.0, record, true);
+        assert!(!has_red, "no markers when allocation fails, recorded {record}");
+        assert_eq!(said, want, "recorded {record}");
+
+        let (has_red, said) = run(50.0, record, false);
+        assert!(has_red, "markers drawn when allocation succeeds, recorded {record}");
+        assert!(said.is_empty(), "no notice when allocation succeeds, recorded {record}: {said:?}");
+
+        let (has_red, said) = run(100.0, record, true);
+        assert!(!has_red, "transparent layer draws no markers, recorded {record}");
+        assert!(said.is_empty(), "transparent layer says nothing, recorded {record}: {said:?}");
+    }
+}
+
+/// An opaque block of nested sizes with markers too large for their boxes (which `point_swatch`
+/// composites one by one) says so once for the layer with `DroppedLegendSwatch` when allocation fails,
+/// not once per size, and says nothing when allocation succeeds (#4127).
+#[test]
+fn an_oversized_nested_block_without_memory_says_so_once() {
+    use rustgis_data::loss::LossCode;
+    let map = circles(40.0, 60.0, 1.0);
+    let l = &map.layers[0];
+    // Synthetic block whose markers (40–60 pt) exceed their 20 pt boxes, forcing `point_swatch`
+    // to composite every size in the block.
+    let entries = l.renderer.legend();
+    assert!(entries.len() >= 2);
+    let block: Vec<(LegendEntry, Ink)> = entries.into_iter().map(|en| (en, Ink { up: 10.0, down: 10.0, side: 20.0 })).collect();
+    let none = Rgba::new(0, 0, 0, 0);
+    let run = |fail: bool| {
+        let mut pm = Pixmap::new(120, 120).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        let _ = crate::approximations::take();
+        let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+        crate::canvas::with_canvas(&mut pm, |c| {
+            draw(
+                c,
+                (10.0, 10.0, 40.0, 0.0),
+                (l, &block),
+                (1.0, 1e6),
+                (1.0, (super::super::Pass::Ink, Default::default(), 1.0)),
+                (80.0, none, none, Default::default(), Default::default()),
+            );
+        });
+        drop(_cap);
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+        let has_red = pm.pixels().iter().any(|p| p.red() > p.green().saturating_add(40));
+        (has_red, said)
+    };
+    let want =
+        [(Some(LossCode::DroppedLegendSwatch), "Towns: its legend swatch isn't drawn, as there isn't memory for its picture".to_string())];
+    let (has_red, said) = run(true);
+    assert!(!has_red, "no markers when allocation fails");
+    assert_eq!(said, want);
+
+    let (has_red, said) = run(false);
+    assert!(has_red, "markers drawn when allocation succeeds");
+    assert!(said.is_empty(), "no notice when allocation succeeds: {said:?}");
+}
+
+/// A see-through nested block whose markers all have transparent fill and outline needs no marker
+/// picture, reports no `DroppedLegendSwatch` when allocation fails, and still draws its leaders and
+/// labels (#4127).
+#[test]
+fn a_nested_block_with_transparent_markers_says_nothing_and_draws_leaders_and_labels() {
+    let mut map = circles(10.0, 40.0, 1.0);
+    let clear = Rgba::new(0, 0, 0, 0);
+    let Renderer::Proportional { base, .. } = &mut map.layers[0].renderer else { panic!() };
+    (base.fill, base.stroke) = (clear, clear);
+    map.layers[0].transparency = 50.0;
+
+    let run = |record: bool, fail: bool| {
+        let _ = crate::approximations::take();
+        let _cap = fail.then(|| crate::canvas::SubLimit::set(0));
+        let mut pm = Pixmap::new(200, 200).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        let r = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap();
+        let (strokes, glyphs) = if record {
+            let mut c = Canvas::recording(200, 200).unwrap();
+            legend_missing(&mut c, r, &map, (("", ""), 1, LegendFit::Manual), None, options(LegendSizes::Nested), INK, 1.0);
+            let (_, _, items) = c.into_drawing().unwrap().finish();
+            crate::vector::replay(&items, &mut pm, Transform::identity());
+            let strokes = items.iter().filter(|i| matches!(i, crate::vector::Item::Stroke { .. })).count();
+            let glyphs = items.iter().filter(|i| matches!(i, crate::vector::Item::Glyphs(_))).count();
+            (strokes, glyphs)
+        } else {
+            crate::canvas::with_canvas(&mut pm, |c| {
+                legend_missing(c, r, &map, (("", ""), 1, LegendFit::Manual), None, options(LegendSizes::Nested), INK, 1.0);
+            });
+            (0, 0)
+        };
+        drop(_cap);
+        let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+        (pm, strokes, glyphs, said)
+    };
+
+    for record in [false, true] {
+        let (pm_fail, strokes_fail, glyphs_fail, said_fail) = run(record, true);
+        let (pm_ok, strokes_ok, glyphs_ok, said_ok) = run(record, false);
+        assert!(said_fail.is_empty(), "no notice when allocation fails, recorded {record}: {said_fail:?}");
+        assert!(said_ok.is_empty(), "no notice when allocation succeeds, recorded {record}: {said_ok:?}");
+        assert!(pm_fail.data() == pm_ok.data(), "drawn output matches with and without allocation cap, recorded {record}");
+        assert!(
+            pm_fail.pixels().iter().any(|p| p.red() < 200 || p.green() < 200 || p.blue() < 200),
+            "leaders and labels still draw, recorded {record}"
+        );
+        if record {
+            assert!(strokes_fail >= 3 && strokes_fail == strokes_ok, "leaders drawn: {strokes_fail} vs {strokes_ok}");
+            assert!(glyphs_fail >= 3 && glyphs_fail == glyphs_ok, "labels drawn: {glyphs_fail} vs {glyphs_ok}");
+        }
+    }
+}

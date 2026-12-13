@@ -23,6 +23,8 @@ mod logins;
 mod token;
 #[cfg(not(target_arch = "wasm32"))]
 use logins::request_password;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use logins::{OpeningDatabase, came_back, given_back, notice_landed};
 pub(crate) use logins::{clear_active, resolve_keys, resolve_project, restore_active};
 #[path = "connection_use.rs"]
 mod connection_use;
@@ -165,13 +167,26 @@ pub(crate) fn waiting(s: &Session) -> Vec<(Connection, usize)> {
 
 /// Says, once per connection, which layers wait for its login (a project just opened).
 pub(crate) fn note_waiting(s: &mut Session) {
-    for (c, n) in waiting(s) {
+    note_waiting_for(s, None);
+}
+
+/// [`note_waiting`] for the database `only` names (its layers opened off the frame have landed),
+/// or for all.
+fn note_waiting_for(s: &mut Session, only: Option<&(&'static str, String)>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let named =
+        |database: &str| only.is_none_or(|key| crate::connections::database_key(&crate::sources::redact(database)).as_ref() == Some(key));
+    #[cfg(target_arch = "wasm32")]
+    let named = |_: &str| only.is_none();
+    for (c, n) in waiting(s).into_iter().filter(|(c, _)| named(&c.address)) {
         s.notify(format!("{n} layer(s) read the database of the connection '{}' and need its password: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In…", c.name), false);
     }
     let mut ambiguous = BTreeMap::<Vec<String>, usize>::new();
     for l in s.project.maps.iter().flat_map(|m| &m.layers) {
         let Some(src) = l.source.as_ref().filter(|src| src.login) else { continue };
-        let Some((kind, database)) = crate::connections::layer_database(src) else { continue };
+        let Some((kind, database)) = crate::connections::layer_database(src).filter(|(_, database)| named(database)) else {
+            continue;
+        };
         let candidates = s.connections.matching_database(kind, database);
         if candidates.len() > 1 {
             let labels = candidates.iter().map(|c| format!("{} ({})", c.name, c.id)).collect();
@@ -653,8 +668,11 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
     let mut first_error = None;
     for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         let Some(src) = layer.source.as_mut().filter(|src| match mode {
-            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open(),
-            ReopenMode::Login { all_unopened } => src.login || src.reconnect_required() || all_unopened && !src.is_open(),
+            // One still opening off the frame isn't counted: it says how it opened as it lands.
+            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open() && !src.is_pending(),
+            ReopenMode::Login { all_unopened } => {
+                !src.is_pending() && (src.login || src.reconnect_required() || all_unopened && !src.is_open())
+            }
         }) else {
             continue;
         };
@@ -683,6 +701,23 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
             }
         }
     }
+    reopened(s, c, saved, session, &key, result, first_error)
+}
+
+/// Says how a connection's layers reopened and asks again for a password the server refused:
+/// after [`reopen`], or once the layers a window opened off the frame have all landed
+/// ([`logins::notice_landed`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn reopened(
+    s: &mut Session,
+    c: &Connection,
+    saved: bool,
+    session: bool,
+    key: &(&'static str, String),
+    result: Reopened,
+    first_error: Option<String>,
+) -> Reopened {
+    let key = key.clone();
     if result.refused {
         use crate::connections::{LoginReason, LoginRequest};
         if saved {

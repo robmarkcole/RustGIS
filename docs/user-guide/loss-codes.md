@@ -245,6 +245,17 @@ shadow or an outer glow, when:
 it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded
 layer. In a legend, a taller legend patch or a smaller shadow offset may show it.
 
+### `dropped.legend-swatch` { #dropped.legend-swatch }
+
+A layer's legend swatch was left out because there wasn't memory for its picture.
+
+**Where you see it:** exporting or drawing a layout, report or presentation whose legend draws a
+composited swatch for a layer (a see-through, stacked, reference-scaled or overhanging line or
+polygon swatch, a see-through or oversized point swatch, or a see-through block of nested sizes),
+when there isn't memory for the swatch's own picture.
+
+**What to do:** Export a smaller page or at a lower dpi, or make the legend or its patch smaller, which may leave memory for it.
+
 ### `dropped.off-page` { #dropped.off-page }
 
 Part of a layout element lies past the page's edge, so the export cut it there, or the whole element
@@ -305,6 +316,23 @@ loss and isn't counted, nor is an extension's curve that repeats the one its cha
 
 **What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
 
+### `dropped.class-style` { #dropped.class-style }
+
+Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band), another colour ramp replaced the colours, or another Symbology type or a band combination replaced Classify.
+
+**Where you see it:** applying `raster.symbology` of type `classify` again, from a script or the
+Symbology pane, when the new classes don't match the old ones, or with another colour ramp, which
+replaces the colours set by hand; choosing another colour scheme (`layer.ramp`) does the same, and so
+does a mask (`raster.mask`) that changes the breaks a method works out. Another type of
+`raster.symbology` (Stretch, Unique Values…) or a band combination (`raster.bands`) replaces
+Classify with its labels and colours. Breaks typed by hand (`manual`) keep the labels and colours
+while there are as many classes, any method keeps them on the same breaks, and the same colour
+scheme keeps the colours. Importing a QGIS style onto the layer (`style.importQgis`) or pasting
+another layer's symbology (`layer.pasteSymbology`) replaces its whole style, these included,
+without this code.
+
+**What to do:** Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).
+
 ### `dropped.shapefile-companion` { #dropped.shapefile-companion }
 
 A Shapefile had several spellings of a companion file and was read with just one of them.
@@ -339,6 +367,14 @@ Symbol layers of an imported style past the most a layer holds were left out: a 
 
 **What to do:** Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it; for outlines, keep one per fill symbol, or draw the others as a line layer of the polygons' outlines.
 
+### `dropped.style-effect` { #dropped.style-effect }
+
+Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).
+
+**Where you see it:** importing a QGIS project or style with draw effects (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.
+
 ### `dropped.preset-setting` { #dropped.preset-setting }
 
 A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.
@@ -360,6 +396,46 @@ layer as it treats the other layer of that name.
 
 **What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
 hidden classes on the legend again.
+
+### `dropped.label-move` { #dropped.label-move }
+
+A layer's saved label moves were dropped because the label class they belong to isn't in the labels
+put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the
+placement puts them.
+
+**Where you see it:** applying a saved style (`style.apply`) or pasting symbology
+(`layer.pasteSymbology`) onto a layer whose label classes hold moved labels, when the labels put on
+it have no class of the same name. The moves of the labels' own class (Default in Default) are kept.
+
+**What to do:** Move the labels again, or put on labels that have a class of the same name as the one
+the moves belong to.
+
+### `dropped.hidden-fill` { #dropped.hidden-fill }
+
+Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.
+
+**Where you see it:** on a layer under No Fill, pasting a layer's symbology (`layer.pasteSymbology`), applying a style (`style.apply`, or a QGIS style), changing its symbology, colour scheme or subtypes, or editing its fills or strokes.
+
+**What to do:** Undo the change, then Restore Fill on the layer before making it again.
+
+### `dropped.picture` { #dropped.picture }
+
+A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.
+
+**Where you see it:** the layout view, and every export of a layout or a report, name the pictures
+drawn as a grey box, with their layout's name in a report and their file's name when they keep one.
+
+**What to do:** Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane, and on the command line; in the browser, give it an image), or give it an image that is not damaged or too large.
+
+### `dropped.north-svg` { #dropped.north-svg }
+
+A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.
+
+**Where you see it:** the layout view, and every export of a layout or a report, name the north
+arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it is given, so this
+is a saved layout that holds one: a file written by another version, or edited by hand.
+
+**What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.
 
 ## Changed
 
@@ -449,6 +525,30 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 **What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
 
+### `changed.frame-shape` { #changed.frame-shape }
+
+A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
+
+**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame and the reason.
+
+**What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.
+
+### `approximated.frame-shape` { #approximated.frame-shape }
+
+A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.
+
+**Where you see it:** adding a map frame shaped by a layer's polygons, or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame, the layer and what was left out.
+
+**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.
+
+### `changed.grid-type-step` { #changed.grid-type-step }
+
+A map frame's grid changed type, between a graticule and a measured grid, so the step it had, and its step across, were cleared, as degrees and map units don't carry over: the grid picks its own step.
+
+**Where you see it:** changing a map frame's grid **Type** in the Format pane, or its `type` with `layout.update` or `layout.addElement`, when the grid had an **Interval** (`step`) or an **Interval across** (`stepY`) of its own.
+
+**What to do:** Give the grid a step for its new type (`step`, and `stepY` for a step across of its own), with the type or after it.
+
 ### `changed.overlay-grid` { #changed.overlay-grid }
 
 Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.
@@ -535,6 +635,22 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 
 **What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines.
 
+### `approximated.style-effect` { #approximated.style-effect }
+
+Draw effects of an imported style were drawn otherwise than QGIS draws them: a symbol layer's shadow or glow under the whole layer, different ones in a layer's symbols as the first, one drawn over its symbols under them, one drawn without its symbols (no Source effect) with them, a ramp-coloured glow in its first colour, a blending mode other than normal (a shadow's default multiply too) as RustGIS blends, an offset, spread, blur or opacity past what RustGIS draws at its nearest, one in map units at a fixed scale or in a unit RustGIS doesn't know as millimetres, or a setting that doesn't read at QGIS's default.
+
+**Where you see it:** importing a QGIS project or style with draw effects (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Check the layer's Shadow and Glow in RustGIS (its Effects) and adjust them where the drawing matters.
+
+### `approximated.terrain-tiles` { #approximated.terrain-tiles }
+
+A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
+
+**Where you see it:** a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `"tiles"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted. The notice gives how many tiles.
+
+**What to do:** Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again.
+
 ### `approximated.nodata-gap` { #approximated.nodata-gap }
 
 A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.
@@ -559,6 +675,22 @@ A line of sight read the ground at points more than a cell apart, because it rea
 
 **What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
 
+### `approximated.line-overlap` { #approximated.line-overlap }
+
+Dissolve kept two slanted line segments apart that may overlap, because their coordinates are too large, too small or too close together to test exactly whether they lie on one line, so any length they share stays in the result twice.
+
+**Where you see it:** Dissolve (`dissolve`) on a line layer whose coordinates are extreme, such as values past 1e100. Ordinary projected and geographic coordinates never reach it. The notice gives how many pairs were kept apart.
+
+**What to do:** Project the layer to a coordinate system whose coordinates are of ordinary size (between 1e-100 and 1e100, and not closer together than 1e-100) before dissolving.
+
+### `approximated.cell-scale` { #approximated.cell-scale }
+
+A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.
+
+**Where you see it:** slope, percent slope or hillshade (`raster.function`, `raster.functionChain`, the Function Editor) on an elevation model in Web Mercator (EPSG:3857) or another Mercator system (World Mercator EPSG:3395, ESRI:54004), whose cells are shorter on the ground by about the cosine of the latitude (or longer, in a custom definition with a `+lat_ts` farther from the equator than the model, or a `+k_0` below the cosine of the model's latitude). One notice lists each raster and function with that factor at the raster's centre latitude, and how many steps it covers. Aspect isn't affected, and a geographic or other projected model gets no notice.
+
+**What to do:** Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it.
+
 ### `approximated.staging-scale` { #approximated.staging-scale }
 
 A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.
@@ -580,6 +712,32 @@ A web style draws part of a layer's symbology differently from the map, such as 
 PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.
 
 **What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
+
+### `approximated.north-svg` { #approximated.north-svg }
+
+A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.
+
+**Where you see it:** a PDF or SVG export of a layout that has a north
+arrow drawn from its own SVG (`svg` on a north arrow), and a PNG export, or the layout view, whose
+page makes that arrow bigger than its picture. A PNG that draws it smaller says nothing, and the
+built-in arrow is vectors, so it never says it.
+
+**What to do:** Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.
+
+### `approximated.text-hatch` { #approximated.text-hatch }
+
+Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.
+
+**Where you see it:** a PNG or PDF export, or the layout view, of a layout text whose fill is a
+hatch (`"fill": {"hatch": ...}`), when one line of it is so long and large, at so close a spacing,
+that its lines would pass 50 000; for example eighty 100-point capitals hatched upright 0.1 points
+apart. One notice is given for each drawing or export, however many texts it fills. The letters
+are filled in the text's colour, so they don't vanish. A layout's SVG export fills the text with a
+pattern of lines, drawn at any spacing, so it never says it. A PDF's hatched texts count toward the
+size of the page's drawing, so a page too large to write as vectors is drawn as a picture, as other
+such pages are.
+
+**What to do:** Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.
 
 ## Assumed
 
@@ -634,3 +792,11 @@ A layer's definition query could not be read, so RustGIS ignored it and read the
 **Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points and the AlphaEarth similarity's reference layer, when a layer's saved query names a field it no longer has or does not parse.
 
 **What to do:** Fix or clear the layer's definition query (Data › Definition Query).
+
+### `assumed.time-zone` { #assumed.time-zone }
+
+The computer's time zone could not be read, so `{date}` and `{time}` printed the time in UTC.
+
+**Where you see it:** a layout's texts and a map's graphics texts that hold `{date}` or `{time}`, when a layout or map is exported (PNG, PDF or SVG) or its page drawn: on Windows when the system can't give the time zone's rules, and on Linux when `TZ` names a zone the system doesn't have and none is set up (`/etc/localtime`), as in a bare container.
+
+**What to do:** Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again.

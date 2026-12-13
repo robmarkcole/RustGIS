@@ -250,7 +250,7 @@ fn command_dialog_fields_are_checked() {
     assert!(parsed.commands[1].form.is_empty());
     m["commands"][0]["form"][1]["kind"] = json!("file");
     let e = Manifest::parse(&m.to_string()).unwrap_err();
-    assert!(e.contains("unknown parameter kind 'file'"), "{e}");
+    assert!(e.contains("'samples' is a file a command dialog can't read"), "{e}");
     m["commands"][0]["form"][1] = json!({"name": "image", "label": "Again", "kind": "text"});
     let e = Manifest::parse(&m.to_string()).unwrap_err();
     assert!(e.contains("parameter 'image' is invalid or repeated"), "{e}");
@@ -1654,6 +1654,11 @@ fn path_mode_file_parameters_hand_process_tools_the_path_unread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The file `" new.gpkg "` names. Windows drops the spaces that end a path's last part
+/// (`GetFullPathNameW`, which `std::path::absolute` calls), so the file written there is
+/// `" new.gpkg"`, and the full path handed to the program says so; elsewhere both spaces stay.
+const SPACED_AS_WRITTEN: &str = if cfg!(windows) { " new.gpkg" } else { " new.gpkg " };
+
 #[test]
 fn folder_and_save_parameters_hand_process_tools_a_path() {
     let params = |m: &mut Value, folder: Value, save: Value| m["tools"][2]["params"] = json!([folder, save]);
@@ -1696,13 +1701,116 @@ fn folder_and_save_parameters_hand_process_tools_a_path() {
     let here = std::env::current_dir().unwrap();
     assert_eq!(r["params"]["models"], text(&here.join("src")));
     assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    // A path is taken as given (spaces may start or end a file's name, and the checks on files
+    // to write saw it so), and a path of only spaces names nothing, as a command's.
+    let r = run(Value::Null, json!(" new.gpkg ")).unwrap();
+    assert_eq!(r["params"]["out"], text(&here.join(SPACED_AS_WRITTEN)));
+    let r = run(json!(""), json!(" \t ")).unwrap();
+    assert!(r["params"].get("models").is_none() && r["params"].get("out").is_none(), "{r}");
     // A folder that isn't one: missing, a file, not text.
-    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7)] {
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7), json!("a\0b")] {
         assert!(run(models.clone(), Value::Null).unwrap_err().starts_with("Models: "), "{models}");
     }
     // A destination that can't be written: a folder, a missing folder, a trailing separator.
-    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7)] {
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7), json!("a\0b")] {
         assert!(run(Value::Null, out.clone()).unwrap_err().starts_with("Out: "), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process plugin's command dialog takes a folder and a file to write, as a tool does (#3382);
+/// a file it would read isn't one, for a command asks for those with host calls.
+#[test]
+fn command_dialogs_take_folder_and_save_fields() {
+    let folder = json!({"name": "models", "label": "Models", "kind": "folder", "required": true});
+    let save = json!({"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"});
+    let form = |m: &mut Value, fields: Vec<Value>| m["commands"][0]["form"] = json!(fields);
+    let mut m: Value = serde_json::from_str(&testing::process_manifest("save-form", &["files"], &["prog".into()])).unwrap();
+    form(&mut m, vec![folder.clone(), save.clone()]);
+    let parsed = Manifest::parse(&m.to_string()).unwrap();
+    assert_eq!(parsed.commands[0].form.len(), 2);
+    // Only a process plugin with `files` declares them.
+    let mut wasm: Value = serde_json::from_str(&testing::manifest("save-form", &["files"])).unwrap();
+    for (one, said) in [(&folder, "is a folder, which only"), (&save, "mode 'save'")] {
+        form(&mut wasm, vec![one.clone()]);
+        assert!(Manifest::parse(&wasm.to_string()).unwrap_err().contains(said), "{one}");
+    }
+    let mut bad = m.clone();
+    bad["permissions"] = json!([]);
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("'files' permission"));
+    // A save default is a file name, not a place.
+    let mut bad = m.clone();
+    bad["commands"][0]["form"][1]["default"] = json!("out/result.gpkg");
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("file name"));
+    // A file the dialog would read, whatever its mode, is for host calls.
+    for mode in [json!("contents"), json!("path")] {
+        let mut bad = m.clone();
+        bad["commands"][0]["form"][1] = json!({"name": "src", "label": "Source", "kind": "file", "mode": mode});
+        let e = Manifest::parse(&bad.to_string()).unwrap_err();
+        assert!(e.contains("'src' is a file a command dialog can't read"), "{e}");
+    }
+    // Tools are as they were.
+    assert!(Manifest::parse(&m.to_string()).is_ok());
+}
+
+/// A command's folder and save fields come to the program as full paths, checked as a tool's are.
+#[test]
+fn command_paths_are_full_and_checked() {
+    let field = |name: &str, kind: &str, mode: Value| {
+        serde_json::from_value::<crate::manifest::ParamDecl>(json!({"name": name, "label": name, "kind": kind, "mode": mode})).unwrap()
+    };
+    let form =
+        [field("models", "folder", json!("contents")), field("out", "file", json!("save")), field("note", "text", json!("contents"))];
+    let dir = std::env::temp_dir().join(format!("rustgis-test-command-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let there = dir.join("there.gpkg");
+    std::fs::write(&there, b"x").unwrap();
+    let text = |p: &std::path::Path| p.display().to_string();
+    let m = Manifest::parse(&testing::process_manifest("command-paths", &["files"], &["prog".into()])).unwrap();
+    let run = |params: Value| crate::tools::command_paths(&m, &form, &params);
+    // A new file and an existing one pass as full paths, other fields as they were, nothing made.
+    let new = dir.join("new.gpkg");
+    for out in [&new, &there] {
+        let r = run(json!({"models": text(&dir), "out": text(out), "note": "a/b"})).unwrap();
+        assert_eq!(r, json!({"models": text(&dir), "out": text(out), "note": "a/b"}));
+    }
+    assert!(!new.exists());
+    let here = std::env::current_dir().unwrap();
+    let r = run(json!({"models": "src", "out": "new.gpkg"})).unwrap();
+    assert_eq!((r["models"].clone(), r["out"].clone()), (json!(text(&here.join("src"))), json!(text(&here.join("new.gpkg")))));
+    // Left out or null: as it was, so a command without them still runs.
+    for params in [json!({}), json!({"models": null}), json!(null), json!([1])] {
+        assert_eq!(run(params.clone()).unwrap(), params);
+    }
+    // Empty or only spaces names nothing: taken out, as the dialog sends it.
+    assert_eq!(run(json!({"models": "", "out": " \t ", "note": " "})).unwrap(), json!({"note": " "}));
+    // Any other path is taken as given: spaces may start or end a file's name.
+    let r = run(json!({"out": " new.gpkg "})).unwrap();
+    assert_eq!(r, json!({"out": text(&here.join(SPACED_AS_WRITTEN))}));
+    // A folder named with a space after it is another, missing folder, except on Windows, where
+    // the space is dropped (as for `SPACED_AS_WRITTEN`) and the path names the folder itself.
+    let spaced = run(json!({"models": format!("{} ", text(&dir))}));
+    if cfg!(windows) {
+        assert_eq!(spaced.unwrap(), json!({"models": text(&dir)}));
+    } else {
+        assert!(spaced.unwrap_err().starts_with("models: "));
+    }
+    // A link to a file that isn't there would write it under another name: refused.
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.gpkg");
+        std::os::unix::fs::symlink(dir.join("absent.gpkg"), &link).unwrap();
+        let e = run(json!({"out": text(&link)})).unwrap_err();
+        assert!(e.starts_with("out: ") && e.contains("a link to a file that isn't there"), "{e}");
+        assert!(!dir.join("absent.gpkg").exists());
+    }
+    // A folder that isn't one: missing, a file, not text.
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7), json!([])] {
+        assert!(run(json!({"models": models})).unwrap_err().starts_with("models: "), "{models}");
+    }
+    // A destination that can't be written: a folder, a missing folder, a trailing separator, not text, a NUL.
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7), json!("a\0b")] {
+        assert!(run(json!({"out": out})).unwrap_err().starts_with("out: "), "{out}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

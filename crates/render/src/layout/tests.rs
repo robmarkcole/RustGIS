@@ -3,6 +3,7 @@ use super::*;
 mod colorbar_labels;
 mod element_rotation;
 mod extent_fill;
+mod frame_shape_layer;
 mod grid_fine_step;
 mod grid_halo;
 mod grid_labels_outside;
@@ -22,6 +23,8 @@ mod multi_grid;
 mod scale_bar_labels;
 mod statistic_passes;
 mod text_halo;
+mod text_hatch;
+mod text_outline;
 
 thread_local! {
     /// How often [`LegendRow::symbol_side`] measured a row on this thread, and
@@ -1551,6 +1554,8 @@ fn each_element_is_a_layer_with_its_id() {
     let mut layout = Layout::new("Layers", 120.0, 90.0);
     let text = |t: &str| ElementKind::text(t, 12.0, Rgba::rgb(0, 0, 0), false);
     let (a, b) = (layout.add("Texto", (10.0, 10.0, 60.0, 10.0), text("Um")), layout.add("Texto", (10.0, 30.0, 60.0, 10.0), text("Dois")));
+    // Named alike, as an older project has them.
+    layout.elements[1].name = "Texto".into();
     let layers = |layout: &Layout| {
         let (drawing, _) = render_drawing(layout, &mut [], 96.0, &PageInfo::default()).unwrap();
         let (_, _, items) = drawing.finish();
@@ -1693,6 +1698,27 @@ fn the_tokens_offered_are_the_ones_expanded() {
         assert!(!expand(token, &layout, &info, None).contains('{'), "{token}");
     }
     assert_eq!(expand("{page} of {pages}, {pageName} · {layout}", &layout, &info, None), "2 of 5, North · Atlas");
+}
+
+/// A layout prints the date and time on the computer's clock, in its time zone, year first or day
+/// first (#4214).
+#[test]
+fn a_layout_prints_the_computers_date_and_time() {
+    use rustgis_map::graphics::{civil, day_first_date, local_now};
+    let mut layout = Layout::new("Atlas", 100.0, 100.0);
+    let info = PageInfo { page: 1, pages: 1, page_name: String::new() };
+    // The clock read on either side, so a minute that turns over meanwhile still matches.
+    let year_first = || {
+        let (date, time) = civil(local_now());
+        format!("{date} {time}")
+    };
+    let before = year_first();
+    let got = expand("{date} {time}", &layout, &info, None);
+    assert!(got == before || got == year_first(), "{got}, the clock {before}");
+    layout.day_first_date = true;
+    let before = day_first_date(local_now());
+    let got = expand("{date}", &layout, &info, None);
+    assert!(got == before || got == day_first_date(local_now()), "{got}, the clock {before}");
 }
 
 /// A WMS or WMTS layer's legend is its service's picture under its name, as the Layers pane
@@ -4183,6 +4209,35 @@ fn a_layout_dash_drawn_solid_is_said() {
     assert!(solid[0].contains(": 1 dashed line(s)"), "{solid:?}");
     let (_, said) = crate::shadows_said(|| render(&shape_page(rect(&[6.0, 6.0])), &mut [], 96.0, &PageInfo::default()).unwrap());
     assert!(dashes(&said).is_empty(), "{said:?}");
+}
+
+/// A shadowed rectangle or ellipse strokes its outline twice, for its shadow and for itself: a
+/// dash pattern drawn solid in both is still one line in the notice, and two shapes are two
+/// (#3458).
+#[test]
+fn a_shadowed_shapes_dash_drawn_solid_is_one_line() {
+    let dash = rustgis_map::symbology::Dash::new(&[0.1, 0.1]);
+    let (fill, outline) = (Rgba::new(0, 0, 0, 0), Rgba::rgb(0, 0, 0));
+    let rect = ElementKind::Rectangle { fill, outline, width: 2.0, radius: 0.0, dash };
+    let oval = ElementKind::Ellipse { fill, outline, width: 2.0, dash };
+    let solid = |page: &Layout| {
+        let (_, said) = crate::shadows_said(|| render(page, &mut [], 96.0, &PageInfo::default()).unwrap());
+        said.notices.into_iter().filter(|n| n.contains("dashed line(s) drawn solid")).collect::<Vec<_>>()
+    };
+    let shadowed = |kinds: &[ElementKind]| {
+        let mut l = Layout::new("L", 100.0, 50.0);
+        for kind in kinds {
+            let id = l.add("Shape", (10.0, 10.0, 80.0, 30.0), kind.clone());
+            l.element_mut(id).unwrap().shadow = Some(rustgis_map::layout::Shadow::default());
+        }
+        l
+    };
+    for kind in [&rect, &oval] {
+        let said = solid(&shadowed(std::slice::from_ref(kind)));
+        assert!(said.len() == 1 && said[0].contains(": 1 dashed line(s)"), "{kind:?}: {said:?}");
+    }
+    let said = solid(&shadowed(&[rect, oval]));
+    assert!(said.len() == 1 && said[0].contains(": 2 dashed line(s)"), "{said:?}");
 }
 
 /// A dashed box round a turned text, on one page (#1763): the picture has the box's gaps and
@@ -7159,10 +7214,10 @@ fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u
         recorded: None,
         label_layers: Default::default(),
     };
-    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, Some(shape)).0;
+    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, Some(shape.into())).0;
     let pm = framed.pixmap();
     let mut mask = Mask::new(pm.width(), pm.height()).unwrap();
-    let path = shape_path(shape, Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
+    let path = shape_path(shape.into(), Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
     mask.fill_path(&path, FillRule::Winding, true, tiny_skia::Transform::identity());
     (0..pm.height())
         .flat_map(|y| (0..pm.width()).map(move |x| (x, y)))
@@ -7202,7 +7257,7 @@ fn a_shaped_frames_attribution_stays_inside_its_shape() {
 fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     let size = crate::ATTRIBUTION_SIZE;
     let place = |(w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]| {
-        let (bottom, right) = attribution_in_shape((w, h), tw, shape, labels);
+        let (bottom, right) = attribution_in_shape((w, h), tw, shape.into(), labels);
         (crate::attribution_center(w, tw, right), h - bottom - size * 0.9)
     };
     let (_, circle) = place((142.0, 142.0), 100.0, &FrameShape::Circle, &[]);
@@ -7256,7 +7311,7 @@ fn a_huge_shaped_frames_attribution_is_placed_within_the_cell_budget() {
     assert!((side * scale).ceil().powi(2) <= 1.01 * ATTRIBUTION_MASK_CELLS, "{scale}");
     assert_eq!(attribution_mask_scale((227.0, 227.0)), 1.0, "a point a cell on an ordinary frame");
     let (tw, size) = (175.0, crate::ATTRIBUTION_SIZE);
-    let (bottom, right) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
+    let (bottom, right) = attribution_in_shape((side, side), tw, (&FrameShape::Circle).into(), &[]);
     let (cx, cy) = (crate::attribution_center(side, tw, right), side - bottom - size * 0.9);
     let r = side / 2.0;
     for (dx, dy) in [(-0.5, -0.8), (0.5, -0.8), (-0.5, 0.8), (0.5, 0.8)] {
@@ -7286,7 +7341,7 @@ fn credit_is_cut((w, h): (f32, f32), credit: &[String], shape: Option<&FrameShap
         recorded: None,
         label_layers: Default::default(),
     };
-    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, shape).1
+    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], None, shape.map(Drawn::from)).1
 }
 
 /// A frame says its credit is cut off exactly when no place in it holds all of it (#3474): a
@@ -7322,8 +7377,8 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
 /// Whether the credit of `tw` points placed on a `w` × `h` point frame of `shape` with `labels`
 /// (as [`attribution_in_shape`] places it) is cut off, at 2 pixels a point (#3474).
 fn placed_credit_is_cut((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> bool {
-    let inset = attribution_in_shape((w, h), tw, shape, labels);
-    credit_leaves_frame((w, h), tw, inset, Some(shape))
+    let inset = attribution_in_shape((w, h), tw, shape.into(), labels);
+    credit_leaves_frame((w, h), tw, inset, Some(shape.into()))
 }
 
 /// The verdict is on the credit as drawn: cut when its box leaves the shape, however the search
@@ -7382,7 +7437,7 @@ fn a_slanted_shapes_verdict_is_the_boxs_against_its_edges() {
     for i in 0..400 {
         let w = tw + 1.0 + i as f32 * 0.15;
         let h = 150.0;
-        let (bottom, right) = attribution_in_shape((w, h), tw, &trapezoid, &[]);
+        let (bottom, right) = attribution_in_shape((w, h), tw, (&trapezoid).into(), &[]);
         let (x0, x1) = (crate::attribution_center(w, tw, right) - tw / 2.0, crate::attribution_center(w, tw, right) + tw / 2.0);
         let foot = h - bottom - crate::ATTRIBUTION_SIZE * 0.9 + crate::ATTRIBUTION_SIZE * 0.8;
         // The edges at the box's foot, the narrowest row it spans.
@@ -11160,4 +11215,404 @@ fn a_point_swatch_stacks_its_marks_by_level() {
     assert_eq!(red_at_centre(&layer), 255, "off: the red square, stored last, on top");
     layer.stroke_levels = true;
     assert_eq!(red_at_centre(&layer), 0, "on: the black square at level 1 drawn after level 0");
+}
+
+/// A rectangle with a soft shadow (#3458): `shadow` on a black rectangle of `shape_page`, its
+/// fill opaque and its outline none.
+fn shadowed_page(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = shape_page(ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None });
+    let id = l.elements[0].id;
+    l.element_mut(id).unwrap().shadow = shadow;
+    l
+}
+
+/// A rectangle's shadow falls below and to the right of it by its offset, none above or to the
+/// left, and its blur gives it a soft edge (#3458).
+#[test]
+fn a_rectangle_casts_its_shadow_below_and_right_with_a_soft_edge() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
+    let grey = |pm: &Pixmap, (x, y): (f64, f64)| rgb(pm, px(x), px(y)).0;
+    // The rectangle is (10, 10) to (90, 40) mm; the shadow 2 mm right and down, blurred by 1 mm.
+    let shadow = Shadow { dx: 2.0, dy: 2.0, blur: 1.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let plain = png(&shadowed_page(None));
+    let cast = png(&shadowed_page(Some(shadow)));
+    // Right of it and below it, within the offset: shaded, where the plain page is white.
+    for at in [(91.0, 25.0), (50.0, 41.0), (91.0, 41.0)] {
+        assert_eq!(grey(&plain, at), 255, "{at:?} on the plain page");
+        let g = grey(&cast, at);
+        assert!((100..240).contains(&g), "{at:?}: {g}");
+    }
+    // Left of it and above it, past the blur: none.
+    for at in [(8.0, 25.0), (50.0, 8.0), (8.0, 8.0)] {
+        assert_eq!(grey(&cast, at), 255, "{at:?}");
+    }
+    // The rectangle itself is drawn over it, as before.
+    assert_eq!(grey(&cast, (50.0, 25.0)), 0);
+    // Soft: across its right edge (92 mm, give or take the blur) the grey rises through many steps.
+    let row: Vec<u8> = (px(90.5)..px(95.0)).map(|x| rgb(&cast, x, px(25.0)).0).collect();
+    assert!(row.windows(2).all(|w| w[0] <= w[1]), "lighter outward: {row:?}");
+    let steps = row.iter().filter(|&&g| g > 130 && g < 250).count();
+    assert!(steps >= 3, "a soft edge: {row:?}");
+    // With no blur, the edge is hard: the next pixels out are already white.
+    let hard = png(&shadowed_page(Some(Shadow { blur: 0.0, ..shadow })));
+    let row: Vec<u8> = (px(90.5)..px(95.0)).map(|x| rgb(&hard, x, px(25.0)).0).collect();
+    // (Two pixels at most: the moved edge falls between pixels, each smoothed.)
+    assert!(row.iter().filter(|&&g| g > 130 && g < 250).count() <= 2, "a hard edge: {row:?}");
+}
+
+/// A turned rectangle casts the shadow of its turned shape, still moved right and down on the
+/// page, not along its own turned sides (#3458).
+#[test]
+fn a_turned_rectangle_casts_its_shadow_along_the_page() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    // A 20 mm square about (50, 25) mm, turned 45°: a diamond whose corners are 14.14 mm out.
+    let id = l.add(
+        "Square",
+        (40.0, 15.0, 20.0, 20.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.set_rotation(45.0);
+    e.shadow = Some(Shadow { dx: 3.0, dy: 0.0, blur: 0.0, color: black, opacity: 0.5 });
+    let pm = render(&l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
+    let at = |x: f64, y: f64| rgb(&pm, px(x), px(y)).0;
+    // Past the right corner (64.1 mm) and within the 3 mm it is moved: shaded.
+    let g = at(65.6, 25.0);
+    assert!((100..240).contains(&g), "right of the turned square: {g}");
+    // Left of the left corner (35.9 mm): moved away from there, none.
+    assert_eq!(at(35.0, 25.0), 255);
+    // Above and below the top and bottom corners: moved across, not down, so none.
+    assert_eq!(at(50.0, 9.8), 255);
+    assert_eq!(at(50.0, 40.2), 255);
+}
+
+/// In a vector page (a PDF's drawing), the shadow is one picture drawn before the rectangle, which
+/// stays a vector fill (#3458); without a shadow there is no picture, and a layout saved without
+/// one has no shadow key.
+#[test]
+fn a_rectangles_shadow_is_a_picture_under_its_vectors_in_a_pdf() {
+    use crate::vector::{Brush, Item};
+    use rustgis_map::layout::Shadow;
+    let order = |l: &Layout| {
+        let (drawing, _) = render_drawing(l, &mut [], 600.0, &PageInfo::default()).unwrap();
+        let (_, _, items) = drawing.finish();
+        // Each element is a group (its layer): what is drawn, in order, through the groups.
+        fn flat<'a>(items: &'a [Item], out: &mut Vec<&'a Item>) {
+            for i in items {
+                match i {
+                    Item::Group(g) => flat(&g.items, out),
+                    other => out.push(other),
+                }
+            }
+        }
+        let mut drawn = Vec::new();
+        flat(&items, &mut drawn);
+        let items = drawn;
+        let image = items.iter().position(|i| matches!(i, Item::Image(_)));
+        let black = items.iter().position(|i| {
+            matches!(i, Item::Fill { brush: Brush::Solid(c), .. } if { let c = c.to_color_u8(); (c.red(), c.green(), c.blue()) == (0, 0, 0) })
+        });
+        let pixels = items.iter().find_map(|i| match i {
+            Item::Image(im) => Some((im.pixels.width, im.pixels.height)),
+            _ => None,
+        });
+        (image, black, pixels)
+    };
+    let (image, black, _) = order(&shadowed_page(None));
+    assert_eq!(image, None);
+    assert!(black.is_some());
+    let (image, black, pixels) = order(&shadowed_page(Some(Shadow::default())));
+    let (Some(image), Some(black)) = (image, black) else { panic!("{image:?} {black:?}") };
+    assert!(image < black, "the shadow ({image}) before the rectangle ({black})");
+    // Worked out at no more than 300 dpi on a page drawn at 600: the 80 mm rectangle and its reach
+    // are under 1,200 pixels across, not 1,900 or more.
+    let (w, _) = pixels.unwrap();
+    assert!(w < 1200, "{w} pixels across");
+    // Saved: no key without one, the settings with one, read back the same.
+    let json = serde_json::to_string(&shadowed_page(None)).unwrap();
+    assert!(!json.contains("shadow"), "{json}");
+    let with = shadowed_page(Some(Shadow::default()));
+    let back: Layout = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+    assert_eq!(back.elements[0].shadow, Some(Shadow::default()));
+}
+
+/// In an SVG, a rectangle's shadow is an `<image>` in its element's group before its `<rect>`,
+/// placed on the page in millimetres below and right of it; none without a shadow (#3458).
+#[test]
+fn a_rectangles_shadow_is_an_image_before_its_rect_in_an_svg() {
+    use rustgis_map::layout::Shadow;
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 150.0, &PageInfo::default()).unwrap().0;
+    let plain = svg(&shadowed_page(None));
+    assert!(plain.contains("id=\"element-") && !plain.contains("<image"), "{plain}");
+    let shadow = Shadow { dx: 2.0, dy: 2.0, blur: 1.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let cast = svg(&shadowed_page(Some(shadow)));
+    // In the rectangle's own group (the page's paper is a rect before it).
+    let group = cast.find("id=\"element-").unwrap();
+    let (image, rect) = (group + cast[group..].find("<image").unwrap(), group + cast[group..].find("<rect").unwrap());
+    assert!(image < rect, "the shadow first");
+    // Its box: from about the rectangle's corner (10 mm), less the blur's reach, to past its far
+    // corner (90 mm and 40 mm) by the offset and the blur.
+    let attr = |name: &str| -> f64 {
+        let tag = &cast[image..];
+        let at = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+        tag[at..at + tag[at..].find('"').unwrap()].parse().unwrap()
+    };
+    let (x, y, w, h) = (attr("x"), attr("y"), attr("width"), attr("height"));
+    assert!((8.0..12.5).contains(&x) && (8.0..12.5).contains(&y), "({x}, {y})");
+    assert!(x + w > 92.0 && x + w < 96.0 && y + h > 42.0 && y + h < 46.0, "to ({}, {})", x + w, y + h);
+}
+
+/// A circle: a black ellipse 30 mm across about (50, 25) mm on a 100 × 50 mm page, its shadow
+/// `shadow` (#3458).
+fn shadowed_circle(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add("Badge", (35.0, 10.0, 30.0, 30.0), ElementKind::Ellipse { fill: black, outline: black, width: 0.0, dash: None });
+    l.element_mut(id).unwrap().shadow = shadow;
+    l
+}
+
+/// An ellipse casts the shadow of its round shape, not of its box: moved right and down, it shades
+/// beside and below the circle but not the corner of its box (#3458). In an SVG it is an `<image>`
+/// before the `<ellipse>`.
+#[test]
+fn an_ellipse_casts_a_round_shadow() {
+    use rustgis_map::layout::Shadow;
+    let shadow = Shadow { dx: 3.0, dy: 3.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let px = |mm: f64| (mm * 96.0 / 25.4).round() as u32;
+    let (plain, cast) = (png(&shadowed_circle(None)), png(&shadowed_circle(Some(shadow))));
+    let grey = |pm: &Pixmap, (x, y): (f64, f64)| rgb(pm, px(x), px(y)).0;
+    // Within 15 mm of the moved centre (53, 28) and past the circle itself: shaded.
+    for at in [(67.0, 28.0), (50.0, 42.0)] {
+        assert_eq!(grey(&plain, at), 255, "{at:?} on the plain page");
+        let g = grey(&cast, at);
+        assert!((100..240).contains(&g), "{at:?}: {g}");
+    }
+    // The corner of its moved box, 18 mm from that centre: a rectangle's shadow, not a circle's.
+    assert_eq!(grey(&cast, (66.0, 41.0)), 255);
+    // Above and left of it, none; the circle itself drawn over its shadow.
+    assert_eq!(grey(&cast, (36.0, 12.0)), 255);
+    assert_eq!(grey(&cast, (50.0, 25.0)), 0);
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 150.0, &PageInfo::default()).unwrap().0;
+    assert!(!svg(&shadowed_circle(None)).contains("<image"));
+    let cast = svg(&shadowed_circle(Some(shadow)));
+    let group = cast.find("id=\"element-").unwrap();
+    let (image, ellipse) = (cast[group..].find("<image"), cast[group..].find("<ellipse"));
+    assert!(image.zip(ellipse).is_some_and(|(i, e)| i < e), "the shadow first: {cast}");
+}
+
+/// A rectangle far larger than the page casts its shadow from the part round the page only: the
+/// picture is about the page's size, not the rectangle's (#3458).
+#[test]
+fn a_huge_rectangles_shadow_is_worked_out_round_the_page_only() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add(
+        "Huge",
+        (50.0, 25.0, 5000.0, 5000.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.shadow = Some(Shadow { dx: -2.0, dy: -2.0, ..Shadow::default() });
+    let k = 300.0 / 25.4;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
+    match element_shadow(&l.elements[0], k, (page, k)) {
+        crate::shadow::Cast::Shadow { pixmap, .. } => {
+            assert!(pixmap.width() <= page.width() && pixmap.height() <= page.height(), "{} × {}", pixmap.width(), pixmap.height());
+        }
+        _ => panic!("no shadow"),
+    }
+}
+
+/// A turned rectangle's thick outline casts its shadow out to the tips of its mitred corners
+/// (#3458).
+#[test]
+fn a_turned_rectangles_mitred_corners_cast_their_shadow() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add(
+        "Turned",
+        (40.0, 15.0, 20.0, 20.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 40.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.rotation = 45.0;
+    e.shadow = Some(Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: black, opacity: 1.0 });
+    let k = 300.0 / 25.4;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
+    let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow(&l.elements[0], k, (page, k)) else { panic!("no shadow") };
+    // The right corner is half the diagonal right of the centre (50, 25) mm; the outline's half
+    // width, 20 points, reaches √2 times that past it at the miter's tip. Most of the way out there
+    // the outline still covers the axis, and so does its shadow.
+    let ppp = k / PT_PER_MM;
+    let corner = 50.0 * k + 10.0 * std::f64::consts::SQRT_2 * k;
+    let tip = 20.0 * ppp * std::f64::consts::SQRT_2;
+    let at = (corner + 0.85 * tip).round() as i32 - x;
+    let row = (25.0 * k).round() as i32 - y;
+    // (`pixel` reads on into the next row past a row's end: off the picture is no shadow.)
+    let on = |c: i32, r: i32| u32::try_from(c).ok().zip(u32::try_from(r).ok()).filter(|(c, r)| *c < pixmap.width() && *r < pixmap.height());
+    let alpha = on(at, row).and_then(|(c, r)| pixmap.pixel(c, r)).map_or(0, |p| p.alpha());
+    assert!(alpha > 200, "the shadow at {at}, {row} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
+}
+
+/// Two rectangles on [`shadowed_page`], one under the other, each with `shadow`.
+fn two_cards(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let mut l = shadowed_page(shadow);
+    l.elements[0].h = 12.0;
+    let mut second = l.elements[0].clone();
+    second.id = l.elements.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    second.name = "Banner".to_string();
+    second.y += 18.0;
+    l.elements.push(second);
+    l
+}
+
+/// What a render of [`two_cards`] said when their shadows were left out: one dropped effect,
+/// counting and naming both.
+fn says_both_shadows_left_out(l: &Layout) {
+    let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, Some(rustgis_data::loss::LossCode::DroppedEffect));
+    assert!(said[0].1.starts_with("the drop shadows of 2 layout element(s) aren't drawn"), "{:?}", said[0].1);
+    for e in &l.elements {
+        let named = format!("layout {:?}, {} ({})", l.name, e.name, e.id);
+        assert!(said[0].1.contains(&named), "{named} in {:?}", said[0].1);
+    }
+}
+
+/// Without the memory to cast rectangles' shadows, the page is drawn without them and that is
+/// said once, counting and naming the elements, in a PNG and in an SVG; with it, nothing is said
+/// (#3458).
+#[test]
+fn a_rectangle_drawn_without_its_shadow_says_so() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 96.0, &PageInfo::default()).map(|(s, _)| s);
+    let shadowed = two_cards(Some(Shadow::default()));
+    crate::approximations::take();
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty(), "a shadow drawn says nothing");
+    let cast_svg = svg(&shadowed).unwrap();
+    assert!(crate::approximations::take().is_empty(), "a shadow written says nothing");
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    says_both_shadows_left_out(&shadowed);
+    assert!(left.data() == png(&two_cards(None)).data(), "drawn as without a shadow");
+    assert!(cast.data() != left.data());
+    // The SVG says it as the PNG does, and holds no picture of a shadow.
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left_svg = svg(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    let left_svg = left_svg.unwrap();
+    says_both_shadows_left_out(&shadowed);
+    assert_eq!(cast_svg.matches("<image").count(), 2, "a picture for each shadow written");
+    assert_eq!(left_svg.matches("<image").count(), 0, "{left_svg}");
+}
+
+/// A shadow whose picture to cast from would be past what memory allows, with a grid about as large
+/// worked out from it, is left out before the picture is made, and that is said (#3458).
+#[test]
+fn a_shadow_whose_picture_is_past_memory_is_left_out_before_it_is_made() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let shadowed = two_cards(Some(Shadow::default()));
+    crate::approximations::take();
+    crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+    says_both_shadows_left_out(&shadowed);
+    assert!(left.data() == png(&two_cards(None)).data(), "drawn as without a shadow");
+    // Within it, drawn.
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty());
+    assert!(cast.data() != left.data());
+    // An unseen shadow, at no opacity or in a clear colour, is no loss past it either.
+    for unseen in [Shadow { opacity: 0.0, ..Shadow::default() }, Shadow { color: Rgba::new(0, 0, 0, 0), ..Shadow::default() }] {
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+        let drawn = png(&two_cards(Some(unseen)));
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+        assert!(crate::approximations::take().is_empty(), "{unseen:?}");
+        assert!(drawn.data() == png(&two_cards(None)).data(), "{unseen:?}");
+    }
+    // So is the shadow of a rectangle that draws nothing: a clear fill, and no outline or a clear one.
+    let clear = Rgba::new(0, 0, 0, 0);
+    for (outline, width) in [(Rgba::rgb(0, 0, 0), 0.0), (clear, 1.0)] {
+        let empty = |shadow: Option<Shadow>| {
+            let mut l = two_cards(shadow);
+            for e in &mut l.elements {
+                e.kind = ElementKind::Rectangle { fill: clear, outline, width, radius: 0.0, dash: None };
+            }
+            l
+        };
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+        let drawn = png(&empty(Some(Shadow::default())));
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+        assert!(crate::approximations::take().is_empty(), "{outline:?} {width}");
+        assert!(drawn.data() == png(&empty(None)).data(), "{outline:?} {width}");
+    }
+}
+
+/// `{date}` and `{time}` print UTC when the computer's time zone can't be read, and say so with
+/// their code, once however many texts hold them: a layout's texts, and a map's graphics text in
+/// its frame (#4362). A zone that is read, or texts without them, say nothing.
+#[test]
+fn a_clock_printed_in_utc_for_want_of_a_time_zone_is_said() {
+    use rustgis_data::Geometry;
+    use rustgis_data::loss::LossCode;
+    let black = Rgba::rgb(0, 0, 0);
+    let page = |texts: &[&str]| {
+        let mut l = Layout::new("L", 100.0, 60.0);
+        for (i, t) in texts.iter().enumerate() {
+            l.add("Text", (5.0, 5.0 + 15.0 * i as f64, 60.0, 10.0), ElementKind::text(*t, 12.0, black, false));
+        }
+        l
+    };
+    let said = |layout: &Layout, maps: &mut [Map], unread: bool| {
+        crate::approximations::ZONE_UNREAD.with(|z| z.set(Some(unread)));
+        let (_, said) = crate::shadows_said(|| render(layout, maps, 96.0, &PageInfo::default()).unwrap());
+        crate::approximations::ZONE_UNREAD.with(|z| z.set(None));
+        said.notices.into_iter().filter(|n| n.loss == Some(LossCode::AssumedTimeZone)).map(|n| n.text).collect::<Vec<_>>()
+    };
+    let clocks = page(&["Printed {date}", "at {time}"]);
+    let utc = said(&clocks, &mut [], true);
+    assert!(utc.len() == 1 && utc[0].contains("UTC") && utc[0].contains("time zone can't be read"), "{utc:?}");
+    assert!(said(&clocks, &mut [], false).is_empty());
+    assert!(said(&page(&["World", "{page} of {pages}"]), &mut [], true).is_empty());
+    // A map's graphics text, drawn in the page's frame.
+    let mut map = Map::new("M");
+    (map.basemap, map.graticule) = (rustgis_map::Basemap::Blank, false);
+    let center = Coord::new(0.0, 0.0);
+    let id = map.add_graphics("Graphics");
+    let text = rustgis_map::graphics::Graphic {
+        kind: "text",
+        geometry: Geometry::Point(center),
+        text: Some("{time}".into()),
+        fill: Some(black),
+        outline: None,
+        width: None,
+        size: None,
+        font_size: Some(12.0),
+        bold: false,
+        italic: false,
+        align: None,
+        letter_spacing: 0.0,
+        image: None,
+    };
+    rustgis_map::graphics::push(&mut map.layer_mut(id).unwrap().dataset, text);
+    let mut framed = Layout::new("L", 100.0, 60.0);
+    let frame = serde_json::json!({"MapFrame":{"map":map.name,"center":center,"scale":1_000_000.0}});
+    framed.add("Map", (0.0, 0.0, 100.0, 60.0), serde_json::from_value(frame).unwrap());
+    let utc = said(&framed, std::slice::from_mut(&mut map), true);
+    assert_eq!(utc.len(), 1, "{utc:?}");
+    assert!(said(&framed, std::slice::from_mut(&mut map), false).is_empty());
 }

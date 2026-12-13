@@ -1059,9 +1059,16 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
   Each point is where the map places the label in the current view (its other places and
   callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
-  there), and the conversion says the scale. A label the
+  there), and the conversion says the scale. A label drawn on two lines to fit keeps that
+  break in `TEXT`, and one drawn smaller keeps that size in `SIZE` (before the
+  layer's reference scale, which the annotation doesn't take). A label the
   view doesn't place stays at its feature's label point; a label moved by hand stays where it was
-  put. A tilted view can't be converted from unless labels are paused.
+  put. A tilted view can't be converted from unless labels are paused. With labels locked, they
+  are locked again where the map places them next, the annotation's with them, so its labels show.
+  In the app the labels are placed on a thread of its own, with progress and **Cancel**, so the window stays
+  usable. If the map changes meanwhile (its view, time slider, label settings or lock, or a layer's rows, name,
+  query, visibility, transparency or scale range, hidden guide layers included), the conversion changes nothing
+  and says so: convert again.
   While labels are paused, and with more features and vertices in the map's vector layers than the
   free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
   one not moved by hand is at its feature's label point, with its class's offset and guide,
@@ -1418,9 +1425,10 @@ is placed: it says "Text", is selected, and opens in the **Format** pane (beside
 right-hand panes) with its text selected, so you type over
 it. Shift+Enter starts a new line, and Enter ends the text. Dynamic Text is a menu of values that
 update as the map changes (map name, scale, date, time, coordinate system, number of layers, map
-centre): pick one, then click the map, and the text starts with its token (`{map}`, `{scale}`,
-`{date}`, `{time}`, `{crs}`, `{layers}` or `{center}`); the pane's **Insert Dynamic Text** menu adds
-more. Picture: drag a rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
+centre; the date and time are the computer's, in its time zone): pick one, then click the map,
+and the text starts with its token (`{map}`, `{scale}`, `{date}`, `{time}`, `{crs}`, `{layers}`
+or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a
+rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
 to Explore after each graphic unless Keep Tool is on. Each graphic keeps its own fill, outline,
 width, text size, bold, italic, alignment and letter spacing in the layer's attributes, so you can
 edit them in the attribute table or with `graphics.style`. To change a text later, click anywhere

@@ -1542,7 +1542,7 @@ pub(crate) struct SceneBuffers {
     /// Incremented whenever [`SceneBuffers::set_camera`] updates per-draw uniforms.
     camera_rev: std::sync::atomic::AtomicU64,
     /// Its live raster tile layers, in order, placed for each frame shown ([`LiveFrame`]).
-    pub live: Vec<(String, rustgis_engine::render::rustgis_tiles::Spec, f32)>,
+    pub live: Vec<LiveLayer>,
     /// The archive revision of the scene that owns the live layers' attribution.
     live_archive_revision: u64,
     /// Every tile layer of the scene is live: a tile arriving needs no new scene.
@@ -1550,6 +1550,18 @@ pub(crate) struct SceneBuffers {
     /// The farthest a vertex lies from its origin (map units, [`gpu_scene::reach`]): zoomed in
     /// past what f32 holds of it, the scene is drawn again rather than moved (#902).
     pub reach: f64,
+}
+
+/// A live raster tile layer of a scene: its name, its tiles, its opacity, and the open guard its
+/// layer kept, which placing its tiles for each frame runs under (#4005).
+pub type LiveLayer = (String, rustgis_engine::render::rustgis_tiles::Spec, f32, rustgis_engine::data::open_guard::Kept);
+
+/// The live layer a scene's command places for each frame, if it is one ([`DrawCmd::LiveTiles`]).
+fn live_layer(cmd: &DrawCmd) -> Option<LiveLayer> {
+    match cmd {
+        DrawCmd::LiveTiles { name, spec, opacity, open_guard, .. } => Some((name.clone(), spec.clone(), *opacity, open_guard.clone())),
+        _ => None,
+    }
 }
 
 /// The live raster tile layers of a scene placed for the camera of the frame shown.
@@ -1572,7 +1584,9 @@ impl SceneBuffers {
         let revision = || {
             use rustgis_engine::render::rustgis_tiles::{Kind, cache};
             cache::archive_revision(
-                self.live.iter().filter_map(|(_, spec, _)| matches!(spec.kind, Kind::PmTiles | Kind::MbTiles).then_some(spec.url.as_str())),
+                self.live
+                    .iter()
+                    .filter_map(|(_, spec, ..)| matches!(spec.kind, Kind::PmTiles | Kind::MbTiles).then_some(spec.url.as_str())),
             )
         };
         if revision() != self.live_archive_revision {
@@ -1590,7 +1604,7 @@ impl SceneBuffers {
         let layers = self
             .live
             .iter()
-            .map(|(name, spec, opacity)| match rustgis_engine::render::live_tiles(spec, *opacity, &view) {
+            .map(|(name, spec, opacity, guard)| match guard.with(|| rustgis_engine::render::live_tiles(spec, *opacity, &view)) {
                 Some(l) => {
                     pending |= l.pending;
                     if let Some(error) = l.error {
@@ -1874,9 +1888,9 @@ impl SceneBuffers {
                     draws.push(SceneDraw::Image { texture, opacity: bind, _opacity: uniform, opacity_value: *opacity });
                     has_images = true;
                 }
-                DrawCmd::LiveTiles { name, spec, opacity, archive_revision } => {
+                DrawCmd::LiveTiles { archive_revision, .. } => {
                     draws.push(SceneDraw::LiveTiles { n: live.len() });
-                    live.push((name.clone(), spec.clone(), *opacity));
+                    live.extend(live_layer(cmd));
                     live_archive_revision = live_archive_revision.max(*archive_revision);
                 }
                 DrawCmd::Tiles { origin, tiles } => {
@@ -2282,6 +2296,114 @@ mod tests {
         .ok()
     }
 
+    /// A one-tile red MBTiles archive at `path`.
+    fn red_mbtiles(path: &std::path::Path) {
+        let mut red = rustgis_engine::render::Pixmap::new(256, 256).unwrap();
+        red.data_mut().as_chunks_mut::<4>().0.fill([255, 0, 0, 255]);
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE metadata (name text, value text); CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+             INSERT INTO metadata VALUES ('name', 'Red'), ('format', 'png'), ('minzoom', '0'), ('maxzoom', '0');",
+        )
+        .unwrap();
+        c.execute("INSERT INTO tiles VALUES (0, 0, 0, ?1)", [red.encode_png().unwrap()]).unwrap();
+    }
+
+    /// `at` linked into `protected`, as another process may: a symbolic link to a file there on
+    /// Unix, a junction to the folder (which any user can make) on Windows.
+    fn link_into(protected: &std::path::Path, at: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            std::fs::write(protected.join("settings.json"), "{}").unwrap();
+            std::os::unix::fs::symlink(protected.join("settings.json"), at).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(protected).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    /// Removes a link made by [`link_into`] before its folder, so nothing is removed through it.
+    fn unlink(at: &std::path::Path) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(at);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(at);
+    }
+
+    /// A live tile layer is placed, and its tiles read, for each frame under the open guard its
+    /// layer kept, as the map's scene hands it on: an archive an agent's run added, with a file
+    /// SQLite keeps beside it linked into a protected folder since, says why it draws nothing.
+    #[test]
+    fn a_live_layers_archive_is_read_under_the_guard_its_layer_kept() {
+        use rustgis_engine::{
+            data::open_guard::{Guard, with_guard},
+            map::{Map, TileKind, TileLayer},
+            render::{self, Backend, RenderOutput, View},
+        };
+        let dir = std::env::temp_dir().join(format!("rustgis-live-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (protected, ordinary) = (dir.join("protected"), dir.join("ordinary"));
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::create_dir_all(&ordinary).unwrap();
+        // Resolved, as the guard's roots are.
+        let protected = protected.canonicalize().unwrap();
+        let path = ordinary.join("red.mbtiles");
+        red_mbtiles(&path);
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&path), "run it yourself in RustGIS");
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.tiles.push(with_guard(Some(guard), || TileLayer::new("Red", TileKind::MbTiles, path.display().to_string())));
+        let url = m.tiles[0].url.clone();
+        let view = View { width: 128.0, height: 128.0, pixels_per_point: 1.0, camera: Camera::world(), sky: false };
+        // The scene the map view draws, once the archive's metadata is in: the layer left live.
+        let mut live = Vec::new();
+        for _ in 0..100 {
+            let Some(RenderOutput::Gpu(scene)) = render::render_backend(&mut m, &view, Backend::GpuLive) else { panic!("gpu scene") };
+            live = scene.cmds.iter().filter_map(live_layer).collect();
+            if !live.is_empty() {
+                break;
+            }
+            render::rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(live.len(), 1, "the layer is left live");
+        // Linked since, and the archive read again from scratch, as a frame of a later scene.
+        let journal = ordinary.join("red.mbtiles-journal");
+        link_into(&protected, &journal);
+        render::rustgis_tiles::cache::reload_archive(&url);
+        let scene = SceneBuffers {
+            draws: Vec::new(),
+            clear: [0.0; 4],
+            size: [128.0, 128.0],
+            ppp: 1.0,
+            has_images: false,
+            has_tiles: false,
+            tilt: None,
+            shown: std::sync::Mutex::new(Camera::world()),
+            camera_rev: std::sync::atomic::AtomicU64::new(0),
+            live,
+            tiles_live: true,
+            reach: 0.0,
+            live_archive_revision: render::rustgis_tiles::cache::archive_revision([url.as_str()]),
+        };
+        let mut errors = Vec::new();
+        for _ in 0..100 {
+            let (frame, pending, declined) = scene.live_frame(Camera::world()).unwrap();
+            errors = frame.tile_errors;
+            // Said why, or drawn (its metadata read, and its tile in).
+            if !errors.is_empty() || !(pending || declined || frame.layers.iter().all(Vec::is_empty)) {
+                break;
+            }
+            render::rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        unlink(&journal);
+        rustgis_engine::data::mbtiles::close(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = format!("{} is in, or links into, RustGIS's own settings, data or plugin folders", journal.display());
+        assert!(errors.iter().any(|e| e.contains(&refused)), "{errors:?}");
+    }
+
     #[test]
     fn live_archive_pixels_cannot_outlive_their_scenes_credits() {
         use rustgis_engine::{
@@ -2300,7 +2422,7 @@ mod tests {
             tilt: None,
             shown: std::sync::Mutex::new(Camera::world()),
             camera_rev: std::sync::atomic::AtomicU64::new(0),
-            live: vec![(layer.name.clone(), render::tile_spec(&layer), 1.0)],
+            live: vec![(layer.name.clone(), render::tile_spec(&layer), 1.0, layer.open_guard.clone())],
             tiles_live: true,
             reach: 0.0,
             live_archive_revision: revision,

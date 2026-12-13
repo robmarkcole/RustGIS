@@ -70,7 +70,10 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
         ));
     }
     as_read.crs = ds.crs;
-    if synced.digest_of(&as_read)? != synced.digest() {
+    if synced.digest_of(&as_read)? != synced.digest()
+        && as_read_before_order(&as_read, &original).map(|order| synced.digest_of_in(&as_read, &order)).transpose()?
+            != Some(synced.digest())
+    {
         return Err(refused(path, "it reads otherwise now than when the layer was read; add the file again to compare it"));
     }
     {
@@ -85,7 +88,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
         }
     }
     let edited = document(ds, &original).map_err(|e| refused(path, e))?;
-    let written = serde_json::to_vec(&edited).map_err(|e| refused(path, e))?;
+    let written = serde_json::to_vec(&InFieldOrder { doc: &edited, fields: &ds.fields }).map_err(|e| refused(path, e))?;
     let output = std::str::from_utf8(&written).map_err(|e| refused(path, e))?;
     let (mut read, _) = crate::io::read_geojson(output, &name)?;
     read.crs = ds.crs;
@@ -125,6 +128,94 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     crate::io::unstage(&staged);
     placed?;
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes: notes.into() })
+}
+
+/// The order a reader before #4196 gave the file's fields in, as indices of `as_read`'s: each
+/// feature's keys sorted, as a parsed [`Json`] object holds them, in the order features first gave
+/// them. A layer read then has its sync record in that order. Keys are matched by exact name (two
+/// fields may differ only in case). `None` when it is the order the file is read in now.
+fn as_read_before_order(as_read: &Dataset, original: &Json) -> Option<Vec<usize>> {
+    let features: Vec<&Json> = match original.get("type").and_then(Json::as_str) {
+        Some("FeatureCollection") => original.get("features")?.as_array()?.iter().collect(),
+        Some("Feature") => vec![original],
+        _ => return None,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut order = Vec::with_capacity(as_read.fields.len());
+    for key in features.iter().filter_map(|f| f.get("properties").and_then(Json::as_object)).flat_map(|p| p.keys()) {
+        if seen.insert(key.as_str()) {
+            order.push(as_read.fields.iter().position(|f| f.name == *key)?);
+        }
+    }
+    let moved = order.len() == as_read.fields.len() && order.iter().enumerate().any(|(i, &at)| i != at);
+    moved.then_some(order)
+}
+
+/// A document [`document`] made, written with each feature's properties in the layer's fields'
+/// order, where a [`Json`] object holds them sorted (#4196): read back, the layer keeps its
+/// order. Every other member is written as the document holds it.
+struct InFieldOrder<'a> {
+    doc: &'a Json,
+    fields: &'a [crate::Field],
+}
+
+impl serde::Serialize for InFieldOrder<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(object) = self.doc.as_object() else { return self.doc.serialize(s) };
+        let feature = object.get("type").and_then(Json::as_str) == Some("Feature");
+        let mut map = s.serialize_map(Some(object.len()))?;
+        for (key, value) in object {
+            match value {
+                Json::Array(features) if !feature && key == "features" => {
+                    map.serialize_entry(key, &EachInFieldOrder { features, fields: self.fields })?
+                }
+                Json::Object(properties) if feature && key == "properties" => {
+                    map.serialize_entry(key, &PropertiesInFieldOrder { properties, fields: self.fields })?
+                }
+                _ => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
+    }
+}
+
+/// A collection's features, each [`InFieldOrder`].
+struct EachInFieldOrder<'a> {
+    features: &'a [Json],
+    fields: &'a [crate::Field],
+}
+
+impl serde::Serialize for EachInFieldOrder<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_seq(self.features.iter().map(|doc| InFieldOrder { doc, fields: self.fields }))
+    }
+}
+
+/// A feature's properties, those the fields name in their order, then any other.
+struct PropertiesInFieldOrder<'a> {
+    properties: &'a serde_json::Map<String, Json>,
+    fields: &'a [crate::Field],
+}
+
+impl serde::Serialize for PropertiesInFieldOrder<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.properties.len()))?;
+        let mut named = 0;
+        for field in self.fields {
+            if let Some(value) = self.properties.get(&field.name) {
+                map.serialize_entry(&field.name, value)?;
+                named += 1;
+            }
+        }
+        if named < self.properties.len() {
+            for (key, value) in self.properties.iter().filter(|(key, _)| !self.fields.iter().any(|f| f.name == **key)) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// Builds only the members RustGIS understands. Comparing the original with its rebuild catches
@@ -464,6 +555,45 @@ mod tests {
         let limit = (max_bytes() >> 20).to_string();
         assert_eq!(file_size_error_args(&error), Some((path.to_str().unwrap(), limit.as_str(), FileSizeAdvice::Vector)));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), max_bytes() + 1);
+    }
+
+    /// A layer is published with its properties in its fields' order, so the file reads back as
+    /// the layer is and the layer keeps its order (#4196). A layer whose sync record was taken
+    /// before, when the reader sorted each feature's keys, still publishes, in its own order.
+    #[test]
+    fn a_layer_publishes_in_its_field_order_and_an_older_record_still_matches() {
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"a","zeta":1,"Beta":2,"alpha":3,"Name":"b"},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let names = |ds: &Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let edited = |ds: &Dataset, field: &str| {
+            let mut ds = ds.clone();
+            let at = ds.field_index(field).unwrap();
+            let mut rows: Vec<_> = ds.features.iter().cloned().collect();
+            if let Some(v) = rows.first_mut().and_then(|f| f.attrs.get_mut(at)) {
+                *v = Value::Int(9);
+            }
+            ds.features = rows.into();
+            ds
+        };
+        let (_dir, path, ds, sync) = loaded(text);
+        assert_eq!(names(&ds), ["name", "zeta", "Beta", "alpha", "Name"]);
+        let ds = edited(&ds, "zeta");
+        let published = geojson(&ds, &path, &sync).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(r#""properties":{"name":"a","zeta":9,"Beta":2,"alpha":3,"Name":"b"}"#), "{written}");
+        assert_eq!(names(&published.read), names(&ds));
+        assert_eq!(published.rows, crate::sync::rows_digest(&ds).unwrap());
+        // As a project saved before #4196 holds it: each feature's keys sorted (two of them told
+        // apart only by case), and its record so: the layer as the same file written sorted reads.
+        let (_dir, path, _, _) = loaded(text);
+        let sorted =
+            text.replace(r#""name":"a","zeta":1,"Beta":2,"alpha":3,"Name":"b""#, r#""Beta":2,"Name":"b","alpha":3,"name":"a","zeta":1"#);
+        let before = crate::io::read_geojson(&sorted, "parcels.geojson").unwrap().0;
+        assert_eq!(names(&before), ["Beta", "Name", "alpha", "name", "zeta"]);
+        let sync = Synced::record(FileSync::read(&path).unwrap(), &before).unwrap();
+        let published = geojson(&edited(&before, "zeta"), &path, &sync).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(r#""properties":{"Beta":2,"Name":"b","alpha":3,"name":"a","zeta":9}"#), "{written}");
+        assert_eq!(names(&published.read), names(&before));
     }
 
     /// Mutates an attribute through the shared feature container's copy-on-write API.

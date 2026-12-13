@@ -112,9 +112,130 @@ pub struct GlyphRun {
     pub halo: Option<f32>,
     /// A second visual strike of the same text, excluded from accessible/searchable text.
     pub decorative: bool,
+    /// A line along its glyphs' edges (#3459), over their fill; `None` for text filled only.
+    pub outline: Option<GlyphOutline>,
+    /// Lines inside its glyphs instead of their fill (#3459); `None` for text filled so.
+    pub hatch: Option<GlyphHatch>,
+}
+
+/// Parallel lines inside a run's glyphs (#3459), in the run's colour, instead of their fill: at
+/// `angle` (radians from the baseline, counter-clockwise), `spacing` apart and `width` wide (in
+/// the run's pixels). They lie level however the glyphs lean: `slant` is the shear a synthetic
+/// italic gives the run (its transform's own, before anything placed it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphHatch {
+    pub angle: f32,
+    pub spacing: f32,
+    pub width: f32,
+    pub slant: f32,
+}
+
+/// The most lines a hatch makes in one run (#3459): past it, the letters are filled.
+const HATCH_LINES_MAX: f32 = 50_000.0;
+/// What a hatch line costs a drawing: a move and a line, each two numbers, as a document writes them.
+const HATCH_LINE_COST: usize = 40;
+
+impl GlyphHatch {
+    /// The width to stroke [`GlyphRun::hatch_lines`] with, in the run's space, so the lines are
+    /// `width` wide across once the run's slant leans them. A line along `(cos, -sin)` where the
+    /// glyphs are drawn runs along `(cos + slant·sin, -sin)` in the run's space, and the lean (of
+    /// determinant 1) widens a band across it by that vector's length.
+    pub(crate) fn stroke_width(&self) -> f32 {
+        let (sin, cos) = self.angle.sin_cos();
+        let len = (cos + self.slant * sin).hypot(sin);
+        if len.is_finite() && len > 0.0 { self.width / len } else { self.width }
+    }
+}
+
+/// The line along a run's glyph edges (#3459): `width` wide (in the run's pixels), centred on the
+/// edge, round-joined, in `color`. Without `fill` the glyphs are not filled, only outlined.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphOutline {
+    pub color: Color,
+    pub width: f32,
+    pub fill: bool,
 }
 
 impl GlyphRun {
+    /// The outline drawn: one of a width that is a positive number, on a run that isn't a halo's
+    /// copy. One that isn't leaves the run as filled text, as a halo of no width draws nothing.
+    pub(crate) fn drawn_outline(&self) -> Option<GlyphOutline> {
+        self.outline.filter(|o| self.halo.is_none() && o.width.is_finite() && o.width > 0.0)
+    }
+
+    /// Whether its glyphs are filled: unless they are hatched, or the outline drawn says not.
+    pub(crate) fn filled(&self) -> bool {
+        self.drawn_hatch().is_none() && self.drawn_outline().is_none_or(|o| o.fill)
+    }
+
+    /// The hatch drawn: one of a spacing and width that are positive numbers, on a run that isn't
+    /// a halo's copy. One that isn't leaves the run filled.
+    pub(crate) fn drawn_hatch(&self) -> Option<GlyphHatch> {
+        self.hatch.filter(|h| {
+            self.halo.is_none()
+                && [h.angle, h.slant].iter().all(|v| v.is_finite())
+                && [h.spacing, h.width].iter().all(|v| v.is_finite() && *v > 0.0)
+        })
+    }
+
+    /// The lines of `h` across the glyph outlines `path` (in the run's space, as
+    /// [`GlyphRun::outline`] gives it), one through the run's origin and the rest `spacing` apart,
+    /// each reaching past the glyphs' bounds; `None` when there are none, or more than 50 000 (the
+    /// glyphs' extent across the lines over their spacing: a long line of the largest letters at
+    /// the closest spacing), which their callers then fill.
+    /// Over the cap, one notice says hatched text was drawn filled.
+    pub(crate) fn hatch_lines(path: &Path, h: GlyphHatch) -> Option<Path> {
+        let (lean, along, across, (first, last), (t0, t1)) = Self::hatch_span(path, h)?;
+        if last - first > HATCH_LINES_MAX {
+            // Filled by its callers instead: said, so a strict run and the tools see it.
+            crate::approximations::note_loss(
+                "\0text hatch filled".to_string(),
+                rustgis_data::loss::LossCode::ApproximatedTextHatch,
+                "Hatched text drawn filled, as a line of it would take more than 50 000 lines at its hatch's spacing".to_string(),
+            );
+            return None;
+        }
+        let (t0, t1) = (t0 - h.width, t1 + h.width);
+        let mut pb = tiny_skia::PathBuilder::new();
+        // Counted, not stepped: far from the origin a float wouldn't move by one.
+        for i in 0..=(last - first) as u32 {
+            let c = (first + i as f32) * h.spacing;
+            pb.move_to(across.0 * c + along.0 * t0, across.1 * c + along.1 * t0);
+            pb.line_to(across.0 * c + along.0 * t1, across.1 * c + along.1 * t1);
+        }
+        pb.finish()?.transform(lean.invert()?)
+    }
+
+    /// How many lines [`GlyphRun::hatch_lines`] makes for `h` across `path`: `None` past the cap
+    /// (drawn filled) or where none can be made. Said nothing: a drawing's budget counts them.
+    pub(crate) fn hatch_count(path: &Path, h: GlyphHatch) -> Option<usize> {
+        let (.., (first, last), _) = Self::hatch_span(path, h)?;
+        (last - first <= HATCH_LINES_MAX).then_some((last - first) as usize + 1)
+    }
+
+    /// Where the lines of `h` across `path` lie: the lean they are laid out level in, the unit
+    /// vectors along and across them, the first and last line's index (a float, finite) and how
+    /// far they reach along, past the glyphs' bounds.
+    #[expect(clippy::type_complexity, reason = "the parts of one layout, used together by two callers")]
+    fn hatch_span(path: &Path, h: GlyphHatch) -> Option<(Transform, (f32, f32), (f32, f32), (f32, f32), (f32, f32))> {
+        // Laid out level in the leant space, where the glyphs are drawn, and leant back.
+        let lean = Transform::from_row(1.0, 0.0, h.slant, 1.0, 0.0, 0.0);
+        let b = path.clone().transform(lean)?.bounds();
+        let (sin, cos) = h.angle.sin_cos();
+        // Along a line, and across the lines, y down: a positive angle turns counter-clockwise.
+        let (along, across) = ((cos, -sin), (sin, cos));
+        let corners = [(b.left(), b.top()), (b.right(), b.top()), (b.left(), b.bottom()), (b.right(), b.bottom())];
+        let span = |(dx, dy): (f32, f32)| {
+            corners.iter().map(|(x, y)| x * dx + y * dy).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+        };
+        let ((a0, a1), (t0, t1)) = (span(across), span(along));
+        let (first, last) = ((a0 / h.spacing).floor(), (a1 / h.spacing).ceil());
+        if !(first.is_finite() && last.is_finite()) {
+            return None;
+        }
+        Some((lean, along, across, (first, last), (t0, t1)))
+    }
+
     /// The run's glyph outlines as one path, in the run's space (before `transform`); `None`
     /// for a run with no outline (spaces).
     pub(crate) fn outline(&self) -> Option<Path> {
@@ -278,13 +399,32 @@ impl Drawing {
         if !run.glyphs.is_empty() && run.size.is_finite() && run.size > 0.0 && run.transform.is_finite() {
             self.cost += 60 + run.glyphs.len() * 8;
             // Each glyph's outline, written once in the document's fonts, counts the first time.
+            // A run a writer may draw as its glyphs' outlines, a path written at each run (#4371),
+            // counts them again: a halo (a PDF's face set in outlines fills and strokes them) and
+            // a drawn outline (stroked over filled letters in any face, or alone in outlines).
+            // A hatch (#3459) writes its lines at each run, and in outlines its glyphs' outlines as
+            // the clip: counted so a drawing too large for a document falls back to a picture.
+            let hatch = run.drawn_hatch().and_then(|h| run.outline().and_then(|p| GlyphRun::hatch_count(&p, h)));
+            if let Some(n) = hatch {
+                self.cost = self.cost.saturating_add(n.saturating_mul(HATCH_LINE_COST));
+            }
+            let as_path = run.halo.is_some_and(|w| w.is_finite() && w > 0.0) || run.drawn_outline().is_some() || hatch.is_some();
             let face = std::ptr::from_ref(run.font) as usize;
+            let mut path = 0usize;
             for g in &run.glyphs {
-                if let std::collections::hash_map::Entry::Vacant(e) = self.outlines.entry((face, g.id.0)) {
-                    let c = 64 + run.font.outline(g.id).map_or(0, |o| o.curves.len() * 40);
-                    e.insert(c);
-                    self.cost += c;
-                }
+                let c = match self.outlines.entry((face, g.id.0)) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let c = 64 + run.font.outline(g.id).map_or(0, |o| o.curves.len() * 40);
+                        e.insert(c);
+                        self.cost += c;
+                        c
+                    }
+                };
+                path = path.saturating_add(c);
+            }
+            if as_path {
+                self.cost = self.cost.saturating_add(path);
             }
             self.push(Item::Glyphs(run));
         }
@@ -539,6 +679,29 @@ pub(crate) fn without_layers(items: Vec<Item>) -> Vec<Item> {
         .collect()
 }
 
+/// A run's hatch `h` drawn in pixels (#3459): its lines stroked in `paint`, inside the glyph
+/// outlines `path`, both moved by `at` onto a canvas `size` pixels. Drawn in a picture the size of
+/// what the glyphs cover on the canvas, to be placed at the corner given with it, so a large page
+/// needs no mask its size; `None` where they cover none of it, or there are no lines.
+pub(crate) fn hatch_pixels(
+    path: &Path,
+    h: GlyphHatch,
+    paint: &tiny_skia::Paint,
+    at: Transform,
+    size: (u32, u32),
+) -> Option<(i32, i32, Pixmap)> {
+    let lines = GlyphRun::hatch_lines(path, h)?;
+    let canvas = tiny_skia::IntRect::from_xywh(0, 0, size.0, size.1)?;
+    let area = path.bounds().transform(at)?.round_out()?.intersect(&canvas)?;
+    let shift = at.post_translate(-(area.x() as f32), -(area.y() as f32));
+    let mut mask = tiny_skia::Mask::new(area.width(), area.height())?;
+    mask.fill_path(path, FillRule::Winding, true, shift);
+    let mut pic = Pixmap::new(area.width(), area.height())?;
+    let stroke = tiny_skia::Stroke { width: h.stroke_width(), ..tiny_skia::Stroke::default() };
+    pic.stroke_path(&lines, paint, &stroke, shift, Some(&mask));
+    Some((area.x(), area.y(), pic))
+}
+
 /// [`replay_with`], for tests comparing a recording with what the renderer draws.
 #[cfg(test)]
 pub(crate) fn replay(items: &[Item], pm: &mut Pixmap, base: Transform) -> bool {
@@ -631,11 +794,23 @@ fn replay_with(items: &[Item], pm: &mut Pixmap, base: Transform, decoded: &mut D
             Item::Glyphs(run) => {
                 if let Some(path) = run.outline() {
                     let at = base.pre_concat(run.transform);
-                    pm.fill_path(&path, &paint(run.color), tiny_skia::FillRule::Winding, at, None);
-                    if let Some(w) = run.halo {
+                    // A hatch whose lines can't be drawn is a fill, so the letters never vanish.
+                    let hatched = run.drawn_hatch().map(|h| hatch_pixels(&path, h, &paint(run.color), at, (pm.width(), pm.height())));
+                    if run.filled() || matches!(hatched, Some(None)) {
+                        pm.fill_path(&path, &paint(run.color), tiny_skia::FillRule::Winding, at, None);
+                    }
+                    let round = |w: f32| {
                         let s = GlyphRun::halo_stroke(w);
-                        let st = tiny_skia::Stroke { width: s.width, line_cap: s.cap, line_join: s.join, ..tiny_skia::Stroke::default() };
-                        pm.stroke_path(&path, &paint(run.color), &st, at, None);
+                        tiny_skia::Stroke { width: s.width, line_cap: s.cap, line_join: s.join, ..tiny_skia::Stroke::default() }
+                    };
+                    if let Some(Some((x, y, pic))) = hatched {
+                        pm.draw_pixmap(x, y, pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    }
+                    if let Some(w) = run.halo {
+                        pm.stroke_path(&path, &paint(run.color), &round(w), at, None);
+                    }
+                    if let Some(o) = run.drawn_outline() {
+                        pm.stroke_path(&path, &paint(o.color), &round(o.width), at, None);
                     }
                 }
             }
@@ -722,6 +897,158 @@ mod tests {
         // At half its opacity, from its own pixels: the fill where the outline doesn't reach.
         let px = drawn(&items(Some(0.5))).pixel(1, 1).unwrap();
         assert!((99..=101).contains(&px.red()) && (127..=128).contains(&px.alpha()), "{px:?}");
+    }
+
+    /// A hatched run is charged for its lines (and its outlines, a clip in outlines), so a page
+    /// of hatched text too large for a document falls back to a picture (#3459).
+    #[test]
+    fn a_hatch_charges_its_lines_to_the_drawing() {
+        let font = crate::text::label_font().unwrap();
+        let cost = |hatch: Option<GlyphHatch>| {
+            let mut d = Drawing::new(100.0, 100.0);
+            d.glyphs(GlyphRun {
+                font,
+                size: 60.0,
+                color: Color::BLACK,
+                transform: Transform::from_translate(4.0, 56.0),
+                glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+                halo: None,
+                decorative: false,
+                outline: None,
+                hatch,
+            });
+            d.cost()
+        };
+        let upright = GlyphHatch { angle: std::f32::consts::FRAC_PI_2, spacing: 0.5, width: 0.1, slant: 0.0 };
+        let (plain, hatched) = (cost(None), cost(Some(upright)));
+        // About a hundred lines across a 60-pixel H, half a pixel apart.
+        assert!(hatched > plain + 80 * HATCH_LINE_COST, "{plain} {hatched}");
+        // Past the cap it is filled, and charged as filled letters are.
+        assert!(cost(Some(GlyphHatch { spacing: 1e-4, ..upright })) < hatched);
+        crate::approximations::take();
+    }
+
+    /// A hatch's lines lie at its angle however the glyphs lean (#3459): made in the leant space
+    /// and leant back, so a synthetic italic's shear puts upright ones upright again.
+    #[test]
+    fn a_hatch_is_level_however_its_glyphs_lean() {
+        let square = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, -20.0, 20.0, 20.0).unwrap());
+        let upright = GlyphHatch { angle: std::f32::consts::FRAC_PI_2, spacing: 3.0, width: 1.0, slant: -0.25 };
+        let lean = Transform::from_row(1.0, 0.0, -0.25, 1.0, 0.0, 0.0);
+        let lines = GlyphRun::hatch_lines(&square, upright).unwrap().transform(lean).unwrap();
+        let mut ends = Vec::new();
+        for s in lines.segments() {
+            match s {
+                tiny_skia::PathSegment::MoveTo(p) | tiny_skia::PathSegment::LineTo(p) => ends.push(p),
+                _ => {}
+            }
+        }
+        assert!(ends.len() >= 14 && ends.chunks(2).all(|l| (l[0].x - l[1].x).abs() < 1e-3), "{ends:?}");
+        // Spacing apart, across the square's leant bounds.
+        let xs: Vec<f32> = ends.chunks(2).map(|l| l[0].x).collect();
+        assert!(xs.windows(2).all(|w| (w[1] - w[0] - 3.0).abs() < 1e-3), "{xs:?}");
+        // Stroked narrower in the run's space by what the lean widens them, so they are as wide
+        // across as set: upright lines on a -0.25 slant by sqrt(1 + 0.25²); level ones not at all.
+        assert!((upright.stroke_width() * 1.0625f32.sqrt() - 1.0).abs() < 1e-5, "{}", upright.stroke_width());
+        assert_eq!(GlyphHatch { angle: 0.0, ..upright }.stroke_width(), 1.0);
+        assert_eq!(GlyphHatch { slant: 0.0, ..upright }.stroke_width(), 1.0);
+        // A band stroked so and leant keeps its width across: its area over its length.
+        let one = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, -20.0, 1.0, 20.0).unwrap());
+        let diagonal = GlyphHatch { angle: 0.75 * std::f32::consts::PI, spacing: 2.0, width: 1.9, slant: -0.2126 };
+        let first = GlyphRun::hatch_lines(&one, GlyphHatch { spacing: 100.0, ..diagonal }).unwrap();
+        let mut pb = PathBuilder::new();
+        pb.move_to(first.points()[0].x, first.points()[0].y);
+        pb.line_to(first.points()[1].x, first.points()[1].y);
+        let line = pb.finish().unwrap();
+        let band = line.stroke(&tiny_skia::Stroke { width: diagonal.stroke_width(), ..Default::default() }, 1.0).unwrap();
+        let band = band.transform(Transform::from_row(1.0, 0.0, -0.2126, 1.0, 0.0, 0.0)).unwrap();
+        let leant = line.transform(Transform::from_row(1.0, 0.0, -0.2126, 1.0, 0.0, 0.0)).unwrap();
+        let ends: Vec<_> = leant.points().to_vec();
+        let length = ((ends[1].x - ends[0].x).powi(2) + (ends[1].y - ends[0].y).powi(2)).sqrt();
+        let pts = band.points();
+        let area = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>().abs() / 2.0;
+        assert!((area / length - 1.9).abs() < 0.01, "{}", area / length);
+        // Too many lines to make is none, and said; replayed, the letters are then filled, not
+        // left blank.
+        crate::approximations::take();
+        assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }).is_none());
+        // One notice however many times it is drawn.
+        assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }).is_none());
+        let said = crate::approximations::take();
+        assert!(said.len() == 1 && said[0].loss == Some(rustgis_data::loss::LossCode::ApproximatedTextHatch), "{said:?}");
+        // Counted as lines, none past the cap: what a drawing's budget is charged with.
+        assert_eq!(GlyphRun::hatch_count(&square, GlyphHatch { spacing: 1e-4, ..upright }), None);
+        assert!(GlyphRun::hatch_count(&square, upright).is_some_and(|n| (7..=10).contains(&n)));
+        assert!(GlyphRun::hatch_lines(&square, upright).is_some() && crate::approximations::take().is_empty());
+        // Far from the run's origin, where a float no longer steps by one, the lines still end.
+        let far = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(4.0e7, -20.0, 20.0, 20.0).unwrap());
+        assert!(GlyphRun::hatch_lines(&far, GlyphHatch { spacing: 1.0, slant: 0.0, ..upright }).is_some());
+        let font = crate::text::label_font().unwrap();
+        let black = |hatch: Option<GlyphHatch>| {
+            let mut d = Drawing::new(60.0, 60.0);
+            d.glyphs(GlyphRun {
+                font,
+                size: 60.0,
+                color: Color::BLACK,
+                transform: Transform::from_translate(4.0, 56.0),
+                glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+                halo: None,
+                decorative: false,
+                outline: None,
+                hatch,
+            });
+            let mut pm = Pixmap::new(60, 60).unwrap();
+            assert!(replay(&d.finish().2, &mut pm, Transform::identity()));
+            pm.pixels().iter().filter(|p| p.alpha() > 128).count()
+        };
+        let solid = black(None);
+        assert!(solid > 100 && black(Some(GlyphHatch { spacing: 1e-4, ..upright })) == solid);
+        assert!(black(Some(GlyphHatch { spacing: 6.0, slant: 0.0, ..upright })) * 2 < solid);
+        // A halo's copy under the text is never hatched, whatever it is given: it is filled.
+        let copy = GlyphRun {
+            font,
+            size: 60.0,
+            color: Color::BLACK,
+            transform: Transform::identity(),
+            glyphs: Vec::new(),
+            halo: Some(2.0),
+            decorative: false,
+            outline: None,
+            hatch: Some(upright),
+        };
+        assert!(copy.drawn_hatch().is_none() && copy.filled());
+    }
+
+    /// An outlined run (#3459) replays its outline in its own colour over its fill, or alone; a
+    /// halo's copy keeps none.
+    #[test]
+    fn an_outlined_run_replays_its_outline() {
+        let font = crate::text::label_font().unwrap();
+        let run = |fill, halo| GlyphRun {
+            font,
+            size: 60.0,
+            color: Color::BLACK,
+            transform: Transform::from_translate(4.0, 56.0),
+            glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+            halo,
+            decorative: false,
+            outline: Some(GlyphOutline { color: Color::from_rgba8(255, 0, 0, 255), width: 2.0, fill }),
+            hatch: None,
+        };
+        let inks = |run: GlyphRun| {
+            let mut d = Drawing::new(60.0, 60.0);
+            d.glyphs(run);
+            let mut pm = Pixmap::new(60, 60).unwrap();
+            assert!(replay(&d.finish().2, &mut pm, Transform::identity()));
+            let count = |f: fn(&tiny_skia::PremultipliedColorU8) -> bool| pm.pixels().iter().filter(|p| f(p)).count();
+            (count(|p| p.alpha() == 255 && p.red() < 30), count(|p| p.alpha() > 200 && p.red() > 220 && p.green() < 30))
+        };
+        let (black, red) = inks(run(true, None));
+        assert!(black > 50 && red > 50, "{black} {red}");
+        assert_eq!(inks(run(false, None)).0, 0, "no fill");
+        assert!(inks(run(false, None)).1 > 50);
+        // A halo's copy is filled and stroked in its own colour, without the outline.
+        assert_eq!(inks(run(false, Some(2.0))).1, 0);
     }
 
     /// A picture placed in many places (a picture marker) is decoded once in a replay and drawn at
@@ -833,6 +1160,8 @@ mod tests {
             glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'W'), x: 0.0, ch: 'W' }],
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         };
         let mut page = Drawing::new(10.0, 10.0);
         page.glyphs(run());
@@ -851,6 +1180,56 @@ mod tests {
         let clip = Clip { path: square(), rule: FillRule::Winding, transform: Transform::identity() };
         page.place(clipped, Transform::identity(), 1.0, Blend::Normal, Some(clip));
         assert_eq!(page.cost(), before + inner + 120 + path_cost(&square()));
+    }
+
+    /// A run written as its glyphs' outlines (a halo, a drawn outline) counts the path at each
+    /// run, as the PDF writer writes it each time; filled text only once per glyph (#4371).
+    #[test]
+    fn a_run_drawn_as_its_outlines_counts_the_path_each_time() {
+        let font = crate::text::label_font().unwrap();
+        let run = |halo, outline| GlyphRun {
+            font,
+            size: 12.0,
+            color: Color::BLACK,
+            transform: Transform::identity(),
+            glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'W'), x: 0.0, ch: 'W' }],
+            halo,
+            decorative: false,
+            outline,
+            hatch: None,
+        };
+        let mut first = Drawing::new(10.0, 10.0);
+        first.glyphs(run(None, None));
+        let glyph = first.cost() - 68;
+        assert!(glyph > 64, "W has curves: {glyph}");
+        let outlined = |fill| Some(GlyphOutline { color: Color::BLACK, width: 1.0, fill });
+        let cases = [
+            ("filled", None, None, 0),
+            ("halo", Some(2.0), None, glyph),
+            ("halo of no width", Some(0.0), None, 0),
+            ("outline over filled letters", None, outlined(true), glyph),
+            ("outline alone", None, outlined(false), glyph),
+            ("outline of no width", None, Some(GlyphOutline { color: Color::BLACK, width: 0.0, fill: true }), 0),
+        ];
+        for (what, halo, outline, path) in cases {
+            let mut d = Drawing::new(10.0, 10.0);
+            d.glyphs(run(None, None));
+            let before = d.cost();
+            for _ in 0..3 {
+                d.glyphs(run(halo, outline));
+            }
+            assert_eq!(d.cost() - before, 3 * (68 + path), "{what}");
+        }
+        // Many outlined runs pass a budget that as many filled ones stay under.
+        TEST_MAX_COST.with(|l| l.set(Some(glyph + 68 * 40 + glyph * 10)));
+        let mut filled = Drawing::new(10.0, 10.0);
+        let mut outlines = Drawing::new(10.0, 10.0);
+        for _ in 0..30 {
+            filled.glyphs(run(None, None));
+            outlines.glyphs(run(None, outlined(true)));
+        }
+        TEST_MAX_COST.with(|l| l.set(None));
+        assert!(!filled.overflowed() && outlines.overflowed());
     }
 
     /// Pixels drawn in many places count once, in a drawing and in one it's placed in that has

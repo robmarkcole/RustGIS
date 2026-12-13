@@ -689,6 +689,28 @@ mod tests {
         assert!(LayerLook::of(&l).is_none());
     }
 
+    /// A tile layer another run put in the place of one alike reads under that run's open guard:
+    /// the map drawn for the one isn't kept for the other, either way. A copy of it is the same
+    /// (#4005).
+    #[test]
+    fn a_tile_layer_another_run_put_in_place_of_one_alike_draws_anew() {
+        use rustgis_data::open_guard::{Guard, Kept, with_guard};
+        let run =
+            || with_guard(Some(Guard::new(Vec::new(), &[std::path::PathBuf::from("/archive.mbtiles")], "run it yourself")), Kept::now);
+        let mut map = Map::new("m");
+        map.tiles.push(crate::TileLayer::new("Archive", crate::TileKind::MbTiles, "/archive.mbtiles"));
+        let users = MapLook::of(&map);
+        map.tiles[0].open_guard = run();
+        assert!(!users.same(&MapLook::of(&map)), "the user's layer replaced by an agent's");
+        let agents = MapLook::of(&map);
+        map.tiles[0] = map.tiles[0].clone();
+        assert!(agents.same(&MapLook::of(&map)), "a copy of the layer draws the same");
+        map.tiles[0].open_guard = run();
+        assert!(!agents.same(&MapLook::of(&map)), "another run's, alike in the files it bound");
+        map.tiles[0].open_guard = Kept::default();
+        assert!(!agents.same(&MapLook::of(&map)), "the agent's layer replaced by the user's");
+    }
+
     #[test]
     fn the_map_look_follows_what_is_drawn() {
         let mut map = Map::new("m");

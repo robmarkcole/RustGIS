@@ -44,6 +44,8 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 testing = []
 
 [dev-dependencies]
+# Tests write MBTiles archives.
+rusqlite = { workspace = true }
 # A layer's rows as a slice, for tests written before they became columns (#2431).
 rustgis-data = { workspace = true, features = ["row-slice"] }
 # Tests write Brotli-compressed PMTiles archives.

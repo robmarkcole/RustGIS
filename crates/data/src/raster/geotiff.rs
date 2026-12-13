@@ -1994,6 +1994,95 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
     out.map(|r| Partial::Done(Box::new(r)))
 }
 
+/// How a TIFF stores its image, from its tags alone (no pixels are read): what `raster.info` says
+/// of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The first image's compression, by name (`LZW`, `Deflate`, `None`, …), `unknown` when its
+    /// tag is there but can't be read.
+    pub compression: String,
+    /// Whether the first image holds GeoTIFF keys (a GeoKeyDirectory tag): a GeoTIFF, not a TIFF
+    /// placed by a world file. `None` when the tag is there but can't be read.
+    pub geo: Option<bool>,
+    /// The images after the first that are marked reduced-resolution (NewSubfileType bit 1) and
+    /// are smaller than it, mask images left out: its internal overviews. The smaller pages of a
+    /// multi-page TIFF aren't overviews.
+    pub overviews: usize,
+    /// Every image in the file, mask images left out (an external `.ovr`'s overview levels).
+    pub images: usize,
+    /// Whether every image was looked at and its kind read: false when the file holds more than
+    /// [`MAX_IFDS`], or an image, its kind or its size couldn't be read, so the counts may be off.
+    pub complete: bool,
+}
+
+/// The name of a TIFF Compression tag value.
+fn compression_name(code: u16) -> String {
+    match code {
+        1 => "None".into(),
+        5 => "LZW".into(),
+        6 | 7 => "JPEG".into(),
+        8 | 32946 => "Deflate".into(),
+        32773 => "PackBits".into(),
+        34887 => "LERC".into(),
+        34925 => "LZMA".into(),
+        50000 => "ZSTD".into(),
+        50001 => "WebP".into(),
+        other => format!("compression {other}"),
+    }
+}
+
+/// How the TIFF `input` is stored ([`Stored`]), or `None` for anything that isn't a TIFF whose
+/// first image's header reads. Looks at most [`MAX_IFDS`] images deep, so a file of thousands of
+/// pages costs a bounded read.
+pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
+    let mut dec = Decoder::new(input).ok()?.with_limits(limits());
+    // No tag means none, as the TIFF specification says; a tag that can't be read is unknown.
+    let compression = match dec.find_tag_unsigned::<u16>(Tag::Compression) {
+        Ok(code) => compression_name(code.unwrap_or(1)),
+        Err(_) => "unknown".into(),
+    };
+    let geo = dec.find_tag(Tag::GeoKeyDirectoryTag).map(|keys| keys.is_some()).ok();
+    let (w, h) = dec.dimensions().ok()?;
+    let (mut images, mut overviews, mut failed) = (1, 0, false);
+    for _ in 1..MAX_IFDS {
+        if !dec.more_images() {
+            break;
+        }
+        if dec.next_image().is_err() {
+            failed = true;
+            break;
+        }
+        // An image whose kind or size can't be read is counted as a page, and the counts said to
+        // be incomplete.
+        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).unwrap_or_else(|_| {
+            failed = true;
+            None
+        });
+        let subfile = subfile.unwrap_or(0);
+        // A transparency mask is no image of its own.
+        if subfile & 4 != 0 {
+            continue;
+        }
+        images += 1;
+        if subfile & 1 != 0 {
+            match dec.dimensions() {
+                Ok((ow, oh)) if ow < w && oh < h => overviews += 1,
+                Ok(_) => {}
+                Err(_) => failed = true,
+            }
+        }
+    }
+    // Every image was looked at when none failed and none is left past the last one allowed.
+    let complete = !failed && !dec.more_images();
+    Some(Stored { compression, geo, overviews, images, complete })
+}
+
+/// [`stored_as`] of a file (opened as every read of a file is, so a run's guard applies).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stored_at(path: &std::path::Path) -> Option<Stored> {
+    stored_as(std::io::BufReader::new(crate::provenance::open(path).ok()?))
+}
+
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
@@ -2742,6 +2831,19 @@ pub fn write_within(r: &Raster, band: usize, limit: &Limit) -> Result<Vec<u8>> {
     limit.whole(made.map(|()| out.into_inner()))
 }
 
+/// [`write`] with an explicit pixel type and/or NoData value, returning the file bytes and the
+/// conversion summary.
+pub fn write_as(r: &Raster, band: usize, options: super::ExportOptions) -> Result<(Vec<u8>, super::ExportSummary)> {
+    write_as_within(r, band, options, &Limit::none())
+}
+
+/// [`write_as`] within `limit`: refused as soon as the file would pass it.
+pub fn write_as_within(r: &Raster, band: usize, options: super::ExportOptions, limit: &Limit) -> Result<(Vec<u8>, super::ExportSummary)> {
+    let mut out = limit.buffer();
+    let made = encode_as(r, band, false, options, &mut out);
+    limit.whole(made.map(|summary| (out.into_inner(), summary)))
+}
+
 /// Writes every band of a raster, for a layer whose pixels the project keeps: as [`write`] does
 /// when that keeps them all. Otherwise: 8-bit samples when the raster is `UInt8` and every valid
 /// value is a whole number in 0–255 (an empty cell only where no-data can mark it), else 32-bit
@@ -2759,6 +2861,19 @@ pub fn write_all_within(r: &Raster, limit: &Limit) -> Result<Vec<u8>> {
     let mut out = limit.buffer();
     let made = encode(r, 0, true, &mut out);
     limit.whole(made.map(|()| out.into_inner()))
+}
+
+/// [`write_all`] with an explicit pixel type and/or NoData value, returning the file bytes and the
+/// conversion summary.
+pub fn write_all_as(r: &Raster, options: super::ExportOptions) -> Result<(Vec<u8>, super::ExportSummary)> {
+    write_all_as_within(r, options, &Limit::none())
+}
+
+/// [`write_all_as`] within `limit`: refused as soon as the file would pass it.
+pub fn write_all_as_within(r: &Raster, options: super::ExportOptions, limit: &Limit) -> Result<(Vec<u8>, super::ExportSummary)> {
+    let mut out = limit.buffer();
+    let made = encode_as(r, 0, true, options, &mut out);
+    limit.whole(made.map(|summary| (out.into_inner(), summary)))
 }
 
 /// Whether [`write_all`] writes `r`'s bands as bytes: an 8-bit raster whose every valid value is a
@@ -2871,33 +2986,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     // a hole its alpha hides is fine (the cell is see-through), but one under an opaque alpha
     // would be written as an opaque 0. A pass over the bands, listening for Cancel: the byte
     // branch asks it once the bands fit bytes, before it copies them.
-    let byte_holes = || -> Result<bool> {
-        let counted =
-            || written_bands(r, band).iter().any(|b| r.bands.get(*b).is_some_and(|b| b.stats.count < (w as usize) * (h as usize)));
-        if r.nodata.is_some() {
-            return Ok(false);
-        }
-        Ok(match (&r.color, r.color.alpha(r.bands.len())) {
-            (ColorHint::Rgb { alpha: false }, _) => counted(),
-            (ColorHint::Rgb { alpha: true }, Some((_, colour))) => {
-                for b in colour {
-                    let (Some(band), Some(hidden)) = (r.bands.get(b), r.see_through_cells(b)) else { continue };
-                    for (i, v) in band.data.iter().enumerate() {
-                        if i % (1 << 20) == 0 {
-                            crate::progress::check()?;
-                        }
-                        if !v.is_finite() && !hidden(i) {
-                            return Ok(true);
-                        }
-                    }
-                }
-                false
-            }
-            // No alpha band to hide a hole (alpha declared on three bands).
-            (ColorHint::Rgb { alpha: true }, None) => counted(),
-            _ => false,
-        })
-    };
+    let byte_holes = || colour_byte_holes(r, band);
     let all: Vec<usize> = (0..r.bands.len()).collect();
     if every && written_bands(r, band).len() < all.len() {
         // More bands than colour (or one grey band) takes: each a 32-bit float sample, the first
@@ -2929,12 +3018,12 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         if as_bytes {
             let nodata = r.nodata.map_or(0, |d| d as u8);
             let byte = |_: usize, v: f32| if r.is_valid(v) { v.clamp(0.0, 255.0) as u8 } else { nodata };
-            wide!(byte, Sample::Byte, u8::to_le_bytes)
+            wide!(byte, Sample::UInt8, u8::to_le_bytes)
         } else {
             let (opaque, alpha_band) = (super::alpha_max(&r.data_type), alpha.then_some(if rgb { 3 } else { 1 }));
             let nan_cells = alpha_band.and_then(|a| r.bands.get(a)).is_some_and(|b| alpha_hits_no_data(r, opaque, &b.data));
             nan_tag.set(nan_cells);
-            wide!(|bi: usize, v: f32| float_cell(r, opaque, nan_cells, Some(bi) == alpha_band, v), Sample::Float, f32::to_le_bytes)
+            wide!(|bi: usize, v: f32| float_cell(r, opaque, nan_cells, Some(bi) == alpha_band, v), Sample::Float32, f32::to_le_bytes)
         }
     } else if rgb
         && (!written_bands(r, band).contains(&3) || fits_bytes(r, 3))
@@ -2949,13 +3038,13 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             for i in 0..n {
                 data.extend([red.get(i), green.get(i), blue.get(i), a.get(i)].map(|v| v.copied().unwrap_or(0)));
             }
-            put(image(&[0, 1, 2, 3], Sample::Byte, fourth())?, &data, u8::to_le_bytes, out)?;
+            put(image(&[0, 1, 2, 3], Sample::UInt8, fourth())?, &data, u8::to_le_bytes, out)?;
         } else {
             let mut data = Vec::with_capacity(n * 3);
             for i in 0..n {
                 data.extend([red.get(i), green.get(i), blue.get(i)].map(|v| v.copied().unwrap_or(0)));
             }
-            put(image(&[0, 1, 2], Sample::Byte, Vec::new())?, &data, u8::to_le_bytes, out)?;
+            put(image(&[0, 1, 2], Sample::UInt8, Vec::new())?, &data, u8::to_le_bytes, out)?;
         }
     } else if rgb && let (Some(red), Some(green), Some(blue)) = (r.bands.first(), r.bands.get(1), r.bands.get(2)) {
         // Colour bands that aren't bytes (three embedding dimensions): kept as 32-bit floats, with
@@ -2978,7 +3067,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
                     }
                     data.extend([cell(false, at(red, i)), cell(false, at(green, i)), cell(false, at(blue, i)), cell(true, at(alpha, i))]);
                 }
-                put(image(&[0, 1, 2, 3], Sample::Float, fourth())?, &data, f32::to_le_bytes, out)?;
+                put(image(&[0, 1, 2, 3], Sample::Float32, fourth())?, &data, f32::to_le_bytes, out)?;
             }
             None => {
                 let mut data = super::room(n.saturating_mul(3), w as usize, h as usize)?;
@@ -2988,7 +3077,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
                     }
                     data.extend([at(red, i), at(green, i), at(blue, i)]);
                 }
-                put(image(&[0, 1, 2], Sample::Float, Vec::new())?, &data, f32::to_le_bytes, out)?;
+                put(image(&[0, 1, 2], Sample::Float32, Vec::new())?, &data, f32::to_le_bytes, out)?;
             }
         }
     } else {
@@ -3003,12 +3092,190 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             crate::progress::check()?;
             let nodata = r.nodata.map_or(0, |d| d as u8);
             let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
-            put_cells(image(&[band], Sample::Byte, Vec::new())?, &b.data, cell, out)?;
+            put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
         } else {
-            put(image(&[band], Sample::Float, Vec::new())?, &b.data, f32::to_le_bytes, out)?;
+            put(image(&[band], Sample::Float32, Vec::new())?, &b.data, f32::to_le_bytes, out)?;
         }
     }
     Ok(())
+}
+
+/// Whether [`encode`] keeps `r`'s colour bands (with `band` asked for) as floats for holes nothing
+/// can mark: no no-data value, and an empty colour cell no alpha hides. Shared with
+/// [`default_plain_type`], so the two decisions can't drift apart. Listens for Cancel.
+fn colour_byte_holes(r: &Raster, band: usize) -> Result<bool> {
+    let counted =
+        || written_bands(r, band).iter().any(|b| r.bands.get(*b).is_some_and(|b| b.stats.count < (r.width as usize) * (r.height as usize)));
+    if r.nodata.is_some() {
+        return Ok(false);
+    }
+    Ok(match (&r.color, r.color.alpha(r.bands.len())) {
+        (ColorHint::Rgb { alpha: false }, _) => counted(),
+        (ColorHint::Rgb { alpha: true }, Some((_, colour))) => {
+            for b in colour {
+                let (Some(band), Some(hidden)) = (r.bands.get(b), r.see_through_cells(b)) else { continue };
+                for (i, v) in band.data.iter().enumerate() {
+                    if i % (1 << 20) == 0 {
+                        crate::progress::check()?;
+                    }
+                    if !v.is_finite() && !hidden(i) {
+                        return Ok(true);
+                    }
+                }
+            }
+            false
+        }
+        // No alpha band to hide a hole (alpha declared on three bands).
+        (ColorHint::Rgb { alpha: true }, None) => counted(),
+        _ => false,
+    })
+}
+
+/// The default untiled pixel type for `written` bands of `r` when `noData` is given without
+/// `dataType`, as [`encode`] decides it: `UInt8` when the raster is `UInt8` (or a byte-valued RGB
+/// raster) whose valid cells are all whole numbers in 0–255 and whose empty cells its own no-data
+/// value marks, else `Float32`.
+fn default_plain_type(r: &Raster, band: usize, written: &[usize], rgb: bool, every: bool) -> Result<super::PixelType> {
+    // Colour bands: bytes as [`encode`]'s colour branch decides.
+    if rgb && !every {
+        let bytes = (!written.contains(&3) || fits_bytes(r, 3)) && (0..3).all(|b| fits_bytes(r, b)) && !colour_byte_holes(r, band)?;
+        return Ok(if bytes { super::PixelType::UInt8 } else { super::PixelType::Float32 });
+    }
+    let byte_type = r.data_type == "UInt8";
+    if !byte_type || !written.iter().all(|&b| fits_bytes(r, b)) {
+        return Ok(super::PixelType::Float32);
+    }
+    let mut seen = 0usize;
+    for &bi in written {
+        let Some(band) = r.bands.get(bi) else { return Ok(super::PixelType::Float32) };
+        for &v in &band.data {
+            if seen.is_multiple_of(1 << 20) {
+                crate::progress::check()?;
+            }
+            seen += 1;
+            let byte = if r.is_valid(v) { v.fract() == 0.0 && (0.0..=255.0).contains(&v) } else { r.nodata.is_some() };
+            if !byte {
+                return Ok(super::PixelType::Float32);
+            }
+        }
+    }
+    Ok(super::PixelType::UInt8)
+}
+
+/// Encodes an untiled GeoTIFF with an explicit pixel type and/or NoData value, streaming one strip
+/// at a time so no whole-raster copy is made.
+fn encode_as(
+    r: &Raster,
+    band: usize,
+    every: bool,
+    options: super::ExportOptions,
+    out: &mut (impl std::io::Write + std::io::Seek),
+) -> Result<super::ExportSummary> {
+    use super::cogwrite::{Strips, few_classes, geo_entries, plan_export, rescale_alpha};
+    r.require_coordinates().map_err(err)?;
+    // This writer has no colour table to write: a palette's colours would be lost without a word.
+    if matches!(r.color, ColorHint::Palette(_)) {
+        return Err(err("a palette raster keeps its colour table only in a cloud-optimised GeoTIFF (add cog), as UInt8"));
+    }
+    let gt = r.transform;
+    if gt.pixel_height > 0.0 || gt.pixel_width < 0.0 {
+        return Err(err("only north-up rasters can be exported for now"));
+    }
+    let geo = geo_keys(r)?;
+    let (w, h) = (r.width, r.height);
+    if r.bands.iter().any(|b| b.data.len() != (w as usize) * (h as usize)) {
+        return Err(err(format!("a band of the raster doesn't hold its {w} × {h} values")));
+    }
+    let rgb = matches!(r.color, ColorHint::Rgb { .. }) && r.bands.len() >= 3;
+    let all_bands = every && written_bands(r, band).len() < r.bands.len();
+    let (written, alpha_pos, extra): (Vec<usize>, Option<usize>, Vec<u16>) = if all_bands {
+        let alpha = if rgb { matches!(r.color, ColorHint::Rgb { alpha: true }) } else { matches!(r.color, ColorHint::GrayAlpha) };
+        let base = if rgb { 3 } else { 1 };
+        let extra = (0..r.bands.len().saturating_sub(base)).map(|i| if i == 0 && alpha { 2 } else { 0 }).collect();
+        ((0..r.bands.len()).collect(), alpha.then_some(base), extra)
+    } else if rgb {
+        let wbands = written_bands(r, band);
+        let has_alpha = wbands.len() == 4 && matches!(r.color, ColorHint::Rgb { alpha: true });
+        let extra = if wbands.len() == 4 { vec![if has_alpha { 2 } else { 0 }] } else { Vec::new() };
+        (wbands, has_alpha.then_some(3), extra)
+    } else {
+        if r.bands.get(band).is_none() {
+            return Err(err(format!("the raster has no band {}", band + 1)));
+        }
+        (vec![band], None, Vec::new())
+    };
+    let target = match options.data_type {
+        Some(dt) => dt,
+        None => default_plain_type(r, band, &written, rgb, all_bands)?,
+    };
+    if alpha_pos.is_some() && target.is_signed_int() {
+        return Err(err(format!(
+            "a raster with an alpha channel cannot be exported as {} (use UInt8, UInt16, Float32 or Float64)",
+            target.name()
+        )));
+    }
+    // Alpha marks the empty pixels of the colour or grey bands only: a band past it would need
+    // its own no-data marker, which this layout doesn't give, so it is refused.
+    if alpha_pos.is_some_and(|pos| written.len() > pos + 1) {
+        return Err(err(
+            "a raster with an alpha channel and further bands cannot be exported with dataType or noData (export one band at a time)",
+        ));
+    }
+    let alpha_band = alpha_pos.and_then(|pos| written.get(pos).copied());
+    // With alpha, alpha marks the empty pixels (no GDAL_NODATA tag, as [`encode`] writes none):
+    // a colour cell is valid when it is a number, a black one black.
+    let summary = plan_export(r, &written, alpha_band, alpha_pos.is_some(), target, options.nodata, err)?;
+    let nodata_tag = match summary.written_nodata {
+        Some(d) => Some(target.format_nodata_tag(d)),
+        None if target.is_float() && summary.nodata_fitted => Some("nan".to_string()),
+        None => None,
+    };
+    let colour = if rgb { 3 } else { 1 };
+    let strips = Strips {
+        w,
+        h,
+        spp: u16::try_from(colour + extra.len()).map_err(|_| err("a TIFF holds at most 65,535 bands"))?,
+        sample: target,
+        photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
+        extra,
+        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(few_classes)),
+        tags: geo_entries(r, &geo, &written, nodata_tag),
+    };
+    let src_opaque = super::alpha_max(&r.data_type);
+    let dst_opaque = target.alpha_max();
+    let scale_alpha = alpha_pos.is_some() && src_opaque != dst_opaque;
+    let fill = summary.written_nodata.unwrap_or(if target.is_float() { f64::NAN } else { 0.0 });
+    let cell = |bi: usize, i: usize| r.bands.get(bi).and_then(|b| b.data.get(i)).copied().unwrap_or(f32::NAN);
+    super::cogwrite::write_strips(strips, out, |rows, buf| {
+        let width = w as usize;
+        for i in rows.start * width..rows.end * width {
+            // A colour with no value is see-through (alpha 0), never a pixel that reads as real.
+            let hole =
+                alpha_pos.is_some() && written.iter().enumerate().any(|(pos, &bi)| alpha_pos != Some(pos) && !cell(bi, i).is_finite());
+            for (pos, &bi) in written.iter().enumerate() {
+                let v = cell(bi, i);
+                let is_alpha = alpha_pos == Some(pos);
+                let valid = if alpha_pos.is_some() && !is_alpha { v.is_finite() } else { r.is_valid(v) };
+                let out_val = if is_alpha && (hole || !valid) {
+                    0.0
+                } else if !valid {
+                    fill
+                } else if is_alpha && scale_alpha {
+                    // As `plan_export` converts it.
+                    if target.is_float() {
+                        f64::from(v / src_opaque)
+                    } else {
+                        target.convert_value(rescale_alpha(f64::from(v), src_opaque, dst_opaque).0)
+                    }
+                } else {
+                    target.convert_valid(v)
+                };
+                target.write_sample(out_val, buf);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -6429,6 +6696,58 @@ mod tests {
         assert_eq!(chunk(&layout, 1, 0)[0][16 * 64 + 16], red);
     }
 
+    /// #4229: how a TIFF is stored comes from its tags: the first image's compression, the smaller
+    /// images after it as overviews, a transparency mask as none.
+    #[test]
+    fn a_tiff_says_its_compression_and_how_many_overviews_it_holds() {
+        use tiff::encoder::{Compression, TiffEncoder, colortype};
+        // Each image by its width and its NewSubfileType (1 an overview, 4 a mask, 0 a page).
+        let stored = |compression: Compression, images: &[(u32, u32)]| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = TiffEncoder::new(&mut out).unwrap().with_compression(compression);
+                for &(w, kind) in images {
+                    let mut image = enc.new_image::<colortype::Gray8>(w, w).unwrap();
+                    image.encoder().write_tag(Tag::NewSubfileType, kind).unwrap();
+                    image.write_data(&vec![7u8; (w * w) as usize]).unwrap();
+                }
+            }
+            out.set_position(0);
+            stored_as(out)
+        };
+        let lzw = stored(Compression::Lzw, &[(16, 0), (8, 1), (4, 1)]).unwrap();
+        assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images, lzw.complete), ("LZW", 2, 3, true));
+        assert_eq!(lzw.geo, Some(false), "no GeoTIFF keys");
+        let plain = stored(Compression::Uncompressed, &[(16, 0)]).unwrap();
+        assert_eq!((plain.compression.as_str(), plain.overviews, plain.images), ("None", 0, 1));
+        let deflate = stored(Compression::Deflate(Default::default()), &[(16, 0), (8, 1), (16, 4)]).unwrap();
+        assert_eq!((deflate.compression.as_str(), deflate.overviews, deflate.images), ("Deflate", 1, 2));
+        // Smaller pages of a multi-page TIFF, not marked reduced-resolution, are no overviews.
+        let pages = stored(Compression::Uncompressed, &[(16, 0), (8, 0), (4, 0)]).unwrap();
+        assert_eq!((pages.overviews, pages.images), (0, 3));
+        // More images than are looked at: the counts say they are incomplete.
+        let many: Vec<(u32, u32)> = std::iter::once((16, 0)).chain(std::iter::repeat_n((8, 1), MAX_IFDS + 5)).collect();
+        let many = stored(Compression::Uncompressed, &many).unwrap();
+        assert_eq!((many.overviews, many.images, many.complete), (MAX_IFDS - 1, MAX_IFDS, false));
+        // An image whose NewSubfileType can't be read as a number: counted, and said to be unsure.
+        let unsure = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = TiffEncoder::new(&mut out).unwrap();
+                enc.write_image::<colortype::Gray8>(16, 16, &[7u8; 256]).unwrap();
+                let mut image = enc.new_image::<colortype::Gray8>(8, 8).unwrap();
+                image.encoder().write_tag(Tag::NewSubfileType, "reduced").unwrap();
+                image.write_data(&[7u8; 64]).unwrap();
+            }
+            out.set_position(0);
+            stored_as(out).unwrap()
+        };
+        assert_eq!((unsure.overviews, unsure.images, unsure.complete), (0, 2, false));
+        // Not a TIFF: nothing to say.
+        assert_eq!(stored_as(std::io::Cursor::new(b"not a tiff at all".to_vec())), None);
+        assert_eq!(stored_as(std::io::Cursor::new(Vec::new())), None);
+    }
+
     #[test]
     fn lzw_chunks_decoded_here_match_the_tiff_crate() {
         // Every predictor, padded edge tiles on the right and at the bottom.
@@ -7273,5 +7592,90 @@ mod tests {
         r.to_physical();
         // What wasn't a number stays said; the scale applied isn't a loss.
         assert!(r.lost.len() == 1 && r.lost[0].text.contains("isn't a number"), "{:?}", r.lost);
+    }
+
+    /// Every export pixel type (UInt8, Int16, UInt16, Int32, Float32, Float64) writes through the
+    /// untiled writer (single-band and multiband `write_all_as`) with its predictor and reads back
+    /// with exact values at the type's ends and NoData preserved.
+    #[test]
+    fn geotiff_every_pixel_type_round_trips_single_and_multiband() {
+        use super::super::{ExportOptions, PixelType};
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+        // Multi-strip size to exercise strip predictors across rows.
+        let (w, h) = (700u32, 3u32);
+        let n = (w * h) as usize;
+        let cases: Vec<(PixelType, Vec<f32>, Option<f64>, u16)> = vec![
+            (PixelType::UInt8, (0..n).map(|i| if i == 3 { 255.0 } else { (i % 255) as f32 }).collect(), Some(255.0), 2),
+            (
+                PixelType::Int16,
+                (0..n)
+                    .map(|i| match i {
+                        0 => -32_768.0,
+                        1 => -32_767.0,
+                        2 => 32_767.0,
+                        _ => ((i as i32 * 41) % 65_535 - 32_767) as f32,
+                    })
+                    .collect(),
+                Some(-32_768.0),
+                2,
+            ),
+            (
+                PixelType::UInt16,
+                (0..n)
+                    .map(|i| match i {
+                        0 => 0.0,
+                        1 => 1.0,
+                        2 => 65_535.0,
+                        _ => (1 + (i * 73) % 65_535) as f32,
+                    })
+                    .collect(),
+                Some(0.0),
+                2,
+            ),
+            (
+                PixelType::Int32,
+                (0..n)
+                    .map(|i| match i {
+                        0 => -2_147_483_648.0,
+                        1 => -16_777_216.0,
+                        2 => 16_777_216.0,
+                        3 => 2_147_483_520.0,
+                        _ => ((i as i32 - 500) * 12_345) as f32,
+                    })
+                    .collect(),
+                Some(-2_147_483_648.0),
+                2,
+            ),
+            (PixelType::Float32, (0..n).map(|i| if i == 2 { -9999.0 } else { (i as f32 - 200.0) * 0.5 }).collect(), Some(-9999.0), 3),
+            (PixelType::Float64, (0..n).map(|i| if i == 2 { -9999.0 } else { (i as f32 - 200.0) * 0.25 }).collect(), Some(-9999.0), 3),
+        ];
+        for (dt, band0, nodata, want_predictor) in cases {
+            // Single-band round trip.
+            let r = Raster::new("t", w, h, vec![band0.clone()], gt, Crs::LonLat, nodata, ColorHint::Gray, "Float32").unwrap();
+            let (bytes, summary) = write_as(&r, 0, ExportOptions { data_type: Some(dt), nodata: None }).unwrap();
+            assert_eq!((summary.data_type, summary.rounded_cells, summary.clipped_cells, summary.nodata_fitted), (dt, 0, 0, false));
+            let mut dec = Decoder::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
+            assert_eq!(dec.find_tag_unsigned::<u16>(Tag::Predictor).unwrap(), Some(want_predictor), "single {dt:?}");
+            let back = read(std::io::Cursor::new(bytes), "back").unwrap();
+            assert_eq!((back.data_type.as_str(), back.nodata, back.band_count()), (dt.name(), nodata, 1), "single {dt:?}");
+            for (i, &v) in band0.iter().enumerate() {
+                let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
+                assert_eq!(back.value(0, x, y), r.is_valid(v).then_some(v), "single {dt:?} at ({x}, {y})");
+            }
+            // Multiband (`write_all_as`) round trip through multi-sample predictor.
+            let band1: Vec<f32> = band0.iter().copied().rev().collect();
+            let multi =
+                Raster::new("m", w, h, vec![band0.clone(), band1.clone()], gt, Crs::LonLat, nodata, ColorHint::Gray, "Float32").unwrap();
+            let (mbytes, msummary) = write_all_as(&multi, ExportOptions { data_type: Some(dt), nodata: None }).unwrap();
+            assert_eq!((msummary.data_type, msummary.bands.len(), msummary.rounded_cells, msummary.clipped_cells), (dt, 2, 0, 0));
+            let mback = read(std::io::Cursor::new(mbytes), "mback").unwrap();
+            assert_eq!((mback.data_type.as_str(), mback.nodata, mback.band_count()), (dt.name(), nodata, 2), "multi {dt:?}");
+            for (b, want_band) in [&band0, &band1].into_iter().enumerate() {
+                for (i, &v) in want_band.iter().enumerate() {
+                    let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
+                    assert_eq!(mback.value(b, x, y), multi.is_valid(v).then_some(v), "multi {dt:?} band {b} at ({x}, {y})");
+                }
+            }
+        }
     }
 }

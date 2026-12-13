@@ -30,6 +30,19 @@ fn with_dem() -> (Session, u32) {
     (s, frame)
 }
 
+/// An `svg` is a north arrow's alone, even null: a profile refuses it as it does a text one (#4308).
+#[test]
+fn a_profile_refuses_an_svg_even_null() {
+    let mut s = crate::common::new_session(sample::world_project());
+    s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    let id = put_profile(&mut s, frame, ProfileSide::Bottom);
+    for svg in [json!(null), json!("<svg/>")] {
+        let err = s.run("layout.update", &json!({"element": id, "svg": svg})).unwrap_err();
+        assert!(err.contains("only a north arrow takes an svg"), "{svg}: {err}");
+    }
+}
+
 /// A profile's copy stays beside its frame, over the original, and says it took no offset.
 #[test]
 fn a_profiles_copy_keeps_beside_its_frame_and_says_so() {

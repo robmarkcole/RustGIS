@@ -6219,6 +6219,53 @@ fn labels_take_other_positions_round_points() {
     assert!(s.map().label_lock.is_none(), "turned on: locked again");
 }
 
+/// Labels converted to annotation while they're locked (#4265): the lock taken before holds none
+/// of the annotation's labels, so it would draw none. The labels are locked again where they're
+/// placed next, the annotation's with them, and Lock stays on.
+#[test]
+fn converting_locked_labels_locks_the_annotations_labels_too() {
+    use rustgis_engine::render::View;
+    let mut s = world();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("labels.enable", &json!({"layer": cities, "on": true})).unwrap();
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    let held = |s: &Session, layer: u32| s.map().label_lock.as_ref().map(|lock| lock.iter().filter(|(k, _)| k.0 == layer).count());
+    assert!(held(&s, cities).is_some_and(|n| n > 0), "the cities' labels are locked");
+    let r = s.run("labels.convert", &json!({"layer": cities})).unwrap();
+    let annotation = r["layer"].as_u64().unwrap() as u32;
+    assert!(s.map().label_display.locked, "Lock stays on");
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    assert!(held(&s, annotation).is_some_and(|n| n > 0), "the annotation's labels are locked: {:?}", held(&s, annotation));
+    assert_eq!(held(&s, cities), Some(0), "the cities' own labels are off");
+}
+
+/// Converted while labels are locked and paused (#4265): a paused frame places no label, so it
+/// takes no lock; the first frame drawn after unpausing locks them, the annotation's and the other
+/// layers' alike.
+#[test]
+fn converting_locked_labels_while_paused_locks_them_once_unpaused() {
+    use rustgis_engine::render::View;
+    let mut s = world();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    let countries = s.map().layer_by_name("Countries").unwrap().id;
+    for layer in [cities, countries] {
+        s.run("labels.enable", &json!({"layer": layer, "on": true})).unwrap();
+    }
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    s.map_mut().label_display.paused = true;
+    let annotation = s.run("labels.convert", &json!({"layer": cities})).unwrap()["layer"].as_u64().unwrap() as u32;
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    assert!(s.map().label_lock.is_none(), "no lock taken while paused: {:?}", s.map().label_lock.as_ref().map(Vec::len));
+    s.map_mut().label_display.paused = false;
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    let held = |layer: u32| s.map().label_lock.as_ref().map_or(0, |lock| lock.iter().filter(|(k, _)| k.0 == layer).count());
+    assert!(held(annotation) > 0 && held(countries) > 0, "annotation {}, countries {}", held(annotation), held(countries));
+}
+
 /// A polygon label class tries its pole of inaccessibility when told to (#3268): at any position
 /// but curved, and without a guide. A refusal changes nothing, it undoes, the project keeps it, and
 /// turning it on or off locks the labels again.
@@ -9001,12 +9048,13 @@ fn layout_colours_are_refused_for_elements_without_them() {
         ("northArrow", "color", "takes fill and outline, not color"),
         ("legend", "fill", "take a fill"),
         ("table", "fill", "take a fill"),
-        ("text", "fill", "take a fill"),
+        // A text takes a fill and an outline (#3459), but not a colour as either.
+        ("text", "fill", "a text's fill is \"solid\", \"none\", \"hatch\""),
         ("line", "fill", "take a fill"),
         ("grid", "fill", "take a fill"),
         ("legend", "outline", "take an outline"),
         ("scaleBar", "outline", "takes color and fill, not outline"),
-        ("text", "outline", "take an outline"),
+        ("text", "outline", "a text's outline is {\"color\", \"width\"}"),
         ("line", "outline", "take an outline"),
         ("extentIndicator", "outline", "take an outline"),
     ];
@@ -9097,7 +9145,7 @@ fn layout_colours_are_refused_for_elements_without_them() {
     let ElementKind::Text { color, .. } = &s.project.layouts[0].element(text).unwrap().kind else { panic!() };
     assert_eq!(*color, Rgba::rgb(0xB9, 0x1C, 0x1C));
     let e = s.run("layout.update", &json!({"element": text, "fill": red})).unwrap_err();
-    assert!(e.contains("take a fill"), "{e}");
+    assert!(e.contains("a text's fill is \"solid\", \"none\", \"hatch\""), "{e}");
 }
 
 /// Each sheet style the New Layout menu offers is one `layout.publication` takes, by its name.

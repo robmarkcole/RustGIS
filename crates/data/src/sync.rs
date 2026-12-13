@@ -97,6 +97,15 @@ impl Synced {
     pub fn digest_of(&self, ds: &crate::Dataset) -> crate::Result<u64> {
         if self.native.is_some() { native_digest(ds) } else { rows_digest(ds) }
     }
+
+    /// [`Synced::digest_of`] `ds` with its fields, and each row's values, in `order` (indices of
+    /// its fields), read through that order rather than copied: a GeoJSON file as a reader before
+    /// #4196 gave its fields, which a record saved then holds.
+    pub fn digest_of_in(&self, ds: &crate::Dataset, order: &[usize]) -> crate::Result<u64> {
+        let native = self.native.is_some() && ds.coord_crs() != crate::raster::Crs::LonLat;
+        let (rows, held) = hashes(ds, !native, native, Some(order))?;
+        Ok(if native { held } else { rows }.unwrap_or_default())
+    }
 }
 
 /// A hash of what a dataset holds: its fields, coordinate system, and each row's geometry and
@@ -108,7 +117,7 @@ impl Synced {
 /// does. Its work grows with the rows: each is counted as progress ([`crate::progress`]), and it
 /// stops once the run is cancelled; the desktop app runs it off the UI thread.
 pub fn rows_digest(ds: &crate::Dataset) -> crate::Result<u64> {
-    Ok(hashes(ds, true, false)?.0.unwrap_or_default())
+    Ok(hashes(ds, true, false, None)?.0.unwrap_or_default())
 }
 
 /// The digests [`Synced::record`] keeps of `ds`: its [`rows_digest`], and its [`native_digest`]
@@ -117,7 +126,7 @@ pub fn digests(ds: &crate::Dataset) -> crate::Result<(u64, Option<u64>)> {
     if ds.coord_crs() == crate::raster::Crs::LonLat {
         return Ok((rows_digest(ds)?, None));
     }
-    let (rows, native) = hashes(ds, true, true)?;
+    let (rows, native) = hashes(ds, true, true, None)?;
     Ok((rows.unwrap_or_default(), native))
 }
 
@@ -128,12 +137,13 @@ pub fn native_digest(ds: &crate::Dataset) -> crate::Result<u64> {
     if ds.coord_crs() == crate::raster::Crs::LonLat {
         return rows_digest(ds);
     }
-    Ok(hashes(ds, false, true)?.1.unwrap_or_default())
+    Ok(hashes(ds, false, true, None)?.1.unwrap_or_default())
 }
 
 /// The digests of `ds`: its [`rows_digest`] (its geometry in longitude/latitude) when `lonlat`,
-/// and its [`native_digest`] (as held) when `native`, in one pass over the rows.
-fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool) -> crate::Result<(Option<u64>, Option<u64>)> {
+/// and its [`native_digest`] (as held) when `native`, in one pass over the rows; its fields and
+/// values in `order` when one is given ([`Synced::digest_of_in`]).
+fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize]>) -> crate::Result<(Option<u64>, Option<u64>)> {
     /// FNV-1a over the bytes written to it.
     struct Fnv(u64);
     impl std::io::Write for Fnv {
@@ -163,7 +173,27 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool) -> crate::Result<(Opt
     }
     // Whole Shapefile/GeoJSON reads record fields with no aliases. Clear display-only aliases
     // when comparing a layer, keeping the serialized form and existing saved digests unchanged.
-    let mut fields = ds.fields.clone();
+    /// A row's values as [`crate::RowRef::saved_values`] writes them, in `order` when one is given.
+    struct Saved<'a>(crate::RowRef<'a>, Option<&'a [usize]>);
+    impl serde::Serialize for Saved<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            match self.1 {
+                Some(order) => s.collect_seq(order.iter().map(|&i| self.0.value(i))),
+                None => self.0.saved_values().serialize(s),
+            }
+        }
+    }
+    /// [`non_finite`] over a row's values, in `order` when one is given, without collecting them.
+    fn non_finite_in(h: &mut Fnv, f: crate::RowRef<'_>, order: Option<&[usize]>) {
+        match order {
+            Some(order) => non_finite(h, order.iter().map(|&i| f.value(i))),
+            None => non_finite(h, f.values()),
+        }
+    }
+    let mut fields: Vec<crate::Field> = match order {
+        Some(order) => order.iter().filter_map(|&i| ds.fields.get(i).cloned()).collect(),
+        None => ds.fields.clone(),
+    };
     for field in &mut fields {
         field.alias = None;
     }
@@ -191,14 +221,14 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool) -> crate::Result<(Opt
     for f in ds.features.rows() {
         if lonlat {
             match converts {
-                Some(to) => put(&mut a, &(&f.geometry().map(|g| to.geometry(g)), f.saved_values())),
-                None => put(&mut a, &(f.geometry(), f.saved_values())),
+                Some(to) => put(&mut a, &(&f.geometry().map(|g| to.geometry(g)), Saved(f, order))),
+                None => put(&mut a, &(f.geometry(), Saved(f, order))),
             }
-            non_finite(&mut a, f.values());
+            non_finite_in(&mut a, f, order);
         }
         if native {
-            put(&mut b, &(f.geometry(), f.saved_values()));
-            non_finite(&mut b, f.values());
+            put(&mut b, &(f.geometry(), Saved(f, order)));
+            non_finite_in(&mut b, f, order);
         }
         crate::progress::step(1)?;
     }
@@ -803,6 +833,32 @@ mod tests {
         let mut other = held.clone();
         other.held_in = crate::raster::Crs::from_epsg(21781).unwrap();
         assert_ne!(native_digest(&other).unwrap(), native_digest(&held).unwrap());
+    }
+
+    /// A held layer recorded with its fields in another order (as releases before #4196 read a
+    /// GeoJSON file's, sorted) matches the layer read now through that order: by its own
+    /// coordinates when the record has them, else by longitude/latitude as before.
+    #[test]
+    fn a_held_layer_matches_a_record_in_another_field_order() {
+        use crate::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value};
+        let lv95 = crate::raster::Crs::from_epsg(2056).unwrap();
+        let layer = |names: [&str; 2], attrs: Vec<Value>| {
+            let fields = names.into_iter().map(|n| Field::new(n, FieldType::Integer)).collect();
+            let mut ds = Dataset::new("a".to_string(), GeometryType::Point, fields);
+            ds.crs = Some(lv95);
+            ds.held_in = lv95;
+            ds.features = vec![Feature { id: 1, geometry: Some(Geometry::Point(Coord { x: 2_600_000.0, y: 1_200_000.0 })), attrs }].into();
+            ds
+        };
+        let before = layer(["b", "a"], vec![Value::Int(2), Value::Int(1)]);
+        let now = layer(["a", "b"], vec![Value::Int(1), Value::Int(2)]);
+        let record = Synced::record(FileSync::default(), &before).unwrap();
+        assert!(record.native.is_some());
+        assert_ne!(record.digest_of(&now).unwrap(), record.digest());
+        assert_eq!(record.digest_of_in(&now, &[1, 0]).unwrap(), record.digest());
+        assert_ne!(record.digest_of_in(&now, &[0, 1]).unwrap(), record.digest());
+        let older = Synced { native: None, ..record };
+        assert_eq!(older.digest_of_in(&now, &[1, 0]).unwrap(), older.digest());
     }
 
     #[test]

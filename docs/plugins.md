@@ -216,10 +216,12 @@ cargo build --release --target wasm32-unknown-unknown
   entry, panel button, Command Search entry, shortcut) opens a window with these fields instead of
   running it, and **Run** runs the command with their values as its parameters, by their `name`s.
   Fields are declared like tool parameters (below), with `rasterLayer` and `table` added and
-  `file` left out (a command that reads a file asks for it with host calls, behind the `files`
-  permission). A `table` offers the standalone tables (a CSV or a spreadsheet without
-  coordinates comes in as one, not as a layer) after the layers a `vectorLayer` offers, and sends
-  the name picked; a table named like a layer, which the name would find instead, isn't offered.
+  `file` left out, except in `"mode": "save"` (a command that reads a file asks for it with host
+  calls, behind the `files` permission; a process plugin's `folder` and file to write are
+  [below](#folders-and-files-to-write)). A `table` offers the standalone tables (a CSV or a
+  spreadsheet without coordinates comes in as one, not as a layer) after the layers a
+  `vectorLayer` offers, and sends the name picked; a table named like a layer, which the name
+  would find instead, isn't offered.
   `host.features` reads layers only. RustGIS versions before `table` refuse a plugin with one, so
   set `minRustgisVersion` to the first version with it. A `field` or `numericField` lists the
   fields of the nearest layer or table field above it, which must be a `vectorLayer`,
@@ -334,9 +336,10 @@ The plugin needs the `files` permission:
 
 #### Folders and files to write
 
-A process plugin's tool can also ask for a folder, or for a file it will write. Both need the
-`files` permission, hand the tool only the full path, and add no `files` entry. A WebAssembly
-plugin can't declare them.
+A process plugin's tool, or the dialog of one of its commands (`commands[].form`), can also ask
+for a folder, or for a file it will write. Both need the `files` permission and hand the program
+only the full path (a tool's request gets no `files` entry). A WebAssembly plugin can't declare
+them. A command's dialog takes no other `file`: `mode` `path` and `contents` are for tools.
 
 ```json
 { "name": "models", "label": "Model folder", "kind": "folder", "required": true },
@@ -347,7 +350,12 @@ plugin can't declare them.
   exist, whether the tool reads from it or writes into it.
 - `"mode": "save"` shows a **Save As** button. The file needn't exist, but its folder must.
   A run is refused when the file is the open project, one a layer or table is read from or one
-  another parameter hands the tool, and when two `save` parameters name one file.
+  another parameter hands the tool, and when two `save` parameters name one file. Two names
+  that differ only in letter case are refused on every platform, as macOS and Windows take them
+  as one file by default.
+  A hard link is the file it links to on Linux and macOS; on Windows, RustGIS can't tell a hard
+  link from another file, so one to a file RustGIS reads or another file to write isn't refused
+  there.
   `extensions` filters the picker; RustGIS doesn't check a typed path against it. Here
   `default` is only the file name the picker starts with: a run that leaves the parameter empty
   gets no path.
@@ -360,6 +368,18 @@ plugin can't declare them.
 - On the command line each is a plain path, as in
   `rustgis-cli run --plugin ./my-plugin --cmd 'gp.run={"tool":"plugin:my-plugin/convert","params":{"models":"models","output":"result.gpkg"}}'`.
   A relative path is made full from the working folder.
+- A command's dialog shows the same **Browse** and **Save As** buttons. The command's `params`
+  are the dialog's fields by `name`, so a script, the command line and the AI assistant give the
+  path as text, and RustGIS makes it full from the working folder and refuses it as above, for the
+  fields the dialog declares, before the program starts. A field left empty sends no parameter.
+  Describe them in `commands[].params` too. Panel widgets have no such field.
+
+  ```json
+  { "id": "convert", "label": "Convert", "form": [
+    { "name": "models", "label": "Model folder", "kind": "folder", "required": true },
+    { "name": "output", "label": "Output GeoPackage", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg" }
+  ] }
+  ```
 - RustGIS versions before these refuse a plugin that declares one, so set `minRustgisVersion`
   to the first version with them.
 

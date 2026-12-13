@@ -1730,3 +1730,386 @@ fn open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing()
     assert!(error.contains(&format!("{} is in, or links into", linked.display())), "{error}");
     assert_eq!(s.map().layers.len(), before);
 }
+
+/// An MBTiles archive of one red picture tile, as its file holds it.
+fn red_mbtiles() -> Vec<u8> {
+    let path =
+        std::env::temp_dir().join(format!("rustgis-open-guard-red-{}-{:?}.mbtiles", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_file(&path);
+    let mut red = tiny_skia::Pixmap::new(256, 256).unwrap();
+    red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE metadata (name text, value text); CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+         INSERT INTO metadata VALUES ('name', 'Red'), ('format', 'png'), ('minzoom', '0'), ('maxzoom', '0');",
+    )
+    .unwrap();
+    c.execute("INSERT INTO tiles VALUES (0, 0, 0, ?1)", [red.encode_png().unwrap()]).unwrap();
+    drop(c);
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    bytes
+}
+
+/// The map drawn over the red tile until it is drawn or a tile error is said: its tile errors.
+fn drawn_tiles(s: &mut Session) -> Vec<String> {
+    s.run("map.goToXY", &json!({"lon": 10.0, "lat": 20.0, "scale": 50_000_000})).unwrap();
+    let v = crate::render::View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    // A cold archive's first read, on a busy machine, can take a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let r = crate::render::render(s.map_mut(), &v).unwrap();
+        if !r.tile_errors.is_empty() || r.pixmap.pixel(150, 100).is_some_and(|p| p.red() > 200 && p.green() < 60) {
+            return r.tile_errors;
+        }
+        crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+    }
+    panic!("the tile layer neither drew nor said why");
+}
+
+/// `name`'s file in the swap's folder linked into the plugin folder, as another process may: a
+/// symbolic link to a file there on Unix, a junction to the folder (which any user can make) on
+/// Windows.
+fn link_into_plugins(swap: &Swap, name: &str) -> PathBuf {
+    let at = swap.folder.join(name);
+    #[cfg(unix)]
+    {
+        std::fs::write(swap.protected.join("settings.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(swap.protected.join("settings.json"), &at).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&at).arg(&swap.protected).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    }
+    at
+}
+
+/// A tile archive added for the assistant at Full access, once the user approved it (an archive
+/// asks: the files it reads, such as those SQLite keeps beside an MBTiles file, can't be listed),
+/// as a tile layer.
+fn approve_archive(s: &mut Session, swap: &Swap) {
+    let scope = assistant(AssistantAccess::Full);
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &swap.add()) else { panic!("a tile archive asks at Full access") };
+    s.run_permitted(scope, approved.allow(), &swap.add()).unwrap();
+    assert_eq!(s.map().tiles.len(), 1, "added as a tile layer");
+}
+
+/// An MBTiles archive the user approved for the assistant keeps its run's guard: once a file
+/// SQLite keeps beside it is linked into the plugin folder, the map drawn later, as the user sees
+/// it, reads its tiles under that guard and is refused. The user's own archive still draws.
+#[test]
+fn open_guard_refuses_an_mbtiles_archive_drawn_after_its_companion_was_linked_since_the_users_approval() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_an_mbtiles_archive_drawn_after_its_companion_was_linked_since_the_users_approval",
+    ) {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("mbtiles-draw", "red.mbtiles", &red_mbtiles());
+    approve_archive(&mut s, &swap);
+    let journal = link_into_plugins(&swap, "red.mbtiles-journal");
+    let refusal = format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {YOURSELF}",
+        journal.display()
+    );
+    let errors = drawn_tiles(&mut s);
+    assert!(errors.iter().any(|e| e.contains(&refusal)), "{errors:?}");
+}
+
+/// The same in a map in another projection, whose tile layers are drawn into a mosaic that is
+/// warped into place.
+#[test]
+fn open_guard_refuses_an_mbtiles_archive_drawn_into_another_projection_after_its_companion_was_linked_since_the_users_approval() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_an_mbtiles_archive_drawn_into_another_projection_after_its_companion_was_linked_since_the_users_approval",
+    ) {
+        return;
+    }
+    let mut s = world();
+    s.map_mut().projection = rustgis_map::Projection::Custom("robinson".into());
+    let swap = Swap::fresh("mbtiles-mosaic", "red.mbtiles", &red_mbtiles());
+    approve_archive(&mut s, &swap);
+    let journal = link_into_plugins(&swap, "red.mbtiles-journal");
+    let refusal = format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {YOURSELF}",
+        journal.display()
+    );
+    let errors = drawn_tiles(&mut s);
+    assert!(errors.iter().any(|e| e.contains(&refusal)), "{errors:?}");
+}
+
+/// A PMTiles archive of one red picture tile, as its file holds it.
+fn red_pmtiles() -> Vec<u8> {
+    use crate::render::rustgis_tiles::pmtiles;
+    let mut red = tiny_skia::Pixmap::new(256, 256).unwrap();
+    red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let new = pmtiles::NewArchive {
+        tile_type: pmtiles::TileType::Png,
+        gzipped_tiles: false,
+        bounds: [-180.0, -85.0, 180.0, 85.0],
+        metadata: json!({}),
+    };
+    pmtiles::write(vec![(0, 0, 0, red.encode_png().unwrap())], &new).unwrap()
+}
+
+/// A PMTiles archive the user approved for the assistant keeps its run's guard too: its folder
+/// swapped for a link into the plugin folder since, the map drawn later reads it under that guard
+/// and is refused.
+#[test]
+fn open_guard_refuses_a_pmtiles_archive_drawn_after_its_folder_was_swapped_since_the_users_approval() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_a_pmtiles_archive_drawn_after_its_folder_was_swapped_since_the_users_approval",
+    ) {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("pmtiles-draw", "red.pmtiles", &red_pmtiles());
+    approve_archive(&mut s, &swap);
+    swap.swap();
+    let errors = drawn_tiles(&mut s);
+    assert!(errors.iter().any(|e| e.contains(&swap.refusal(YOURSELF))), "{errors:?}");
+}
+
+/// A tile archive approved for the assistant, its folder swapped since, is read under the guard
+/// its layer kept by the user's later commands too: a field package leaves it out rather than copy
+/// it, and exporting its tiles as a picture leaves them out and says why.
+#[test]
+fn open_guard_refuses_a_pmtiles_archive_packaged_for_the_field_or_exported_after_its_folder_was_swapped() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_a_pmtiles_archive_packaged_for_the_field_or_exported_after_its_folder_was_swapped",
+    ) {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("pmtiles-later", "red.pmtiles", &red_pmtiles());
+    approve_archive(&mut s, &swap);
+    swap.swap();
+    let (_, bytes) = crate::cmd::field::package(&mut s, &json!({"name": "Survey", "extent": [-20, -40, 60, 40]})).unwrap();
+    let entries = rustgis_data::zip::read(&bytes).unwrap();
+    assert!(!entries.iter().any(|(name, _)| name.ends_with("red.pmtiles")), "copied through the link");
+    let out = std::env::temp_dir().join(format!("rustgis-open-guard-export-{}.tif", std::process::id()));
+    // Written with the gap, and the refusal said as a warning, as a tile that failed is.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"tiles": "red", "path": out, "bbox": [-20, -40, 60, 40], "zoom": 0})).unwrap();
+    let _ = std::fs::remove_file(&out);
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.contains(&swap.refusal(YOURSELF))), "{said:?}");
+}
+
+/// A tile export is written under the open guard of the run that exports, not the one its layer
+/// kept for its tiles: a layer an agent's run added, its guard binding only the archive, exported
+/// under a guard binding the destination, that folder swapped for a link into the plugin folder
+/// after the export's work was made, is refused. (An agent's export runs inline once approved, with
+/// no moment to swap it; this is the export's work as it runs on its own thread.)
+#[test]
+fn open_guard_refuses_a_tile_export_whose_destination_was_swapped_after_its_admission() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tile_export_whose_destination_was_swapped_after_its_admission") {
+        return;
+    }
+    use rustgis_data::open_guard::{Guard, Kept, with_guard};
+    let mut s = world();
+    let archive = Swap::fresh("tile-export-out", "red.pmtiles", &red_pmtiles());
+    s.run("layer.addData", &json!({"path": archive.file})).unwrap();
+    assert_eq!(s.map().tiles.len(), 1, "added as a tile layer");
+    let destination = Swap::new(&archive.root, &archive.root.join("out"), "notes.txt", b"");
+    let roots = vec![destination.protected.clone(), std::fs::canonicalize(&destination.protected).unwrap()];
+    // The layer keeps the guard of the run that added it, which binds its archive alone.
+    let added = Guard::new(roots.clone(), std::slice::from_ref(&archive.file), YOURSELF);
+    s.map_mut().tiles[0].open_guard = with_guard(Some(added), Kept::now);
+    let out = destination.folder.join("red.tif");
+    let p = json!({"tiles": "red", "path": out, "bbox": [-20, -40, 60, 40], "zoom": 0});
+    let work = crate::cmd::tile_export::export_work(&s, &p, 0).unwrap();
+    destination.swap();
+    let export = Guard::new(roots, std::slice::from_ref(&out), YOURSELF);
+    let Err(error) = with_guard(Some(export), work) else { panic!("written through the link") };
+    assert!(error.contains(&refusal_at(&out, YOURSELF)), "{error}");
+    assert!(!destination.protected.join("red.tif").exists(), "written into the plugin folder");
+}
+
+/// A vector PMTiles archive of one park in the middle of the world, as its file holds it.
+fn parks_pmtiles() -> Vec<u8> {
+    use crate::render::rustgis_tiles::{mvt, pmtiles};
+    let park = mvt::Feature {
+        id: Some(3),
+        kind: mvt::GeomKind::Polygon,
+        geometry: vec![vec![[1024.0, 1024.0], [3072.0, 1024.0], [3072.0, 3072.0], [1024.0, 3072.0], [1024.0, 1024.0]]],
+        props: vec![("name".into(), mvt::Value::String("Central".into()))],
+    };
+    let tile = mvt::encode(&mvt::Tile { layers: vec![mvt::Layer { name: "parks".into(), extent: 4096, features: vec![park] }] });
+    let new = pmtiles::NewArchive {
+        tile_type: pmtiles::TileType::Mvt,
+        gzipped_tiles: false,
+        bounds: [-180.0, -85.0, 180.0, 85.0],
+        metadata: json!({"vector_layers": [{"id": "parks"}]}),
+    };
+    pmtiles::write(vec![(0, 0, 0, tile)], &new).unwrap()
+}
+
+/// Identify reads a vector tile archive's features under the guard its layer kept: one approved
+/// for the assistant gives the user its park, and once its folder is swapped, none of its features.
+#[test]
+fn open_guard_refuses_a_vector_tile_archive_identified_after_its_folder_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_vector_tile_archive_identified_after_its_folder_was_swapped") {
+        return;
+    }
+    use std::time::{Duration, Instant};
+    let mut s = world();
+    let swap = Swap::fresh("pmtiles-identify", "parks.pmtiles", &parks_pmtiles());
+    approve_archive(&mut s, &swap);
+    let url = s.map().tiles[0].url.clone();
+    // Zoom 0, the park in the middle of the world.
+    s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
+    s.map_mut().camera.res = 2.0 * 20_037_508.342_789_244 / 256.0;
+    let identified = |s: &mut Session| s.run("identify", &json!({"lon": 1.0, "lat": 1.0})).unwrap().to_string().contains("Central");
+    // Before the swap the archive and its tile arrive in the background, and the park is
+    // identified: a cold archive's first read, on a busy machine, can take a while.
+    let started = Instant::now();
+    while !identified(&mut s) {
+        assert!(started.elapsed() < Duration::from_secs(30), "the park was never identified");
+        crate::render::rustgis_tiles::cache::wait(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10)); // test-wait: a read that failed leaves no fetch to wait on
+    }
+    let took = started.elapsed();
+    // Read again from scratch once swapped, no read of it left open: given longer than it took,
+    // nothing arrives.
+    crate::render::rustgis_tiles::cache::wait(Duration::from_secs(10));
+    crate::render::rustgis_tiles::cache::reload_archive(&url);
+    swap.swap();
+    let until = Instant::now() + (took * 3).max(Duration::from_secs(3));
+    while Instant::now() < until {
+        assert!(!identified(&mut s), "read through the link");
+        std::thread::sleep(Duration::from_millis(10)); // test-wait: nothing arrives, so no event to wait on
+    }
+}
+
+/// An MBTiles archive added as a tile layer by its path (Add Tile Layer), approved for the
+/// assistant, is bound as Add Data's is: a companion linked in since is refused when it is drawn.
+#[test]
+fn open_guard_refuses_an_mbtiles_archive_added_as_tiles_drawn_after_its_companion_was_linked() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_mbtiles_archive_added_as_tiles_drawn_after_its_companion_was_linked")
+    {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("mbtiles-tiles", "red.mbtiles", &red_mbtiles());
+    let call = Call::command("map.addTiles", json!({"url": swap.file, "name": "red", "top": true}));
+    let scope = assistant(AssistantAccess::Full);
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("a local archive asks at Full access") };
+    s.run_permitted(scope, approved.allow(), &call).unwrap();
+    let journal = link_into_plugins(&swap, "red.mbtiles-journal");
+    let refusal = format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {YOURSELF}",
+        journal.display()
+    );
+    let errors = drawn_tiles(&mut s);
+    assert!(errors.iter().any(|e| e.contains(&refusal)), "{errors:?}");
+}
+
+/// Add Tile Layer's admission binds the archive or style file it names (#4005) without asking
+/// otherwise than before: one outside RustGIS's own folders asks as it did, since the files it
+/// reads can't all be listed, and a web address runs as it did. Only a file in, or linking into,
+/// those folders asks for that reason now, naming it.
+#[test]
+fn add_tile_layer_binds_the_file_it_names_and_asks_as_before() {
+    if isolate_process_test("tests::open_guard::add_tile_layer_binds_the_file_it_names_and_asks_as_before") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("add-tiles-admission", "red.mbtiles", &red_mbtiles());
+    let style = swap.folder.join("style.json");
+    std::fs::write(&style, RED_STYLE).unwrap();
+    let full = assistant(AssistantAccess::Full);
+    let add = |url: &Path| Call::command("map.addTiles", json!({"url": url}));
+    for url in [&swap.file, &style] {
+        let error = s.run_scoped(full.clone(), &add(url)).unwrap_err();
+        assert!(error.contains("RustGIS can't list every file it would read or write before it runs"), "{error}");
+    }
+    let web = json!({"url": "https://example.com/{z}/{x}/{y}.png"});
+    assert_eq!(crate::cmd::tiles::added_file(&web), None, "a web address binds no file");
+    // Each file is bound as its reader opens it: SQLite and the PMTiles reader open an archive's
+    // `file://` address as written, the style reader its percent-decoded path.
+    let bound = |url: &str| crate::cmd::tiles::added_file(&json!({ "url": url })).unwrap();
+    assert_eq!(bound("file:///data/a%20b/x.mbtiles"), Path::new("/data/a%20b/x.mbtiles"));
+    assert_eq!(bound("file:///data/a%20b/x.pmtiles"), Path::new("/data/a%20b/x.pmtiles"));
+    assert_eq!(bound("file:///data/a%20b/style.json"), Path::new("/data/a b/style.json"));
+    s.run_scoped(full.clone(), &Call::command("map.addTiles", web)).unwrap();
+    assert_eq!(s.map().tiles.len(), 1);
+    swap.swap();
+    let error = s.run_scoped(full, &add(&swap.file)).unwrap_err();
+    assert!(error.contains(&swap.refusal(YOURSELF)), "{error}");
+}
+
+/// A MapLibre style drawing the map red, with nothing else to read.
+const RED_STYLE: &str =
+    r##"{"version": 8, "sources": {}, "layers": [{"id": "red", "type": "background", "paint": {"background-color": "#ff0000"}}]}"##;
+
+/// A style file on this computer that the user approved for the assistant is read again as the
+/// map is drawn (each minute, and after Reload Web Layers), under the guard its layer kept: its
+/// folder swapped for a link into the plugin folder since, that read is refused.
+#[test]
+fn open_guard_refuses_a_style_file_read_again_after_its_folder_was_swapped_since_the_users_approval() {
+    if isolate_process_test(
+        "tests::open_guard::open_guard_refuses_a_style_file_read_again_after_its_folder_was_swapped_since_the_users_approval",
+    ) {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("style-draw", "style.json", RED_STYLE.as_bytes());
+    let call = Call::command("map.addTiles", json!({"url": swap.file, "top": true}));
+    let scope = assistant(AssistantAccess::Full);
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("a style file asks at Full access") };
+    s.run_permitted(scope, approved.allow(), &call).unwrap();
+    assert!(drawn_tiles(&mut s).is_empty(), "the style draws before the swap");
+    swap.swap();
+    s.run("map.reloadWebLayers", &json!({})).unwrap();
+    let errors = drawn_tiles(&mut s);
+    assert!(errors.iter().any(|e| e.contains(&swap.refusal(YOURSELF))), "{errors:?}");
+}
+
+/// Unchanged: the user's own MBTiles archive, a file beside it linked anywhere, still draws.
+#[test]
+fn open_guard_leaves_the_users_own_mbtiles_archive_drawn_with_a_linked_companion() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_the_users_own_mbtiles_archive_drawn_with_a_linked_companion") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("mbtiles-user", "red.mbtiles", &red_mbtiles());
+    s.run("layer.addData", &json!({"path": swap.file})).unwrap();
+    // Its `-shm`, which a database in rollback mode never opens. On Unix SQLite opens a `-wal` or
+    // `-journal` that is there (to recover from it) with `O_NOFOLLOW`, so one that is a link fails
+    // to open with SQLite's own error, the user's or not.
+    link_into_plugins(&swap, "red.mbtiles-shm");
+    let errors = drawn_tiles(&mut s);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A tile layer repaired to another archive keeps the open guard of the run that named it, as a
+/// raster relinked does; repaired to its own file, the one it had.
+#[test]
+fn open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_named_it() {
+    if isolate_process_test("tests::open_guard::open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_named_it") {
+        return;
+    }
+    use rustgis_data::open_guard::Kept;
+    let mut s = world();
+    let swap = Swap::fresh("mbtiles-repair", "red.mbtiles", &red_mbtiles());
+    let mine = swap.root.join("mine").join("old.mbtiles");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, red_mbtiles()).unwrap();
+    s.run("layer.addData", &json!({"path": mine})).unwrap();
+    assert_eq!(s.map().tiles.len(), 1, "added as a tile layer");
+    let repaired = |s: &mut Session, path: &Path| {
+        let scope = assistant(AssistantAccess::Full);
+        let repair = Call::command("map.repairTiles", json!({"index": 0, "path": path}));
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &repair) else { panic!("repairing a tile archive asks at Full access") };
+        s.run_permitted(scope, approved.allow(), &repair).unwrap();
+        s.map().tiles[0].open_guard.clone()
+    };
+    assert_eq!(repaired(&mut s, &mine), Kept::default(), "the user's layer repaired to its own file keeps none");
+    let agents = repaired(&mut s, &swap.file);
+    assert_ne!(agents, Kept::default(), "the user's layer repaired by the assistant to another archive");
+    assert_eq!(repaired(&mut s, &swap.file), agents, "the assistant's layer repaired to its own file keeps its own");
+    s.run("map.repairTiles", &json!({"index": 0, "path": mine})).unwrap();
+    assert_eq!(s.map().tiles[0].open_guard, Kept::default(), "repaired by the user to another archive");
+}

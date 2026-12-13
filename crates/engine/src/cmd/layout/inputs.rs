@@ -92,14 +92,19 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
             legend_may_read_source(input, layout, frame_of(layout, p)?)
         });
     if !unlisted {
-        bind_picture_file(&mut inputs, p, kind == "picture")?;
+        bind_picture_file(&mut inputs, p, Some(kind).filter(|k| matches!(*k, "picture" | "northArrow")))?;
     }
     Ok(inputs)
 }
 
-/// Binds a picture's exact path, or an empty list for an element that reads no files.
-fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, picture: bool) -> Result<(), String> {
-    let path = if picture { picture::picture_path_param(p)?.map(std::path::PathBuf::from) } else { None };
+/// Binds the exact path of a picture's image or a north arrow's SVG, or an empty list for an element that reads no files.
+/// `kind` is the element's, when it takes a file: a north arrow's refusals say SVG, a picture's say image.
+fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, kind: Option<&str>) -> Result<(), String> {
+    let path = match kind {
+        Some("northArrow") => picture::north_path_param(p)?.map(std::path::PathBuf::from),
+        Some(_) => picture::picture_path_param(p)?.map(std::path::PathBuf::from),
+        None => None,
+    };
     inputs.file_given = path.clone();
     inputs.file_places = Some(path.into_iter().collect());
     Ok(())
@@ -277,21 +282,31 @@ pub(in crate::cmd::layout) fn added_frame_map<'a>(
 /// Records the map whose current view initializes the new frame.
 pub(in crate::cmd::layout) fn add_frame_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let mut inputs = object_inputs(input, p)?;
-    inputs.maps.push(added_frame_map(input, p)?.instance_id());
+    let map = added_frame_map(input, p)?;
+    inputs.maps.push(map.instance_id());
+    // The polygon layer that shapes it (#3457), which its notices read.
+    if let Ok(rustgis_map::layout::FrameShape::Layer { layer, .. }) = super::frame::frame_shape(p) {
+        inputs.extend(crate::cmd::Inputs::named(map, [layer.as_str()])?);
+    }
     Ok(inputs)
 }
 /// Records only stored references actually validated by this element update.
 pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let mut inputs = update_reads(input, p)?;
     let layout = input.project.layouts.get(index(input, p)?).ok_or("no layout")?;
-    let kind = layout.element(element_id(p)?).map(|e| &e.kind);
+    let kind = layout.element(element_id(input, p)?).map(|e| &e.kind);
     let unlisted = match kind {
         Some(ElementKind::Profile(_)) => true,
         Some(ElementKind::Legend { frame, .. }) => legend_may_read_source(input, layout, *frame),
         _ => false,
     };
     if !unlisted {
-        bind_picture_file(&mut inputs, p, matches!(kind, Some(ElementKind::Picture { .. })))?;
+        let file = match kind {
+            Some(ElementKind::Picture { .. }) => Some("picture"),
+            Some(ElementKind::NorthArrow { .. }) => Some("northArrow"),
+            _ => None,
+        };
+        bind_picture_file(&mut inputs, p, file)?;
     }
     Ok(inputs)
 }
@@ -299,7 +314,7 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
 fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let s = input;
     let li = index(input, p)?;
-    let id = element_id(p)?;
+    let id = element_id(input, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
     if let Some((name, _)) = checked_update(input, p, li, id)? {
@@ -308,6 +323,13 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
             _ => return Ok(inputs),
         };
         inputs.extend(crate::cmd::Inputs::named(frame_map(input, l, frame)?, [name.as_str()])?);
+    }
+    // A map frame's new shape from a layer's polygons (#3457), in its new map or its own.
+    if let Some(ElementKind::MapFrame { .. }) = l.element(id).map(|e| &e.kind)
+        && let Ok(rustgis_map::layout::FrameShape::Layer { layer, .. }) = super::frame::frame_shape(p)
+    {
+        let map = if ps(p, "map").is_some() { added_frame_map(input, p)? } else { frame_map(input, l, id)? };
+        inputs.extend(crate::cmd::Inputs::named(map, [layer.as_str()])?);
     }
     match l.element(id).map(|e| &e.kind) {
         Some(ElementKind::MapFrame { .. }) if ps(p, "map").is_some() => inputs.maps.push(added_frame_map(input, p)?.instance_id()),
@@ -369,6 +391,10 @@ pub(in crate::cmd::layout) fn object_inputs(input: &crate::cmd::InputContext<'_>
     let layout = s.project.layouts.get(i).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
     inputs.state = json!({"layout":i,"name":layout.name});
+    // A name is approved as the element that has it then.
+    if p.get("element").is_some_and(Value::is_string) {
+        inputs.state["element"] = json!(element_id(input, p).ok());
+    }
     Ok(inputs)
 }
 /// Browser name-based actions use their existing name-to-layout parameter projection.

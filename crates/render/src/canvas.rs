@@ -45,14 +45,28 @@ struct Recording {
     layer: bool,
     /// The glyphs kept are a halo this wide ([`Canvas::halo`]).
     halo: Option<f32>,
+    /// The glyphs kept are outlined so ([`Canvas::outlined`]).
+    outline: Option<vector::GlyphOutline>,
+    /// The glyphs kept are hatched so ([`Canvas::hatched`]).
+    hatch: Option<vector::GlyphHatch>,
     decorative: bool,
     /// How far past the canvas a picture kept of one thing is cut ([`Canvas::keep_past`]).
     past: Pad,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`Canvas::new`] fails for this size, as when memory runs out.
+    pub(crate) static FAIL_SIDE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Canvas {
     /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold.
     pub fn new(width: u32, height: u32) -> Option<Canvas> {
+        #[cfg(test)]
+        if FAIL_SIDE.get() == Some((width, height)) {
+            return None;
+        }
         Pixmap::new(width, height).map(Canvas::from_pixmap)
     }
 
@@ -123,6 +137,8 @@ impl Canvas {
                 ts: Transform::identity(),
                 layer: false,
                 halo: None,
+                outline: None,
+                hatch: None,
                 decorative: false,
                 past: Pad::default(),
             })),
@@ -152,6 +168,10 @@ impl Canvas {
     /// that records if this one does.
     /// A padded canvas ([`Canvas::padded`]) gives one with its pad for a picture of the map's size.
     pub fn sub(&self, width: u32, height: u32) -> Option<Canvas> {
+        #[cfg(test)]
+        if SUB_LIMIT.with(std::cell::Cell::get).is_some_and(|n| (width as usize).saturating_mul(height as usize) > n) {
+            return None;
+        }
         if self.is_recording() {
             return Canvas::recording(width, height);
         }
@@ -426,8 +446,13 @@ impl Canvas {
     /// records.
     pub fn glyphs(&mut self, mut run: GlyphRun) {
         self.keep(|r| {
+            // Level however the run leans: its own shear, before this canvas places it.
+            let lean = run.transform.kx;
             run.transform = r.ts.pre_concat(run.transform);
             run.halo = run.halo.or(r.halo);
+            // A halo's copy keeps none: see `GlyphRun::drawn_outline`.
+            run.outline = run.outline.or(r.outline);
+            run.hatch = run.hatch.or(r.hatch.map(|h| vector::GlyphHatch { slant: lean, ..h }));
             run.decorative |= r.decorative;
             r.drawing.glyphs(run);
         });
@@ -472,6 +497,28 @@ impl Canvas {
         f(self);
         if let (Some(r), Some(old)) = (&mut self.rec, old) {
             r.halo = old;
+        }
+    }
+
+    /// Draws with `f`, the glyphs it keeps outlined as `outline` says (#3459), so a PDF writes the
+    /// outline as the text's own stroke. Only a recording keeps outlines so; a canvas that draws
+    /// pixels runs `f`, and its caller strokes the outline itself.
+    pub fn outlined(&mut self, outline: vector::GlyphOutline, f: impl FnOnce(&mut Canvas)) {
+        let old = self.rec.as_mut().map(|r| r.outline.replace(outline));
+        f(self);
+        if let (Some(r), Some(old)) = (&mut self.rec, old) {
+            r.outline = old;
+        }
+    }
+
+    /// Draws with `f`, the glyphs it keeps hatched as `hatch` says (#3459), so a PDF writes the
+    /// lines clipped to the text. Only a recording keeps hatches so; a canvas that draws pixels
+    /// runs `f`, and its caller draws the lines itself.
+    pub fn hatched(&mut self, hatch: vector::GlyphHatch, f: impl FnOnce(&mut Canvas)) {
+        let old = self.rec.as_mut().map(|r| r.hatch.replace(hatch));
+        f(self);
+        if let (Some(r), Some(old)) = (&mut self.rec, old) {
+            r.hatch = old;
         }
     }
 
@@ -638,6 +685,31 @@ pub(crate) fn with_canvas<R>(pm: &mut Pixmap, f: impl FnOnce(&mut Canvas) -> R) 
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The pixels a sub-canvas ([`Canvas::sub`]) may hold, set for a test.
+    pub(crate) static SUB_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Caps [`Canvas::sub`] to a pixel count on this thread until dropped (tests).
+#[cfg(test)]
+pub(crate) struct SubLimit(Option<usize>);
+
+#[cfg(test)]
+impl SubLimit {
+    /// Caps [`Canvas::sub`] to at most `pixels` pixels on this thread until dropped.
+    pub(crate) fn set(pixels: usize) -> Self {
+        Self(SUB_LIMIT.with(|l| l.replace(Some(pixels))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SubLimit {
+    fn drop(&mut self) {
+        SUB_LIMIT.with(|l| l.set(self.0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vector::Item;
@@ -785,6 +857,8 @@ mod tests {
             glyphs: vec![crate::vector::Glyph { id: ab_glyph::Font::glyph_id(font, 'A'), x: 0.0, ch: 'A' }],
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         };
         for width in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let mut c = Canvas::recording(40, 20).unwrap();

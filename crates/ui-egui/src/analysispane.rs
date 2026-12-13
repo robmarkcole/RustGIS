@@ -1420,8 +1420,8 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui.add(egui::TextEdit::singleline(&mut app.workflow.text).hint_text("1 2 3 4 5").desired_width(120.0))
                 .labelled_by(input_label.id);
             ui.horizontal_wrapped(|ui| {
-                for idx in ["ndvi", "ndwi", "savi", "nbr", "ndbi", "evi"] {
-                    if ui.button(idx.to_uppercase()).clicked() {
+                for idx in ["ndvi", "ndwi", "savi", "nbr", "ndbi", "evi", "ci", "gemi"] {
+                    if ui.button(if idx == "ci" { "CIgreen".to_string() } else { idx.to_uppercase() }).clicked() {
                         let b: Vec<u64> = app.workflow.text.split_whitespace().filter_map(|x| x.parse().ok()).collect();
                         let g = |i: usize, d: u64| b.get(i).copied().unwrap_or(d);
                         run(app, "raster.index", json!({"layer": app.workflow.layer, "index": idx, "blue": g(0, 1), "green": g(1, 2), "red": g(2, 3), "nir": g(3, 4), "swir": g(4, 5)}));

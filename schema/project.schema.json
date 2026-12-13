@@ -1298,7 +1298,10 @@
           "layout-scale-bar-font",
           "layout-scale-bar-halo",
           "layout-north-arrow-halo",
+          "layout-north-arrow-svg",
           "layout-text-halo",
+          "layout-text-outline",
+          "layout-text-hatch",
           "layout-legend-halo",
           "layout-scale-bar-division-value",
           "layout-element-rotation",
@@ -1335,6 +1338,7 @@
           "layout-extent-indicators",
           "layout-extent-numbers",
           "layout-extent-fill",
+          "layout-frame-layer-shape",
           "layout-legend-order",
           "layout-legend-column-breaks",
           "layout-legend-one-row",
@@ -1389,7 +1393,10 @@
           "point-displacement",
           "displacement-centre-outline",
           "shared-item-remote",
-          "raster-class-style"
+          "raster-class-style",
+          "raster-classify-manual",
+          "layout-element-shadow",
+          "layout-ellipse-shadow"
         ],
         "type": "string"
       },
@@ -1499,7 +1506,10 @@
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
+    "layout-north-arrow-svg",
     "layout-text-halo",
+    "layout-text-outline",
+    "layout-text-hatch",
     "layout-legend-halo",
     "layout-scale-bar-division-value",
     "layout-element-rotation",
@@ -1536,6 +1546,7 @@
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-extent-fill",
+    "layout-frame-layer-shape",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -1590,7 +1601,10 @@
     "point-displacement",
     "displacement-centre-outline",
     "shared-item-remote",
-    "raster-class-style"
+    "raster-class-style",
+    "raster-classify-manual",
+    "layout-element-shadow",
+    "layout-ellipse-shadow"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

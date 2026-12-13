@@ -2978,6 +2978,43 @@ fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
     assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
 }
 
+/// A frame shaped by a layer's polygons (#3457) is saved by the layer's name and its filter, left
+/// out when it has none, and its outline is its box until it is drawn.
+#[test]
+fn a_frame_shape_from_a_layer_is_saved_by_name_and_filter() {
+    let shape = FrameShape::Layer { layer: "Maciço".into(), filter: Some("nome = 'Caparaó'".into()) };
+    let text = serde_json::to_string(&shape).unwrap();
+    assert_eq!(text, r#"{"Layer":{"layer":"Maciço","where":"nome = 'Caparaó'"}}"#);
+    assert_eq!(serde_json::from_str::<FrameShape>(&text).unwrap(), shape);
+    let all = FrameShape::Layer { layer: "Maciço".into(), filter: None };
+    assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"Layer":{"layer":"Maciço"}}"#);
+    assert_eq!(serde_json::from_str::<FrameShape>(r#"{"Layer":{"layer":"Maciço"}}"#).unwrap(), all);
+    assert_eq!(all.outline(), FrameShape::Rectangle.outline());
+}
+
+/// A shadow read from a file is kept as it is when it is in range on a rectangle; one out of range
+/// is brought into it, and one on a kind that doesn't cast one yet goes, each counted (#3458).
+#[test]
+fn a_shadow_read_out_of_range_or_on_another_kind_is_repaired_and_counted() {
+    let page = |shadow: &str| {
+        format!(
+            r#"{{"name":"x","width":297,"height":210,"elements":[
+                {{"id":1,"name":"r","x":0,"y":0,"w":50,"h":20,"kind":{{"Rectangle":{{"fill":[0,0,0,255],"outline":[0,0,0,255],"width":0}}}},"shadow":{shadow}}},
+                {{"id":2,"name":"t","x":0,"y":30,"w":50,"h":10,"kind":{{"Text":{{"text":"T","size":12,"color":[0,0,0,255]}}}},"shadow":{shadow}}}]}}"#
+        )
+    };
+    let mut l: Layout = serde_json::from_str(&page(r#"{"dx":26,"blur":40,"opacity":0.5}"#)).unwrap();
+    assert_eq!(l.clamp().elements_adjusted, 2);
+    assert_eq!(l.elements[0].shadow, Some(Shadow { dx: 25.0, blur: 12.0, opacity: 0.5, ..Shadow::default() }));
+    assert_eq!(l.elements[1].shadow, None);
+    assert!(l.clamp().is_empty(), "a repaired layout needs nothing more");
+    let mut kept: Layout = serde_json::from_str(&page("{}")).unwrap();
+    assert_eq!(kept.clamp().elements_adjusted, 1, "only the text's goes");
+    assert_eq!(kept.elements[0].shadow, Some(Shadow::default()));
+    let mut clean: Layout = serde_json::from_str(&page("null")).unwrap();
+    assert!(clean.clamp().is_empty());
+}
+
 /// A grid's damaged halo is said once, as a halo, not as an adjusted element too; a file's `grids`
 /// without a `grid` are read as the frame's grids, the first one first (#4019).
 #[test]

@@ -11,7 +11,8 @@ fn preview(s: &Session, params: Value) -> PublicationPreview {
 /// The preview of `params` over the session `set` leaves, against the layout Create then makes,
 /// drawn as an export draws it.
 fn is_what_create_draws(set: impl Fn(&mut Session), params: Value) {
-    let day = || web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    // The computer's day, as `{date}` prints it (#4214).
+    let day = || rustgis_map::graphics::local_now() / 86_400;
     // The default credit holds `{date}`: a pair drawn either side of midnight is drawn again (#4020).
     let (drawn, want) = loop {
         let today = day();

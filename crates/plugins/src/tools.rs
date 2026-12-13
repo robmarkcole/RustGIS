@@ -298,7 +298,14 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
     let mut params = params.clone();
     let mut files = Map::new();
     for p in decl.params.iter().filter(|p| matches!(p.kind.as_str(), "file" | "folder")) {
-        let Some(v) = params.get(&p.name).filter(|v| !v.is_null() && v.as_str() != Some("")) else { continue };
+        // A path empty or only spaces names nothing, as a command's dialog fields
+        // ([`command_paths`]). Any other is taken as given: spaces may start or end a file's name,
+        // and the checks on files to write (`map_inputs`) saw it as given.
+        if let Some(o) = params.as_object_mut().filter(|o| o.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty())) {
+            o.remove(&p.name);
+            continue;
+        }
+        let Some(v) = params.get(&p.name).filter(|v| !v.is_null()) else { continue };
         let want = match p.mode {
             _ if p.kind == "folder" => Some(Want::Folder),
             crate::manifest::FileMode::Path => Some(Want::File),
@@ -319,6 +326,28 @@ pub(crate) fn request(decl: &crate::manifest::ToolDecl, params: &Value, layers: 
         request["files"] = Value::Object(files);
     }
     Ok(request)
+}
+
+/// A command's `params` with the full path of each `folder` field and each `file` field in `save`
+/// mode of its dialog (`m.commands[].form`, `form`) that they give, checked as a tool's are: the
+/// folder must be there, and so must the folder of a file to write. Nothing is read or made. A
+/// path empty or only spaces is taken out, as the dialog sends none; any other is taken as given,
+/// as spaces may start or end a file's name. A field left out or `null` is left as it is; an error
+/// names the field by its label, in the interface language (#3382).
+pub fn command_paths(m: &crate::manifest::Manifest, form: &[crate::manifest::ParamDecl], params: &Value) -> Result<Value, String> {
+    let mut params = params.clone();
+    let Some(given) = params.as_object_mut() else { return Ok(params) };
+    for p in form.iter().filter(|p| p.kind == "folder" || (p.kind == "file" && p.mode == crate::manifest::FileMode::Save)) {
+        if given.get(&p.name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+            given.remove(&p.name);
+            continue;
+        }
+        let Some(v) = given.get(&p.name).filter(|v| !v.is_null()) else { continue };
+        let want = if p.kind == "folder" { Want::Folder } else { Want::NewFile };
+        let full = full_path(v, want).map_err(|e| format!("{}: {e}", m.translate(&crate::language(), &p.label)))?;
+        given.insert(p.name.clone(), Value::String(full));
+    }
+    Ok(params)
 }
 
 /// What a `file` parameter's value names, as `{"name", "data"}` with the contents in base64. The
@@ -361,6 +390,9 @@ fn full_path(v: &Value, want: Want) -> Result<String, String> {
         Want::Folder => "give a folder path",
         _ => "give a file path",
     })?;
+    if path.contains('\0') {
+        return Err("a path can't hold a NUL character".into());
+    }
     let full = std::path::absolute(path).map_err(|e| format!("{path}: {e}"))?;
     let found = std::fs::metadata(&full);
     match (want, found) {
@@ -370,8 +402,13 @@ fn full_path(v: &Value, want: Want) -> Result<String, String> {
         (Want::Folder, Ok(m)) if !m.is_dir() => return Err(format!("{path} is not a folder")),
         (Want::NewFile, found) => {
             // `absolute` keeps a trailing separator, which names a folder.
-            if path.ends_with(std::path::is_separator) || found.is_ok_and(|m| !m.is_file()) {
+            if path.ends_with(std::path::is_separator) || found.as_ref().is_ok_and(|m| !m.is_file()) {
                 return Err(format!("{path} is not a file"));
+            }
+            // A link to a file that isn't there would write that file, under another name than
+            // the one given, which the checks for files named twice or read can't see.
+            if found.is_err() && std::fs::symlink_metadata(&full).is_ok() {
+                return Err(format!("{path} is a link to a file that isn't there"));
             }
             if !full.parent().is_some_and(std::path::Path::is_dir) {
                 return Err(format!("{path}: its folder doesn't exist"));

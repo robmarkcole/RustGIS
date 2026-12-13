@@ -2,6 +2,7 @@
 //! one, and the notices that say so.
 
 use super::*;
+use rustgis_data::loss::{LossCode, Note};
 use rustgis_map::layout::{picture_file_name, picture_source_kept};
 
 /// The most pixels a side a layout picture's image may declare and still be drawn.
@@ -67,6 +68,9 @@ pub enum PictureLoss {
     /// Its image doesn't draw: damaged, or too large (over [`PICTURE_MAX_DECLARED`] pixels a side,
     /// or over [`PICTURE_MAX_DECODED_MB`] MiB once decoded).
     Undrawable,
+    /// A north arrow's own SVG (#4308) doesn't draw, so the arrow is drawn as the built-in one:
+    /// a file that isn't an SVG, or over [`crate::NORTH_SVG_BYTES`].
+    NorthSvg,
 }
 
 /// A layout picture [`pictures_not_drawn`] finds drawn as a grey box.
@@ -79,24 +83,48 @@ pub struct PictureGap {
     /// The name of the file it was read from, when it keeps one; never its folders.
     pub file: Option<String>,
     pub why: PictureLoss,
+    /// What is wrong with a north arrow's SVG, after "its image" ([`crate::MarkerRefusal::what`]).
+    pub reason: Option<String>,
 }
 
 /// The visible pictures of `layout` whose image doesn't draw ([`picture_draws`]), drawn as a grey
-/// box, in the order of its elements. A hidden picture draws nothing and isn't listed, nor is one
-/// with none of its box on the page ([`on_page`], the test legend pictures are checked by):
+/// box, and the north arrows whose SVG doesn't, drawn as the built-in arrow, in the order of its
+/// elements. A hidden picture draws nothing and isn't listed, nor is one with none of its box on
+/// the page ([`on_page`], the test legend pictures are checked by):
 /// the page shows none of its grey box.
 pub fn pictures_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<PictureGap> {
     // Where the page draws each picture: an anchored one is where its frame shows its place, and
     // not on the page where it doesn't (#3925).
     let layout = &*super::anchored_page(layout, maps);
-    let gaps = layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).filter_map(|e| {
+    // An arrow is turned by its frame's bearing too, which the element's box doesn't show.
+    let shows = |e: &rustgis_map::layout::Element| match e.kind {
+        ElementKind::NorthArrow { .. } => super::north::may_show((e.x, e.y, e.w, e.h), (layout.width, layout.height)),
+        _ => on_page(layout, e),
+    };
+    let gaps = layout.elements.iter().filter(|e| e.visible && shows(e)).filter_map(|e| {
+        if let ElementKind::NorthArrow { svg: Some(text), fill, outline, .. } = &e.kind {
+            let Err(why) = crate::picture::north_svg(text, *fill, *outline) else { return None };
+            let reason = match why {
+                crate::MarkerRefusal::TooManyBytes => format!("is over {} KiB", crate::NORTH_SVG_BYTES >> 10),
+                crate::MarkerRefusal::NotAnImage => "isn't an SVG RustGIS reads".to_string(),
+                why => why.what().to_string(),
+            };
+            return Some(PictureGap {
+                id: e.id,
+                name: e.name.clone(),
+                layout: None,
+                file: None,
+                why: PictureLoss::NorthSvg,
+                reason: Some(reason),
+            });
+        }
         let ElementKind::Picture { image, .. } = &e.kind else { return None };
         if picture_draws(image) {
             return None;
         }
         let why = if image.trim().is_empty() { PictureLoss::NoImage } else { PictureLoss::Undrawable };
         let file = e.kind.picture_source().and_then(picture_file_name).map(String::from);
-        Some(PictureGap { id: e.id, name: e.name.clone(), layout: None, file, why })
+        Some(PictureGap { id: e.id, name: e.name.clone(), layout: None, file, why, reason: None })
     });
     gaps.collect()
 }
@@ -118,11 +146,19 @@ const WAY_BACK: &str = if cfg!(target_arch = "wasm32") {
     "read one from its file again with layout.update and \"path\" (in the app, Choose File… in the Format pane)"
 };
 
+/// How a notice says to give a north arrow an SVG again, or take it away.
+const WAY_BACK_SVG: &str = if cfg!(target_arch = "wasm32") {
+    "give one an SVG again with layout.update and \"svg\", or take it away with \"svg\": null (unlock the arrow first if it is locked)"
+} else {
+    "give one an SVG again with layout.update and \"svg\" or \"path\", or take it away with \"svg\": null (unlock the arrow first if it is locked)"
+};
+
 /// What is said of `gaps`: one notice for each [`PictureLoss`] among them, in its order, with the
 /// pictures counted and the first ten named, each with its layout's name and its file's name
-/// when it has them.
-pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
-    [PictureLoss::NoImage, PictureLoss::Undrawable]
+/// when it has them. Each is a loss, coded [`LossCode::DroppedPicture`] or, for a north arrow's
+/// SVG, [`LossCode::DroppedNorthSvg`].
+pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<Note> {
+    [PictureLoss::NoImage, PictureLoss::Undrawable, PictureLoss::NorthSvg]
         .into_iter()
         .filter_map(|why| {
             let these: Vec<&PictureGap> = gaps.iter().filter(|g| g.why == why).collect();
@@ -134,9 +170,10 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
                     Some(layout) => format!("{} in layout '{}'", notice_cut(&g.name), notice_cut(layout)),
                     None => notice_cut(&g.name),
                 };
-                match &g.file {
-                    Some(file) => format!("{name} ({}, {})", g.id, notice_cut(file)),
-                    None => format!("{name} ({})", g.id),
+                match (&g.file, &g.reason) {
+                    (_, Some(reason)) => format!("{name} ({}, its image {reason})", g.id),
+                    (Some(file), None) => format!("{name} ({}, {})", g.id, notice_cut(file)),
+                    (None, None) => format!("{name} ({})", g.id),
                 }
             });
             let mut named = named.collect::<Vec<_>>().join("; ");
@@ -144,16 +181,21 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
                 named.push_str(&format!("; and {} more", these.len() - NAMED));
             }
             let n = these.len();
-            let what = match why {
-                PictureLoss::NoImage => "have no image".to_string(),
-                PictureLoss::Undrawable => {
+            let (what, way) = match why {
+                PictureLoss::NoImage => (format!("{n} layout picture(s) have no image and are drawn as a grey box"), WAY_BACK),
+                PictureLoss::Undrawable => (
                     format!(
-                        "have an image that can't be drawn (damaged, or too large: over {PICTURE_MAX_DECLARED} pixels a side \
-                         or over {PICTURE_MAX_DECODED_MB} MB once decoded)"
-                    )
+                        "{n} layout picture(s) have an image that can't be drawn (damaged, or too large: over {PICTURE_MAX_DECLARED} \
+                         pixels a side or over {PICTURE_MAX_DECODED_MB} MB once decoded) and are drawn as a grey box"
+                    ),
+                    WAY_BACK,
+                ),
+                PictureLoss::NorthSvg => {
+                    (format!("{n} north arrow(s) have an SVG that can't be drawn and are drawn as the built-in arrow"), WAY_BACK_SVG)
                 }
             };
-            Some(format!("{n} layout picture(s) {what} and are drawn as a grey box: {named}; {WAY_BACK}"))
+            let code = if why == PictureLoss::NorthSvg { LossCode::DroppedNorthSvg } else { LossCode::DroppedPicture };
+            Some(Note::loss(code, format!("{what}: {named}; {way}")))
         })
         .collect()
 }
@@ -161,6 +203,10 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    fn said_text(gaps: &[PictureGap]) -> Vec<String> {
+        pictures_notices(gaps).into_iter().map(|n| n.text).collect()
+    }
 
     /// A 100 x 80 mm page with one picture, of `image` and from file `source`, in (10, 10, 60, 20).
     fn one_picture_page(image: &str, source: Option<&str>) -> Layout {
@@ -263,7 +309,7 @@ mod tests {
                 (5, PictureLoss::Undrawable, None),
             ]
         );
-        assert!(gaps.iter().all(|g| g.name == "Picture"));
+        assert_eq!(gaps.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Picture 2", "Picture 3", "Picture 4", "Picture 5"]);
     }
 
     /// Only a picture whose box has some of the page under it is listed: one partly on the page
@@ -324,10 +370,11 @@ mod tests {
                 layout: None,
                 file: Some("north.png".to_string()),
                 why: PictureLoss::NoImage,
+                reason: None,
             })
             .collect();
-        gaps.push(PictureGap { id: 13, name: "Inset".to_string(), layout: None, file: None, why: PictureLoss::Undrawable });
-        let said = pictures_notices(&gaps);
+        gaps.push(PictureGap { id: 13, name: "Inset".to_string(), layout: None, file: None, why: PictureLoss::Undrawable, reason: None });
+        let said = said_text(&gaps);
         assert_eq!(said.len(), 2, "{said:?}");
         let head = "12 layout picture(s) have no image and are drawn as a grey box: Logo 1 (1, north.png); ";
         assert!(said[0].starts_with(head), "{}", said[0]);
@@ -337,7 +384,47 @@ mod tests {
         let undrawable = "1 layout picture(s) have an image that can't be drawn (damaged, or too large: over 20000 pixels a side or over 512 MB once decoded)";
         assert!(said[1].starts_with(undrawable), "{}", said[1]);
         assert!(said[1].contains("drawn as a grey box: Inset (13); read one"), "{}", said[1]);
-        assert!(pictures_notices(&[]).is_empty());
+        let codes: Vec<_> = pictures_notices(&gaps).iter().map(|n| n.loss).collect();
+        assert_eq!(codes, [Some(LossCode::DroppedPicture), Some(LossCode::DroppedPicture)]);
+        assert!(said_text(&[]).is_empty());
+    }
+
+    /// A north arrow whose saved SVG doesn't draw is listed, and said to be drawn as the built-in
+    /// arrow; one that draws, one with none, and a hidden one are not.
+    #[test]
+    fn a_north_arrow_whose_svg_cant_be_drawn_is_listed() {
+        let good = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 5 L0 5 Z"/></svg>"#;
+        let mut l = Layout::new("Arrows", 100.0, 80.0);
+        let filtered = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><filter id="f"><feGaussianBlur stdDeviation="3"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"#;
+        let arrows: [Option<&str>; 5] = [None, Some(good), Some("not an image"), Some(filtered), Some("again not svg")];
+        for svg in arrows {
+            let mut kind = ElementKind::north_arrow(1);
+            if let ElementKind::NorthArrow { svg: slot, .. } = &mut kind {
+                *slot = svg.map(|t| t.into());
+            }
+            l.add("North Arrow", (10.0, 10.0, 20.0, 20.0), kind);
+        }
+        if let Some(e) = l.elements.last_mut() {
+            e.visible = false;
+        }
+        let gaps = pictures_not_drawn(&l, &[]);
+        let listed: Vec<(u32, PictureLoss)> = gaps.iter().map(|g| (g.id, g.why)).collect();
+        assert_eq!(listed, [(3, PictureLoss::NorthSvg), (4, PictureLoss::NorthSvg)]);
+        let said = said_text(&gaps);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("2 north arrow(s) have an SVG that can't be drawn"), "{}", said[0]);
+        // Each arrow says why its own SVG isn't drawn, not one reason for all.
+        assert!(
+            said[0].contains("are drawn as the built-in arrow: North Arrow 3 (3, its image isn't an SVG RustGIS reads); "),
+            "{}",
+            said[0]
+        );
+        assert!(said[0].contains("North Arrow 4 (4, its image is an SVG with filters, text, images,"), "{}", said[0]);
+        assert!(said[0].contains("layout.update and \"svg\""), "{}", said[0]);
+        assert_eq!(pictures_notices(&gaps)[0].loss, Some(LossCode::DroppedNorthSvg));
+        // Clean side: nothing is said when every SVG draws or none is set.
+        l.elements.retain(|e| e.id <= 2);
+        assert!(said_text(&pictures_not_drawn(&l, &[])).is_empty());
     }
 
     /// A long name is cut to 100 characters and "…"; in a report, the name and its layout's are
@@ -351,13 +438,14 @@ mod tests {
             layout: layout.map(String::from),
             file: Some("north.png".to_string()),
             why: PictureLoss::NoImage,
+            reason: None,
         };
-        let alone = pictures_notices(&[gap(None)]);
+        let alone = said_text(&[gap(None)]);
         let cut = format!(": {}… (4, north.png);", "n".repeat(100));
         assert!(alone[0].contains(&cut), "{}", alone[0]);
-        let in_report = pictures_notices(&[gap(Some("L"))]);
+        let in_report = said_text(&[gap(Some("L"))]);
         assert!(in_report[0].contains(&format!("{}… in layout 'L' (4, north.png);", "n".repeat(100))), "{}", in_report[0]);
-        let long_layout = pictures_notices(&[PictureGap { layout: Some("l".repeat(150)), ..gap(None) }]);
+        let long_layout = said_text(&[PictureGap { layout: Some("l".repeat(150)), ..gap(None) }]);
         assert!(long_layout[0].contains(&format!(" in layout '{}…' (4, north.png);", "l".repeat(100))), "{}", long_layout[0]);
     }
 

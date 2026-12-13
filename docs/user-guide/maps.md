@@ -70,6 +70,15 @@ addresses, styles and MBTiles archives) have no **Zoom To Layer** action unless 
 place the map's projection doesn't reach (wholly past Web Mercator's 85°, say) doesn't move the
 view to it, and says so.
 
+On a layer with a definition query, **Zoom To Layer**, **Full Extent** and a layout's **Zoom Frame**
+show the features the query keeps. For a layer read in place, that extent is measured first by
+the server, for a PostGIS table whose whole query it applies (one request, within the 10-second
+probe limit; **Cancel** is checked before and after it, not during it). A file read in place isn't
+read through to find them, and nor is another database, a query the server applies only in part,
+or a query using `@row_number`: they show the whole layer and say so. A layer found in **Command
+Search** isn't measured: it zooms to the extent the last of those zooms measured, else to the whole
+layer, and says so.
+
 **Rotating and tilting the map.** Drag with the right mouse button, or hold ++ctrl++ and drag
 with the Pan tool, to turn the map about the centre of the view (to the right turns it clockwise)
 and to tilt it (up tilts it further), as in MapLibre; or hold ++shift++ and press ++arrow-left++ or ++arrow-right++ to turn it, ++arrow-up++ or ++arrow-down++
@@ -116,7 +125,11 @@ no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terr
 (0 to 20, default 1) to stretch the heights; `{"exaggeration": 2}` alone changes only that, and
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
-not lifted onto the relief yet, and identify and selection still pick on the flat ground.
+not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
+view says how many of its tiles it could not read (a server that fails or has none there) and had no
+coarser tile to stand in for. Ground with no known height is drawn at 0 m; a lake with a level of its own keeps
+that level. The count is of the tiles read for the view's grid, so it can include
+tiles a block diagram cuts away, but not tiles read only for a lake's shore or a block's base.
 
 A **block diagram** cuts the relief to a box, as geomorphology and soil science figures do:
 `map.terrain` with `"block": {}` draws only the ground inside the DEM layer's extent (for a DEM
@@ -659,6 +672,12 @@ one to show or hide it, and right-click it for **Zoom To Layer** (when its bound
 **Blend** mode, order and **Remove**; a WMS or map service layer also has **Draw as**: one picture
 of the view or tiles of a size (see
 [One picture of the view, or tiles](data-formats.md#one-picture-of-the-view-or-tiles)).
+A layer of tile addresses also has **Zoom range**, which Add Tile Layer's
+**Minimum zoom** and **Maximum zoom** set when it is added: it isn't drawn zoomed out past its
+minimum (a city's basemap from zoom 12 up, say), and its tiles at its maximum are drawn larger
+when zoomed in past it (`map.setTiles={"name":"OSM","minZoom":12,"maxZoom":16}`). Zoom levels
+are whole numbers from 0 to 24. A TileJSON, a MapLibre style, an archive or a GeoTIFF gives its
+own range, and a range given for one when it is added is ignored, with a notice that says so.
 A blend mode (Multiply, Screen, Overlay, Darken, Lighten, Difference) combines a tile layer with
 what is drawn beneath it (tile layers, the basemap, and map layers when it's placed over them): stack imagery over a hillshade and set it to Multiply to
 let the terrain show through. Overlays stay over the basemaps; choosing a built-in basemap

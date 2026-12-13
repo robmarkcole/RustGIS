@@ -85,13 +85,15 @@ pub struct Index {
 }
 
 /// The indices known, in the order they are offered.
-pub const INDICES: [Index; 6] = [
+pub const INDICES: [Index; 8] = [
     Index { id: "ndvi", name: "NDVI (vegetation)", channels: &["nir", "red"] },
     Index { id: "ndwi", name: "NDWI (water)", channels: &["green", "nir"] },
     Index { id: "savi", name: "SAVI (vegetation over soil)", channels: &["nir", "red"] },
     Index { id: "nbr", name: "NBR (burn ratio)", channels: &["nir", "swir22"] },
     Index { id: "ndbi", name: "NDBI (built-up)", channels: &["swir16", "nir"] },
     Index { id: "evi", name: "EVI (enhanced vegetation)", channels: &["nir", "red", "blue"] },
+    Index { id: "ci", name: "CIgreen (chlorophyll)", channels: &["nir", "green"] },
+    Index { id: "gemi", name: "GEMI (global environment monitoring)", channels: &["nir", "red"] },
 ];
 
 /// The indices the item can make: those whose bands it has, in the order of [`INDICES`].
@@ -612,11 +614,11 @@ mod tests {
     #[test]
     fn only_the_indices_an_item_can_make_are_offered() {
         let ids = |i: &Item| available_indices(&bands(i)).iter().map(|x| x.id).collect::<Vec<_>>();
-        assert_eq!(ids(&sentinel()), ["ndvi", "ndwi", "savi", "nbr", "ndbi", "evi"]);
+        assert_eq!(ids(&sentinel()), ["ndvi", "ndwi", "savi", "nbr", "ndbi", "evi", "ci", "gemi"]);
         // Visible light only: no near infrared, so no index.
         assert!(ids(&item(&[("red", named("red")), ("green", named("green")), ("blue", named("blue"))])).is_empty());
         // Near infrared and red: the vegetation indices, not the ones that need green, blue or SWIR.
-        assert_eq!(ids(&item(&[("red", named("red")), ("nir", named("nir"))])), ["ndvi", "savi"]);
+        assert_eq!(ids(&item(&[("red", named("red")), ("nir", named("nir"))])), ["ndvi", "savi", "gemi"]);
         // Every index reads bands the combinations' vocabulary knows.
         assert!(INDICES.iter().all(|i| i.channels.len() >= 2 && i.channels.iter().all(|c| !c.is_empty())));
     }

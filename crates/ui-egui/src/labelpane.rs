@@ -1409,14 +1409,18 @@ fn visibility(app: &mut RustGisApp, ui: &mut Ui, c: &Class) {
     }
 }
 
-/// Where a label colour being dragged in the pane or ribbon's picker waits.
-const COLOR_DRAG: &str = "label_pane_color_drag";
-
 /// A label colour being dragged: it previews in the project, and when the pointer is let go
 /// `finish_color_drag` puts `before` back and runs labels.style once, so a pick is one undo step
-/// holding the pre-drag colour (as the Symbology pane's class colours do, #314).
+/// holding the pre-drag colour (as the Symbology pane's class colours do, #314). It is kept in
+/// `RustGisApp::label_color_drag`, so other commands, autosave and a map switch treat it as they do
+/// a class colour drag (#4241).
 #[derive(Clone)]
-struct ColorDrag {
+pub(crate) struct ColorDrag {
+    /// Project open counter (`Session::opened`), so opening another project retires the drag.
+    opened: u64,
+    /// Originating map (`Map::instance_id`), the one the preview is in and the one it is applied
+    /// to when let go.
+    map: u64,
     layer: u32,
     /// The class picked on: `None` for Default.
     class: Option<String>,
@@ -1427,6 +1431,59 @@ struct ColorDrag {
     color: Rgba,
     /// The window the pick is in, whose input says when it is let go (#4084).
     viewport: egui::ViewportId,
+}
+
+impl ColorDrag {
+    /// Sets `to` on the class picked in the originating map of `project`.
+    fn set_in(&self, project: &mut rustgis_engine::Project, to: Option<Rgba>) -> bool {
+        let Some(k) = project
+            .maps
+            .iter_mut()
+            .find(|m| m.instance_id() == self.map)
+            .and_then(|m| m.layer_mut(self.layer))
+            .and_then(|l| class_mut(&mut l.labels, self.class.as_deref()))
+        else {
+            return false;
+        };
+        set_picked(k, self.part, to);
+        true
+    }
+
+    fn is_for(&self, app: &RustGisApp, layer: u32, class: Option<&str>, part: Part) -> bool {
+        self.opened == app.session.opened
+            && self.map == app.session.map().instance_id()
+            && self.layer == layer
+            && self.class.as_deref() == class
+            && self.part == part
+    }
+}
+
+impl crate::panes::LabelDrag for ColorDrag {
+    fn opened(&self) -> u64 {
+        self.opened
+    }
+
+    fn map(&self) -> u64 {
+        self.map
+    }
+
+    fn restore(&self, project: &mut rustgis_engine::Project) -> bool {
+        self.set_in(project, self.before)
+    }
+
+    fn preview(&self, project: &mut rustgis_engine::Project) -> bool {
+        self.set_in(project, Some(self.color))
+    }
+
+    fn baseline_kept(&self, session: &rustgis_engine::Session) -> bool {
+        let class = self.class.as_deref();
+        session
+            .map()
+            .layer(self.layer)
+            .and_then(|l| class.map_or(Some(&l.labels.default), |n| l.labels.class(n)))
+            .map(|k| picked(k, self.part))
+            == Some(self.before)
+    }
 }
 
 /// Which of a label class's colours a pick changes.
@@ -1475,22 +1532,32 @@ pub(crate) fn color_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option
 }
 
 fn pick_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option<&str>, part: Part, color: Rgba) {
-    let key = egui::Id::unique(COLOR_DRAG);
-    let mut pending = ui.data(|d| d.get_temp::<ColorDrag>(key));
-    // One left pending on another layer, class or colour (the selection changed mid-pick, from
+    let mut pending = app.label_color_drag.take();
+    // One left pending on another map, layer, class or colour (the selection changed mid-pick, from
     // the Assistant or a shortcut) is finished first rather than dropped with its preview in place.
-    if let Some(other) = pending.take_if(|d| d.layer != l.id || d.class.as_deref() != class || d.part != part) {
-        ui.data_mut(|d| d.remove::<ColorDrag>(key));
+    if let Some(other) = pending.take_if(|d| !d.is_for(app, l.id, class, part)) {
         apply_color_drag(app, other);
     }
-    let Some(now) = class.map_or(Some(&l.labels.default), |n| l.labels.class(n)).map(|k| picked(k, part)) else { return };
+    let Some(now) = class.map_or(Some(&l.labels.default), |n| l.labels.class(n)).map(|k| picked(k, part)) else {
+        app.label_color_drag = pending;
+        return;
+    };
     // The colour before the first frame of this pick, kept while it goes on.
     let before = pending.map_or(now, |d| d.before);
-    let viewport = ui.ctx().viewport_id();
-    ui.data_mut(|d| d.insert_temp(key, ColorDrag { layer: l.id, class: class.map(String::from), part, before, color, viewport }));
+    let drag = ColorDrag {
+        opened: app.session.opened,
+        map: app.session.map().instance_id(),
+        layer: l.id,
+        class: class.map(String::from),
+        part,
+        before,
+        color,
+        viewport: ui.ctx().viewport_id(),
+    };
     if let Some(k) = app.session.map_mut().layer_mut(l.id).and_then(|l| class_mut(&mut l.labels, class)) {
         set_picked(k, part, Some(color));
     }
+    app.label_color_drag = Some(drag);
     app.session.revision = app.session.revision.wrapping_add(1);
 }
 
@@ -1500,29 +1567,31 @@ fn pick_drag(app: &mut RustGisApp, ui: &Ui, l: &Layer, class: Option<&str>, part
 /// picker's hex field, or with the keyboard) ends on the frame it is made: each is its own undo
 /// step, and none is lost, as in the Symbology pane's class colours.
 pub(crate) fn finish_color_drag(app: &mut RustGisApp, ui: &Ui) {
-    let key = egui::Id::unique(COLOR_DRAG);
-    let Some(viewport) = ui.data(|d| d.get_temp::<ColorDrag>(key)).map(|d| d.viewport) else { return };
+    let Some(viewport) = app.label_color_drag.as_ref().map(|d| d.viewport) else { return };
     if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    let Some(drag) = ui.data_mut(|d| {
-        let drag = d.get_temp::<ColorDrag>(key);
-        d.remove::<ColorDrag>(key);
-        drag
-    }) else {
+    let Some(drag) = app.label_color_drag.take() else {
         return;
     };
     apply_color_drag(app, drag);
 }
 
-/// Puts the pre-pick colour back and runs the pick's labels.style: one undo step.
+/// Puts the pre-pick colour back in the map the pick began in and, if that project and map are
+/// still the active ones, runs the pick's labels.style: one undo step. Otherwise the preview is
+/// only retired there, and the map now active is left alone.
 fn apply_color_drag(app: &mut RustGisApp, drag: ColorDrag) {
+    let still_active = app.session.opened == drag.opened && app.session.map().instance_id() == drag.map;
+    let found = crate::panes::restore_label_drag(&mut app.session, &drag);
+    if !still_active {
+        app.session.revision = app.session.revision.wrapping_add(1);
+        return;
+    }
     // A layer or class removed mid-pick took its preview with it: there is nothing to restore or
     // style.
-    let Some(k) = app.session.map_mut().layer_mut(drag.layer).and_then(|l| class_mut(&mut l.labels, drag.class.as_deref())) else {
+    if !found {
         return;
-    };
-    set_picked(k, drag.part, drag.before);
+    }
     if drag.before != Some(drag.color) {
         // On the layer the pick was made on, as the active one: the command reaches it by id
         // (a name two layers share would reach the first), and a recorded step names it, as
@@ -2419,6 +2488,8 @@ mod tests {
         let app = h.state_mut();
         let layer = app.session.map().layer_by_name("Cities").unwrap().id;
         let pick = super::ColorDrag {
+            opened: app.session.opened,
+            map: app.session.map().instance_id(),
             layer,
             class: None,
             part: super::Part::Fill,
@@ -2615,6 +2686,118 @@ mod tests {
         assert_eq!(app.session.undo_depth(), steps + 1, "letting go runs labels.style once");
         app.run("edit.undo", json!(null)).unwrap();
         assert_eq!(app.session.map().layer(id).unwrap().labels.default.color, before, "one undo takes the whole pick back");
+    }
+
+    fn press(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(4.0, 4.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A harness with the pointer held down on a label colour pick: set the `Option` to the colour
+    /// the picker reports for a frame.
+    fn held_pick(app: RustGisApp) -> egui_kittest::Harness<'static, (RustGisApp, Option<Rgba>)> {
+        let mut h = egui_kittest::Harness::builder().build_ui_state(
+            |ui, (app, pick): &mut (RustGisApp, Option<Rgba>)| {
+                if let Some(c) = pick.take() {
+                    let l = app.session.map().layer(app.session.active_layer.unwrap()).unwrap().clone();
+                    super::color_drag(app, ui, &l, None, c);
+                }
+                super::finish_color_drag(app, ui);
+            },
+            (app, None),
+        );
+        h.event(press(true));
+        h.step();
+        h
+    }
+
+    /// Letting go of a colour pick after another map became the active one retires the preview in the
+    /// map it began in and leaves the other map's layer of the same id alone, whether the map changed
+    /// by a command (which retires the pick at once) or behind the pane's back (#4241).
+    #[test]
+    fn a_colour_pick_ends_in_the_map_it_began_in() {
+        let red = Rgba::new(200, 10, 10, 255);
+        for by_command in [true, false] {
+            let mut app = with_cities();
+            let id = app.session.active_layer.unwrap();
+            let first = app.session.map().name.clone();
+            app.run("map.duplicate", json!({})).unwrap();
+            let copy = app.session.map().name.clone();
+            app.run("map.activate", json!({"name": first})).unwrap();
+            let color = |app: &RustGisApp, map: usize| app.session.project.maps[map].layer(id).unwrap().labels.default.color;
+            let (before, other_before) = (color(&app, 0), color(&app, 1));
+            assert_ne!(before, red);
+            let undo = app.session.undo_depth();
+            let mut h = held_pick(app);
+            h.state_mut().1 = Some(red);
+            h.step();
+            assert_eq!(color(&h.state().0, 0), red, "the pick previews in its map");
+            if by_command {
+                h.state_mut().0.run("map.activate", json!({"name": copy})).unwrap();
+                assert!(h.state().0.label_color_drag.is_none(), "another map in view retires the pick");
+            } else {
+                h.state_mut().0.session.project.active_map = 1;
+                assert!(h.state().0.label_color_drag.is_some());
+            }
+            h.event(press(false));
+            h.step();
+            let app = &h.state().0;
+            assert!(app.label_color_drag.is_none());
+            assert_eq!(color(app, 0), before, "the preview is retired in the map it began in");
+            assert_eq!(color(app, 1), other_before, "the other map's layer of the same id is untouched");
+            assert_eq!(app.session.undo_depth(), undo, "nothing was committed");
+        }
+    }
+
+    /// A command run while the pointer is held (a layer renamed from the Assistant, say) doesn't
+    /// take the uncommitted colour into its undo step (#4241).
+    #[test]
+    fn a_rename_while_a_colour_pick_is_held_keeps_it_out_of_undo() {
+        let red = Rgba::new(200, 10, 10, 255);
+        let app = with_cities();
+        let id = app.session.active_layer.unwrap();
+        let color = |app: &RustGisApp| app.session.map().layer(id).unwrap().labels.default.color;
+        let before = color(&app);
+        let undo = app.session.undo_depth();
+        let mut h = held_pick(app);
+        h.state_mut().1 = Some(red);
+        h.step();
+        h.state_mut().0.run("layer.rename", json!({"layer": "Countries", "name": "Nations"})).unwrap();
+        assert!(h.state().0.label_color_drag.is_some(), "the pick goes on");
+        assert_eq!(color(&h.state().0), red, "and still previews");
+        h.event(press(false));
+        h.step();
+        let app = &mut h.state_mut().0;
+        assert_eq!(color(app), red);
+        assert_eq!(app.session.undo_depth(), undo + 2);
+        app.run("edit.undo", json!(null)).unwrap();
+        assert_eq!(color(app), before, "the pick undoes on its own");
+        assert!(app.session.map().layer_by_name("Nations").is_some());
+        app.run("edit.undo", json!(null)).unwrap();
+        assert!(app.session.map().layer_by_name("Countries").is_some(), "the rename undoes");
+        assert_eq!(color(app), before, "and its step never held the uncommitted colour");
+    }
+
+    /// Autosave and crash recovery copies hold the committed colour, while the map shows the preview
+    /// (#4241). `autosave` writes its copies with `committed_project_snapshot`.
+    #[test]
+    fn a_colour_pick_is_not_in_the_autosave_copy() {
+        let red = Rgba::new(200, 10, 10, 255);
+        let app = with_cities();
+        let id = app.session.active_layer.unwrap();
+        let before = app.session.map().layer(id).unwrap().labels.default.color;
+        let mut h = held_pick(app);
+        h.state_mut().1 = Some(red);
+        h.step();
+        let app = &h.state().0;
+        let copy = crate::panes::committed_project_snapshot(app);
+        assert_eq!(copy.maps[copy.active_map].layer(id).unwrap().labels.default.color, before, "the copy has the committed colour");
+        assert_eq!(app.session.map().layer(id).unwrap().labels.default.color, red, "the map keeps the preview");
+        assert!(app.label_color_drag.is_some());
     }
 
     /// The Content tab's By Expression boxes set the class's text and size per feature in one

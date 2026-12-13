@@ -207,6 +207,11 @@ pub struct Element {
     /// before keeps its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
+    /// The soft shadow it casts on what is under it (#3458); none by default, so a layout saved
+    /// before keeps its look and its bytes. Only a rectangle and an ellipse draw one so far
+    /// ([`ElementKind::casts_shadow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
     pub kind: ElementKind,
     /// What the read of this element left out.
     #[serde(skip)]
@@ -298,6 +303,104 @@ pub const MAX_BACKGROUND_WIDTH: f64 = 50.0;
 pub const MAX_BACKGROUND_RADIUS: f64 = 50.0;
 /// The farthest a background reaches past its element's box on each side (mm).
 pub const MAX_BACKGROUND_PADDING: f64 = 50.0;
+
+/// The farthest a layout element's shadow is moved either way, in millimetres: within a layer's
+/// drop shadow's [`SHADOW_OFFSET_POINTS`](crate::effects::SHADOW_OFFSET_POINTS), which draws it.
+pub const SHADOW_OFFSET_MM: f64 = 25.0;
+/// The widest a layout element's shadow's blur is, in millimetres: within a layer's drop shadow's
+/// [`SHADOW_BLUR_POINTS`](crate::effects::SHADOW_BLUR_POINTS).
+pub const SHADOW_BLUR_MM: f64 = 12.0;
+
+/// A soft shadow a layout element casts on what is under it (#3458): the element's shape moved
+/// by (`dx`, `dy`) and blurred by `blur`, in millimetres on the page, painted in `color` at
+/// `opacity`, drawn just under the element. A file's keys left out take the defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shadow {
+    /// Across (right) and down, -[`SHADOW_OFFSET_MM`] to [`SHADOW_OFFSET_MM`].
+    #[serde(default = "shadow_dx")]
+    pub dx: f64,
+    #[serde(default = "shadow_dy")]
+    pub dy: f64,
+    /// How far the edge spreads, 0 (a hard edge) to [`SHADOW_BLUR_MM`].
+    #[serde(default = "shadow_blur")]
+    pub blur: f64,
+    /// Black unless given; a translucent one is drawn with its alpha times `opacity`.
+    #[serde(default = "shadow_color")]
+    pub color: Rgba,
+    /// 0 to 1.
+    #[serde(default = "shadow_opacity")]
+    pub opacity: f64,
+}
+
+fn shadow_dx() -> f64 {
+    1.5
+}
+
+fn shadow_dy() -> f64 {
+    2.0
+}
+
+fn shadow_blur() -> f64 {
+    3.0
+}
+
+fn shadow_color() -> Rgba {
+    Rgba::rgb(0, 0, 0)
+}
+
+fn shadow_opacity() -> f64 {
+    0.35
+}
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow { dx: shadow_dx(), dy: shadow_dy(), blur: shadow_blur(), color: shadow_color(), opacity: shadow_opacity() }
+    }
+}
+
+impl Shadow {
+    /// Why the settings can't be drawn as they are: an offset, a blur or an opacity outside its
+    /// range, or not a number.
+    pub fn check(&self) -> Result<(), String> {
+        let lim = SHADOW_OFFSET_MM;
+        if ![self.dx, self.dy].iter().all(|v| v.is_finite() && v.abs() <= lim) {
+            return Err(format!("a shadow's dx and dy are -{lim} to {lim} millimetres"));
+        }
+        if !(self.blur.is_finite() && (0.0..=SHADOW_BLUR_MM).contains(&self.blur)) {
+            return Err(format!("a shadow's blur is 0 to {SHADOW_BLUR_MM} millimetres"));
+        }
+        if !(self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity)) {
+            return Err("a shadow's opacity is 0 to 1".into());
+        }
+        Ok(())
+    }
+
+    /// As it is drawn: each number held to its range, one that isn't a number at its default
+    /// (a file edited by hand).
+    pub fn drawn(&self) -> Shadow {
+        let d = Shadow::default();
+        let held = |v: f64, dv: f64, lo: f64, hi: f64| if v.is_finite() { v.clamp(lo, hi) } else { dv };
+        Shadow {
+            dx: held(self.dx, d.dx, -SHADOW_OFFSET_MM, SHADOW_OFFSET_MM),
+            dy: held(self.dy, d.dy, -SHADOW_OFFSET_MM, SHADOW_OFFSET_MM),
+            blur: held(self.blur, d.blur, 0.0, SHADOW_BLUR_MM),
+            color: self.color,
+            opacity: held(self.opacity, d.opacity, 0.0, 1.0),
+        }
+    }
+
+    /// The layer drop shadow that draws it, its millimetres in points (`PT_PER_MM` to one).
+    pub fn in_points(&self) -> crate::effects::DropShadow {
+        let s = self.drawn();
+        crate::effects::DropShadow {
+            dx: s.dx * PT_PER_MM,
+            dy: s.dy * PT_PER_MM,
+            blur: s.blur * PT_PER_MM,
+            color: s.color,
+            opacity: s.opacity,
+        }
+    }
+}
 
 impl Background {
     /// Filled with `fill`: no outline, square corners, no padding.
@@ -402,6 +505,19 @@ impl Element {
         let (w, h) = (self.w * cos.abs() + self.h * sin.abs(), self.w * sin.abs() + self.h * cos.abs());
         (self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)
     }
+}
+
+/// `base`, or `base 2`, `base 3`… while `taken`, kept to `max` characters.
+pub fn numbered_within(base: &str, max: usize, taken: impl Fn(&str) -> bool) -> String {
+    let base: String = base.chars().take(max).collect();
+    let mut name = base.clone();
+    let mut k = 1u64;
+    while taken(&name) {
+        k += 1;
+        let suffix = format!(" {k}");
+        name = base.chars().take(max.saturating_sub(suffix.len())).chain(suffix.chars()).collect();
+    }
+    name
 }
 
 /// A side of an element's box (mm) held within what one can be.
@@ -599,15 +715,25 @@ impl Layout {
         }
     }
 
-    /// Adds an element and returns its id.
+    /// The ids of the elements named `name`, ignoring ASCII case: one, but for a project saved
+    /// before names were each element's own.
+    pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u32> + 'a {
+        self.elements.iter().filter(move |e| e.name.eq_ignore_ascii_case(name)).map(|e| e.id)
+    }
+
+    /// Adds an element and returns its id. A name another element has is numbered.
     pub fn add(&mut self, name: impl Into<String>, (x, y, w, h): (f64, f64, f64, f64), kind: ElementKind) -> u32 {
         let id = self.next_id.max(self.elements.iter().map(|e| e.id).max().unwrap_or(0).saturating_add(1));
         self.next_id = id.saturating_add(1);
         // Templates on tiny pages can compute sizes near zero.
         let (w, h) = (element_side(w), element_side(h));
+        // Read once, as a run of same-named adds tries as many numbers as there are elements.
+        let taken: std::collections::HashSet<String> = self.elements.iter().map(|e| e.name.to_ascii_lowercase()).collect();
+        // Kept within the length a load keeps.
+        let name = numbered_within(&name.into(), 200, |n| taken.contains(&n.to_ascii_lowercase()));
         self.elements.push(Element {
             id,
-            name: name.into(),
+            name,
             x,
             y,
             w,
@@ -617,6 +743,7 @@ impl Layout {
             background: None,
             rotation: 0.0,
             anchor: None,
+            shadow: None,
             kind,
             font_unread: FontUnread::default(),
         });
@@ -991,14 +1118,27 @@ impl Layout {
                         label.truncate(end);
                     }
                 }
-                ElementKind::Text { text, size, letter_spacing, rotation: turn, valign, line_spacing, case, .. } => {
+                ElementKind::Text {
+                    text, size, color, letter_spacing, rotation: turn, valign, line_spacing, case, outline, fill, ..
+                } => {
                     *turn = rotation(*turn);
                     // A file's unknown name or wrong kind of value is read as a marker: back to the
                     // default.
                     *valign = valign.kept();
                     *case = case.kept();
+                    // A colour a file's outline couldn't be read with is the text's own.
+                    let ink = *color;
+                    *outline = outline
+                        .map(|o| TextOutline { color: if o.color_unread { ink } else { o.color }, color_unread: false, ..o }.in_range());
                     *line_spacing = line_spacing_in_range(*line_spacing);
                     *size = finite_or(*size, 12.0).clamp(*crate::graphics::FONT_SIZE.start(), *crate::graphics::FONT_SIZE.end());
+                    // Letters with neither a fill nor an outline wouldn't show: filled again. A
+                    // hatch made good for the size (#3459).
+                    *fill = match fill.kept() {
+                        TextFill::None if outline.is_none() => TextFill::Solid,
+                        TextFill::Hatch(h) => TextFill::Hatch(h.in_range(*size)),
+                        f => f,
+                    };
                     *letter_spacing = finite_or(*letter_spacing, 0.0).clamp(MIN_LETTER_SPACING, MAX_LETTER_SPACING);
                     let end = text.char_indices().nth(MAX_TEXT_CHARS).map_or(text.len(), |(i, _)| i);
                     cut |= end < text.len();
@@ -1071,6 +1211,9 @@ impl Layout {
             // A map frame draws its map and its paper itself: a background on one (a hand-edited
             // file) is dropped.
             e.background = e.background.filter(|_| e.kind.takes_background()).map(Background::clamped);
+            // A shadow on a kind that doesn't cast one yet (a hand-edited or imported file) would
+            // draw nothing: it goes. One out of range is brought into it, as it draws. Both counted.
+            e.shadow = e.shadow.filter(|_| e.kind.casts_shadow()).map(|s| s.drawn());
             let kind_changed = match (&e.kind, &before.kind) {
                 (ElementKind::Picture { source, .. }, ElementKind::Picture { source: was, .. }) => source != was,
                 (kind, was) => kind != was,
@@ -1078,6 +1221,7 @@ impl Layout {
             changed.push((
                 kind_changed
                     || e.background != before.background
+                    || e.shadow != before.shadow
                     || e.rotation != before.rotation
                     || (e.id, &e.name, e.x, e.y, e.w, e.h, e.visible, e.locked)
                         != (before.id, &before.name, before.x, before.y, before.w, before.h, before.visible, before.locked),

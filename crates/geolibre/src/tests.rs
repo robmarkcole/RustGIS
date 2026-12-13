@@ -3,6 +3,30 @@ use rustgis_analysis::RasterInput;
 use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
 use rustgis_data::{Feature, Field, FieldType, Geometry};
 
+/// A vector input is staged with its properties in the layer's order, so a tool's output keeps
+/// them and adds its own after them (#4196); in a projected working system, with the legacy `crs`
+/// member first, which the file is still read back by.
+#[test]
+fn a_vector_input_is_staged_with_its_fields_in_the_layers_order() {
+    let names = ["name", "zeta", "Beta", "alpha"];
+    let mut ds = Dataset::new("fields", rustgis_data::GeometryType::Point, names.map(|n| Field::new(n, FieldType::Integer)).to_vec());
+    ds.push(Some(Geometry::Point(Coord::new(-81.0, 42.0))), (1..=4).map(rustgis_data::Value::Int).collect());
+    let properties = r#""properties":{"name":1,"zeta":2,"Beta":3,"alpha":4}"#;
+    let (bytes, lost) = vector_bytes(&ds, &[], Crs::LonLat, &Crs::LonLat.transformer().unwrap()).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(lost, 0);
+    assert!(text.starts_with(r#"{"type":"FeatureCollection","#) && text.contains(properties), "{text}");
+    let utm = Crs::from_epsg(32617).unwrap();
+    let (bytes, lost) = vector_bytes(&ds, &[], utm, &utm.transformer().unwrap()).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(lost, 0);
+    let declared = r#"{"crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::32617"}},"type":"FeatureCollection","#;
+    assert!(text.starts_with(declared) && text.contains(properties), "{text}");
+    let (back, _) = rustgis_data::io::read_geojson(&text, "back").unwrap();
+    assert_eq!(back.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), names);
+    assert_eq!(back.crs, Some(utm));
+}
+
 /// A 40 × 40 DEM rising to the east (UTM 17N, 30 m pixels) and a point inside it.
 struct Fixture {
     dem: Raster,

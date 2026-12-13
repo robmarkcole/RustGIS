@@ -1611,6 +1611,47 @@ fn staged_by_suite<'a>(spec: &rustgis_analysis::ToolSpec, params: &'a Value) -> 
     }
 }
 
+/// Refuses what a plugin's files to write (`saves`) must not be: a file the session reads
+/// ([`refuse_own_source`]), one named twice (the second would replace the first), or one of `reads`,
+/// the files the same run reads. The plugin writes its own file, so what RustGIS's writers refuse
+/// is refused before it gets the path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::cmd) fn refuse_bad_saves<'p>(
+    s: &Session,
+    saves: impl Iterator<Item = &'p std::path::Path>,
+    reads: &[&std::path::Path],
+) -> Result<(), String> {
+    let mut written = Vec::new();
+    let mut named: Vec<&std::path::Path> = Vec::new();
+    for path in saves {
+        refuse_own_source(s, path)?;
+        // Two names of one file (hard links) resolve apart: compared by the file itself too.
+        if named.iter().any(|earlier| same_file(earlier, path)) {
+            return Err("two parameters name the same file to write; choose a different output file".into());
+        }
+        named.push(path);
+        if let Ok(path) = resolved(path) {
+            if written.contains(&path) {
+                return Err("two parameters name the same file to write; choose a different output file".into());
+            }
+            // A new file has no identity to compare yet: where the volume ignores case (the
+            // macOS and Windows defaults), names that differ only in case are one file (#4368).
+            let folded = fold_case(&path);
+            if written.iter().any(|earlier| fold_case(earlier) == folded) {
+                return Err("two parameters name files to write that differ only in letter case, which macOS and Windows take as one file; choose a different output file".into());
+            }
+            written.push(path);
+        }
+        let same = |read: &&std::path::Path| {
+            same_file(read, path) || resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read))
+        };
+        if reads.iter().any(same) {
+            return Err("destination is a file the run reads; choose a different output file".into());
+        }
+    }
+    Ok(())
+}
+
 /// [`inputs_of`] from the session as it is; `tiled` as there.
 fn map_inputs<'a>(
     s: &'a Session,
@@ -1631,20 +1672,7 @@ fn map_inputs<'a>(
                 .filter_map(|p| params.get(p.name).and_then(Value::as_str))
                 .map(std::path::Path::new)
         };
-        let mut written = Vec::new();
-        for path in named(FileMode::Save) {
-            refuse_own_source(s, path)?;
-            if let Ok(path) = resolved(path) {
-                if written.contains(&path) {
-                    return Err("two parameters name the same file to write; choose a different output file".into());
-                }
-                written.push(path);
-            }
-            let same = |read: &std::path::Path| resolved(read).is_ok_and(|read| resolved(path).is_ok_and(|path| path == read));
-            if named(FileMode::Path).any(same) {
-                return Err("destination is a file the run reads; choose a different output file".into());
-            }
-        }
+        refuse_bad_saves(s, named(FileMode::Save), &named(FileMode::Path).collect::<Vec<_>>())?;
     }
     inputs_of(Snapshot::of(s), spec, params, tiled).map(|inputs| MapInputs { waits: s.in_place_wait, ..inputs })
 }
@@ -4594,11 +4622,61 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
     Ok(())
 }
 
+/// `path` with its case folded, to compare names as a volume that ignores case does, a component
+/// at a time: in each, every letter to its upper case then that to its lower, one letter for one,
+/// as Windows' case table maps them, so every case of a letter meets (`Σ`, `σ` and the final `ς`;
+/// `ẞ` and `ß`) and nothing grows into two (`ß` stays, `ﬁ` isn't `fi`). A component that isn't
+/// Unicode is kept as its bytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn fold_case(path: &std::path::Path) -> Vec<Vec<u8>> {
+    fn one(mut cases: impl Iterator<Item = char>, c: char) -> char {
+        match (cases.next(), cases.next()) {
+            (Some(single), None) => single,
+            _ => c,
+        }
+    }
+    let fold = |name: &str| -> String {
+        name.chars()
+            .map(|c| {
+                let upper = one(c.to_uppercase(), c);
+                one(upper.to_lowercase(), upper)
+            })
+            .collect()
+    };
+    path.components()
+        .map(|c| {
+            let c = c.as_os_str();
+            c.to_str().map_or_else(|| c.as_encoded_bytes().to_vec(), |name| fold(name).into_bytes())
+        })
+        .collect()
+}
+
+/// Whether `a` and `b` are one file under two paths (a hard link), by the system's file identity.
+/// Only where the standard library gives one (Unix): on Windows, whose file index it doesn't give
+/// on stable Rust, two hard links to one file are not told apart from two files (#4368,
+/// `docs/plugins.md`), though a name in another case is, as canonical paths take the disk's case.
+#[cfg(unix)]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+fn same_file(_: &std::path::Path, _: &std::path::Path) -> bool {
+    false
+}
+
 /// Whether a loaded source reads `destination`: the file itself, a directory's contents, the
 /// archive a ZIP member's path (`archive.zip/member`) lies in, or a Shapefile's companion file.
 #[cfg(not(target_arch = "wasm32"))]
 fn names_file(source: &str, destination: &std::path::Path) -> bool {
     let source = std::path::Path::new(source);
+    if same_file(source, destination) {
+        return true;
+    }
     if source.canonicalize().is_ok_and(|p| destination.starts_with(p))
         || source.ancestors().skip(1).any(|p| p.canonicalize().is_ok_and(|p| p.as_path() == destination))
     {
@@ -4731,10 +4809,17 @@ fn apply_with(
             json!({"layer": id})
         }
         Output::Selection { layer, rows } => {
-            let id = s.map().layer_by_name(&layer).map(|l| l.id).ok_or("the input layer disappeared")?;
-            let n = rows.len();
-            super::select::set(s, id, rows, super::select::Mode::New);
-            json!({"selected": n})
+            let layer_id = s.map().layer_by_name(&layer).map(|l| l.id).ok_or("the input layer disappeared")?;
+            let sel_mode = if id == "selectByLocation" { super::select::mode(&params) } else { super::select::Mode::New };
+            super::select::set(s, layer_id, rows, sel_mode);
+            let selected = s.map().layer(layer_id).map_or(0, |l| l.selection.len());
+            if id == "selectByLocation"
+                && let Some(first) = result.messages.first_mut()
+                && first.starts_with("Selected ")
+            {
+                *first = format!("Selected {selected} features in {layer}");
+            }
+            json!({"selected": selected})
         }
         Output::Update { layer, dataset } => {
             let l = s.map_mut().layers.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&layer)).ok_or("the input layer disappeared")?;
@@ -5741,6 +5826,62 @@ mod file_tests {
         let other = root.join("rivers.Prj");
         std::fs::write(&other, b"part").unwrap();
         assert!(!names_file(&root.join("roads.shp").to_string_lossy(), &other.canonicalize().unwrap()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two files to write whose names differ only in case are refused, as a volume that ignores
+    /// case (macOS, Windows) makes them one new file; a hard link to a file the run reads is that
+    /// file (#4368).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn files_to_write_named_in_two_cases_or_linked_to_a_read_are_refused() {
+        let root = std::env::temp_dir().join(format!("rustgis-save-names-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let s = Session::new(crate::Project::default());
+        let (upper, lower, other) = (root.join("Out.gpkg"), root.join("out.gpkg"), root.join("report.csv"));
+        let error = refuse_bad_saves(&s, [upper.as_path(), lower.as_path()].into_iter(), &[]).unwrap_err();
+        assert!(error.contains("differ only in letter case"), "{error}");
+        assert!(refuse_bad_saves(&s, [upper.as_path(), other.as_path()].into_iter(), &[]).is_ok());
+        // Every case of a letter, the Greek final sigma too.
+        let (sigma, final_sigma) = (root.join("Σ.gpkg"), root.join("ς.gpkg"));
+        let error = refuse_bad_saves(&s, [sigma.as_path(), final_sigma.as_path()].into_iter(), &[]).unwrap_err();
+        assert!(error.contains("differ only in letter case"), "{error}");
+        let (capital_sharp, sharp) = (root.join("ẞ.gpkg"), root.join("ß.gpkg"));
+        let error = refuse_bad_saves(&s, [capital_sharp.as_path(), sharp.as_path()].into_iter(), &[]).unwrap_err();
+        assert!(error.contains("differ only in letter case"), "{error}");
+        // A letter whose case is two letters isn't them: `ﬁ` is not `fi`, nor `ß` `ss`.
+        for (a, b) in [("ﬁle.gpkg", "file.gpkg"), ("ß.gpkg", "ss.gpkg")] {
+            let (a, b) = (root.join(a), root.join(b));
+            assert!(refuse_bad_saves(&s, [a.as_path(), b.as_path()].into_iter(), &[]).is_ok(), "{a:?} {b:?}");
+        }
+        // Names that aren't Unicode are told apart by their bytes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let (a, b) = (root.join(std::ffi::OsStr::from_bytes(b"\x80.gpkg")), root.join(std::ffi::OsStr::from_bytes(b"\x81.gpkg")));
+            assert!(refuse_bad_saves(&s, [a.as_path(), b.as_path()].into_iter(), &[]).is_ok());
+        }
+        // In a folder whose name isn't Unicode, the names in it are still compared by case (APFS
+        // refuses such a folder).
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let folder = root.join(std::ffi::OsStr::from_bytes(b"\x80"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let (upper, lower) = (folder.join("Out.gpkg"), folder.join("out.gpkg"));
+            let error = refuse_bad_saves(&s, [upper.as_path(), lower.as_path()].into_iter(), &[]).unwrap_err();
+            assert!(error.contains("differ only in letter case"), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            let read = root.join("input.csv");
+            std::fs::write(&read, "a\n1\n").unwrap();
+            let link = root.join("linked.csv");
+            std::fs::hard_link(&read, &link).unwrap();
+            let error = refuse_bad_saves(&s, [link.as_path()].into_iter(), &[read.as_path()]).unwrap_err();
+            assert!(error.contains("a file the run reads"), "{error}");
+            assert!(refuse_bad_saves(&s, [other.as_path()].into_iter(), &[read.as_path()]).is_ok());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -9023,6 +9164,127 @@ mod raster_input_tests {
             let refused = s.run("gp.run", &json!({"tool": tool, "params": params})).unwrap_err();
             assert_eq!(refused, format!("'{raster}' is a raster layer, and '{key}' doesn't take rasters"), "{tool} {params}");
             assert_eq!(s.map().layers.len(), layers, "{tool} {params} added a layer");
+        }
+    }
+
+    #[test]
+    fn select_by_location_modes_relationships_and_counts() {
+        use rustgis_data::{Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_geom::Coord;
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, y0),
+                Coord::new(x1, y0),
+                Coord::new(x1, y1),
+                Coord::new(x0, y1),
+                Coord::new(x0, y0),
+            ]]])
+        };
+        let mut s = Session::new(crate::Project::default());
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        // 0: (0.5, 0.5) in west; 1: (1.5, 0.5) in both; 2: (2.5, 0.5) in east; 3: (5.0, 5.0) outside both.
+        for (i, (x, y)) in [(0.5, 0.5), (1.5, 0.5), (2.5, 0.5), (5.0, 5.0)].into_iter().enumerate() {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Cell::Int(i as i64 + 1)]);
+        }
+        let mut west = Dataset::new("west", GeometryType::Polygon, vec![]);
+        west.push(Some(rect(0.0, 0.0, 2.0, 1.0)), vec![]);
+        let mut east = Dataset::new("east", GeometryType::Polygon, vec![]);
+        east.push(Some(rect(1.0, 0.0, 3.0, 1.0)), vec![]);
+        let mut other = Dataset::new("other", GeometryType::Point, vec![]);
+        other.push(Some(Geometry::Point(Coord::new(9.0, 9.0))), vec![]);
+
+        let pts_id = s.map_mut().add_dataset(pts);
+        s.map_mut().add_dataset(west);
+        s.map_mut().add_dataset(east);
+        let other_id = s.map_mut().add_dataset(other);
+
+        let run_loc = |s: &mut Session, params: Value| -> (Value, Vec<String>) {
+            let mark = s.notice_mark();
+            let out = s.run("gp.run", &json!({"tool": "selectByLocation", "params": params})).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            (out, said)
+        };
+        let sel = |s: &Session, id: u32| s.map().layer(id).unwrap().selection.clone();
+
+        // Default (no mode, no relationship): behaves as Intersects + new, clearing other layers.
+        super::super::select::set(&mut s, other_id, vec![0], super::super::select::Mode::New);
+        let (out, said) = run_loc(&mut s, json!({"input": "pts", "select": "west"}));
+        assert_eq!(out, json!({"selected": 2}));
+        assert_eq!(said, vec!["Selected 2 features in pts"]);
+        assert_eq!(sel(&s, pts_id), vec![0, 1]);
+        assert!(sel(&s, other_id).is_empty(), "new mode clears other layers' selections");
+
+        // Add: appends row 2 without clearing other layers' selections; reports resulting count (3).
+        super::super::select::set(&mut s, other_id, vec![0], super::super::select::Mode::Add);
+        let (out, said) = run_loc(&mut s, json!({"input": "pts", "select": "east", "relationship": "within", "mode": "add"}));
+        assert_eq!(out, json!({"selected": 3}));
+        assert_eq!(said, vec!["Selected 3 features in pts"]);
+        assert_eq!(sel(&s, pts_id), vec![0, 1, 2]);
+        assert_eq!(sel(&s, other_id), vec![0], "add preserves other layers' selections");
+
+        // Remove: drops rows 0 and 1, leaving row 2; reports resulting count (1).
+        let (out, said) = run_loc(&mut s, json!({"input": "pts", "select": "west", "relationship": "Within", "mode": "remove"}));
+        assert_eq!(out, json!({"selected": 1}));
+        assert_eq!(said, vec!["Selected 1 features in pts"]);
+        assert_eq!(sel(&s, pts_id), vec![2]);
+        assert_eq!(sel(&s, other_id), vec![0]);
+
+        // Add row 0 back (via Within a distance), then Subset against east keeps only row 2.
+        let (out, _) = run_loc(
+            &mut s,
+            json!({"input": "pts", "select": "west", "relationship": "Within a distance", "distance": 0, "units": "Meters", "mode": "add"}),
+        );
+        assert_eq!(out, json!({"selected": 3}));
+        assert_eq!(sel(&s, pts_id), vec![0, 1, 2]);
+        let (out, said) = run_loc(&mut s, json!({"input": "pts", "select": "east", "mode": "subset"}));
+        assert_eq!(out, json!({"selected": 2}));
+        assert_eq!(said, vec!["Selected 2 features in pts"]);
+        assert_eq!(sel(&s, pts_id), vec![1, 2]);
+        assert_eq!(sel(&s, other_id), vec![0]);
+
+        // Undo restores the prior selection; Redo reapplies Subset.
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(sel(&s, pts_id), vec![0, 1, 2]);
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(sel(&s, pts_id), vec![1, 2]);
+
+        // Explicit "new" replaces the selection and clears other layers.
+        let (out, said) = run_loc(&mut s, json!({"input": "pts", "select": "west", "mode": "new"}));
+        assert_eq!(out, json!({"selected": 2}));
+        assert_eq!(said, vec!["Selected 2 features in pts"]);
+        assert_eq!(sel(&s, pts_id), vec![0, 1]);
+        assert!(sel(&s, other_id).is_empty());
+
+        // Bad mode or relationship is refused and leaves the existing selection intact.
+        let bad_mode =
+            s.run("gp.run", &json!({"tool": "selectByLocation", "params": {"input": "pts", "select": "west", "mode": "xor"}})).unwrap_err();
+        assert!(bad_mode.contains("new") && bad_mode.contains("subset"), "{bad_mode}");
+        let bad_rel = s
+            .run("gp.run", &json!({"tool": "selectByLocation", "params": {"input": "pts", "select": "west", "relationship": "bogus"}}))
+            .unwrap_err();
+        assert!(bad_rel.contains("Intersects") && bad_rel.contains("Within a distance"), "{bad_rel}");
+        assert_eq!(sel(&s, pts_id), vec![0, 1]);
+
+        // Definition query: previously selected hidden row stays on add/remove, drops on subset.
+        s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "id >= 2"})).unwrap();
+        let (out, _) = run_loc(&mut s, json!({"input": "pts", "select": "east", "mode": "add"}));
+        assert_eq!(out, json!({"selected": 3}));
+        assert_eq!(sel(&s, pts_id), vec![0, 1, 2]);
+        let (out, _) = run_loc(&mut s, json!({"input": "pts", "select": "east", "mode": "subset"}));
+        assert_eq!(out, json!({"selected": 2}));
+        assert_eq!(sel(&s, pts_id), vec![1, 2]);
+
+        // Background execution (tool_start -> tool_complete -> gp.finish) honours mode too.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.run("layer.definitionQuery", &json!({"layer": "pts", "where": ""})).unwrap();
+            let job = tool_start(&mut s, "selectByLocation", &json!({"input": "pts", "select": "west", "mode": "remove"})).unwrap();
+            let pending_id = job.id;
+            let done = job.run(&rustgis_analysis::control::Control::new());
+            tool_complete(&mut s, pending_id, done).unwrap();
+            let out = s.run("gp.finish", &json!({"id": pending_id})).unwrap();
+            assert_eq!(out, json!({"selected": 1}));
+            assert_eq!(sel(&s, pts_id), vec![2]);
         }
     }
 }

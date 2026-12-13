@@ -435,6 +435,29 @@ Each layer keeps its look:
   and random fills as a tint of their colour). In symbol levels, a fill symbol's layers keep their
   rendering passes as their fills' levels, and its outline's pass as the layer's outline level
   (classes whose outlines are at different passes all drawn at the highest, noted).
+- **Draw effects**: a drop shadow and an outer glow become the layer's
+  [drop shadow and glow](cartography.md#layer-effects): the shadow's offset distance and angle,
+  the glow's spread, the blur, colour and opacity, sizes in any unit as points (a blur saved
+  before blurs had a unit in pixels, converted as QGIS converts it). So that they draw as in QGIS
+  4.4.0, the blur in RustGIS's settings is one and a half times QGIS's, and a glow's spread half
+  of QGIS's (QGIS fades a glow out across its spread; RustGIS widens it whole, then blurs it).
+  The renderer's effect (the whole layer's) is read as it is, an outer renderer's (a point
+  cluster's) before the one inside it, whose shadow or glow is left out, noted, where the outer
+  one has one of that kind. A symbol layer's shadow or glow, where the renderer has none of that
+  kind, draws under the whole layer rather than under each feature in turn, noted; different ones
+  in a layer's symbols take the first, and ones besides the renderer's are left out, each noted.
+  A renderer drawn with its first class or rule's symbol (its ranges or rules by an expression
+  RustGIS can't class by) takes only that symbol's. An annotation's or a layout item's shadow or
+  glow is left out, noted, as are those of a pattern fill's lines and markers and of a point
+  cluster's or displacement's own symbol (RustGIS draws the centre its own way). A glow coloured by
+  a ramp takes its first colour, a shadow or glow over the symbols is drawn under them, one drawn
+  without them (no Source effect with it) is drawn with them, and a blending mode other than
+  normal (a shadow's default multiply too; RustGIS draws both beneath the layer, normally) is
+  drawn as RustGIS blends, and a setting that doesn't read takes QGIS's default, each noted.
+  Inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack, shadows and glows that only change the next effect
+  and effects of other kinds are left out, noted. These notes carry the loss codes
+  [`dropped.style-effect`](loss-codes.md#dropped.style-effect) and
+  [`approximated.style-effect`](loss-codes.md#approximated.style-effect).
 - **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and
@@ -608,7 +631,7 @@ such as `layerid` that RustGIS doesn't read, groups showing one layer at a time 
 a group layer's opacity applied to each of its layers and its blending mode drawn as Normal, a
 relation on several pairs of fields related by the first, features shown over time from a start date
 alone, events lasting a fixed time shown at their date, a layer accumulating its features over time, features at the very end of a time step) and what was skipped (arrow lines, group layers' draw effects, other data-defined
-settings, draw effects, label callouts, contours and other raster
+settings, draw effects other than drop shadows and outer glows, label callouts, contours and other raster
 renderers RustGIS has no match for, PostGIS and SQL Server tables, WFS and other sources
 RustGIS doesn't read, virtual layers with other queries, histogram, stacked bar and text diagrams, joins, virtual fields, a layer's other styles,
 time from an expression, a fixed range or redrawn as the time changes, a raster's or a service's time, the print layout items above, QGIS 2's print composers, QGIS 3's older annotation balloons, map themes,
@@ -858,7 +881,7 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       tools' outputs are refused.
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
-  on desktop. Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
+  on desktop (the path must end in `.zip`). Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
   `height` (64 to 1080) each change one side, the other keeping its default. A frame shows the map
   view at its current size, at each keyframe's centre and scale, fitted into the frame as an
   exported map is: a frame of another shape shows more ground on both sides of one axis, and a
@@ -907,17 +930,23 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
 - **Time Series**: a Zarr variable's values through time at points clicked on the map, as lines on
   one chart; see [Zarr stores](data.md#zarr-stores).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
-  raster's edge, or across a line (a cross section), with gain, loss and a chart.
+  raster's edge, or across a line (a cross section), with gain, loss and a chart. Move the pointer
+  along the chart to read the distance and elevation there and see that place marked on the map; a
+  place with no elevation reads *no data*.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
-  **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
-  field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
+  **Chart this layer…** on a layer's card offers **Bar** and **Scatter**. For a scatter plot,
+  choose numeric X and Y fields. Each feature with two finite values adds one point, including
+  zeros. The chart reports how many features it skipped. Above 4,096 points, filter the layer
+  or choose **In view** and zoom in. Both charts respect the layer's definition query.
+  The default bar chart shows one bar per group. Each bar counts features or shows
+  the sum, mean, minimum or maximum of a numeric field,
   over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
   largest first; with more values than that, the tenth is one **Other** bar for the rest. A field
   with more distinct values than this computer can tally is refused: group by a field with fewer
   values, or filter first. A chart belongs to its map: it stays in the pane's Charts section while
   that map moves, hides while another map is shown, and goes when its own close button removes it
   or another project opens; **Edit chart** changes one. They aren't saved with the project
-  (`info.chart` reads one chart's bars).
+  (`info.chart` reads bars by default or points with `{"form":"scatter","x":"PM2.5","y":"AQI"}`).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a
@@ -950,6 +979,15 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Whole-Read Memory** beside it sets the memory cap for a streamed feature layer
   [read whole a chunk at a time](data.md#large-files), on desktop and in the web app. A layer
   read whole in one piece isn't covered by it.
+- **Zoom**: **Settings › Zoom › Point Scale** sets the scale the map takes when it goes to one
+  point: a search result (a feature that is one point, a layer of one point, or a typed
+  coordinate), **Zoom To Selection** and **Zoom To Layer** on a single point (also the attribute
+  table's row **Zoom To**), **Zoom To** in a feature's pop-up, and a place with no extent from a
+  place or address search. **Automatic** shows the point's neighbourhood. Choose 1:500 to 1:10,000
+  or type a scale (`ui.pointScale={"scale": 1000}`, `null` for Automatic). It is remembered for the
+  next start and isn't saved with a project. **Full Extent**, the framing of a layer just added or
+  opened, **By Coordinates** (which keeps the current scale unless you give one) and a globe keep
+  their own views.
 - **Start-up**: **Settings › Start-up** sets what RustGIS opens with: **Start With** the World Atlas
   sample or a blank map, or, in the desktop app, **Last Project** (the `.rgis` project last opened
   or saved) or **Choose Project…** (one you pick once), the **Projection** the map opens in (a

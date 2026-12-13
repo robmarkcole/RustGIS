@@ -478,6 +478,11 @@ fn param_entries<'a>(desc: &'a str, mut visit: impl FnMut(&'a str, bool)) -> Opt
     Some(())
 }
 
+/// A scale denominator as a notice writes it: whole when it is, else to two decimals.
+fn scale_text(scale: f64) -> String {
+    if scale.fract() == 0.0 { format!("{scale:.0}") } else { format!("{scale:.2}") }
+}
+
 /// What a zoom to a place the map's projection doesn't reach says, once in a command.
 const BEYOND_PROJECTION: &str = "The place lies beyond what the map's projection shows, so the view wasn't moved to it.";
 
@@ -901,6 +906,12 @@ struct PutAside {
     landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
     #[cfg(not(target_arch = "wasm32"))]
     landed_pages: Vec<(u64, cmd::raster::DownloadRead)>,
+    /// Its database layers opening off the frame: said as they land if it comes back.
+    #[cfg(not(target_arch = "wasm32"))]
+    opening_databases: Vec<cmd::connections::OpeningDatabase>,
+    /// Its database opens said without their layer: its history can still bring one back.
+    #[cfg(not(target_arch = "wasm32"))]
+    missed_opens: std::collections::HashSet<u64>,
     plugin_retries: Vec<cmd::plugins::fetch::Retry>,
     url_waits: cmd::plugins::fetch::UrlWaits,
     /// A style of the project still loading, which mustn't move the next one's view.
@@ -1162,6 +1173,10 @@ pub struct Session {
     pub(crate) saved_over: Vec<rustgis_map::source::Versions>,
     /// The feature cache fills itself after projection changes (Data › Feature Cache).
     pub auto_cache: bool,
+    /// The scale a lone point is zoomed to (the app's Point Scale setting); None: the point's
+    /// neighbourhood. Not in the project. A script or model's copy (`workflows::ahead_on_copy`)
+    /// takes it; other copies (a layout preview, a QGIS import) run no zoom to a point.
+    point_scale: Option<f64>,
     /// Mensuration results (Imagery › Mensuration › Results).
     pub measurements: Vec<serde_json::Value>,
     /// The last topology check's errors (Edit › Error Inspector).
@@ -1209,6 +1224,8 @@ pub struct Session {
     pub clipboard: Option<cmd::clipboard::Clipboard>,
     /// Copied layers (Layers › Copy, #491).
     pub layer_clipboard: Option<cmd::layer_copy::LayerClip>,
+    /// A layer's copied symbology (Layers › Copy Symbology, #4060).
+    pub symbology_clipboard: Option<cmd::symbology_copy::SymbologyClip>,
     /// Each step keeps the layout that was open with its project (`active_layout` is the
     /// session's, so a step that added or moved layouts opens the right one when undone).
     undo: Vec<Step>,
@@ -1389,6 +1406,18 @@ pub struct Session {
     /// Each off-frame Zarr step retains its initiating lifetime and private completion.
     #[cfg(not(target_arch = "wasm32"))]
     zarr_reads: cmd::zarr::ReadWaits,
+    /// The authority a project opened in a window opens its database layers with, off the frame,
+    /// once its saved logins are in ([`cmd::connections::resolve_project`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) deferred_databases: Option<rustgis_data::source::remote::Still>,
+    /// The databases whose layers are opening off the frame, said when all of one's have landed
+    /// ([`Session::notice_landed_databases`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) opening_databases: Vec<cmd::connections::OpeningDatabase>,
+    /// The database opens said without their layer, away when they landed (removed, held by
+    /// Undo): one back later waits for a Log In ([`cmd::connections::came_back`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) missed_opens: std::collections::HashSet<u64>,
     /// A read the app made on a thread of its own for the command it runs next, which takes it
     /// instead of reading again ([`cmd::reads`]).
     pub(crate) read_ahead: Option<cmd::reads::Ready>,
@@ -1768,6 +1797,7 @@ impl Session {
             table_standalone: None,
             clipboard: None,
             layer_clipboard: None,
+            symbology_clipboard: None,
             keep_tool: false,
             active_layout: open_layout,
             policy: Default::default(),
@@ -1793,6 +1823,7 @@ impl Session {
             topology_errors: Vec::new(),
             measurements: Vec::new(),
             auto_cache: false,
+            point_scale: None,
             postgis: None,
             saved_over: Vec::new(),
             undo: Vec::new(),
@@ -1876,6 +1907,12 @@ impl Session {
             zarr_seen: 0,
             #[cfg(not(target_arch = "wasm32"))]
             zarr_reads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred_databases: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens: Default::default(),
             read_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             statistics_window_thread: None,
@@ -3220,6 +3257,10 @@ impl Session {
             landed_windows: take(&mut self.landed_windows),
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages: take(&mut self.landed_pages),
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases: take(&mut self.opening_databases),
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens: take(&mut self.missed_opens),
             url_requests: take(&mut self.url_requests),
             policy_work: self.take_policy_work(),
             plugin_retries: take(&mut self.plugin_retries),
@@ -3279,6 +3320,10 @@ impl Session {
             landed_windows,
             #[cfg(not(target_arch = "wasm32"))]
             landed_pages,
+            #[cfg(not(target_arch = "wasm32"))]
+            opening_databases,
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens,
             url_requests,
             policy_work,
             plugin_retries,
@@ -3315,6 +3360,11 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.landed_pages = landed_pages;
+            // The replacement's opens are its own; one it was yet to start goes with it.
+            self.opening_databases = opening_databases;
+            cmd::connections::given_back(&mut self.opening_databases);
+            self.missed_opens = missed_opens;
+            self.deferred_databases = None;
         }
         (self.trend_results, self.raster_results, self.raster_runs) = (trend_results, raster_results, raster_runs);
         #[cfg(feature = "geolibre")]
@@ -3326,6 +3376,14 @@ impl Session {
             self.sql_results = sql_results;
         }
         replaced
+    }
+
+    /// Takes the database layers a project opened in a window read off the frame, once each
+    /// database's have landed: says how they opened and asks again for a login refused. Called
+    /// each frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn notice_landed_databases(&mut self) {
+        cmd::connections::notice_landed(self);
     }
 
     /// Says what reading raster layers' pixels lost when it wasn't said as each was added (pixels
@@ -4592,6 +4650,14 @@ impl Session {
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
         let replaced = self.take_project_state();
+        // The layers still opening are the project's own, which stays. The opens said without
+        // their layer go with the history that could bring one back.
+        #[cfg(not(target_arch = "wasm32"))]
+        let replaced = {
+            let mut replaced = replaced;
+            self.opening_databases = std::mem::take(&mut replaced.opening_databases);
+            replaced
+        };
         self.say_dropped_downloads(&replaced.file_outputs, "as another project replaced theirs first");
         // Its summaries being read for plugin commands stop with it.
         replaced.url_waits.stop_every_summary();
@@ -4670,6 +4736,9 @@ impl Session {
         } else {
             self.undo();
         }
+        // A database layer back still opening, or landed while away, is reopened by hand.
+        #[cfg(not(target_arch = "wasm32"))]
+        cmd::connections::came_back(self);
         Ok(Value::Null)
     }
 
@@ -5242,6 +5311,58 @@ impl Session {
         true
     }
 
+    /// Sets the scale a lone point is zoomed to; none for its neighbourhood. A scale that is not a
+    /// number within [`rustgis_map::REFERENCE_SCALES`] is refused and nothing changes.
+    pub fn set_point_scale(&mut self, scale: Option<f64>) -> Result<(), String> {
+        if scale.is_some_and(|sc| !Self::point_scale_is_valid(sc)) {
+            return Err("the point scale is a number from 1 to 1,000,000,000, such as 1000 for 1:1,000".into());
+        }
+        self.point_scale = scale;
+        Ok(())
+    }
+
+    /// Whether `scale` is one [`Session::set_point_scale`] takes: a number from 1 to 1,000,000,000.
+    pub fn point_scale_is_valid(scale: f64) -> bool {
+        scale.is_finite() && (rustgis_map::REFERENCE_SCALES.0..=rustgis_map::REFERENCE_SCALES.1).contains(&scale)
+    }
+
+    /// The scale a lone point is zoomed to, none for its neighbourhood.
+    pub fn point_scale(&self) -> Option<f64> {
+        self.point_scale
+    }
+
+    /// Goes to one point: centres the flat map on `at` at the point scale
+    /// ([`Session::set_point_scale`]), keeping its bearing and pitch, and says when the map can't
+    /// reach that scale. Without a setting, on a globe, or for a point the projection can't show,
+    /// fits `neighbourhood` as [`Session::zoom_to`] does (which says when it is beyond the
+    /// projection). Whether it moved the view.
+    pub fn zoom_to_point(&mut self, at: rustgis_geom::Coord, neighbourhood: &rustgis_geom::Extent) -> bool {
+        let Some(scale) = self.point_scale.filter(|_| !self.map().projection.is_globe()) else {
+            return self.zoom_to(neighbourhood);
+        };
+        // As `zoom_to` does, an empty view isn't moved, quietly.
+        let (w, h) = self.view_size;
+        if w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        // Web Mercator maps any latitude, clamped to its 85°: a point past them isn't one it shows
+        // (as `Map::fit_lonlat` says), so the neighbourhood's fit refuses it and says so.
+        let shows =
+            at.is_finite() && (!matches!(self.map().flat(), rustgis_map::projection::Flat::Mercator) || at.y.abs() < rustgis_geom::MAX_LAT);
+        let Some(center) = self.map().to_map(at).filter(|_| shows) else {
+            return self.zoom_to(neighbourhood);
+        };
+        let m = self.map_mut();
+        m.camera.center = center;
+        m.set_scale(scale);
+        let got = m.scale();
+        self.record_extent();
+        if (got / scale - 1.0).abs() > 1e-3 {
+            self.notify(format!("The map can't zoom to 1:{}; it zoomed to 1:{}.", scale_text(scale), scale_text(got)), false);
+        }
+        true
+    }
+
     /// Fits the camera to the layers `ids` ([`rustgis_map::ExtentOf`] says which of their
     /// features): on a flat map in a coordinate system that holds one of them in its own
     /// coordinates ([`rustgis_map::Layer::in_map_units`]), around their places in map coordinates,
@@ -5249,6 +5370,18 @@ impl Session {
     /// around their longitude/latitude extent. `None` when they have nothing to zoom to; else
     /// whether it did.
     pub fn zoom_to_layers(&mut self, ids: &[u32], of: rustgis_map::ExtentOf) -> Option<bool> {
+        self.zoom_layers(ids, of, false)
+    }
+
+    /// [`Session::zoom_to_layers`] for Zoom To Selection and Zoom To Layer, which take one point
+    /// to the point scale ([`Session::set_point_scale`]) when there is one. Full Extent and the
+    /// framing of what was just added keep the point's neighbourhood: they show the data, and
+    /// don't ask to be close to it.
+    pub fn zoom_to_layers_at_point_scale(&mut self, ids: &[u32], of: rustgis_map::ExtentOf) -> Option<bool> {
+        self.zoom_layers(ids, of, true)
+    }
+
+    fn zoom_layers(&mut self, ids: &[u32], of: rustgis_map::ExtentOf, point_scale: bool) -> Option<bool> {
         let m = self.map();
         let layers: Vec<&rustgis_map::Layer> = ids.iter().filter_map(|id| m.layer(*id)).collect();
         // In map coordinates first, where a layer's are its own: its longitude/latitude extent,
@@ -5273,6 +5406,10 @@ impl Session {
         let lonlat = layers.iter().fold(rustgis_geom::Extent::EMPTY, |e, l| e.union(&l.extent_of(of)));
         if lonlat.is_empty() {
             return None;
+        }
+        // One point goes to the point scale, when asked to and there is one.
+        if point_scale && lonlat.width() == 0.0 && lonlat.height() == 0.0 {
+            return Some(self.zoom_to_point(lonlat.center(), &lonlat));
         }
         Some(self.zoom_to(&lonlat))
     }

@@ -142,33 +142,14 @@ pub fn commands() -> Vec<C> {
             l.renderer = st.renderer;
             // The style's fills are drawn, as with a new symbology (#1301).
             let no_fill_dropped = super::layer::end_no_fill_for_new_renderer(l);
-            let field = l.labels.default.field.clone();
             // Saved moves name features by id: the style's belong to the layer it was made from,
             // so this layer keeps its own, in the class of the same name (Default in Default).
-            let mut labels = st.labels;
-            let (foreign, lost) = carry_moves(&l.labels, &mut labels);
-            // Compared with the layer as it stands, its moves still in it.
-            let relock = !super::labels::lock_holds(l, &labels);
-            l.labels = labels;
-            // The label field stays if the style's isn't in this layer.
-            if l.dataset.field_index(&l.labels.default.field).is_none() {
-                l.labels.default.field = field;
-            }
-            l.labels.repoint_missing_fields(&l.dataset);
+            let put = put_labels(l, st.labels, false);
             l.transparency = st.transparency;
             let area_notice = super::design::display_area_message(l);
-            if let Some(notice) = no_fill_dropped { s.notify(notice, false); }
+            super::layer::notify_no_fill_dropped(s, no_fill_dropped);
             if let Some(notice) = area_notice { s.notify(notice,false); }
-            if relock {
-                s.map_mut().label_lock = None;
-                s.map_mut().label_lock_line_anchors.clear();
-            }
-            if foreign > 0 {
-                s.notify(format!("{foreign} saved label move(s) in style {name} not applied: they name the features of the layer the style was made from"), false);
-            }
-            if lost > 0 {
-                s.notify(format!("{lost} saved label move(s) dropped with label classes style {name} doesn't have"), false);
-            }
+            put.say(s, &format!("style {name}"), "the layer the style was made from");
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
@@ -593,6 +574,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What they name is held within this before anything they name is read: a map file's before
     // its maps are added, a project's as it is read.
     let reach = s.file_reach(p);
+    // In a window, their saved database layers open off the frame once they are in, as a
+    // project's do (`connections::resolve_project`).
+    let defer_databases = super::project::defer_point_clouds(s);
     let (maps, named): (Vec<Map>, _) = match serde_json::from_str::<Map>(&text) {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
@@ -621,7 +605,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
-        Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach) {
+        Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach, defer_databases) {
             Ok((mut project, named)) => {
                 // Only its first maps are imported: the levels read elsewhere in it go unsaid.
                 project.styles.iter_mut().for_each(|s| s.levels_unread = 0);
@@ -693,8 +677,14 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // Repair what was read (rasters reopen, cameras clamp); the sources that read S3 wait for
     // the saved connection that is to read them.
     let when = if s.project.maps.len().saturating_sub(first_map) == 1 { "while importing the map" } else { "while importing the maps" };
-    for notice in s.project.normalize_after(when) {
+    for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
+        // The command's own authority: nothing is replaced. With none, a still that never
+        // stops, as no authority restricts nothing.
+        s.deferred_databases = Some(rustgis_data::source::remote::current_still().unwrap_or_else(|| std::sync::Arc::new(|| true)));
     }
     super::connections::restore_active(s);
     super::connections::resolve_project(s);
@@ -831,6 +821,68 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         return Err("no feature layers to take styles from".into());
     }
     Ok(json!({"imported": add_file_styles(s, "Import Styles", items)}))
+}
+
+/// What putting a style's labels on a layer, or on several, left to say.
+#[derive(Default)]
+pub(super) struct LabelsPut {
+    foreign: usize,
+    lost: usize,
+    relock: bool,
+}
+
+/// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
+/// its own features, in the class of the same name (Default in Default). Unless `as_given` (a
+/// pasted symbology, whose fields were checked against the layer), the label field stays if the
+/// new one isn't in the layer, and classes on a missing field move to another.
+pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling, as_given: bool) -> LabelsPut {
+    let field = l.labels.default.field.clone();
+    let (foreign, lost) = carry_moves(&l.labels, &mut labels);
+    // Compared with the layer as it stands, its moves still in it.
+    let relock = !super::labels::lock_holds(l, &labels);
+    l.labels = labels;
+    if as_given {
+        return LabelsPut { foreign, lost, relock };
+    }
+    if l.dataset.field_index(&l.labels.default.field).is_none() {
+        l.labels.default.field = field;
+    }
+    l.labels.repoint_missing_fields(&l.dataset);
+    LabelsPut { foreign, lost, relock }
+}
+
+impl LabelsPut {
+    /// Put back on the layer they were copied from: the moves left out name its own features,
+    /// which keep theirs, so there is nothing to say of them.
+    pub(super) fn on_its_own_layer(mut self) -> LabelsPut {
+        self.foreign = 0;
+        self
+    }
+
+    /// Adds what putting labels on another layer left to say, to be said once for all. The moves
+    /// left out are the copied labels' own, the same on every layer, so they are counted once.
+    pub(super) fn add(&mut self, other: LabelsPut) {
+        self.foreign = self.foreign.max(other.foreign);
+        self.lost = self.lost.saturating_add(other.lost);
+        self.relock |= other.relock;
+    }
+
+    /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
+    /// it; `what` names where the labels came from ("style Roads") and `origin` the layer they
+    /// were made on ("the layer the style was made from").
+    pub(super) fn say(self, s: &mut Session, what: &str, origin: &str) {
+        if self.relock {
+            s.map_mut().label_lock = None;
+            s.map_mut().label_lock_line_anchors.clear();
+        }
+        if self.foreign > 0 {
+            s.notify(format!("{} saved label move(s) in {what} not applied: they name the features of {origin}", self.foreign), false);
+        }
+        if self.lost > 0 {
+            let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelMove, text.into());
+        }
+    }
 }
 
 /// Copies `old`'s saved label moves into the class of the same name in `new` (Default into

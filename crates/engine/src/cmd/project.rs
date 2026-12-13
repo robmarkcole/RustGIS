@@ -417,16 +417,23 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let deferred_point_clouds = if defer_point_clouds(s) && p.maps.iter().flat_map(|map| &map.layers).any(point_cloud_needs_open) {
-        use rustgis_data::source::remote::{check_still, current_still};
+    let (deferred_point_clouds, deferred_databases) = {
+        let layers = || p.maps.iter().flat_map(|map| &map.layers);
+        let defers = defer_point_clouds(s);
+        let clouds = defers && layers().any(point_cloud_needs_open);
+        let databases = defers && layers().any(database_needs_open);
+        if clouds || databases {
+            use rustgis_data::source::remote::{check_still, current_still};
 
-        if let Err(error) = check_still(&current_still()) {
-            super::connections::restore_active(s);
-            return Err(error);
+            if let Err(error) = check_still(&current_still()) {
+                super::connections::restore_active(s);
+                return Err(error);
+            }
+            let still = s.replacement_still();
+            (clouds.then(|| still.clone()), databases.then_some(still))
+        } else {
+            (None, None)
         }
-        Some(s.replacement_point_cloud_still())
-    } else {
-        None
     };
     s.exchange = None;
     super::connections::clear_active();
@@ -435,6 +442,12 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
     // Kept until the command ends: a failure gives the project back with its history.
     s.put_aside();
     s.project = p;
+    // Its database layers open once its saved logins are in (`connections::resolve_project`).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.deferred_databases = deferred_databases;
+        s.opening_databases.clear();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.recovery_file = None;
@@ -591,7 +604,7 @@ fn say_terrain_blocks(s: &mut Session) {
             uncut.push(format!("{} ('{layer}')", m.name));
             continue;
         };
-        simplified.extend(super::view::outline_simplified(layer, &o).map(|said| format!("{}: {said}", m.name)));
+        simplified.extend(super::view::outline_simplified(layer, &o, "block").map(|said| format!("{}: {said}", m.name)));
     }
     match simplified.as_slice() {
         [] => {}
@@ -816,6 +829,15 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
             && src.error.is_none()
             && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
     })
+}
+
+/// A saved database layer a window opens off the frame ([`rustgis_map::source::open_databases`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
+    layer
+        .source
+        .as_ref()
+        .is_some_and(|src| crate::connections::defers_database(src) && !src.is_open() && !src.is_pending() && src.error.is_none())
 }
 
 fn new(s: &mut Session, p: &Value) -> CmdResult {
@@ -1443,7 +1465,9 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
                 if l.raster.is_none() && l.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
                     // ponytail: runs the query once for the count and again inside `shown_extent`; O(rows) per filtered layer.
                     o.insert("shown".into(), json!(l.visible_rows().iter().filter(|v| **v).count()));
-                    o.insert("shownExtent".into(), bbox(l.shown_extent()));
+                    // Read in place: the source's whole extent, as the tool describes, not what a
+                    // zoom measured last.
+                    o.insert("shownExtent".into(), bbox(if l.is_streamed() { l.extent() } else { l.shown_extent() }));
                     if l.is_streamed() {
                         o.insert("shownOf".into(), json!("loaded"));
                     }

@@ -20,7 +20,7 @@ pub fn commands() -> Vec<C> {
         r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
     ),
     C::new("stac.addIndex", "Add STAC Index", "Home › Add › Web Data › STAC Search", add_index).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).raster("Add STAC Index", index_work).params(
-        r#"{"item": a STAC item (from stac.search), "index"?: "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue; their scale and offset applied), "formula"?: the user's own index instead of index, in quoted prose: arithmetic over the item's band names (red, nir, swir16… or an asset's key), numbers (1e-4 too), + - * / and brackets, such as "(nir - red) / (nir + red)"; at most 16 bands and 1,000 characters; drawn red to blue over -1 to 1, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
+        r#"{"item": a STAC item (from stac.search), "index"?: "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci"|"gemi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue, CIgreen nir and green, GEMI nir and red; their scale and offset applied; CIgreen leaves cells with green 0 or below, and GEMI cells with red 1 or above or near infrared plus red -0.5, without a value), "formula"?: the user's own index instead of index, in quoted prose: arithmetic over the item's band names (red, nir, swir16… or an asset's key), numbers (1e-4 too), + - * / and brackets, such as "(nir - red) / (nir + red)"; at most 16 bands and 1,000 characters; drawn red to blue over -1 to 1, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
     )]
 }
 
@@ -219,20 +219,26 @@ mod desktop {
             Asked::Formula(_, f) => (f.names.clone(), true),
         };
         let (picked, hrefs, bbox, cell) = plan(s, p, &item, &all, &wanted, keys_first)?;
-        let expr = match &what {
+        let (expr, undefined): (String, Vec<rustgis_analysis::rasterops::Undefined>) = match &what {
             Asked::Index(ix) => {
                 // Where each input is in the bands read, for the formula (the ones it doesn't use are never named).
                 let at = |names: &[&str]| ix.channels.iter().position(|c| names.contains(c)).map_or(1, |i| i as u64 + 1);
-                super::super::imagery::index_expression(
+                let expr = super::super::imagery::index_expression(
                     ix.id,
                     at(&["blue"]),
                     at(&["green"]),
                     at(&["red"]),
                     at(&["nir"]),
                     at(&["swir16", "swir22"]),
-                )?
+                )?;
+                // CIgreen and GEMI divide where they can't: those cells are said, not just left empty.
+                (expr, super::super::imagery::index_undefined(ix.id, at(&["green"]), at(&["red"]), at(&["nir"])))
             }
-            Asked::Formula(_, f) => f.expression.clone(),
+            Asked::Formula(_, f) => (f.expression.clone(), Vec::new()),
+        };
+        let index_id = match &what {
+            Asked::Index(ix) => ix.id,
+            Asked::Formula(..) => "",
         };
         let name = match text(p, "name")? {
             Some(n) => super::super::within("name", "the output's name", n, 200)?,
@@ -253,17 +259,14 @@ mod desktop {
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let (stacked, mut notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell, anonymous, signs)?;
-            let (band, past) = rustgis_analysis::rasterops::band_math_reported(&stacked, &expr)?;
+            let (band, past, left) = rustgis_analysis::rasterops::band_math_guarded(&stacked, &expr, &undefined)?;
+            let undefined_note = super::super::imagery::index_undefined_note(index_id, left);
+            let left_why = undefined_note.as_ref().map(|n| n.text.clone());
+            notes.extend(undefined_note);
             notes.extend(rustgis_analysis::rasterops::past_f32_note(past).map(|note| Note::loss(LossCode::DroppedValue, note)));
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
-                // A formula can be undefined by itself (a division by `red - red`): the bands aren't blamed.
-                if own_formula {
-                    return Err(format!(
-                        "{called} gives no finite value in any cell: check the formula, and that its bands have values here"
-                    ));
-                }
-                return Err(format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"));
+                return Err(no_value_error(&called, own_formula, left_why));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = rustgis_analysis::rasterops::derive(&stacked, &name, vec![band])?;
@@ -279,6 +282,19 @@ mod desktop {
         }))
     }
 
+    /// What an index with no value in any cell says: a formula can be undefined by itself (a division by
+    /// `red - red`), so its bands aren't blamed; an index left without a value where it is undefined
+    /// says those cells (`why`, with their count); any other, that its bands are zero or empty.
+    pub(super) fn no_value_error(called: &str, own_formula: bool, why: Option<String>) -> String {
+        if own_formula {
+            return format!("{called} gives no finite value in any cell: check the formula, and that its bands have values here");
+        }
+        match why {
+            Some(why) => format!("{called} has no value in any cell: {why}, so it can't be worked out"),
+            None => format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"),
+        }
+    }
+
     /// The colours an index is drawn in and the values they run between (low to high): greens for
     /// the vegetation indices, blues for water, red to blue for a burn ratio (burnt to healthy), and
     /// blue to red for the built-up index. The range is the index's own, so two scenes compare.
@@ -288,6 +304,9 @@ mod desktop {
             "nbr" => (Ramp::Diverging, -0.5, 0.5),
             "ndbi" => (Ramp::Thermal, -0.5, 0.5),
             "evi" => (Ramp::Forest, 0.0, 1.0),
+            // CIgreen is not bounded to 1: 0 (no more near infrared than green) to 10, past which healthy leaves all look alike.
+            "ci" => (Ramp::Forest, 0.0, 10.0),
+            "gemi" => (Ramp::Forest, 0.0, 1.0),
             _ => (Ramp::Forest, -0.1, 0.9),
         }
     }
@@ -792,6 +811,15 @@ mod desktop {
 #[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
     #[test]
+    fn an_index_with_every_cell_excluded_says_why_and_other_empty_results_keep_their_words() {
+        let why = crate::cmd::imagery::index_undefined_note("gemi", 4).map(|n| n.text);
+        let e = no_value_error("the gemi index", false, why);
+        assert!(e.contains("4 cells where red is 1 or above") && !e.contains("zero or empty"), "{e}");
+        assert!(no_value_error("the ndvi index", false, None).contains("zero or empty"));
+        assert!(no_value_error("the formula", true, None).contains("check the formula"));
+    }
+
+    #[test]
     fn a_formulas_default_layer_name_is_never_cut() {
         assert_eq!(formula_name("scene", "nir * 2"), "scene nir * 2");
         assert_eq!(formula_name("scene", &"nir+".repeat(60)), "scene custom index");
@@ -812,7 +840,7 @@ mod tests {
         assert!(Budget::new(16, usize::MAX - 1).admit(u64::MAX, 16).is_err());
     }
 
-    use super::desktop::{Budget, auto_cell, formula_name, index_look, note_kind, read_windows, stack};
+    use super::desktop::{Budget, auto_cell, formula_name, index_look, no_value_error, note_kind, read_windows, stack};
     use crate::render::rustgis_tiles::stac::bands::Band;
     use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::{ColorHint, GeoTransform, Raster, crs::Crs};
@@ -917,6 +945,22 @@ mod tests {
         assert_eq!(expr, "2.5 * (b1 - b2) / (b1 + 6 * b2 - 7.5 * b3 + 1)");
         let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
         assert!(v.iter().all(|x| (x - 0.5797).abs() < 1e-3), "EVI of 0.5, 0.1, 0.05: {v:?}");
+        // CIgreen reads nir and green: 0.5 / 0.1 - 1 = 4. GEMI reads nir and red: 0.852902 at 0.5 and 0.1 (Pinty and Verstraete 1992).
+        let green = grid(2, 2, 0.0001, vec![1000.0; 4]);
+        let ci = INDICES.iter().find(|i| i.id == "ci").unwrap();
+        let names: Vec<String> = ci.channels.iter().map(|c| (*c).to_string()).collect();
+        assert_eq!(names, ["nir", "green"]);
+        let (stacked, _) = stack("s", &names, &[(&nir, &band(0.0001, 0.0)), (&green, &band(0.0001, 0.0))]).unwrap();
+        let expr = crate::cmd::imagery::index_expression("ci", 1, 2, 1, 1, 1).unwrap();
+        let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
+        assert!(v.iter().all(|x| (x - 4.0).abs() < 1e-3), "CIgreen of 0.5 and 0.1: {v:?}");
+        let gemi = INDICES.iter().find(|i| i.id == "gemi").unwrap();
+        let names: Vec<String> = gemi.channels.iter().map(|c| (*c).to_string()).collect();
+        assert_eq!(names, ["nir", "red"]);
+        let (stacked, _) = stack("s", &names, &[(&nir, &band(0.0001, 0.0)), (&red, &band(0.0001, 0.0))]).unwrap();
+        let expr = crate::cmd::imagery::index_expression("gemi", 1, 1, 2, 1, 1).unwrap();
+        let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
+        assert!(v.iter().all(|x| (x - 0.852902).abs() < 1e-3), "GEMI of 0.5 and 0.1: {v:?}");
         // One band is a stack of one (a formula over a single band, such as nir * 2); none is not; an unknown index is refused.
         let (one, _) = stack("s", &names[..1], &[(&nir, &band(1.0, 0.0))]).unwrap();
         assert_eq!(one.bands.len(), 1);

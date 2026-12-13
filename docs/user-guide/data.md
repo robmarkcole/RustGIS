@@ -28,7 +28,7 @@ Formats](data-formats.md).
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
 | GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
-| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (desktop, command line and Python, by path) | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -534,6 +534,11 @@ again, as the expression can answer a very long one differently. The rest of a q
 arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
 A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
 
+**Zoom To Layer** on a filtered table asks the server for the extent of the rows the query keeps
+(`ST_Extent`), within the same 10-second limit as the table's other probes. A query the server
+applies only in part, or a server that doesn't answer in time, zooms to the whole table and says
+why.
+
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
 whatever the server's or database's time zone. Values a date field can't hold (`infinity`, a
@@ -744,6 +749,11 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
+Decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`, `DOUBLE`,
+`BIGINT UNSIGNED`, `YEAR`, `BIT`, `DATE`, `DATETIME` or `TIMESTAMP` column, or a `TINYINT(1)` flag, stays with the layer.
+
 Passwords are never written to the project and last for the session unless you opt in with
 **Remember on this computer** for a named desktop connection. The same exact-address reconnect,
 chooser and Forget rules in [Named connections](#named-connections) apply. `MYSQL_PWD` can serve when you explicitly
@@ -786,6 +796,8 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
 `date` columns are read as dates, and `datetime`, `datetime2` and `smalldatetime` columns as
 date-times without a zone. A `datetimeoffset` keeps its offset. RustGIS keeps times to the
@@ -1790,6 +1802,24 @@ exporting it (`layer.addData`, `share.exportRaster`) give the full size as `over
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
 (the desktop app, the browser) answers `"reading": true`, sized by its header when that is in, and
 with `null` for its size and bands until then.
+`raster.info` (Data › Raster Information) also says what is drawn and how the file is stored,
+beside its earlier keys: `stretchSettings` (the stretch's parameters, such as a percent clip's `low`
+and `high`, a standard deviation's `n` or a custom stretch's `min` and `max`, and `dra`);
+`drawnBounds` (the `min` and `max` each drawn band is stretched between, as `"from": "layer"`; with
+DRA on they follow the pixels in view, known only as the map draws, so it says `"from": "view"` with
+`"bands": null`, unless the stretch's bounds are fixed; a layer drawn by classes, a colour table or
+relief has no bands); `extentInCrs` (the extent in the raster's own system, with its `unit`),
+`cellSizeUnit` and `cellSizeText` (the cell size to 12 significant digits, such as `0.2 × 0.2 m`);
+and `file` (`format`, `GeoTIFF` for a TIFF holding GeoTIFF keys and `TIFF` for one placed by a
+world file; `compression`; and `overviews` with the number held `internal`, the images marked as
+reduced-resolution, and an `external` `.ovr` beside the file, named with its levels when its header
+reads and `"read": false`, as its pixels aren't used; a `note` says when a count may be off, as
+past 64 images or at one that couldn't be read, or when the GeoTIFF keys couldn't be read). A GeoTIFF's compression and overviews are read from the header of a file on
+this computer, and only for the app's own commands: for the Assistant, MCP and plugins, as for a web
+address (its query left out) or a layer read in place, `file` gives the format alone with a `note`
+saying why, as it does when the header can't be read. A computed layer's `file` is `null` until the
+project is saved and opened again; after that it is held in the project as a GeoTIFF and reported
+as one.
 `share.exportRaster` writes an untiled GeoTIFF, in strips of rows, with an 8-bit grey band (a
 hillshade, say) as bytes and another single band as 32-bit floats (so is an RGBA raster with a NaN
 colour that isn't see-through); with `"cog": true` it writes a cloud-optimised one: 512-pixel
@@ -1904,6 +1934,17 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
 
+**Classify** draws one band in classes, worked out by the same methods as Graduated Colors, or
+typed by hand with **Manual** (`raster.symbology` with `"method": "manual", "breaks": [5, 10, 15]`):
+each number is a class's upper bound, the band's largest value closes the last class, and at most
+32 classes are made. Fixed bounds keep the classes the same on two rasters, or on a raster and the
+points it was interpolated from. The first manual class's legend row reads "≤ 5", as the band's
+smallest value may lie on either side of its bound. Manual with no `breaks` keeps the layer's
+current Classify breaks on the same band, and changing the mask keeps manual breaks as they are.
+Moving a manual bound keeps the class labels and colours set by hand while there are as many
+classes; with more or fewer, they are dropped and RustGIS says how many. Another colour scheme
+replaces the colours set by hand, and that is said too.
+
 Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
 position on the stretch without rounding that position to a 256-step grid. Continuous ramps
 interpolate between their stops, so closely spaced stops remain distinct even over wide custom bounds.
@@ -1981,6 +2022,11 @@ offline area's map posts the same notice, and one whose model is downloaded whol
 (an S3 or login-protected address) posts it when the cells land. Several such layers that arrive
 together, or whose cells land at the same moment, share one notice, which counts them and names the
 first five with their values; downloads that finish at different moments each post their own.
+
+In the Symbology pane each of a Shaded Relief's settings is a slider with its value beside it, so you
+can see where the value sits between its ends: drag the slider, or type a value in the box. The map
+redraws, and one Undo step is made, when you let go of the slider or leave the box. Z factor and
+Generalise run on a logarithmic scale, so the small values take as much of the track as the large ones.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge

@@ -237,6 +237,8 @@ mod tests {
             glyphs: text.chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         };
         let mut d = Drawing::new(200.0, 100.0);
         d.glyphs(run(0.0));
@@ -362,6 +364,8 @@ mod tests {
             glyphs: "Rio".chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
             halo,
             decorative: false,
+            outline: None,
+            hatch: None,
         };
         let page = || {
             let mut d = Drawing::new(200.0, 100.0);
@@ -379,7 +383,7 @@ mod tests {
         assert_eq!(text.matches("/Subtype /Type0").count(), 1, "the halo in the text's own font");
         let content = streams(&pdf);
         let halo = content.split("/Artifact BMC\n").nth(1).and_then(|h| h.split("EMC\n").next()).unwrap_or_else(|| panic!("{content}"));
-        assert!(halo.starts_with("BT\n2 Tr\n") && halo.ends_with("] TJ\n0 Tr\nET\n"), "{halo}");
+        assert!(halo.starts_with("BT\n2 Tr\n") && halo.ends_with("] TJ\nET\n0 Tr\n"), "{halo}");
         // Stroked in white, rounded, the run's 2.4 pixels doubled by its scale.
         assert!(
             content.contains("1 1 1 RG") && content.contains("4.8 w") && content.contains("1 J") && content.contains("1 j"),
@@ -402,6 +406,126 @@ mod tests {
         assert_eq!(before.matches("BT\n").count(), 1, "the actual text is kept once");
         let artifact = artifact.split("EMC\n").next().unwrap();
         assert!(artifact.starts_with("BT\n") && !artifact.contains(" Tr\n"), "{artifact}");
+    }
+
+    /// An outline (#3459) without a fill is the text's own stroke in an embedded face (rendering
+    /// mode 1), in the outline's colour and alpha, as wide as the run's scale makes it, and not an
+    /// artifact; over a fill, or in outlines, a path stroked over the letters, or alone.
+    #[test]
+    fn an_outline_is_the_texts_own_stroke() {
+        let font = face(|_| ());
+        let run = |fill: bool, a: u8| GlyphRun {
+            font,
+            size: 20.0,
+            color: Color::BLACK,
+            transform: Transform::from_row(2.0, 0.0, 0.0, 2.0, 10.0, 40.0),
+            glyphs: "Rio".chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
+            halo: None,
+            decorative: false,
+            outline: Some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, a), width: 1.5, fill }),
+            hatch: None,
+        };
+        let page = |fill: bool, a: u8| {
+            let mut d = Drawing::new(200.0, 100.0);
+            d.glyphs(run(fill, a));
+            Page::drawing(d, 100.0, 50.0)
+        };
+        let streams =
+            |pdf: &[u8]| objects(pdf).into_iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).collect::<Vec<_>>().join("\n");
+        // Without a fill: the text's own stroke, mode 1.
+        let (pdf, outlined) = write_with(&[page(false, 128)], "Outline", Options { text: Text::Fonts, ..Options::default() });
+        assert!(outlined.is_empty());
+        let content = streams(&pdf);
+        let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
+        assert!(text.starts_with("1 Tr\n") && text.ends_with("] TJ\n") && content.contains("ET\n0 Tr\n"), "{text}");
+        // Red, rounded, its 1.5 pixels doubled by the run's scale; the text itself, once.
+        assert!(content.contains("1 0 0 RG") && content.contains("3 w") && content.contains("1 J") && content.contains("1 j"), "{content}");
+        assert!(!content.contains("/Artifact") && content.matches("BT\n").count() == 1, "{content}");
+        let whole = String::from_utf8_lossy(&pdf);
+        assert!(whole.contains("/ca 1 /CA 0.501961"), "the outline's alpha alone: {whole}");
+        // Over a fill, opaque or not: the letters filled as text, once, and the outline a path
+        // stroked over the whole run, as a PNG draws it (mode 2 would stroke each glyph before
+        // filling the next, and knock the fill out under a translucent outline).
+        for a in [255, 128] {
+            let over = streams(&write_with(&[page(true, a)], "Outline", Options { text: Text::Fonts, ..Options::default() }).0);
+            assert!(!over.contains(" Tr\n") && over.matches("BT\n").count() == 1 && over.contains("\nS\n"), "{over}");
+            assert!(!over.contains("/Artifact"), "{over}");
+            // Stroked after the letters are set, so over them.
+            assert!(over.find("ET\n").zip(over.rfind("\nS\n")).is_some_and(|(e, s)| e < s), "{over}");
+        }
+        // A run of spaces has no outline to stroke, but is still set as text, so copied text keeps
+        // it.
+        let spaces = GlyphRun { glyphs: vec![Glyph { id: font.glyph_id(' '), x: 0.0, ch: ' ' }], ..run(true, 255) };
+        let mut d = Drawing::new(200.0, 100.0);
+        d.glyphs(spaces);
+        let set = streams(&write_with(&[Page::drawing(d, 100.0, 50.0)], "Outline", Options { text: Text::Fonts, ..Options::default() }).0);
+        assert!(set.matches("BT\n").count() == 1 && set.contains("] TJ\n") && !set.contains("\nS\n"), "{set}");
+        // In outlines: a stroked path, over the letters set as text, or alone.
+        let filled = streams(&write_with(&[page(true, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
+        assert!(!filled.contains(" Tr\n") && filled.matches("BT\n").count() == 1 && filled.contains("\nS\n"), "{filled}");
+        let hollow = streams(&write_with(&[page(false, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
+        assert!(!hollow.contains("BT\n") && hollow.contains("\nS\n"), "{hollow}");
+    }
+
+    /// A hatch (#3459): the letters set once as text made the clip (mode 7), and the lines stroked
+    /// after them in the text's colour, inside one `q`/`Q`; an outline is stroked after that, over
+    /// them. In outlines, the glyph outlines are the clip and no text is set.
+    #[test]
+    fn a_hatch_is_lines_clipped_to_the_text() {
+        let font = face(|_| ());
+        let hatch = crate::vector::GlyphHatch { angle: 0.0, spacing: 2.0, width: 0.5, slant: 0.0 };
+        let run = |outline: bool| GlyphRun {
+            font,
+            size: 20.0,
+            color: Color::from_rgba8(0, 0, 255, 255),
+            transform: Transform::from_row(2.0, 0.0, 0.0, 2.0, 10.0, 40.0),
+            glyphs: "Rio".chars().zip(0..).map(|(ch, i)| Glyph { id: font.glyph_id(ch), x: 11.0 * i as f32, ch }).collect(),
+            halo: None,
+            decorative: false,
+            outline: outline.then_some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, 255), width: 1.5, fill: true }),
+            hatch: Some(hatch),
+        };
+        let pdf_of = |run: GlyphRun, text: Text| {
+            let mut d = Drawing::new(200.0, 100.0);
+            d.glyphs(run);
+            let pdf = write_with(&[Page::drawing(d, 100.0, 50.0)], "Hatch", Options { text, ..Options::default() }).0;
+            objects(&pdf).into_iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).collect::<Vec<_>>().join("\n")
+        };
+        let pdf = |outline: bool, text: Text| pdf_of(run(outline), text);
+        let content = pdf(false, Text::Fonts);
+        let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
+        // The mode set back after ET, not before it: a reader such as PDFium takes the mode at ET
+        // for the clip's, and would clip nothing.
+        assert!(text.starts_with("7 Tr\n") && text.ends_with("] TJ\n") && content.contains("ET\n0 Tr\n"), "{text}");
+        assert_eq!(content.matches("BT\n").count(), 1, "{content}");
+        // The lines, blue and half a pixel wide in the run (the page doubles it), stroked after the
+        // text; written a hundred times larger, so a close hatch's lines stay evenly spaced.
+        let at = |found: Option<usize>| found.unwrap_or_else(|| panic!("{content}"));
+        let (bt, et, s) = (at(content.find("BT\n")), at(content.find("ET\n")), at(content.rfind("\nS\n")));
+        let (q, end) = (at(content[..bt].rfind("q\n")), s + at(content[s..].find("Q\n")));
+        assert!(!content[q..bt].contains("Q\n") && et < s && s < end, "{content}");
+        assert!(content.contains("0 0 1 RG") && content.contains("50 w"), "{content}");
+        let close = pdf_of(GlyphRun { hatch: Some(crate::vector::GlyphHatch { spacing: 0.25, ..hatch }), ..run(false) }, Text::Fonts);
+        assert!(close.contains(" -75 m\n") && close.contains(" -25 m\n"), "{close}");
+        // A run of spaces has no lines: set as text, filled, as it would be unhatched.
+        let spaces = GlyphRun { glyphs: vec![Glyph { id: font.glyph_id(' '), x: 0.0, ch: ' ' }], ..run(false) };
+        let set = pdf_of(spaces, Text::Fonts);
+        assert!(set.matches("BT\n").count() == 1 && !set.contains(" Tr\n") && !set.contains("\nS\n"), "{set}");
+        // Lines too close to draw under an outline: the letters filled, the outline over them,
+        // as a PNG draws them (the recording keeps the outline unfilled, for the hatch).
+        let unfilled = crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, 255), width: 1.5, fill: false };
+        let hatch = Some(crate::vector::GlyphHatch { spacing: 1e-4, ..hatch });
+        let fallback = pdf_of(GlyphRun { outline: Some(unfilled), hatch, ..run(false) }, Text::Fonts);
+        assert!(fallback.contains("BT\n") && !fallback.contains(" Tr\n") && fallback.contains("1 0 0 RG"), "{fallback}");
+        // Level lines two pixels apart in the run, four on the page: each a move and a line.
+        assert!(content.matches(" m\n").count() >= 5, "{content}");
+        // An outline after the clip is undone.
+        let outlined = pdf(true, Text::Fonts);
+        let (lines, red) = (outlined.find("0 0 1 RG").unwrap_or(usize::MAX), outlined.find("1 0 0 RG").unwrap_or(0));
+        assert!(lines < red && outlined[lines..red].contains("Q\n"), "{outlined}");
+        // In outlines: no text, the glyphs' outlines the clip.
+        let paths = pdf(false, Text::Outlines);
+        assert!(!paths.contains("BT\n") && paths.contains("W n\n") && paths.contains("\nS\n"), "{paths}");
     }
 
     /// A face whose licence forbids embedding (fsType 2) is set in outlines, and said.

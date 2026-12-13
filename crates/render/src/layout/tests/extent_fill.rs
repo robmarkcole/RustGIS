@@ -159,3 +159,181 @@ fn a_fill_round_a_pole_takes_the_pole_inside() {
         assert!(!filled(-60.0), "the far south, bearing {bearing}");
     }
 }
+
+/// A frame whose edge is wholly behind a globe still fills the visible disc when it encloses
+/// the side facing the observer (#4293).
+#[test]
+fn a_hidden_extent_around_the_visible_side_fills_the_disc() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring: Vec<_> = [
+        (-150.0, -82.0),
+        (-30.0, -82.0),
+        (30.0, -82.0),
+        (150.0, -82.0),
+        (150.0, 82.0),
+        (30.0, 82.0),
+        (-30.0, 82.0),
+        (-150.0, 82.0),
+        (-150.0, -82.0),
+    ]
+    .into_iter()
+    .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+    .collect();
+    let mut canvas = Canvas::new(600, 600).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    let g = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height);
+    let (x, y) = g.center();
+    let centre = pm.pixel(x as u32, y as u32).unwrap();
+    assert_eq!((centre.red(), centre.green(), centre.blue(), centre.alpha()), (0, 0, 255, 255));
+}
+
+/// A wholly hidden frame on the far side does not fill the visible disc when its extent does not
+/// contain the overview's centre.
+#[test]
+fn a_hidden_extent_away_from_the_visible_side_stays_unfilled() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring = [(150.0, -10.0), (210.0, -10.0), (210.0, 10.0), (150.0, 10.0), (150.0, -10.0)]
+        .into_iter()
+        .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+        .collect::<Vec<_>>();
+    let mut canvas = Canvas::new(600, 600).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    let (x, y) = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height).center();
+    assert_eq!(pm.pixel(x as u32, y as u32).unwrap().alpha(), 0);
+}
+
+/// A clockwise globe-frame ring round the north pole closes over that pole even when its whole
+/// boundary is behind an overview looking north. Globe targets are clamped to 89 degrees.
+#[test]
+fn a_hidden_polar_extent_fills_when_the_overview_looks_at_its_pole() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 89.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring = [(180.0, 0.0), (90.0, 0.0), (0.0, 0.0), (-90.0, 0.0), (-180.0, 0.0)]
+        .into_iter()
+        .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+        .collect::<Vec<_>>();
+    let mut canvas = Canvas::new(600, 600).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, true, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    let (x, y) = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height).center();
+    assert_eq!(pm.pixel(x as u32, y as u32).unwrap().blue(), 255);
+}
+
+/// A polar ring can start on a different longitude turn from the overview centre. The centre's
+/// equivalent longitude inside that turn still makes the hidden extent fill the disc.
+#[test]
+fn a_hidden_polar_extent_on_another_turn_fills_the_disc() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(150.0, 89.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring = [(-45.0, 0.0), (-135.0, 0.0), (-225.0, 0.0), (-315.0, 0.0), (-405.0, 0.0)]
+        .into_iter()
+        .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+        .collect::<Vec<_>>();
+    let mut canvas = Canvas::new(600, 600).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, true, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    let (x, y) = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height).center();
+    assert_eq!(pm.pixel(x as u32, y as u32).unwrap().blue(), 255);
+}
+
+/// A flat source frame can keep a continuous longitude span on a different turn from the
+/// overview centre. The equivalent centre longitude inside that span fills its hidden extent.
+#[test]
+fn a_hidden_flat_source_extent_on_another_turn_fills_the_disc() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(-170.0, 0.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring = [
+        (-20.0, -82.0),
+        (100.0, -82.0),
+        (220.0, -82.0),
+        (320.0, -82.0),
+        (320.0, 82.0),
+        (220.0, 82.0),
+        (100.0, 82.0),
+        (-20.0, 82.0),
+        (-20.0, -82.0),
+    ]
+    .into_iter()
+    .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+    .collect::<Vec<_>>();
+    let mut canvas = Canvas::new(600, 600).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    let (x, y) = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height).center();
+    assert_eq!(pm.pixel(x as u32, y as u32).unwrap().blue(), 255);
+}
+
+/// Guards against a polygonal limb leaving clear pixels inside the backdrop disc.
+#[test]
+fn a_large_hidden_extent_fills_between_limb_samples() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), res: 4_000.0, bearing: 0.0, pitch: 0.0 };
+    let view = View { width: 4_000.0, height: 4_000.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring: Vec<_> = [
+        (-150.0, -82.0),
+        (-30.0, -82.0),
+        (30.0, -82.0),
+        (150.0, -82.0),
+        (150.0, 82.0),
+        (30.0, 82.0),
+        (-30.0, 82.0),
+        (-150.0, 82.0),
+        (-150.0, -82.0),
+    ]
+    .into_iter()
+    .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+    .collect();
+    let g = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height);
+    let (cx, cy) = g.center();
+    let radius = g.disc_radius();
+    let step = std::f64::consts::TAU / 126.0;
+    let mut nearest = None;
+    for sample in 0..126 {
+        let angle = (f64::from(sample) + 0.5) * step;
+        let target = (cx + (radius - 0.1) * angle.cos(), cy + (radius - 0.1) * angle.sin());
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let (x, y) = (target.0.floor() as i32 + dx, target.1.floor() as i32 + dy);
+                let (px, py) = (f64::from(x) + 0.5 - cx, f64::from(y) + 0.5 - cy);
+                let inside = radius - px.hypot(py);
+                let difference = (py.atan2(px).rem_euclid(std::f64::consts::TAU) - angle).abs();
+                let from_midpoint = difference.min(std::f64::consts::TAU - difference);
+                if (0.0..=0.25).contains(&inside) && from_midpoint < step / 4.0 && nearest.is_none_or(|(_, _, best)| inside < best) {
+                    nearest = Some((x as u32, y as u32, inside));
+                }
+            }
+        }
+    }
+    let Some((x, y, inside)) = nearest else { panic!("no pixel just inside the limb") };
+    let mut canvas = Canvas::new(4_000, 4_000).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    assert!(pm.pixel(x, y).unwrap().blue() > 0, "pixel {inside} px inside the limb is clear");
+}

@@ -134,26 +134,31 @@ pub(super) fn draw(
     let (pass, _, ppp) = text;
     let (base, middles, height) = places(&heights(block), LINE * size * label.row_factor());
     let (cx, base) = (x + column / 2.0, y + base * ppp);
-    let k = l.size_factor(scale);
-    // Room round each marker's box for an edge it didn't have.
-    let room = EDGE * ppp;
-    let widest = block.iter().map(|(_, ink)| ink.side * ppp).fold(0.0, f32::max) + 2.0 * room;
-    let markers = |c: &mut Canvas, (left, top): (f32, f32)| {
-        for (en, ink_box) in block {
-            // A marker sized zero has no ink to edge or to draw.
-            if ink_box.side <= 0.0 {
-                continue;
+    let max_side = block.iter().map(|(_, ink)| ink.side * ppp).fold(0.0, f32::max);
+    // Its markers and leaders take no halo. A block whose markers show no ink needs no picture.
+    if pass == super::Pass::Ink && max_side > 0.0 {
+        let k = l.size_factor(scale);
+        // Room round each marker's box for an edge it didn't have.
+        let room = EDGE * ppp;
+        let widest = max_side + 2.0 * room;
+        let markers = |c: &mut Canvas, (left, top): (f32, f32)| {
+            let mut missed = false;
+            for (en, ink_box) in block {
+                // A marker sized zero has no ink to edge or to draw.
+                if ink_box.side <= 0.0 {
+                    continue;
+                }
+                let (symbol, strokes) = edged(&en.symbol, row_strokes(l, en), k, ink);
+                let across = ink_box.side * ppp + 2.0 * room;
+                // Its point as far above the base as its ink reaches below it.
+                let cy = base - ink_box.down * ppp;
+                let cell = (cx - across / 2.0 - left, cy - across / 2.0 - top, across, across);
+                missed |= !point_swatch(c, cell, (&symbol, &in_levels(l, &strokes)), 1.0, ppp * k);
             }
-            let (symbol, strokes) = edged(&en.symbol, row_strokes(l, en), k, ink);
-            let across = ink_box.side * ppp + 2.0 * room;
-            // Its point as far above the base as its ink reaches below it.
-            let cy = base - ink_box.down * ppp;
-            let cell = (cx - across / 2.0 - left, cy - across / 2.0 - top, across, across);
-            point_swatch(c, cell, (&symbol, &in_levels(l, &strokes)), 1.0, ppp * k);
-        }
-    };
-    // Its markers and leaders take no halo.
-    if pass == super::Pass::Ink {
+            if missed {
+                crate::approximations::legend_swatch_left_out(&l.name);
+            }
+        };
         // The block casts its drop shadow and outer glow (#3734) as one, as the map's layer does,
         // cut to its rows from the room left of its column to its labels.
         let cast = beneath(l, opacity).is_some_and(|b| {
@@ -176,8 +181,8 @@ pub(super) fn draw(
         });
         if !cast && opacity >= 0.999 {
             markers(pm, (0.0, 0.0));
-        } else if !cast {
-            composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers);
+        } else if !cast && opacity > 0.0 && !composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers) {
+            crate::approximations::legend_swatch_left_out(&l.name);
         }
     }
     let stroke = Stroke { width: EDGE * size * ppp, ..Stroke::default() };

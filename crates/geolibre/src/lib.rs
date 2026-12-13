@@ -567,14 +567,17 @@ fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer) -> Res
         out.features = rows.iter().filter_map(|&r| ds.features.row(r).map(|f| f.to_feature())).collect();
     }
     let lost = if crs != Crs::LonLat { convert_features(&mut out, |c| tf.from_lonlat(c)) } else { 0 };
-    let mut json = rustgis_data::io::to_geojson(&out);
-    if crs != Crs::LonLat
-        && let Some(o) = json.as_object_mut()
-    {
-        // The legacy GeoJSON 2008 `crs` member, which the suite's reader honours.
-        o.insert("crs".into(), json!({"type": "name", "properties": {"name": format!("urn:ogc:def:crs:EPSG::{}", crs.epsg())}}));
+    // Written as it is walked, its properties in the layer's order, which a `Json` made of it would
+    // sort (#4196); a nested write, so the tool's own progress isn't counted on.
+    let mut bytes = Vec::new();
+    rustgis_data::progress::without_counting(|| rustgis_data::io::write_geojson(&out, &mut bytes)).map_err(|e| e.to_string())?;
+    if crs != Crs::LonLat {
+        // The legacy GeoJSON 2008 `crs` member, which the suite's reader honours: first, after the
+        // `{` the collection opens with.
+        let member = format!(r#""crs":{{"type":"name","properties":{{"name":"urn:ogc:def:crs:EPSG::{}"}}}},"#, crs.epsg());
+        bytes.splice(1..1, member.into_bytes());
     }
-    Ok((serde_json::to_vec(&json).map_err(|e| e.to_string())?, lost))
+    Ok((bytes, lost))
 }
 
 /// A file a tool argument refers to.

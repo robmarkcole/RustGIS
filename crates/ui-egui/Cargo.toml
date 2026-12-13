@@ -50,6 +50,8 @@ testing = []
 # A layer's rows as a slice, for tests written before they became columns (#2431).
 rustgis-data = { workspace = true, features = ["row-slice"] }
 tempfile = "3"
+# Tests write MBTiles archives.
+rusqlite = { workspace = true }
 # PDF downloads drawn off the frame (#2336).
 rustgis-engine = { workspace = true, features = ["pdf", "testing"] }
 rustgis-plugins = { workspace = true, features = ["testing"] }

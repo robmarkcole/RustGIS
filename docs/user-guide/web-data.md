@@ -76,7 +76,7 @@ at a time; other assets download whole (see [Files on the web](data-formats.md#f
 Sentinel-2 and Landsat publish a file a band, so a card also has two menus (desktop) for what
 several files make. **Bands** offers the colour combinations the item's bands allow (true colour,
 colour infrared, shortwave infrared, false colour urban, agriculture, geology and bathymetric), and
-**Index** the spectral indices (NDVI, NDWI, SAVI, NBR, NDBI and EVI, the formulas of the Indices
+**Index** the spectral indices (NDVI, NDWI, SAVI, NBR, NDBI, EVI, CIgreen and GEMI, the formulas of the Indices
 section). Each reads the part of each band's file that is in view, on a thread of its own with
 progress and Cancel in the Workflows pane, with the catalog's scale and offset applied, and adds one
 layer: three bands drawn as red, green and blue, or one band of index values. A band is found by
@@ -84,7 +84,9 @@ its common name (`red`, `nir`, `swir16`…), from a file of its own before a col
 `visual` or `preview` whose bands carry the same names; bands read on a coarser grid are put on the
 finest one by nearest cell, and a cell with no value in one band is no data in all, which is said.
 Where no cell has a value in every band (the item's data doesn't reach this part of the map), it is
-an error and no layer is added.
+an error and no layer is added. CIgreen (near infrared and green) and GEMI (near infrared and red) leave a cell
+with green 0 or below, or red 1 or above (or near infrared plus red at -0.5), without a value and say how many; GEMI needs the reflectance
+from 0 to 1 that the scale and offset give.
 
 **Index › Custom formula…** takes a name and your own formula over band names, such as
 `(nir - red) / (nir + red)`: numbers (`1e-4` too), the band names the dialog lists (a common name

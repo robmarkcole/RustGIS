@@ -400,6 +400,8 @@ pub(crate) fn draw(
         let origin = [view.camera.center.x, view.camera.center.y];
         let north_up = view.camera.bearing == 0.0 && view.camera.pitch == 0.0;
         for t in layers {
+            // Its archive read under the open guard the layer kept (#4005).
+            let _guard = t.open_guard.enter();
             // One picture of the view, where the layer is asked for so (#1162).
             if view.camera.pitch == 0.0
                 && let Some(req) = crate::single_image::of(t, 3857)
@@ -459,7 +461,8 @@ pub(crate) fn draw(
                 } else {
                     0
                 };
-                g.cmds.push(DrawCmd::LiveTiles { name: t.name.clone(), spec: s, opacity: t.opacity, archive_revision });
+                let open_guard = t.open_guard.clone();
+                g.cmds.push(DrawCmd::LiveTiles { name: t.name.clone(), spec: s, opacity: t.opacity, archive_revision, open_guard });
                 let d = rustgis_tiles::Drawn {
                     labels: Vec::new(),
                     attribution: p.attribution,
@@ -662,6 +665,7 @@ fn mosaic(pm: &mut Pixmap, layers: &[&TileLayer], view: &View, place: Place, out
     let frame = Frame { left: e.min_x, top: e.max_y, m_per_px, ppp: mosaic_ppp.clamp(0.05, 8.0) };
     let mut scratch = None;
     for t in layers {
+        let _guard = t.open_guard.enter();
         let d = draw_layer(&mut mosaic, t, &frame, false, &mut scratch);
         collect(d, t, out);
     }

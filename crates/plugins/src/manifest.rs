@@ -235,8 +235,8 @@ pub struct ParamDecl {
     pub name: String,
     pub label: String,
     /// `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `field`, `numericField`, `number`,
-    /// `text`, `choice`, `bool`, `file` or, for a process plugin's tool, `folder` (the last two
-    /// need the `files` permission).
+    /// `text`, `choice`, `bool`, `file` or, for a process plugin, `folder` (the last two need the
+    /// `files` permission). A command's dialog takes a `folder` and a `file` in `save` mode only.
     pub kind: String,
     #[serde(default)]
     pub required: bool,
@@ -329,8 +329,9 @@ pub const PARAM_KINDS: &[&str] =
 
 /// The field kinds a command's dialog may use: a tool's, raster layers (a command reads layers
 /// itself, by name, so a dialog can offer rasters too) and tables (`table`: a standalone table, or
-/// a layer that isn't a raster, by its name; #2334), but no `file` (a command that wants a file
-/// has host calls for it, behind the `files` permission).
+/// a layer that isn't a raster, by its name; #2334), and a process plugin's `folder` and `file` to
+/// write (`mode` `save`: #3382). A `file` the command would read isn't one: it has host calls for
+/// that, behind the `files` permission.
 pub const FORM_KINDS: &[&str] = &[
     "layer",
     "vectorLayer",
@@ -344,6 +345,8 @@ pub const FORM_KINDS: &[&str] = &[
     "text",
     "choice",
     "bool",
+    "file",
+    "folder",
 ];
 
 /// The most extensions a `file` parameter may list.
@@ -608,7 +611,8 @@ pub fn form_number_value(v: &serde_json::Value) -> Option<serde_json::Value> {
 /// a vector layer or table field (`vectorLayer`, `polygonLayer`, `pointLayer` or `table`) above
 /// each `field` or `numericField`, whose fields it lists, and required when the field is. A field
 /// drawn as tabs is a `choice`, and the only one of the form: each row of tabs would run the
-/// command.
+/// command. A `file` is one to write (`mode` `save`): a dialog hands a command a path, and has
+/// no way to give it the contents of a file.
 fn check_form(owner: &str, form: &[ParamDecl]) -> Result<(), String> {
     // The nearest layer field above: its kind, and whether it is required.
     let mut layer: Option<(&str, bool)> = None;
@@ -638,6 +642,13 @@ fn check_form(owner: &str, form: &[ParamDecl]) -> Result<(), String> {
             }
         }
         match p.kind.as_str() {
+            "file" if p.mode != FileMode::Save => {
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' is a file a command dialog can't read; give it \"mode\": \"save\", \
+                     or ask for the file with host calls",
+                    p.name
+                ));
+            }
             "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "rasterLayer" | "table" => {
                 layer = Some((p.kind.as_str(), p.required))
             }
@@ -864,7 +875,10 @@ impl Manifest {
                 ));
             }
             if p.kind == "folder" && self.runtime != Runtime::Process {
-                return Err(format!("plugin.json: {owner}: '{}' is a folder, which only a process plugin's tool can take", p.name));
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' is a folder, which only a process plugin's tool or command dialog can take",
+                    p.name
+                ));
             }
             // The picker's starting name, not a place: a folder in it would be one nobody picked.
             if p.mode == FileMode::Save

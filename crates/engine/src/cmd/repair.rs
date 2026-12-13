@@ -686,6 +686,12 @@ fn repair_tiles(s: &mut Session, p: &Value) -> CmdResult {
 fn archive_candidate(t: &rustgis_map::TileLayer, path: &str) -> Result<rustgis_map::TileLayer, String> {
     use rustgis_render::rustgis_tiles::{mbtiles, pmtiles};
     let mut new = t.clone();
+    // Another file than its own keeps the open guard of the run that names it, as a raster
+    // relinked to another file does. Its own file, read again, keeps the guard it had; unlike a
+    // raster's, it is checked under the run's guard as it is read again here (#4005).
+    if t.archive_file() != Some(path) {
+        new.open_guard = rustgis_data::open_guard::Kept::now();
+    }
     new.url = path.to_string();
     new.error = None;
     new.repair()?;

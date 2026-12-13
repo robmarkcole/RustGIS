@@ -90,6 +90,9 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
     if p.get("band").is_some_and(|b| !b.is_null()) {
         return Err(format!("{}: a tile layer is written in colour; band is for a raster layer", t.name));
     }
+    if p.get("dataType").is_some_and(|v| !v.is_null()) || p.get("noData").is_some_and(|v| !v.is_null()) {
+        return Err(format!("{}: a tile layer is written as 8-bit RGBA; dataType and noData are for a raster layer", t.name));
+    }
     let cog = match p.get("cog") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or("cog must be true or false")?,
@@ -126,7 +129,13 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
     if zoom.is_none() && shown.is_none() {
         return Err("the map's centre is no place on Earth: give a zoom".into());
     }
-    Ok(Box::new(move || write(&t, &path, area, zoom, shown, cog)))
+    // Its tiles read under the open guard the layer kept, as when it is drawn; the file written
+    // under the export's own (#4005).
+    let guard = t.open_guard.clone();
+    Ok(Box::new(move || {
+        let export = rustgis_data::open_guard::current();
+        guard.with(|| write(&t, &path, area, zoom, shown, cog, export))
+    }))
 }
 
 /// A `bbox` of `[west, south, east, north]` in degrees.
@@ -310,7 +319,15 @@ fn block(spec: &rustgis_tiles::Spec, frame: &Frame, w: u32, h: u32) -> Result<(t
 /// Fetches tile layer `t`'s tiles over `area` (degrees) at `zoom` (else the zoom of its tiles
 /// the view shows, at `shown` metres a pixel), and writes them to `path` as an RGBA GeoTIFF in
 /// Web Mercator (a cloud-optimised one with `cog`).
-fn write(t: &TileLayer, path: &str, area: Extent, zoom: Option<u8>, shown: Option<f64>, cog: bool) -> Result<Wrote, String> {
+fn write(
+    t: &TileLayer,
+    path: &str,
+    area: Extent,
+    zoom: Option<u8>,
+    shown: Option<f64>,
+    cog: bool,
+    export: Option<rustgis_data::open_guard::Guard>,
+) -> Result<Wrote, String> {
     let name = t.name.as_str();
     let spec = rustgis_render::tile_spec(t);
     let r = resolved(&spec, name)?;
@@ -409,7 +426,8 @@ fn write(t: &TileLayer, path: &str, area: Extent, zoom: Option<u8>, shown: Optio
     let mut raster =
         Raster::new(name, w, h, bands, transform, Crs::WebMercator, None, color, "UInt8").map_err(|e| format!("{name}: {e}"))?;
     raster.copyright = (!credits.is_empty()).then(|| credits.join(" | "));
-    let mut wrote = super::raster::write_geotiff(&raster, 0, cog, path)?;
+    // Written under the open guard of the export, not the one the layer kept for its tiles.
+    let mut wrote = rustgis_data::open_guard::with_guard(export, || super::raster::write_geotiff(&raster, 0, cog, path))?;
     // What it holds, after what Export Raster says of every raster.
     let mut said = format!("{path}: {name} at zoom {z}, {w} × {h} pixels in Web Mercator (EPSG:3857), from {n} tile(s)");
     if z > g.max_zoom {

@@ -186,8 +186,10 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     valign,
                     line_spacing,
                     case,
+                    outline,
+                    fill,
                     ..
-                } if color.a() > 0 => {
+                } if rustgis_map::layout::text_shows(*color, *fill, *outline) => {
                     let style =
                         text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing).with_block(*valign, *line_spacing);
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
@@ -269,6 +271,12 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 r.y() + shift + px * 0.6
             };
             let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+            // A text's outline is centred on its letters' edge, so half its width lies outside
+            // their ink (#3459), and can run off the page where the letters don't.
+            let stroke = match &e.kind {
+                ElementKind::Text { outline: Some(o), .. } if o.color.a() > 0 => o.in_range().width as f32 * 1.33 * ppp / 2.0,
+                _ => 0.0,
+            };
             let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {
@@ -296,11 +304,12 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         TextAlign::Center => r.x() + (r.width() - ink.width()) / 2.0 - ink.left(),
                         TextAlign::Right => r.right() - ink.width() - ink.left(),
                     };
+                    let (l, rt, t, b) = (ink.left() - stroke, ink.right() + stroke, ink.top() - stroke, ink.bottom() + stroke);
                     let mut corners = [
-                        tiny_skia::Point::from_xy(left + ink.left(), cy + ink.top()),
-                        tiny_skia::Point::from_xy(left + ink.right(), cy + ink.top()),
-                        tiny_skia::Point::from_xy(left + ink.left(), cy + ink.bottom()),
-                        tiny_skia::Point::from_xy(left + ink.right(), cy + ink.bottom()),
+                        tiny_skia::Point::from_xy(left + l, cy + t),
+                        tiny_skia::Point::from_xy(left + rt, cy + t),
+                        tiny_skia::Point::from_xy(left + l, cy + b),
+                        tiny_skia::Point::from_xy(left + rt, cy + b),
                     ];
                     turn.map_points(&mut corners);
                     corners.iter().any(|p| p.x < 0.0 || p.y < 0.0 || p.x > w as f32 || p.y > h as f32)

@@ -27,7 +27,9 @@ export says so.
 
 Every export (a PNG, a GeoTIFF, a map PDF or a layout) warns about a layer it couldn't draw in full,
 such as a raster tile layer whose server has none of the tiles in view. Vector tiles and elevation
-(hillshade, color relief and 3D terrain) don't say yet that their server has none. A PNG, a
+(hillshade and color relief) don't say yet that their server has none; 3D terrain says how many
+elevation tiles it couldn't read and had no coarser tile for (ground with no known height is drawn at 0 m; a lake
+with a level keeps it). A PNG, a
 GeoTIFF, and a map PDF too large to be kept as vectors aren't written at all with a raster read in
 place that couldn't be drawn in full.
 

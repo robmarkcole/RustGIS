@@ -62,7 +62,7 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Load All Features", false, prepare_load_all)
             .params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the archive is downloaded whole, the member read whole, its .aux.xml applied)", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system: an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole; the first variable, level and time are read)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the archive is downloaded whole, the member read whole, its .aux.xml applied)", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system: an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
             .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "bbox"?: "[min x, min y, max x, max y] (internal: requires a vector area the app has already read; use layer.addUrl to start the read)", "where"?: sql (internal: the filter applied to that finished vector area), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData)}"#),
@@ -154,12 +154,15 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?: name|id | [name|id] (default: the layer selection), "to": position (0 = top; past the end, the bottom). Several keep their order, the topmost landing at "to" as one layer would, and go only to the top or the bottom (one in a group, to its group's): with 4 layers and 2 of them, 2 or more is the bottom, 1 is refused}"#),
         C::new("layer.zoomTo", "Zoom To Layer", "Layers", |s, p| {
             let ids = layer_ids(s, p)?;
-            if s.zoom_to_layers(&ids, rustgis_map::ExtentOf::Shown).is_none() {
+            super::shown::measure(s, "layer.zoomTo", p)?;
+            if s.zoom_to_layers_at_point_scale(&ids, rustgis_map::ExtentOf::Shown).is_none() {
                 return Err(if ids.len() > 1 { "the layers have no features" } else { "the layer has no features" }.into());
             }
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id | [name|id] (default: the layer selection; zooms to all of them)}"#)
         .view()
+        // A layer read in place measures the features its definition query shows.
+        .read_ahead("Zoom To Layer", true, |s, p, _| Ok(super::shown::ahead(s, "layer.zoomTo", p).into()))
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
@@ -167,8 +170,19 @@ pub fn commands() -> Vec<C> {
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
+            // A Classify's colours set by hand, which another ramp replaces; its own ramp keeps them.
+            let mut class_colors = 0;
+            let mut name = String::new();
             let out = with(s, p, |l| match &mut l.raster {
-                Some(rl) => rl.style.set_ramp(r),
+                Some(rl) => match &rl.style.renderer {
+                    rustgis_map::RasterRenderer::Classify { ramp: cur, .. } if *cur == r => {}
+                    rustgis_map::RasterRenderer::Classify { class_colors: c, .. } => {
+                        class_colors = c.len();
+                        name.clone_from(&l.name);
+                        rl.style.set_ramp(r);
+                    }
+                    _ => rl.style.set_ramp(r),
+                },
                 None => {
                     let g = l.geometry_type();
                     l.renderer.apply_ramp(r, g);
@@ -180,6 +194,7 @@ pub fn commands() -> Vec<C> {
                 }
             })?;
             notify_dropped(s, dropped);
+            super::raster::say_dropped_class_style(s, &name, class_colors);
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?, "ramp": colour ramp name}"#)
         .when(need_layer),
@@ -1393,17 +1408,27 @@ fn hide_again(l: &mut rustgis_map::Layer) -> Option<usize> {
 /// What turning No Fill off drops, for a notice: the fills and opacities it hid, which Restore
 /// Fill would put back. `None` when it hid none.
 fn dropped_by_no_fill(l: &rustgis_map::Layer) -> Option<String> {
-    let hidden = l.hidden_fills.as_ref()?;
-    let shown_opacities = hidden.alphas.iter().filter(|a| **a > 0).count();
-    let n = hidden.class_fills.len() + usize::from(!hidden.fills.is_empty()) + shown_opacities;
+    let n = hidden_fill_count(l);
     (n > 0).then(|| format!("{}: turning No Fill off drops {n} hidden fill(s) that Restore Fill can't put back", l.name))
+}
+
+/// How many fills No Fill hid on `l` that Restore Fill would put back.
+pub(crate) fn hidden_fill_count(l: &rustgis_map::Layer) -> usize {
+    let Some(hidden) = l.hidden_fills.as_ref() else { return 0 };
+    let shown_opacities = hidden.alphas.iter().filter(|a| **a > 0).count();
+    hidden.class_fills.len() + usize::from(!hidden.fills.is_empty()) + shown_opacities
 }
 
 /// Says what [`dropped_by_no_fill`] found, if anything.
 fn notify_dropped(s: &mut Session, dropped: Option<String>) {
     if let Some(text) = dropped {
-        s.notify(text, false);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedHiddenFill, text.into());
     }
+}
+
+/// Says the notice [`end_no_fill_for_new_renderer`] gave, a loss, if it gave one.
+pub(crate) fn notify_no_fill_dropped(s: &mut Session, dropped: Option<String>) {
+    notify_dropped(s, dropped);
 }
 
 /// Turns No Fill off for a command that gives the layer a new renderer, whose own fills are drawn:
@@ -6256,6 +6281,7 @@ fn url_names_format(name: &str, ext: &str) -> bool {
     (ext != "json"
         && (rustgis_data::io::READ_EXTENSIONS.contains(&ext)
             || rustgis_data::raster::is_raster_name(name)
+            || rustgis_data::raster::grads::is_descriptor_name(name)
             || matches!(ext, "tsv" | "mbtiles" | "pmtiles")))
         || rustgis_data::cityjson::is_cityjson_name(name)
 }
@@ -6295,7 +6321,9 @@ pub(crate) fn fixed_download_urls(p: &Value) -> Option<Vec<String>> {
         return None;
     }
     let name = url_file_name(url, &[]).ok()?;
-    if rustgis_data::raster::is_jpeg2000_name(&name) {
+    // A GrADS descriptor's data file is named in its text: its address isn't known before the
+    // descriptor is read, so it keeps the conservative check.
+    if rustgis_data::raster::is_jpeg2000_name(&name) || rustgis_data::raster::grads::is_descriptor_name(&name) {
         return None;
     }
     let mut urls = vec![url.to_string()];
@@ -6778,7 +6806,9 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
                 return add_cog(s, p, url, true);
             }
         }
-        let bytes = if rustgis_data::io::shapefile_part_urls(url).is_some() {
+        let bytes = if is_grads_address(url) {
+            download_grads_blocking_with(url, public, anonymous)?
+        } else if rustgis_data::io::shapefile_part_urls(url).is_some() {
             download_shapefile_blocking_with(url, public, anonymous)?
         } else if public {
             crate::render::rustgis_tiles::cache::download_public_within(
@@ -6803,7 +6833,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             name,
             bytes,
             b(p, "zoom"),
-            super::raster::ByteRead { asked, encoding: encoding.as_deref(), ..Default::default() },
+            super::raster::ByteRead { asked, encoding: encoding.as_deref(), fetched: is_grads_address(url), ..Default::default() },
         )
         .map_err(named)?;
         for note in [left_out, cut].into_iter().flatten() {
@@ -7277,6 +7307,147 @@ fn download_shapefile_blocking_with(url: &str, public: bool, anonymous: bool) ->
     zipped_within(&name, shp, got, left).map_err(|e| part_failed(url, e))
 }
 
+/// Whether `url` is a GrADS descriptor's (`.ctl`) address: its data file is fetched beside it
+/// ([`download_grads`]).
+fn is_grads_address(url: &str) -> bool {
+    rustgis_data::raster::grads::is_descriptor_name(&url_file_name_parts(url).0)
+}
+
+/// What a GrADS descriptor fetched by address (`ctl`) asks for next: its data file's address and
+/// name, once it is read and its grid is checked against what a raster holds, so a grid too large
+/// to read is refused before its data file is asked for. `url` is where the descriptor answered
+/// (after any redirect, without an anonymous-read mark): the data file is beside it. A data file
+/// that couldn't fit in `room` bytes (its header and one time, at least) isn't asked for either.
+/// A request restricted to public addresses checks the data file's address too, as the
+/// descriptor's (named in the descriptor's text, it can't be known before).
+fn grads_data_file(url: &str, ctl: &[u8], public: bool, room: usize) -> Result<(String, String), String> {
+    use rustgis_data::raster::grads::Descriptor;
+    if is_web_page(ctl) {
+        return Err(grads_failed(url, "a web page answered, not a .ctl".into()));
+    }
+    let d = Descriptor::parse_bytes(ctl).map_err(|e| grads_failed(url, e.to_string()))?;
+    d.check_size(rustgis_data::raster::max_samples()).map_err(|e| grads_failed(url, e.to_string()))?;
+    let data = d.data_file_url(url).map_err(|e| grads_failed(url, e.to_string()))?;
+    if let Some(least) = d.min_data_bytes().filter(|least| usize::try_from(*least).map_or(true, |l| l > room)) {
+        let name = &d.data_file;
+        return Err(grads_failed(
+            &data,
+            format!(
+                "GrADS descriptor: its data file {name} is at least {least} bytes, more than the download limit leaves for it ({room})"
+            ),
+        ));
+    }
+    // Defence in depth: the data address is the descriptor's own address with one file name in
+    // place of another (host, port and query kept), so it is as reachable as the descriptor,
+    // which a public-restricted request has already had checked before it was fetched.
+    if public {
+        crate::render::rustgis_tiles::address::check(&data, Some(url)).map_err(|e| grads_failed(&data, e))?;
+    }
+    Ok((data, d.data_file))
+}
+
+/// Whether a data file's bytes are a web page (an error page answered with a 200), not a grid:
+/// one that starts, past blanks, with an HTML document's opening. A grid's first byte may be `<`,
+/// so only a page's own tags count.
+fn is_html_page(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+    let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
+    let head: Vec<u8> = b[start..].iter().take(14).map(u8::to_ascii_lowercase).collect();
+    [&b"<!doctype html"[..], b"<html", b"<head", b"<body"].iter().any(|tag| head.starts_with(tag))
+}
+
+/// A data file that is a web page, said as its failure.
+fn grads_data_page(data_url: &str, name: &str) -> String {
+    grads_data_failed(data_url, name, "a web page answered, not a data file".into())
+}
+
+/// A GrADS descriptor's data file that failed to come, named by its address.
+fn grads_data_failed(data_url: &str, name: &str, e: String) -> String {
+    let e = if e.starts_with("larger than ") { format!("{e}, what the .ctl left of the download limit") } else { e };
+    grads_failed(data_url, format!("GrADS descriptor: its data file {name} couldn't be fetched: {e}"))
+}
+
+/// A GrADS descriptor's or its data file's failure, named by its address without its keys or
+/// signature, with what a 403 may mean ([`status_hint`] says it for a Shapefile's parts).
+fn grads_failed(url: &str, e: String) -> String {
+    let why = match crate::render::rustgis_tiles::cache::http_status(&e) {
+        Some(403) if keyed(url) => {
+            " (to an address read with keys, this may also mean the file isn't there, or that the keys or signature don't cover it: a presigned address signs one file, so the descriptor's data file needs a signature of its own)"
+        }
+        Some(403) => " (S3 also answers this for a file that isn't there, to those who can't list its bucket)",
+        _ => "",
+    };
+    format!("{}{why}", crate::sources::message_with_address(url, &e))
+}
+
+/// A GrADS descriptor by its `.ctl` address, waited for (#3888): the descriptor, then the data file
+/// it names beside it, held as one ([`rustgis_data::raster::grads::pack`]) within one download's
+/// budget together. The data file is downloaded whole.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_grads_blocking_with(url: &str, public: bool, anonymous: bool) -> Result<Vec<u8>, String> {
+    use crate::render::rustgis_tiles::{address::Reach, cache};
+    use rustgis_data::raster::grads::{MAX_DESCRIPTOR_BYTES, PACK_FRAMING, pack};
+    // One wait for both together, as for one download.
+    let until = std::time::Instant::now() + cache::BLOCKING_TIMEOUT;
+    let within = |u: &str, max: usize, ceiling: Reach| {
+        let fetch_u = crate::service_logins::fetch_url(anonymous, u);
+        match until.saturating_duration_since(std::time::Instant::now()) {
+            w if w.is_zero() => Err(cache::large_file_hint("timed out".into())),
+            w => cache::download_blocking_with_origin_within(&fetch_u, max, w, &[], ceiling).map_err(cache::large_file_hint),
+        }
+    };
+    let ceiling = if public { Reach::Public } else { Reach::Local };
+    let ctl = within(url, MAX_DESCRIPTOR_BYTES as usize, ceiling).map_err(|e| grads_failed(url, e))?;
+    // The data file is beside the descriptor where it answered (it may have been moved), and
+    // reaches no further than it did.
+    let here = ctl.origin.clone().without_anonymous();
+    let room = cache::MAX_DOWNLOAD.saturating_sub(ctl.bytes.len() + PACK_FRAMING);
+    let (data_url, name) = grads_data_file(here.url(), &ctl.bytes, public, room)?;
+    let data = within(&data_url, room, here.reach()).map_err(|e| grads_data_failed(&data_url, &name, e))?.bytes;
+    if is_html_page(&data) {
+        return Err(grads_data_page(&data_url, &name));
+    }
+    cache::check_still(&cache::current_still())?;
+    pack(data, &ctl.bytes).map_err(|e| grads_failed(url, e.to_string()))
+}
+
+/// [`download_grads_blocking_with`] as callbacks, off the frame (the desktop app and the browser):
+/// `done` gets the descriptor and its data file held as one, within `max` bytes together.
+fn download_grads(url: &str, public: bool, max: usize, done: crate::render::rustgis_tiles::cache::Done) {
+    use crate::render::rustgis_tiles::{address::Reach, cache};
+    use rustgis_data::raster::grads::{MAX_DESCRIPTOR_BYTES, PACK_FRAMING, pack};
+    let url = url.to_string();
+    let first = url.clone();
+    // An address given as read anonymously (marked so) asks for its data file the same way.
+    let anonymous = crate::render::rustgis_tiles::s3::split_anonymous(&url).1;
+    let on_ctl: cache::FetchedDone = Box::new(move |r| {
+        let ctl = match r {
+            Ok(ctl) => ctl,
+            Err(e) => return done(Err(grads_failed(&url, e))),
+        };
+        // The data file is beside the descriptor where it answered (it may have been moved), and
+        // reaches no further than it did.
+        let here = ctl.origin.clone().without_anonymous();
+        let room = max.saturating_sub(ctl.bytes.len() + PACK_FRAMING);
+        let (data_url, name) = match grads_data_file(here.url(), &ctl.bytes, public, room) {
+            Ok(next) => next,
+            Err(e) => return done(Err(e)),
+        };
+        let from = crate::service_logins::fetch_url(anonymous, &data_url);
+        let on_data: cache::FetchedDone = Box::new(move |r| {
+            done(match r {
+                Ok(data) if is_html_page(&data.bytes) => Err(grads_data_page(&data_url, &name)),
+                Ok(data) => pack(data.bytes, &ctl.bytes).map_err(|e| grads_failed(&url, e.to_string())),
+                Err(e) => Err(grads_data_failed(&data_url, &name, e)),
+            })
+        });
+        cache::download_limited_reaching_with_origin(&from, room, None, here.reach(), on_data);
+    });
+    let limit = usize::try_from(MAX_DESCRIPTOR_BYTES).unwrap_or(usize::MAX).min(max);
+    let ceiling = if public { Reach::Public } else { Reach::Local };
+    cache::download_limited_reaching_with_origin(&first, limit, None, ceiling, on_ctl);
+}
+
 /// Downloads a file the user named by its address off the frame, as `cache::download_limited`
 /// does, for the app to add when it lands: a Shapefile's `.shp` address brings its `.dbf`, `.shx`,
 /// `.prj` and `.cpg` too, one after another, and `done` gets them zipped (#1238), within `max`
@@ -7289,6 +7460,9 @@ pub fn download_data(url: &str, max: usize, done: crate::render::rustgis_tiles::
 /// is `true` (an address named by a web document rather than directly by the user).
 pub fn download_data_from(url: &str, public: bool, max: usize, done: crate::render::rustgis_tiles::cache::Done) {
     use crate::render::rustgis_tiles::cache;
+    if is_grads_address(url) {
+        return download_grads(url, public, max, done);
+    }
     let Some(parts) = rustgis_data::io::shapefile_part_urls(url) else {
         return if public { cache::download_public_limited(url, max, done) } else { cache::download_limited(url, max, done) };
     };
@@ -9002,7 +9176,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         name,
         bytes,
         b(p, "zoom"),
-        super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref() },
+        super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url) },
     )?;
     for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);
@@ -9612,6 +9786,12 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
                 }
                 ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => replace(layer),
                 ElementKind::Profile(p) if frames.contains(&p.frame) => replace(&mut p.layer),
+                // A frame of this map shaped by its layer (#3457).
+                ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { layer, .. }, .. }
+                    if frames.contains(&element.id) =>
+                {
+                    replace(layer)
+                }
                 ElementKind::Text { text, .. } if texts_read_this_map => {
                     match renamed_statistics(text, rustgis_map::layout::MAX_TEXT_CHARS, braces, &mut replace) {
                         Renamed::To(renamed) => *text = renamed,
@@ -9797,6 +9977,12 @@ fn layouts_follow_removal(s: &mut Session, names: &[String]) {
                 ElementKind::Profile(p) if frames.contains(&p.frame) => vec![&p.layer],
                 ElementKind::Text { text, .. } if texts_read_this_map => {
                     rustgis_map::layout::stat_tokens(text).iter().map(|t| t.layer).collect()
+                }
+                // A frame shaped by its polygons (#3457), drawn as its rectangle without them.
+                ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { layer, .. }, .. }
+                    if frames.contains(&element.id) =>
+                {
+                    vec![layer]
                 }
                 _ => continue,
             };
@@ -10159,6 +10345,42 @@ fn move_to_index(m: &mut rustgis_map::Map, id: u32, t: usize) -> Result<(), Stri
     Ok(())
 }
 
+/// The classing method of `layer.symbology` and `raster.symbology`, with the manual bounds as typed
+/// (`breaks`): bounds alone mean manual, and bounds with a method that works them out are refused.
+/// So is a method RustGIS doesn't know, or one that isn't text, when the renderer is `classed`
+/// (Graduated Colors, Classify); another renderer, which doesn't class, takes the names it knows
+/// and leaves any other alone, as before.
+pub(crate) fn class_method(p: &Value, classed: bool) -> Result<(ClassMethod, Option<Vec<f64>>), String> {
+    let typed = match p.get("breaks") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_f64().ok_or("breaks are numbers")).collect::<Result<Vec<f64>, _>>()?),
+        Some(_) => return Err("breaks are a list of numbers".into()),
+    };
+    // A method named is one RustGIS knows, or refused: a misspelt one isn't taken as another.
+    let named = match p.get("method") {
+        None | Some(Value::Null) => None,
+        // As before, a renderer that doesn't class reads only the names it knows.
+        Some(Value::String(name)) if !classed => ClassMethod::from_name(name),
+        Some(_) if !classed => None,
+        Some(Value::String(name)) if name.trim().is_empty() => None,
+        Some(Value::String(name)) => Some(ClassMethod::from_name(name).ok_or_else(|| {
+            format!(
+                "unknown method '{name}': use naturalBreaks, equalInterval, quantile, geometricInterval, standardDeviation, arithmeticProgression, headTailBreaks or manual"
+            )
+        })?),
+        Some(_) => return Err("method is text, such as \"quantile\"".into()),
+    };
+    let method = match named {
+        Some(m) if m != ClassMethod::Manual && typed.is_some() => {
+            return Err(format!("breaks go with the manual method, not {}", m.label()));
+        }
+        Some(m) => m,
+        None if typed.is_some() => ClassMethod::Manual,
+        None => ClassMethod::default(),
+    };
+    Ok((method, typed))
+}
+
 /// `layer.symbology`. It runs on the UI thread: it reads the features already in memory once (the
 /// classes' values, or a graduated field's) and replaces the renderer, with no file read or
 /// download, so it has no background path yet (#1562). That one pass grows with the layer.
@@ -10176,20 +10398,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         Some(n) => Some(s.ramp(n).or_else(|e| current.filter(|r| r.name().eq_ignore_ascii_case(n.trim())).ok_or(e))?),
         None => current,
     };
-    // Manual bounds, as typed; "breaks" alone means manual.
-    let typed = match p.get("breaks") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_f64().ok_or("breaks are numbers")).collect::<Result<Vec<f64>, _>>()?),
-        Some(_) => return Err("breaks are a list of numbers".into()),
-    };
-    let method = match ps(p, "method").and_then(ClassMethod::from_name) {
-        Some(m) if m != ClassMethod::Manual && typed.is_some() => {
-            return Err(format!("breaks go with the manual method, not {}", m.label()));
-        }
-        Some(m) => m,
-        None if typed.is_some() => ClassMethod::Manual,
-        None => ClassMethod::default(),
-    };
+    let (method, typed) = class_method(p, matches!(kind.as_str(), "graduated" | "graduatedcolors"))?;
     let classes = f(p, "classes").map(|c| c.clamp(1.0, 12.0) as usize).unwrap_or(5);
     // The sizes and the values they stand for, which only Proportional Symbols read.
     let sizes = ProportionalSizes::read(p)?;

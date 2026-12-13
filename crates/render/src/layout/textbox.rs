@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// What a text element's letters are drawn with besides their colour: the halo behind them, and
+/// the outline along their edges and what fills them (#3459).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TextLook {
+    pub(crate) halo: TextHalo,
+    pub(crate) outline: Option<TextOutline>,
+    pub(crate) fill: TextFill,
+}
+
+impl TextLook {
+    /// Its outline's width in points, brought into its range; 0 without one.
+    pub(crate) fn outline_width(self) -> f32 {
+        self.outline.map_or(0.0, |o| o.in_range().width as f32)
+    }
+}
+
 /// How a text element's lines are drawn, beyond their size and colour.
 #[derive(Clone, Copy)]
 pub(crate) struct TextStyle {
@@ -200,10 +216,11 @@ pub(super) fn draw_turned_box(pm: &mut Canvas, r: Rect, degrees: f32, area: Rect
 /// right-aligned line wider than the element runs out past its left edge, as a left-aligned one
 /// runs past its right.
 ///
-/// A `halo` that shows ([`TextHalo::drawn`]) is drawn behind every line before any line's text,
-/// so none covers the line above it.
+/// A halo that shows ([`TextHalo::drawn`]) is drawn behind every line before any line's text,
+/// so none covers the line above it. Each line's outline is drawn with its letters (#3459).
+/// Letters without a fill are filled when there is no outline ([`text::styled_outlined_at`]).
 #[expect(clippy::too_many_arguments, reason = "the box, the words and their look, and the page's scale")]
-pub(super) fn text_block(pm: &mut Canvas, r: Rect, s: &str, size: f32, color: Rgba, halo: TextHalo, style: TextStyle, ppp: f64) {
+pub(super) fn text_block(pm: &mut Canvas, r: Rect, s: &str, size: f32, color: Rgba, look: TextLook, style: TextStyle, ppp: f64) {
     let px = size.clamp(2.0, 400.0) * 1.33 * ppp as f32;
     // Letter spacing is in points, as the size is.
     let spacing = style.spacing * 1.33 * ppp as f32;
@@ -228,12 +245,29 @@ pub(super) fn text_block(pm: &mut Canvas, r: Rect, s: &str, size: f32, color: Rg
         placed.push((line, left, y));
         y += px * 1.25 * style.line_spacing;
     }
-    if let Some(halo) = halo.drawn(color) {
+    if let Some(halo) = look.halo.drawn(color) {
         for &(line, left, y) in &placed {
             text::styled_halo_at(pm, line, left, y, px, style.face, spacing, halo, ppp as f32);
         }
     }
+    // The outline's width is in points, as the size is.
+    let outline = look.outline.map(|o| (o.color, look.outline_width() * 1.33 * ppp as f32));
+    // A hatch's angle in radians, its spacing and width in pixels: points, as the size is.
+    let fill = match look.fill.kept() {
+        TextFill::Solid | TextFill::Invalid => text::LetterFill::Solid,
+        TextFill::None => text::LetterFill::None,
+        TextFill::Hatch(h) => {
+            let (spacing, width) = h.drawn(f64::from(size));
+            let pixels = |v: f64| (v * 1.33 * ppp) as f32;
+            text::LetterFill::Hatch(crate::vector::GlyphHatch {
+                angle: h.angle.to_radians() as f32,
+                spacing: pixels(spacing),
+                width: pixels(width),
+                slant: 0.0,
+            })
+        }
+    };
     for (line, left, y) in placed {
-        text::styled_at(pm, line, left, y, px, color, style.face, spacing);
+        text::styled_outlined_at(pm, line, left, y, px, (color, fill), style.face, spacing, outline);
     }
 }

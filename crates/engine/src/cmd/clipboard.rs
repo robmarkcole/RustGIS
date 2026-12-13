@@ -80,7 +80,8 @@ fn copy(s: &mut Session) -> CmdResult {
     // A feature with a place that can't be given in longitude/latitude is in the text without its
     // geometry, and said; the clipboard keeps it whole, as the layer holds it.
     let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
-    let text = rustgis_data::io::to_geojson(&lonlat).to_string();
+    // Its properties in the layer's order, which a `Json` made of it would sort (#4196).
+    let text = rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?;
     drop(lonlat);
     let layer = l.name.clone();
     s.clipboard = Some(Clipboard { data });
@@ -351,6 +352,21 @@ fn copy_path(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copied features' text has their properties in the layer's fields' order, so what reads it
+    /// (a paste as a new layer, GDAL) has them in that order (#4196).
+    #[test]
+    fn copied_text_has_the_layers_field_order() {
+        let mut s = Session::new(crate::sample::world_project());
+        let names = ["name", "zeta", "Beta", "alpha"];
+        let mut ds = Dataset::new("fields", GeometryType::Point, names.map(|n| rustgis_data::Field::new(n, FieldType::Integer)).to_vec());
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), (1..=4).map(Attr::Int).collect());
+        let id = crate::cmd::layer::add_dataset(&mut s, ds);
+        s.run("select.rows", &json!({"layer": id, "rows": [0]})).unwrap();
+        let copied = s.run("edit.copy", &Value::Null).unwrap();
+        let text = copied["text"].as_str().unwrap();
+        assert!(text.contains(r#""properties":{"name":1,"zeta":2,"Beta":3,"alpha":4}"#), "{text}");
+    }
 
     #[test]
     fn mixed_shape_paste_reports_skipped_rows() {

@@ -826,11 +826,23 @@ impl Drop for Reservation {
     }
 }
 
-/// The pixels and embedded files of the rasters in `projects`, each shared allocation once,
+/// The pixels and embedded files of the rasters in `projects`, and the SVG texts of their north
+/// arrows (one text an arrow and every copy of its project share), each shared allocation once,
 /// leaving out those already in `seen`.
 fn raster_bytes<'a>(projects: impl Iterator<Item = &'a Project>, seen: &mut HashSet<usize>) -> u64 {
     let mut bytes = 0u64;
+    let projects: Vec<&Project> = projects.collect();
+    let arrows = projects.iter().flat_map(|project| &project.layouts).flat_map(|layout| &layout.elements).filter_map(|e| match &e.kind {
+        rustgis_map::layout::ElementKind::NorthArrow { svg: Some(text), .. } => Some(text),
+        _ => None,
+    });
+    for text in arrows {
+        if seen.insert(std::sync::Arc::as_ptr(text).cast::<u8>() as usize) {
+            bytes = bytes.saturating_add(block(text.len()) as u64);
+        }
+    }
     let rasters = projects
+        .into_iter()
         .flat_map(|project| project.maps.iter().chain(project.offline_areas.iter().map(|area| &area.data)))
         .flat_map(|map| map.layers.iter())
         .filter_map(|layer| layer.raster.as_ref());
@@ -1391,6 +1403,38 @@ mod tests {
         let notices = session.notices_since(mark);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].text.starts_with("Undo history is limited by memory"));
+    }
+
+    /// A north arrow's SVG (#4308) is held as a picture's image is.
+    #[test]
+    fn a_north_arrow_svg_counts_in_held() {
+        use rustgis_map::layout::{ElementKind, Layout};
+        let mut session = session(1);
+        let mut layout = Layout::new("Arrow", 100.0, 100.0);
+        layout.add("North", (0.0, 0.0, 10.0, 10.0), ElementKind::north_arrow(0));
+        session.project.layouts.push(layout);
+        let without = session.undo_memory.held(&session.project, &[], &[]);
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>", "x".repeat(256 << 10));
+        if let ElementKind::NorthArrow { svg: held, .. } = &mut session.project.layouts[0].elements[0].kind {
+            *held = Some(svg.as_str().into());
+        }
+        let with = session.undo_memory.held(&session.project, &[], &[]);
+        assert!(with - without >= svg.len() as u64, "{without} {with}");
+    }
+
+    /// Undo steps hold the one text a north arrow's SVG is: it is counted once, not for each step.
+    #[test]
+    fn a_north_arrow_svg_shared_with_the_undo_steps_is_counted_once() {
+        let mut session = session(1);
+        session.run("layout.new", &json!({"name": "Poster", "template": "map"})).unwrap();
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>", "x".repeat(200 << 10));
+        let id = session.run("layout.addElement", &json!({"kind": "northArrow", "svg": svg})).unwrap()["element"].as_u64().unwrap();
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        for x in [10, 20, 30, 40] {
+            session.run("layout.update", &json!({"element": id, "x": x})).unwrap();
+        }
+        let total = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        assert!(total.saturating_sub(open) < svg.len() as u64, "the text held once: {open} then {total}");
     }
 
     #[test]

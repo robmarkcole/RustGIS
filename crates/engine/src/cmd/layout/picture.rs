@@ -45,8 +45,9 @@ pub(in crate::cmd::layout) const PICTURE_FORGOTTEN: &str = "the picture's file i
 /// Says each of [`rustgis_render::layout::pictures_notices`] of `gaps`, the pictures an export
 /// draws as a grey box, with `prefix` before it.
 pub(in crate::cmd) fn say_pictures_not_drawn(s: &mut Session, gaps: &[rustgis_render::layout::PictureGap], prefix: &str) {
-    for note in rustgis_render::layout::pictures_notices(gaps) {
-        s.warn(format!("{prefix}{note}"));
+    for mut note in rustgis_render::layout::pictures_notices(gaps) {
+        note.text = format!("{prefix}{}", note.text);
+        s.say_warning(note);
     }
 }
 
@@ -70,15 +71,41 @@ pub(crate) fn picture_path_param(p: &Value) -> Result<Option<&str>, String> {
     picture_path_param_in(p, cfg!(target_arch = "wasm32"))
 }
 
+/// How a refusal of a command's `path` calls what is read: a picture's file or a north arrow's SVG.
+struct PathWords {
+    /// A `path` that isn't text, or is blank.
+    path: &'static str,
+    /// A `path` that is an address, never repeated (it could carry a login).
+    address: &'static str,
+    /// A `path` given in the browser.
+    browser: &'static str,
+}
+
+const PICTURE_WORDS: PathWords = PathWords { path: PICTURE_PATH, address: PICTURE_ADDRESS, browser: PICTURE_PATH_IN_BROWSER };
+const NORTH_WORDS: PathWords = PathWords {
+    path: "path is the path of an SVG file",
+    address: "a north arrow's svg is read from a file on this computer, not an address",
+    browser: "a north arrow's path can't be read in the browser, which has no file paths: give its svg",
+};
+
+/// [`picture_path_param`] for a north arrow's SVG file: its refusals, said for an SVG.
+pub(crate) fn north_path_param(p: &Value) -> Result<Option<&str>, String> {
+    path_param(p, cfg!(target_arch = "wasm32"), &NORTH_WORDS)
+}
+
 /// [`picture_path_param`] in the browser (`web`) or elsewhere.
 fn picture_path_param_in(p: &Value, web: bool) -> Result<Option<&str>, String> {
+    path_param(p, web, &PICTURE_WORDS)
+}
+
+fn path_param<'a>(p: &'a Value, web: bool, words: &PathWords) -> Result<Option<&'a str>, String> {
     match p.get("path") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(path)) if path.trim().is_empty() => Err(PICTURE_PATH.into()),
-        Some(Value::String(_)) if web => Err(PICTURE_PATH_IN_BROWSER.into()),
-        Some(Value::String(path)) if rustgis_map::layout::picture_path_is_address(path) => Err(PICTURE_ADDRESS.into()),
+        Some(Value::String(path)) if path.trim().is_empty() => Err(words.path.into()),
+        Some(Value::String(_)) if web => Err(words.browser.into()),
+        Some(Value::String(path)) if rustgis_map::layout::picture_path_is_address(path) => Err(words.address.into()),
         Some(Value::String(path)) => Ok(Some(path)),
-        Some(_) => Err(PICTURE_PATH.into()),
+        Some(_) => Err(words.path.into()),
     }
 }
 

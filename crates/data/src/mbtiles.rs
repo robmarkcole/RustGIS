@@ -309,7 +309,14 @@ mod file {
         &P
     }
 
+    /// The file and the files SQLite keeps beside it, checked under the run's guard before a
+    /// connection to it, new or pooled, is used (#4005).
+    fn checked(path: &Path) -> Result<(), String> {
+        crate::open_guard::check_sqlite(path).map_err(|e| crate::io_text(&e))
+    }
+
     fn open(path: &Path) -> Result<Connection, String> {
+        checked(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         crate::provenance::sqlite(path);
@@ -322,6 +329,7 @@ mod file {
 
     /// Runs `f` with a connection to `path`, from the pool or newly opened, and puts it back.
     fn with<T>(path: &Path, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        checked(path)?;
         crate::provenance::sqlite(path);
         let (generation, epoch, pooled) = {
             let mut all = pool().lock().unwrap_or_else(|e| e.into_inner());

@@ -64,14 +64,15 @@ pub fn commands() -> Vec<C> {
         C::new("select.switch", "Switch Selection", "Data › Selection", |s, p| {
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no layer")?;
-            let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| !l.selection.contains(r)).collect();
+            let selected = l.selection_mask();
+            let rows: Vec<usize> = (0..l.dataset.features.len()).filter(|r| selected.get(*r) != Some(&true)).collect();
             set(s, id, rows, Mode::New);
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"layer"?: name|id (default: the active layer)}"#)
         .when(need_layer),
         C::new("select.zoomTo", "Zoom To Selection", "Home › Selection", |s, _| {
             let ids: Vec<u32> = s.map().layers.iter().filter(|l| !l.selection.is_empty()).map(|l| l.id).collect();
-            if s.zoom_to_layers(&ids, rustgis_map::ExtentOf::Selected).is_none() {
+            if s.zoom_to_layers_at_point_scale(&ids, rustgis_map::ExtentOf::Selected).is_none() {
                 return Err("nothing with a shape is selected".into());
             }
             Ok(Value::Null)
@@ -119,8 +120,8 @@ pub enum Mode {
     Subset,
 }
 
-fn mode(p: &Value) -> Mode {
-    match ps(p, "mode").unwrap_or("new").to_ascii_lowercase().as_str() {
+pub(super) fn mode(p: &Value) -> Mode {
+    match ps(p, "mode").unwrap_or("new").trim().to_ascii_lowercase().as_str() {
         "add" => Mode::Add,
         "remove" => Mode::Remove,
         "subset" => Mode::Subset,
@@ -805,7 +806,9 @@ fn tile_features(
         if !data || !t.draws() || t.opacity <= 0.0 || !keep(i) {
             continue;
         }
-        let picked = draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len());
+        // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
+        let picked =
+            t.open_guard.with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len()));
         for p in &picked {
             let attrs: serde_json::Map<String, Value> = p
                 .props
@@ -997,6 +1000,24 @@ mod tests {
             let other_after: Vec<usize> = if mode == "new" { vec![] } else { vec![0] };
             assert_eq!(selected(&s, other), other_after, "{mode} {where_}");
         }
+    }
+
+    #[test]
+    fn switch_selection_selects_exactly_the_rest() {
+        let (mut s, first, second) = fixture();
+        // Out of order and past the end, as the selection may be before it is put in order.
+        s.map_mut().layer_mut(first).unwrap().selection = vec![3, 1, 9];
+        s.map_mut().layer_mut(second).unwrap().selection = vec![0];
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert_eq!(selected(&s, first), [0, 2, 4]);
+        assert!(selected(&s, second).is_empty(), "a new selection clears the other layers");
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert_eq!(selected(&s, first), [1, 3]);
+        s.map_mut().layer_mut(first).unwrap().selection.clear();
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert_eq!(selected(&s, first), [0, 1, 2, 3, 4]);
+        s.run("select.switch", &json!({"layer": first})).unwrap();
+        assert!(selected(&s, first).is_empty());
     }
 
     #[test]

@@ -236,7 +236,8 @@ fn build_package(
             unread.push(format!("{} ({})", t.name, rustgis_map::paths::unknown_folder(&file)));
             continue;
         }
-        match crate::project::read_file(Path::new(&file), budget) {
+        // Under the open guard the layer kept, as a raster's file is (#4005).
+        match t.open_guard.with(|| crate::project::read_file(Path::new(&file), budget)) {
             Ok(bytes) => {
                 budget = budget.saturating_sub(bytes.len() as u64);
                 // A name every system's folders can hold as one file, the same in the entry and

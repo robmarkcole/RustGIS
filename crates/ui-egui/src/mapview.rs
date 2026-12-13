@@ -4530,6 +4530,8 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     crate::pluginpanel::paint(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // The spectral profile's points, while its section shows.
     crate::spectralui::paint(app, p, t, |c| lonlat_to_screen(app, rect, c));
+    // The place of the profile sample the pointer is over on the Profile pane's chart.
+    crate::workspacepanes::paint_cursor(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // Points picked for a workflow.
     if let Some(pick) = &app.workflow.pick {
         let pts = pick.points.clone();
@@ -5383,7 +5385,12 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         let extent =
             app.session.map().layer(id).and_then(|l| l.dataset.features.rows().position(|f| f.id() == fid).map(|row| l.rows_extent([row])));
         if let Some(e) = extent.filter(|e| !e.is_empty()) {
-            app.session.zoom_to(&e);
+            // One point goes to the point scale, as Zoom To Selection takes it.
+            if e.width() == 0.0 && e.height() == 0.0 {
+                app.session.zoom_to_point(e.center(), &e);
+            } else {
+                app.session.zoom_to(&e);
+            }
         }
     }
     if let (true, Some(id)) = (profile, spectral) {

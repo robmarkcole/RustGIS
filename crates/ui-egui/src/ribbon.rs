@@ -993,7 +993,11 @@ fn web_basemaps(ui: &mut Ui, app: &mut RustGisApp, t: &Tokens) {
                 let _ = if stack && sel {
                     app.run("map.removeTiles", json!({"id": id}))
                 } else {
-                    let p = json!({"url": url, "kind": kind, "name": name, "attribution": attribution, "maxZoom": max_zoom, "id": id, "replace": !stack});
+                    let mut p = json!({"url": url, "kind": kind, "name": name, "attribution": attribution, "id": id, "replace": !stack});
+                    // A style reads its own zoom range: given one, map.addTiles says it ignored it.
+                    if kind == "raster" {
+                        p["maxZoom"] = json!(max_zoom);
+                    }
                     app.run("map.addTiles", p)
                 };
                 ui.close();
@@ -4217,6 +4221,7 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         worldview_menu(app, ui);
     });
     group(ui, "Start-up", |ui| start_project_menu(app, ui));
+    group(ui, "Zoom", |ui| point_scale_menu(app, ui));
     group(ui, "Datum Grids", |ui| {
         col(ui, |ui| {
             let mut on = app.ui.download_grids;
@@ -4308,6 +4313,54 @@ fn threads_menu(app: &mut RustGisApp, ui: &mut Ui) {
                 ui.close();
             }
         }
+    });
+}
+
+/// The scale the map goes to when it goes to one point (#2894).
+fn point_scale_menu(app: &mut RustGisApp, ui: &mut Ui) {
+    let setting = app.session.point_scale();
+    let label = format!("{}\n{}", tl!("Point Scale"), setting.map_or_else(|| tl!("Automatic").to_string(), |s| scale_label(Some(s))));
+    let tip = "The scale the map zooms to when it goes to one point: a search result (a feature or a layer that is one point, or a typed coordinate), Zoom To Selection or Zoom To Layer on a single point, Zoom To in a feature's pop-up, or a place with no extent. Automatic shows the point's neighbourhood. Kept for the next start; not saved with a project.";
+    big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
+        let draft = ui.scope_id().with("point scale");
+        // Sets the scale (`null`: Automatic); an answer that is an error is said, and the menu stays.
+        let set = |ui: &mut Ui, app: &mut RustGisApp, scale: Value| match app.run("ui.pointScale", json!({"scale": scale})) {
+            Ok(_) => {
+                ui.data_mut(|data| data.remove::<String>(draft));
+                ui.close();
+                true
+            }
+            Err(e) => {
+                app.session.notify(e, true);
+                false
+            }
+        };
+        if ui.add(egui::Button::selectable(setting.is_none(), tl!("Automatic"))).clicked() && set(ui, app, Value::Null) {
+            return;
+        }
+        for s in [500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0] {
+            if ui.add(egui::Button::selectable(setting == Some(s), scale_label(Some(s)))).clicked() && set(ui, app, json!(s)) {
+                return;
+            }
+        }
+        let mut text = ui.data(|data| data.get_temp::<String>(draft)).unwrap_or_default();
+        let mut enter = false;
+        ui.horizontal(|ui| {
+            let label = ui.label(tl!("Custom scale"));
+            let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("1:1,000").desired_width(90.0)).labelled_by(label.id);
+            enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        if ui.button(tl!("Apply")).clicked() || enter {
+            match crate::chrome::parse_scale(&text) {
+                Some(s) => {
+                    if set(ui, app, json!(s)) {
+                        return;
+                    }
+                }
+                None => app.session.notify(crate::i18n::fmt("'{text}' isn't a scale: type one such as 1:12,345", &[("text", &text)]), true),
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(draft, text));
     });
 }
 
@@ -5675,7 +5728,16 @@ fn imagery_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Imagery Tools", |ui| {
         col(ui, |ui| {
-            small(ui, app, "stretch", "Indices", "NDVI, NDWI, SAVI, NBR, NDBI, EVI.", "ui.pane.workflows", wf("indices"), false);
+            small(
+                ui,
+                app,
+                "stretch",
+                "Indices",
+                "NDVI, NDWI, SAVI, NBR, NDBI, EVI, CIgreen, GEMI.",
+                "ui.pane.workflows",
+                wf("indices"),
+                false,
+            );
             small(ui, app, "edit", "Pixel Editor", "Set the pixels inside a polygon.", "ui.pane.workflows", wf("pixels"), false);
         });
     });
@@ -6170,13 +6232,15 @@ fn renderer_icon(r: &Renderer) -> &'static str {
     }
 }
 
-/// Where a ribbon label size being dragged waits.
-const LABEL_SIZE_DRAG: &str = "ribbon_label_size_drag";
-
 /// A ribbon size preview belongs to the layer and label class where the gesture began, even if
-/// selection moves.
+/// selection moves, and to the project and map it began in (`Map::instance_id`), the one it is
+/// applied to when let go. It is kept in `RustGisApp::label_size_drag`, so other commands, autosave
+/// and a map switch treat it as they do a class colour drag (#4241).
 #[derive(Clone, Default)]
-struct LabelSizeDrag {
+pub(crate) struct LabelSizeDrag {
+    /// Project open counter (`Session::opened`), so opening another project retires the drag.
+    opened: u64,
+    map: u64,
     layer: u32,
     /// The class dragged on: `None` for Default.
     class: Option<String>,
@@ -6187,12 +6251,58 @@ struct LabelSizeDrag {
     viewport: egui::ViewportId,
 }
 
+impl LabelSizeDrag {
+    /// Sets `to` as the class's size in the originating map of `project`.
+    fn set_in(&self, project: &mut rustgis_engine::Project, to: f32) -> bool {
+        let Some(k) = project
+            .maps
+            .iter_mut()
+            .find(|m| m.instance_id() == self.map)
+            .and_then(|m| m.layer_mut(self.layer))
+            .and_then(|l| crate::labelpane::class_mut(&mut l.labels, self.class.as_deref()))
+        else {
+            return false;
+        };
+        k.size = to;
+        true
+    }
+}
+
+impl crate::panes::LabelDrag for LabelSizeDrag {
+    fn opened(&self) -> u64 {
+        self.opened
+    }
+
+    fn map(&self) -> u64 {
+        self.map
+    }
+
+    fn restore(&self, project: &mut rustgis_engine::Project) -> bool {
+        self.set_in(project, self.before)
+    }
+
+    fn preview(&self, project: &mut rustgis_engine::Project) -> bool {
+        self.set_in(project, self.size as f32)
+    }
+
+    fn baseline_kept(&self, session: &rustgis_engine::Session) -> bool {
+        let class = self.class.as_deref();
+        session
+            .map()
+            .layer(self.layer)
+            .and_then(|l| class.map_or(Some(&l.labels.default), |n| l.labels.class(n)))
+            .is_some_and(|k| k.size == self.before)
+    }
+}
+
 /// Retains the starting size, layer and class while applying each frame's preview.
 fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::Layer, c: &crate::labelpane::Class, size: f64) {
-    let key = egui::Id::unique(LABEL_SIZE_DRAG);
-    let pending = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(key));
-    let before = match pending {
-        Some(drag) if drag.layer == layer.id && drag.class.as_deref() == c.name => drag.before,
+    let opened = app.session.opened;
+    let map = app.session.map().instance_id();
+    let before = match app.label_size_drag.take() {
+        Some(drag) if drag.opened == opened && drag.map == map && drag.layer == layer.id && drag.class.as_deref() == c.name => drag.before,
+        // One left pending on another map, layer or class is finished first rather than dropped
+        // with its preview in place.
         Some(drag) => {
             apply_label_size_drag(app, drag);
             c.it.size
@@ -6200,7 +6310,7 @@ fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::L
         None => c.it.size,
     };
     let viewport = ui.ctx().viewport_id();
-    ui.data_mut(|d| d.insert_temp(key, LabelSizeDrag { layer: layer.id, class: c.name.map(String::from), before, size, viewport }));
+    app.label_size_drag = Some(LabelSizeDrag { opened, map, layer: layer.id, class: c.name.map(String::from), before, size, viewport });
     if let Some(k) = app.session.map_mut().layer_mut(layer.id).and_then(|l| crate::labelpane::class_mut(&mut l.labels, c.name)) {
         k.size = size as f32;
     }
@@ -6209,27 +6319,28 @@ fn label_size_drag(app: &mut RustGisApp, ui: &Ui, layer: &rustgis_engine::map::L
 
 /// Called after the panes even if selection is cleared or the ribbon is hidden mid-gesture.
 pub(crate) fn finish_label_size_drag(app: &mut RustGisApp, ui: &Ui) {
-    let key = egui::Id::unique(LABEL_SIZE_DRAG);
-    let Some(viewport) = ui.data(|d| d.get_temp::<LabelSizeDrag>(key)).map(|d| d.viewport) else { return };
+    let Some(viewport) = app.label_size_drag.as_ref().map(|d| d.viewport) else { return };
     if crate::widgets::drag_held(app, ui.ctx(), viewport) {
         return;
     }
-    if let Some(drag) = ui.data_mut(|d| d.remove_temp::<LabelSizeDrag>(key)) {
+    if let Some(drag) = app.label_size_drag.take() {
         apply_label_size_drag(app, drag);
     }
 }
 
 /// Restores the original size before committing on the owning layer and class, so Undo captures
-/// that size. A layer or class removed mid-gesture took its preview with it.
+/// that size. A layer or class removed mid-gesture took its preview with it. If the project or map
+/// the gesture began in is no longer the active one, the preview is only retired there.
 fn apply_label_size_drag(app: &mut RustGisApp, drag: LabelSizeDrag) {
-    let class = drag.class.as_deref();
-    let Some(k) = app.session.map_mut().layer_mut(drag.layer).and_then(|l| crate::labelpane::class_mut(&mut l.labels, class)) else {
+    let still_active = app.session.opened == drag.opened && app.session.map().instance_id() == drag.map;
+    let found = crate::panes::restore_label_drag(&mut app.session, &drag);
+    if !still_active {
+        app.session.revision = app.session.revision.wrapping_add(1);
         return;
-    };
-    k.size = drag.before;
-    if drag.before != drag.size as f32 {
+    }
+    if found && drag.before != drag.size as f32 {
         let selected = app.session.active_layer.replace(drag.layer);
-        let _ = app.run("labels.style", crate::labelpane::named(json!({"size": drag.size}), "class", class));
+        let _ = app.run("labels.style", crate::labelpane::named(json!({"size": drag.size}), "class", drag.class.as_deref()));
         app.session.active_layer = selected;
     }
 }
@@ -7540,6 +7651,95 @@ mod tests {
             h.state_mut().run("edit.redo", json!(null)).unwrap();
             assert_eq!(size(h.state(), cities), after);
         }
+    }
+
+    /// A ribbon label size drag held on `app`'s active layer, ready for a command to run mid-drag: the
+    /// harness, the layer's id, its size before and where the pointer is.
+    fn held_size_on(app: RustGisApp) -> (egui_kittest::Harness<'static, RustGisApp>, u32, f32, egui::Pos2) {
+        let mut h = label_harness_with(app, false);
+        let id = h.state().session.active_layer.unwrap();
+        let before = h.state().session.map().layer(id).unwrap().labels.default.size;
+        let at = h.get_by_role(egui::accesskit::Role::SpinButton).rect().center();
+        h.hover_at(at);
+        h.drag_at(at);
+        h.step();
+        h.hover_at(at + vec2(32.0, 0.0));
+        h.step();
+        assert!(h.state().session.map().layer(id).unwrap().labels.default.size > before, "the size previews");
+        (h, id, before, at + vec2(32.0, 0.0))
+    }
+
+    fn held_size() -> (egui_kittest::Harness<'static, RustGisApp>, u32, f32, egui::Pos2) {
+        held_size_on(cities())
+    }
+
+    /// Letting go of a size drag after another map became the active one retires the preview in the
+    /// map it began in and leaves the other map's layer of the same id alone, whether the map changed
+    /// by a command (which retires the drag at once) or behind the ribbon's back (#4241).
+    #[test]
+    fn ribbon_label_size_drag_ends_in_the_map_it_began_in() {
+        for by_command in [true, false] {
+            let mut app = cities();
+            let id = app.session.active_layer.unwrap();
+            let first = app.session.map().name.clone();
+            // The copy of the map has the same layer ids.
+            app.run("map.duplicate", json!({})).unwrap();
+            let copy = app.session.map().name.clone();
+            app.run("map.activate", json!({"name": first})).unwrap();
+            let (mut h, _, before, at) = held_size_on(app);
+            let size = |app: &RustGisApp, map: usize| app.session.project.maps[map].layer(id).unwrap().labels.default.size;
+            let other_before = size(h.state(), 1);
+            let undo = h.state().session.undo_depth();
+            if by_command {
+                h.state_mut().run("map.activate", json!({"name": copy})).unwrap();
+                assert!(h.state().label_size_drag.is_none(), "another map in view retires the drag");
+            } else {
+                h.state_mut().session.project.active_map = 1;
+                assert!(h.state().label_size_drag.is_some());
+            }
+            h.drop_at(at);
+            h.run();
+            let app = h.state();
+            assert!(app.label_size_drag.is_none());
+            assert_eq!(size(app, 0), before, "the preview is retired in the map it began in");
+            assert_eq!(size(app, 1), other_before, "the other map's layer of the same id is untouched");
+            assert_eq!(app.session.undo_depth(), undo, "nothing was committed");
+        }
+    }
+
+    /// A command run while the pointer is held (a layer renamed from the Assistant, say) doesn't
+    /// take the uncommitted size into its undo step (#4241).
+    #[test]
+    fn a_rename_while_a_ribbon_label_size_drag_is_held_keeps_it_out_of_undo() {
+        let (mut h, id, before, at) = held_size();
+        let size = |app: &RustGisApp| app.session.map().layer(id).unwrap().labels.default.size;
+        let preview = size(h.state());
+        let undo = h.state().session.undo_depth();
+        h.state_mut().run("layer.rename", json!({"layer": "Countries", "name": "Nations"})).unwrap();
+        assert!(h.state().label_size_drag.is_some(), "the drag goes on");
+        assert_eq!(size(h.state()), preview, "and still previews");
+        h.drop_at(at);
+        h.run();
+        assert_eq!(size(h.state()), preview);
+        assert_eq!(h.state().session.undo_depth(), undo + 2);
+        h.state_mut().run("edit.undo", json!(null)).unwrap();
+        assert_eq!(size(h.state()), before, "the drag undoes on its own");
+        assert!(h.state().session.map().layer_by_name("Nations").is_some());
+        h.state_mut().run("edit.undo", json!(null)).unwrap();
+        assert!(h.state().session.map().layer_by_name("Countries").is_some(), "the rename undoes");
+        assert_eq!(size(h.state()), before, "and its step never held the uncommitted size");
+    }
+
+    /// Autosave and crash recovery copies hold the committed size, while the map shows the preview
+    /// (#4241). `autosave` writes its copies with `committed_project_snapshot`.
+    #[test]
+    fn a_ribbon_label_size_drag_is_not_in_the_autosave_copy() {
+        let (h, id, before, _) = held_size();
+        let app = h.state();
+        let copy = crate::panes::committed_project_snapshot(app);
+        assert_eq!(copy.maps[copy.active_map].layer(id).unwrap().labels.default.size, before, "the copy has the committed size");
+        assert!(app.session.map().layer(id).unwrap().labels.default.size > before, "the map keeps the preview");
+        assert!(app.label_size_drag.is_some());
     }
 
     /// Exercises the app frame so removing the pane finalizer breaks gesture completion.

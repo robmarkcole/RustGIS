@@ -1379,7 +1379,7 @@ fn project_repair_reloads_an_anonymous_raster_anonymously() {
     layer.anonymous = true;
     let mut p = Project::default();
     p.maps[0].layers.push(layer);
-    let _ = p.normalize_after("while testing");
+    let _ = p.normalize_after("while testing", false);
     let urls = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(urls, [format!("rustgis-anonymous:{address}")], "the reload was not anonymous");
 }

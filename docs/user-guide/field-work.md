@@ -106,8 +106,13 @@ The form has a field for each of the layer's attributes, and follows the layer's
 - A field a constraint rule requires is marked with `*`. A feature with it empty is not added, and
   the sheet names the fields to fill in.
 - A field in a contingent value set offers only the values that fit the set's other fields.
-- A date field has a calendar button, with **Today** and, for a date and time, **Now**. Both are
-  in UTC.
+- A date field has a calendar button, with **Today** and, for a date and time, **Now**. On a date
+  field, **Today** sets the phone's date, in its own time zone, and the calendar rings that day.
+  On a date and time it keeps the time: a time without a zone stays as written, and a time with a
+  zone (`Z`, or an offset such as `+09:00`) is written in the phone's offset today, at the time it
+  shows there. On a phone at UTC−03:00 on 10 December, `2026-12-11T01:00:00Z` becomes
+  `2026-12-10T22:00:00-03:00`, the same moment.
+  **Now** fills in the moment in UTC, ending in `Z`.
 
 While you type in a field, the sheet stays above the soft keyboard. Tapping a text or number field
 opens the phone's own text box above the keyboard (Android's, or iOS's on an iPhone or iPad), so

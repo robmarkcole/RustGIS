@@ -19,10 +19,16 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/symbology_copy.rs"]
+mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/grads_url.rs"]
+mod grads_url;
 
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
@@ -121,10 +127,15 @@ mod browser_exports;
 
 #[path = "tests/held_layers.rs"]
 mod held_layers;
+
 #[path = "tests/map_system_places.rs"]
 mod map_system_places;
+#[path = "tests/mercator_terrain.rs"]
+mod mercator_terrain;
 #[path = "tests/project_crs.rs"]
 mod project_crs;
+#[path = "tests/shown.rs"]
+mod shown;
 
 #[path = "tests/task_reentry.rs"]
 mod task_reentry;
@@ -178,6 +189,9 @@ mod layout_chart_notices;
 #[path = "tests/info_chart.rs"]
 mod info_chart;
 
+#[path = "tests/chlorophyll_and_gemi_indices.rs"]
+mod chlorophyll_and_gemi_indices;
+
 #[path = "tests/layer_credit.rs"]
 mod layer_credit;
 #[path = "tests/layout_credits.rs"]
@@ -222,6 +236,7 @@ mod layout_update_unchanged;
 
 #[path = "tests/layout_frame_scale.rs"]
 mod layout_frame_scale;
+mod layout_frame_shape_layer;
 
 #[path = "tests/layout_publication_moves.rs"]
 mod layout_publication_moves;
@@ -258,6 +273,10 @@ mod layout_mosaic;
 /// Layout elements past the page's edge (#3389).
 #[path = "tests/layout_off_page.rs"]
 mod layout_off_page;
+
+/// An element's name is its own, and addresses it (#4352).
+#[path = "tests/layout_element_names.rs"]
+mod layout_element_names;
 
 /// Where the tests' plugins folder keeps what plugins remember: not the user's.
 fn plugin_settings_dir() -> std::path::PathBuf {
@@ -5538,6 +5557,159 @@ fn every_drawing_of_the_map_says_a_layer_drawn_without_its_cast_shadows() {
     drop(hold);
 }
 
+/// A GeoTIFF of `bands` bands, 20 × 15 pixels, written by RustGIS into `dir`, at `gt` in `crs`.
+fn info_tiff(
+    dir: &std::path::Path,
+    name: &str,
+    bands: usize,
+    gt: rustgis_data::raster::GeoTransform,
+    crs: rustgis_data::raster::Crs,
+) -> String {
+    use rustgis_data::raster::{ColorHint, Raster, geotiff};
+    let data = (0..bands).map(|b| (0..300).map(|i| ((i * 37 + b * 11) % 251) as f32).collect()).collect();
+    let hint = if bands == 3 { ColorHint::Rgb { alpha: false } } else { ColorHint::Gray };
+    let r = Raster::new(name, 20, 15, data, gt, crs, None, hint, "UInt8").unwrap();
+    let path = dir.join(format!("{name}.tif"));
+    std::fs::write(&path, geotiff::write(&r, 0).unwrap()).unwrap();
+    path.display().to_string()
+}
+
+/// #4229: `raster.info` says the bounds the stretch draws between and its settings, the extent
+/// and cell size in the raster's own system, and how its file is stored.
+#[test]
+fn raster_info_reports_the_stretch_the_extent_in_its_system_and_the_file() {
+    use crate::map::raster::Normalizer;
+    use rustgis_data::raster::{Crs, GeoTransform};
+    let dir = std::env::temp_dir().join(format!("rustgis-raster-info-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Project::default());
+    // UTM, with a cell size the file holds as noisy as GDAL writes one.
+    let gt = GeoTransform {
+        origin_x: 500_000.0,
+        origin_y: 4_100_000.0,
+        pixel_width: 0.200_000_000_000_001_07,
+        pixel_height: -0.199_999_999_999_995_74,
+    };
+    let utm = info_tiff(&dir, "utm", 3, gt, Crs::from_epsg(32633).unwrap());
+    s.run("layer.addData", &json!({"path": utm})).unwrap();
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "percentClip", "low": 2, "high": 3})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["stretch"], "Percent Clip", "the existing keys stay: {info}");
+    assert_eq!(info["stretchSettings"], json!({"type": "percentClip", "low": 2.0, "high": 3.0, "dra": false}), "{info}");
+    // The bounds are the ones the map draws between, band by band.
+    let rl = s.map().layer_by_name("utm").unwrap().raster.as_ref().unwrap();
+    let r = rl.data.as_ref().unwrap();
+    let bands = info["drawnBounds"]["bands"].as_array().unwrap();
+    assert_eq!(info["drawnBounds"]["from"], "layer", "{info}");
+    assert_eq!(bands.len(), 3, "{info}");
+    for (i, (b, channel)) in bands.iter().zip(["red", "green", "blue"]).enumerate() {
+        let n = Normalizer::drawn(&rl.style, r, i, &r.bands[i].stats);
+        assert_eq!((b["band"].as_u64(), b["channel"].as_str()), (Some(i as u64 + 1), Some(channel)), "{info}");
+        assert_eq!((b["min"].as_f64(), b["max"].as_f64()), (Some(n.lo), Some(n.hi)), "{info}");
+        assert!(n.lo < n.hi && n.lo >= r.bands[i].stats.min && n.hi <= r.bands[i].stats.max, "{info}");
+    }
+    // In metres, from the transform and the size, beside the longitude/latitude extent.
+    let e = &info["extentInCrs"];
+    assert_eq!(e["unit"], "metres", "{info}");
+    assert!((e["xmin"].as_f64().unwrap() - 500_000.0).abs() < 1e-9 && (e["xmax"].as_f64().unwrap() - 500_004.0).abs() < 1e-6, "{e}");
+    assert!((e["ymax"].as_f64().unwrap() - 4_100_000.0).abs() < 1e-9 && (e["ymin"].as_f64().unwrap() - 4_099_997.0).abs() < 1e-6, "{e}");
+    assert!(info["extent"]["west"].as_f64().is_some_and(|w| w < 20.0), "the degrees extent stays: {info}");
+    assert_eq!((info["cellSizeUnit"].as_str(), info["cellSizeText"].as_str()), (Some("metres"), Some("0.2 × 0.2 m")), "{info}");
+    assert_eq!(info["cellSize"][0], json!(0.200_000_000_000_001_07), "the stored value stays: {info}");
+    // Standard deviation, and Custom's bounds, as set.
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "standardDeviation", "n": 1.5})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["stretchSettings"], json!({"type": "standardDeviation", "n": 1.5, "dra": false}), "{info}");
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "custom", "min": 10, "max": 200})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["stretchSettings"], json!({"type": "custom", "min": 10.0, "max": 200.0, "dra": false}), "{info}");
+    let first = &info["drawnBounds"]["bands"][0];
+    assert_eq!((first["min"].as_f64(), first["max"].as_f64()), (Some(10.0), Some(200.0)), "{info}");
+    // DRA follows the view, known only as the map draws: said, without numbers. Fixed bounds stay.
+    s.run("raster.dra", &json!({"layer": "utm", "on": true})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["drawnBounds"]["from"], "layer", "custom bounds ignore the view: {info}");
+    assert_eq!(info["stretchSettings"]["dra"], true, "{info}");
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "percentClip", "low": 1, "high": 1})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["drawnBounds"]["from"], "view", "{info}");
+    assert!(info["drawnBounds"]["bands"].is_null() && info["drawnBounds"]["note"].is_string(), "{info}");
+    // A band through a ramp is one entry.
+    let grey = info_tiff(&dir, "grey", 1, gt, Crs::from_epsg(32633).unwrap());
+    s.run("layer.addData", &json!({"path": grey})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "grey"})).unwrap();
+    assert_eq!(info["drawnBounds"]["bands"].as_array().map(Vec::len), Some(1), "{info}");
+    assert_eq!(info["drawnBounds"]["bands"][0]["channel"], "gray", "{info}");
+    assert_eq!(info["stretchSettings"]["type"], "percentClip", "the default stretch is reported too: {info}");
+    // Classes draw no stretch.
+    s.run("raster.symbology", &json!({"layer": "grey", "type": "classify", "method": "equalInterval", "classes": 3})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "grey"})).unwrap();
+    assert_eq!(info["drawnBounds"], json!({"from": "layer", "bands": []}), "{info}");
+
+    // Degrees.
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.5, pixel_height: -0.5 };
+    let geo = info_tiff(&dir, "geo", 1, gt, Crs::LonLat);
+    s.run("layer.addData", &json!({"path": geo})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "geo"})).unwrap();
+    assert_eq!(info["extentInCrs"], json!({"xmin": 10.0, "ymin": 42.5, "xmax": 20.0, "ymax": 50.0, "unit": "degrees"}), "{info}");
+    assert_eq!((info["cellSizeUnit"].as_str(), info["cellSizeText"].as_str()), (Some("degrees"), Some("0.5 × 0.5°")), "{info}");
+
+    // A file RustGIS wrote: Deflate, no overviews, and no `.ovr` beside it.
+    assert_eq!(
+        info["file"],
+        json!({"format": "GeoTIFF", "compression": "Deflate", "overviews": {"internal": 0, "external": null}}),
+        "{info}"
+    );
+    // An external overview file is named, with its levels, and not read.
+    let ovr = format!("{geo}.ovr");
+    std::fs::write(&ovr, std::fs::read(&geo).unwrap()).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "geo"})).unwrap();
+    assert_eq!(info["file"]["overviews"]["external"], json!({"path": "geo.tif.ovr", "levels": 1, "read": false}), "{info}");
+    // Outside the user's own commands the file isn't read, and that is said; nothing of it is named.
+    let narrow = crate::policy::Narrow::Item { kind: "task", name: "item".into() };
+    let item = s.narrowed(narrow, |s| s.run("raster.info", &json!({"layer": "geo"}))).unwrap().unwrap();
+    assert!(item["file"]["compression"].is_null() && item["file"]["overviews"].is_null(), "{item}");
+    assert!(item["file"]["note"].as_str().is_some_and(|n| n.contains("app's own commands")), "{item}");
+    assert!(!item.to_string().contains("geo.tif"), "{item}");
+    // A cloud-optimised GeoTIFF has its overviews inside: one large enough to have some.
+    let big = {
+        use rustgis_data::raster::{ColorHint, Raster, geotiff};
+        let data = vec![(0..600 * 600).map(|i| (i % 251) as f32).collect()];
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.001, pixel_height: -0.001 };
+        let r = Raster::new("big", 600, 600, data, gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let path = dir.join("big.tif");
+        std::fs::write(&path, geotiff::write(&r, 0).unwrap()).unwrap();
+        path.display().to_string()
+    };
+    s.run("layer.addData", &json!({"path": big})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "big"})).unwrap();
+    assert_eq!(info["file"]["overviews"]["internal"], 0, "a plain GeoTIFF has none: {info}");
+    let cog = dir.join("cog.tif").display().to_string();
+    s.run("share.exportRaster", &json!({"layer": "big", "path": cog, "cog": true})).unwrap();
+    s.run("layer.addData", &json!({"path": cog})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "cog"})).unwrap();
+    assert_eq!(info["file"]["format"], "GeoTIFF", "{info}");
+    assert_eq!(info["file"]["overviews"]["internal"], 1, "600 pixels make one 300-pixel level: {info}");
+    assert!(info["file"]["overviews"].get("note").is_none(), "every image was looked at: {info}");
+    // Another format: its name alone.
+    let asc = dir.join("grid.asc");
+    std::fs::write(&asc, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n").unwrap();
+    s.run("layer.addData", &json!({"path": asc.display().to_string()})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "grid"})).unwrap();
+    assert_eq!(info["file"], json!({"format": "ASCII Grid", "compression": null, "overviews": null}), "{info}");
+    // A file's bytes (a browser upload) read the same.
+    s.run("layer.addDataBytes", &json!({"fileName": "up.tif", "data": utm_tiff_b64()})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "up"})).unwrap();
+    assert_eq!(info["file"]["compression"], "Deflate", "{info}");
+    // A computed layer has no file.
+    s.run("raster.process", &json!({"layer": "utm", "operation": "resample", "factor": 2, "name": "half"})).unwrap();
+    let computed = "half";
+    let info = s.run("raster.info", &json!({"layer": computed})).unwrap();
+    assert!(info["file"].is_null(), "{computed}: {info}");
+    assert!(info["extentInCrs"].is_object(), "{info}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn raster_layers_open_style_identify_and_round_trip() {
     let mut s = with_raster();
@@ -5557,7 +5729,7 @@ fn raster_layers_open_style_identify_and_round_trip() {
     ] {
         s.run("raster.symbology", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
     }
-    // Bounds typed by hand are for Graduated Colors: a raster's classes are worked out.
+    // Manual with no bounds and no Classify to keep them from is refused (#4074).
     assert!(s.run("raster.symbology", &json!({"type": "classify", "method": "manual"})).is_err());
     assert!(s.run("raster.symbology", &json!({"type": "colormap"})).is_err());
     assert!(s.run("raster.symbology", &json!({"band": 9})).is_err());
@@ -9016,6 +9188,8 @@ fn publication_layouts_fit_their_pages() {
     s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
     s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
     let (b, arrow) = (id_of(&s, "Scale Box"), id_of(&s, "North Arrow"));
+    // Numbered, as an arrow added again is (#4352): it is still a north arrow to stay off.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "name": "North Arrow 2"})).unwrap();
     let boxed = s.project.layouts[li].element(b).cloned().unwrap();
     // Beside it on the side it grows to: the left one when it keeps its right edge.
     let x = if boxed.x + boxed.w / 2.0 > frame_x_mid(&s, li, frame) { boxed.x - 5.5 } else { boxed.x + boxed.w + 0.5 };
@@ -9026,6 +9200,18 @@ fn publication_layouts_fit_their_pages() {
     let after = s.project.layouts[li].element(b).cloned().unwrap();
     assert_eq!((after.x, after.w), (boxed.x, boxed.w), "the box stays");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said");
+    // One of another kind is told by its name, as before.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
+    let own = s.run("layout.addElement", &json!({"layout": li, "kind": "rectangle"})).unwrap()["element"].clone();
+    s.run("layout.update", &json!({"layout": li, "element": own, "name": "North Arrow", "x": x, "y": boxed.y, "w": 5.0, "h": 5.0}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "Escala aproximada da folha {scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 30_000_000.0})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said by name");
+    s.run("layout.removeElement", &json!({"layout": li, "element": own})).unwrap();
     // A text longer than the widest box, its box widened by hand for it: the width is kept.
     s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
     let long = "Escala aproximada da folha impressa em papel de formato A4 {scale}";
@@ -14717,6 +14903,37 @@ fn a_session_programs_last_request_is_its_own_step_before_the_next_command() {
     assert_eq!(s.undo_label(), Some("Test eng-sess-late"));
     assert!(s.notices_since(0).iter().all(|n| !n.text.contains("Test eng-sess-late")), "a clean exit says nothing");
     rustgis_plugins::unload("eng-sess-late");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file to write that the session program's last request loads, as between commands, is refused
+/// when the command runs: the check looks at the project once those requests are answered (#3382).
+#[test]
+fn a_command_save_path_is_checked_after_a_session_programs_requests() {
+    let _turn = session_plugins_turn();
+    let mut s = world();
+    let dir = std::env::temp_dir().join(format!("rustgis-test-eng-session-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = rustgis_plugins::testing::child_run("tests::plugin_process_child");
+    let mut m: Value =
+        serde_json::from_str(&rustgis_plugins::testing::session_manifest("eng-sess-save", &["edit", "files"], &run)).unwrap();
+    // `h` answers hello, and takes a file to write.
+    for c in m["commands"].as_array_mut().unwrap().iter_mut().filter(|c| c["id"] == "h") {
+        c["form"] = json!([{"name": "out", "label": "Out", "kind": "file", "mode": "save"}]);
+    }
+    std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    rustgis_plugins::load(rustgis_plugins::Package::from_dir(&dir).unwrap(), "test").unwrap();
+    let path = dir.join("late.csv");
+    std::fs::write(&path, "x,y,name\n3,4,Late\n").unwrap();
+    s.run("plugin:eng-sess-save/y", &json!({"op": "layer.addData", "params": {"name": "Late", "path": path, "x": "x", "y": "y"}})).unwrap();
+    wait_for_exit("eng-sess-save");
+    // Not loaded yet: the next command answers the request first, then looks at its file.
+    assert!(s.map().layer_by_name("Late").is_none());
+    let e = s.run("plugin:eng-sess-save/h", &json!({"out": path})).unwrap_err();
+    assert!(e.contains("source of layer 'Late'"), "{e}");
+    // A file nothing reads is still written to.
+    assert_eq!(s.run("plugin:eng-sess-save/h", &json!({"out": dir.join("new.txt")})).unwrap(), json!({"hello": "world"}));
+    rustgis_plugins::unload("eng-sess-save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -29718,6 +29935,9 @@ fn a_new_renderer_from_a_style_or_subtypes_ends_no_fill() {
     assert!(l.no_fill.is_none() && l.hidden_fills.is_none());
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("turning No Fill off drops")), "{said:?}");
+    // A loss, coded (#4367).
+    let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedHiddenFill)).count();
+    assert_eq!(coded, 1, "{said:?}");
     assert!(s.run("layer.restoreFill", &Value::Null).is_err());
 
     let (mut s, id) = no_fill_layer(false);
@@ -35876,6 +36096,115 @@ fn export_raster_band_all_writes_every_band() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `"band": "all"` of a layer whose overview is still being read is decided on the raster the wait
+/// returns, not on its preview: a colour preview whose overview landed as three grey bands writes all
+/// three, a one-band preview whose overview has three writes all three, a grey preview whose overview is a
+/// colour raster writes its colour bands only, and a band number is held to the raster that landed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_band_all_follows_the_raster_the_overview_wait_returns() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-overview-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |bands: usize, color: ColorHint| {
+        let data: Vec<Vec<f32>> = (0..bands).map(|b| (0..16).map(|i| i as f32 + b as f32 * 100.0).collect()).collect();
+        Raster::new("p", 4, 4, data, gt, Crs::LonLat, None, color, "Float32").unwrap()
+    };
+    let rgb = ColorHint::Rgb { alpha: false };
+    // The preview, the raster the overview lands as, and the bands the file holds.
+    for (case, preview, landed, written) in [
+        ("colour_preview_grey_bands", make(3, rgb.clone()), make(3, ColorHint::Gray), 3),
+        ("one_band_preview_three_bands", make(1, ColorHint::Gray), make(3, ColorHint::Gray), 3),
+        // The fourth and fifth bands of a colour raster without alpha are not written.
+        ("grey_preview_colour_raster", make(5, ColorHint::Gray), make(5, rgb.clone()), 3),
+    ] {
+        let mut finish = None;
+        let layer = rustgis_map::RasterLayer::opening_tiled(format!("/nowhere/{case}.tif"), preview, false, |done| finish = Some(done));
+        let mut s = Session::new(Project::default());
+        s.map_mut().add_raster("Scene".to_string(), layer);
+        // The overview lands as a different raster than the preview promised.
+        finish.unwrap()(Ok((landed, false)));
+        let out = dir.join(format!("{case}.tif"));
+        s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": "all"})).unwrap();
+        assert_eq!(read_path(&out).unwrap().band_count(), written, "{case}");
+    }
+    // Band 3 is on the three-band preview, not on the one-band raster that landed: refused, not written.
+    let mut finish = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/band_number.tif".into(), make(3, ColorHint::Gray), false, |done| {
+        finish = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    finish.unwrap()(Ok((make(1, ColorHint::Gray), false)));
+    let out = dir.join("band_number.tif");
+    let why = s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": 3})).unwrap_err();
+    assert!(why.contains("bands 1–1"), "{why}");
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The early `band` check on a layer whose overview is still being read checks parameter shape
+/// only, not the preview's band count or colour interpretation: requests the landed raster satisfies
+/// pass into the wait, while malformed `band` values are refused before waiting.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_band_early_check_does_not_decide_on_preview() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-early-shape-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |bands: usize, color: ColorHint| {
+        let data: Vec<Vec<f32>> = (0..bands).map(|b| (0..16).map(|i| i as f32 + b as f32 * 100.0).collect()).collect();
+        Raster::new("p", 4, 4, data, gt, Crs::LonLat, None, color, "Float32").unwrap()
+    };
+    // Band 3 on a 1-band grey preview whose overview lands as 3 grey bands: written with band 3's values.
+    let mut finish = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/one_to_three.tif".into(), make(1, ColorHint::Gray), false, |done| {
+        finish = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    finish.unwrap()(Ok((make(3, ColorHint::Gray), false)));
+    let out = dir.join("band3.tif");
+    s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": 3})).unwrap();
+    let got = read_path(&out).unwrap();
+    let band3: Vec<f32> = (0..16).map(|i| i as f32 + 200.0).collect();
+    assert_eq!((got.band_count(), got.bands[0].data.as_slice()), (1, band3.as_slice()));
+    // "all" with cog on a 3-band grey preview whose overview lands as 1 band: written as one band.
+    let mut finish = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/three_to_one.tif".into(), make(3, ColorHint::Gray), false, |done| {
+        finish = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    finish.unwrap()(Ok((make(1, ColorHint::Gray), false)));
+    let out = dir.join("all_cog.tif");
+    s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": "all", "cog": true})).unwrap();
+    assert_eq!(read_path(&out).unwrap().band_count(), 1);
+    // Malformed band values are refused before waiting while the overview is still reading.
+    let mut _pending = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/malformed.tif".into(), make(3, ColorHint::Gray), false, |done| {
+        _pending = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    let out = dir.join("malformed.tif");
+    for (bad, want) in [
+        (json!(4.5), "band 4.5: a band is a whole number from 1"),
+        (json!("x"), r#"band "x": a band is a whole number from 1"#),
+        (json!(-1), "band -1: a band is a whole number from 1"),
+        (json!(true), "band true: a band is a whole number from 1"),
+    ] {
+        let why = s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": bad})).unwrap_err();
+        assert_eq!(why, want, "{bad}");
+        assert!(!out.exists(), "{bad}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// An export of every band says when the file marks no-data as NaN where the layer's is a number
 /// (a UInt16 grey-alpha raster whose opaque alpha scaled to 1 would equal its no-data 1), and says
 /// nothing of it where the no-data is kept; a file of every band past the memory the plan allows
@@ -35970,6 +36299,333 @@ fn export_raster_band_all_downloads_every_band_within_the_room() {
     assert!(e.contains("Reflectance.tif: stopped once the file passed the"), "{e}");
 }
 
+/// `share.exportRaster` with `dataType` and `noData` (#4256): exports a Float32 raster as UInt8,
+/// Int16, UInt16, Int32, Float32 and Float64 (both plain GeoTIFF and COG), counts rounded and
+/// clipped cells with `LossCode::ChangedRounded`, fits or keeps NoData with
+/// `LossCode::ChangedRepaired`, stays clean on exact values, and keeps default output
+/// byte-identical when `dataType` and `noData` are omitted.
+#[test]
+fn export_raster_data_type_rounds_clips_and_fits_nodata() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite, geotiff, read_path};
+
+    let dir = std::env::temp_dir().join(format!("rustgis-export-dtype-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, r: Raster| {
+        let name = r.name.clone();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(s, &name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    };
+
+    // 1. Float32 slope-like raster with fractional values, flat 0, out-of-range values, and Float32 NoData -3.4e38.
+    let nd = f64::from(-3.4e38_f32);
+    let slope_vals = vec![-3.4e38_f32, 0.0, 0.4, 1.5, 29.25, -5.0, 300.6, 100.0];
+    let slope = Raster::new("Slope", 4, 2, vec![slope_vals], gt, Crs::LonLat, Some(nd), ColorHint::Gray, "Float32").unwrap();
+    add(&mut s, slope.clone());
+
+    for cog in [false, true] {
+        let suffix = if cog { "cog" } else { "plain" };
+
+        // UInt8: the flat cell uses 0 and 300.6 clips to 255, so NoData takes 254.
+        let p = at(&format!("slope_u8_{suffix}.tif"));
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "UInt8", "cog": cog})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRounded)
+                && n.text.contains("as UInt8: 3 of 7 cells rounded (by up to 0.5), 2 clipped")),
+            "{suffix}: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRepaired) && n.text.contains("NoData -3.4e38 → 254")),
+            "{suffix}: {notices:?}"
+        );
+        let back = read_path(&dir.join(format!("slope_u8_{suffix}.tif"))).unwrap();
+        assert_eq!((back.data_type.as_str(), back.nodata), ("UInt8", Some(254.0)), "{suffix}");
+        assert_eq!(back.value(0, 0, 0), None);
+        assert_eq!(back.value(0, 1, 0), Some(0.0));
+        assert_eq!(back.value(0, 2, 0), Some(0.0));
+        assert_eq!(back.value(0, 3, 0), Some(2.0));
+        assert_eq!(back.value(0, 0, 1), Some(29.0));
+        assert_eq!(back.value(0, 1, 1), Some(0.0));
+        assert_eq!(back.value(0, 2, 1), Some(255.0));
+        assert_eq!(back.value(0, 3, 1), Some(100.0));
+
+        // Export as Int16: all values fit range [-32768, 32767], 4 rounded (0.4, 1.5, 29.25, 300.6), 0 clipped; NoData → -32768.
+        let p = at(&format!("slope_i16_{suffix}.tif"));
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "Int16", "cog": cog})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRounded)
+                && n.text.contains("as Int16: 4 of 7 cells rounded (by up to 0.5), 0 clipped")),
+            "{suffix}: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRepaired) && n.text.contains("NoData -3.4e38 → -32768")),
+            "{suffix}: {notices:?}"
+        );
+        let back = read_path(&dir.join(format!("slope_i16_{suffix}.tif"))).unwrap();
+        assert_eq!((back.data_type.as_str(), back.nodata), ("Int16", Some(-32_768.0)), "{suffix}");
+        assert_eq!((back.value(0, 0, 0), back.value(0, 1, 1), back.value(0, 2, 1)), (None, Some(-5.0), Some(301.0)));
+
+        // Export as UInt16: -5.0 clipped to 0, 0 used, so NoData → 65535.
+        let p = at(&format!("slope_u16_{suffix}.tif"));
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "UInt16", "cog": cog})).unwrap();
+        let back = read_path(&dir.join(format!("slope_u16_{suffix}.tif"))).unwrap();
+        assert_eq!(
+            (back.data_type.as_str(), back.nodata, back.value(0, 1, 1), back.value(0, 2, 1)),
+            ("UInt16", Some(65_535.0), Some(0.0), Some(301.0))
+        );
+
+        // Export as Int32: NoData → -2147483648.
+        let p = at(&format!("slope_i32_{suffix}.tif"));
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "Int32", "cog": cog})).unwrap();
+        let back = read_path(&dir.join(format!("slope_i32_{suffix}.tif"))).unwrap();
+        assert_eq!((back.data_type.as_str(), back.nodata, back.value(0, 1, 1)), ("Int32", Some(-2_147_483_648.0), Some(-5.0)));
+
+        // Float64 widens every value exactly and keeps NoData: no loss code.
+        let p = at(&format!("slope_f64_{suffix}.tif"));
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "Float64", "cog": cog})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss().is_none()), "{suffix}: {notices:?}");
+        assert!(notices.iter().any(|n| n.text.ends_with("as Float64")), "{suffix}: {notices:?}");
+        let back = read_path(&dir.join(format!("slope_f64_{suffix}.tif"))).unwrap();
+        assert_eq!((back.data_type.as_str(), back.value(0, 0, 0), back.value(0, 0, 1)), ("Float64", None, Some(29.25)));
+
+        // Explicit noData given by hand: no collision, so no DroppedValue loss; the replacement is said.
+        let p = at(&format!("slope_u8_hand_{suffix}.tif"));
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "UInt8", "noData": 200, "cog": cog})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().all(|n| n.loss() != Some(LossCode::DroppedValue) && n.loss() != Some(LossCode::ChangedRepaired)),
+            "{notices:?}"
+        );
+        assert!(notices.iter().any(|n| n.text.contains("NoData -3.4e38 → 200, as asked")), "{suffix}: {notices:?}");
+        let back = read_path(&dir.join(format!("slope_u8_hand_{suffix}.tif"))).unwrap();
+        assert_eq!((back.data_type.as_str(), back.nodata, back.value(0, 0, 0)), ("UInt8", Some(200.0), None));
+
+        // Explicit noData colliding with a valid cell (100): reported with LossCode::DroppedValue.
+        let p = at(&format!("slope_u8_hit_{suffix}.tif"));
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Slope", "path": p, "dataType": "UInt8", "noData": 100, "cog": cog})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("1 valid cell(s) equal NoData 100")),
+            "{suffix}: {notices:?}"
+        );
+    }
+
+    // 2. Clean export: whole numbers in range and fitting NoData → NO loss codes, nothing lossy said.
+    let dem = Raster::new(
+        "DemI16",
+        4,
+        2,
+        vec![vec![-32_768.0, 247.0, 300.0, 621.0, 400.0, 500.0, 550.0, 600.0]],
+        gt,
+        Crs::LonLat,
+        Some(-32_768.0),
+        ColorHint::Gray,
+        "Int16",
+    )
+    .unwrap();
+    add(&mut s, dem.clone());
+    for cog in [false, true] {
+        let p = at(&format!("dem_clean_{cog}.tif"));
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "DemI16", "path": p, "dataType": "Int16", "cog": cog})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss().is_none()), "clean {cog}: {notices:?}");
+        assert!(
+            notices.iter().all(|n| !n.text.contains("rounded") && !n.text.contains("clipped") && !n.text.contains("NoData")),
+            "{notices:?}"
+        );
+        let back = read_path(&dir.join(format!("dem_clean_{cog}.tif"))).unwrap();
+        assert_eq!(
+            (back.data_type.as_str(), back.nodata, back.value(0, 0, 0), back.value(0, 1, 0)),
+            ("Int16", Some(-32_768.0), None, Some(247.0))
+        );
+    }
+
+    // 3. Whole numbers 1 to 3 with Float32 NoData -3.4e38 as UInt8: nothing rounded or clipped, NoData -3.4e38 → 0.
+    let classes =
+        Raster::new("Regrouped", 4, 1, vec![vec![-3.4e38_f32, 1.0, 2.0, 3.0]], gt, Crs::LonLat, Some(nd), ColorHint::Gray, "Float32")
+            .unwrap();
+    add(&mut s, classes);
+    let p = at("regrouped_u8.tif");
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Regrouped", "path": p, "dataType": "UInt8"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(
+        notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRepaired) && n.text.contains("as UInt8: NoData -3.4e38 → 0")),
+        "{notices:?}"
+    );
+    assert!(notices.iter().all(|n| n.loss() != Some(LossCode::ChangedRounded)), "{notices:?}");
+    let back = read_path(&dir.join("regrouped_u8.tif")).unwrap();
+    assert_eq!((back.data_type.as_str(), back.nodata, back.value(0, 0, 0), back.value(0, 1, 0)), ("UInt8", Some(0.0), None, Some(1.0)));
+
+    // 4. Without dataType or noData, output stays byte-identical to the default writers.
+    let p_plain = at("default_plain.tif");
+    s.run("share.exportRaster", &json!({"layer": "DemI16", "path": p_plain})).unwrap();
+    assert_eq!(std::fs::read(&p_plain).unwrap(), geotiff::write(&dem, 0).unwrap());
+    let p_cog = at("default_cog.tif");
+    s.run("share.exportRaster", &json!({"layer": "DemI16", "path": p_cog, "cog": true})).unwrap();
+    assert_eq!(std::fs::read(&p_cog).unwrap(), cogwrite::write(&dem, 0).unwrap());
+
+    // 5. noData without dataType keeps the type the plain export picks: a UInt8 layer with an empty
+    // cell and no NoData of its own is written as Float32 there, so noData 256 fits.
+    let holed = Raster::new("Holed", 2, 1, vec![vec![5.0, f32::NAN]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+    add(&mut s, holed);
+    let p = at("holed_nodata.tif");
+    s.run("share.exportRaster", &json!({"layer": "Holed", "path": p, "noData": 256})).unwrap();
+    let back = read_path(&dir.join("holed_nodata.tif")).unwrap();
+    assert_eq!((back.data_type.as_str(), back.nodata, back.value(0, 0, 0), back.value(0, 1, 0)), ("Float32", Some(256.0), Some(5.0), None));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `share.exportRaster` with `dataType` on multiband (`"band": "all"`), colour rasters,
+/// Int32 read-rounding note, browser downloads, and invalid `dataType` / `noData` refusals (#4256).
+#[test]
+fn export_raster_data_type_multiband_colour_int32_note_and_refusals() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff, read_path};
+
+    let dir = std::env::temp_dir().join(format!("rustgis-export-dtype-more-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, r: Raster| {
+        let name = r.name.clone();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(s, &name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    };
+
+    // 1. Multiband "band": "all" with dataType: Int16.
+    let bands = vec![vec![10.4, 20.0, -9999.0, 30.0], vec![100.0, 200.6, -9999.0, 300.0]];
+    let multi = Raster::new("Multi", 2, 2, bands, gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    add(&mut s, multi);
+    let p = at("multi_i16.tif");
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Multi", "path": p, "band": "all", "dataType": "Int16"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(
+        notices.iter().any(|n| n.loss() == Some(LossCode::ChangedRounded)
+            && n.text.contains("as Int16: 2 of 6 cells rounded")
+            && n.text.contains("; all 2 bands written")),
+        "{notices:?}"
+    );
+    let back = read_path(&dir.join("multi_i16.tif")).unwrap();
+    assert_eq!((back.data_type.as_str(), back.band_count(), back.nodata), ("Int16", 2, Some(-9999.0)));
+    assert_eq!((back.value(0, 0, 0), back.value(1, 1, 0), back.value(0, 0, 1)), (Some(10.0), Some(201.0), None));
+
+    // 2. Colour raster (RGB without alpha): keeps colour path and applies dataType (UInt16, plain & COG).
+    let rgb = Raster::new(
+        "Rgb",
+        2,
+        2,
+        vec![vec![100.0, 200.0, 300.0, 400.0], vec![50.0, 60.0, 70.0, 80.0], vec![10.0, 20.0, 30.0, 40.0]],
+        gt,
+        Crs::LonLat,
+        None,
+        ColorHint::Rgb { alpha: false },
+        "Float32",
+    )
+    .unwrap();
+    add(&mut s, rgb);
+    for cog in [false, true] {
+        let p = at(&format!("rgb_u16_{cog}.tif"));
+        s.run("share.exportRaster", &json!({"layer": "Rgb", "path": p, "dataType": "UInt16", "cog": cog})).unwrap();
+        let back = read_path(&dir.join(format!("rgb_u16_{cog}.tif"))).unwrap();
+        assert_eq!((back.data_type.as_str(), back.band_count(), &back.color), ("UInt16", 3, &ColorHint::Rgb { alpha: false }));
+        assert_eq!(back.value(0, 1, 1), Some(400.0));
+    }
+
+    // 3. Colour raster with alpha: refuses signed integer types, and explicit noData (plain and COG).
+    let rgba = Raster::new(
+        "Rgba",
+        2,
+        1,
+        vec![vec![10.0, 20.0], vec![30.0, 40.0], vec![50.0, 60.0], vec![255.0, 255.0]],
+        gt,
+        Crs::LonLat,
+        None,
+        ColorHint::Rgb { alpha: true },
+        "UInt8",
+    )
+    .unwrap();
+    add(&mut s, rgba);
+    let e = s.run("share.exportRaster", &json!({"layer": "Rgba", "path": at("rgba_bad.tif"), "dataType": "Int16"})).unwrap_err();
+    assert!(e.contains("alpha channel"), "{e}");
+    let e = s
+        .run("share.exportRaster", &json!({"layer": "Rgba", "path": at("rgba_nd.tif"), "dataType": "UInt8", "noData": 0, "cog": true}))
+        .unwrap_err();
+    assert!(e.contains("alpha"), "{e}");
+    let e =
+        s.run("share.exportRaster", &json!({"layer": "Rgba", "path": at("rgba_nd.tif"), "dataType": "UInt8", "noData": 0})).unwrap_err();
+    assert!(e.contains("alpha for empty pixels"), "{e}");
+
+    // 4. Palette raster: refuses non-UInt8 on COG so the colour table isn't silently dropped.
+    let pal = Raster::new("Pal", 2, 1, vec![vec![1.0, 2.0]], gt, Crs::LonLat, None, ColorHint::Palette(vec![[0, 0, 0, 255]; 256]), "UInt8")
+        .unwrap();
+    add(&mut s, pal);
+    let e = s.run("share.exportRaster", &json!({"layer": "Pal", "path": at("pal_bad.tif"), "dataType": "Int16", "cog": true})).unwrap_err();
+    assert!(e.contains("colour table only as UInt8"), "{e}");
+    // The plain writer has no colour table: refused rather than dropping the colours unsaid.
+    let e = s.run("share.exportRaster", &json!({"layer": "Pal", "path": at("pal_plain.tif"), "dataType": "UInt8"})).unwrap_err();
+    assert!(e.contains("add cog"), "{e}");
+
+    // 5. Int32 raster with values beyond ±16,777,216 rounded on read: the export keeps the note that they were rounded when read.
+    let mut i32_r = Raster::new("BigIds", 2, 1, vec![vec![16_777_216.0, 42.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Int32").unwrap();
+    i32_r.rounded = vec![1];
+    add(&mut s, i32_r);
+    let p = at("bigids_out.tif");
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "BigIds", "path": p, "dataType": "Int32"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.text.contains("as Int32") && n.text.contains("1 value in it was rounded to 32-bit floats when BigIds was read")),
+        "{notices:?}"
+    );
+
+    // 6. Unknown dataType and out-of-range / fractional noData are refused with no file written.
+    for (bad, expect) in [
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "UInt32"}), "UInt8, Int16, UInt16, Int32, Float32 or Float64"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": 8}), "UInt8, Int16, UInt16, Int32, Float32 or Float64"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "UInt8", "noData": -1}), "does not fit UInt8"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "UInt8", "noData": 256}), "does not fit UInt8"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "UInt8", "noData": 1.5}), "does not fit UInt8"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "Int16", "noData": 40_000}), "does not fit Int16"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "Float32", "noData": 1e300}), "does not fit Float32"),
+        (json!({"layer": "Multi", "path": at("bad.tif"), "dataType": "UInt8", "noData": "nope"}), "must be a finite number"),
+    ] {
+        let e = s.run("share.exportRaster", &bad).unwrap_err();
+        assert!(e.contains(expect), "{bad}: {e}");
+    }
+    assert!(!dir.join("bad.tif").exists());
+
+    // 7. Browser download (`geotiff_bytes`) respects dataType and emits the loss notice.
+    let mark = s.notice_mark();
+    let (_, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": "Multi", "band": "all", "dataType": "Int16"})).unwrap();
+    let dl = geotiff::read(std::io::Cursor::new(bytes), "dl").unwrap();
+    assert_eq!((dl.data_type.as_str(), dl.band_count()), ("Int16", 2));
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ChangedRounded)), "{:?}", s.notices_since(mark));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Exporting to a GeoPackage says which field names it changed to be unique ignoring case, as
 /// SQLite's columns are, and as the file has them: from a layer read whole or in place, and from
 /// a table; names that differ otherwise give no such notice.
@@ -36053,15 +36709,15 @@ fn shapefile_exports_say_which_field_names_they_changed() {
                 changed(&s, mark),
                 [format!(
                     "{out}: 2 field names were changed to fit a Shapefile (10 bytes at most, unique ignoring case): \
-                     'Population_2021' → 'Population', 'population_2020' → 'populati_1'"
+                     'population_2020' → 'population', 'Population_2021' → 'Populati_1'"
                 )],
                 "stream {stream}, .{ext}"
             );
             // The names the notice gives are the file's.
             let back = s.run("layer.addData", &json!({"path": out})).unwrap()["layer"].as_u64().unwrap() as u32;
             let names: Vec<&str> = s.map().layer(back).unwrap().dataset.fields.iter().map(|f| f.name.as_str()).collect();
-            // The reader orders the fields by name, capitals first.
-            assert_eq!(names, ["Population", "id", "populati_1"], "stream {stream}, .{ext}");
+            // In the source file's order (#4196).
+            assert_eq!(names, ["population", "Populati_1", "id"], "stream {stream}, .{ext}");
         }
         // Other formats keep the names and say nothing of them.
         let mark = s.notice_mark();
@@ -41204,6 +41860,8 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         line_spacing: rustgis_map::layout::LINE_SPACING,
         case: Default::default(),
         halo: Default::default(),
+        outline: None,
+        fill: Default::default(),
     };
     let card = || ElementKind::Rectangle {
         fill: rustgis_map::Rgba::new(0, 0, 0, 0),
@@ -44886,4 +45544,495 @@ fn queued_database_reads_keep_their_own_passwords() {
     assert!(!rustgis_data::source::duckdb::has_explicit_password(&stored));
     let _ = first.run(&Control::new());
     assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
+}
+
+/// A window opens a project's database layers off the frame: the open returns with them waiting,
+/// a database that refuses the login is asked once for all its layers, and once they land they
+/// say what a project opened in place says.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_window_opens_database_layers_off_the_frame() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().take(16).flatten() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut length = [0; 4];
+            if stream.read_exact(&mut length).is_err() {
+                continue;
+            }
+            let n = u32::from_be_bytes(length);
+            if !(4..=65536).contains(&n) {
+                continue;
+            }
+            let mut startup = vec![0; (n - 4) as usize];
+            // Asks for a password, which a project opening has none of.
+            let _ = stream.read_exact(&mut startup).is_ok() && stream.write_all(b"R\0\0\0\x08\0\0\0\x03").is_ok();
+        }
+    });
+    let dsn = format!("postgres:host=127.0.0.1 port={port} dbname=window_login user=me sslmode=disable");
+    let down = "postgres:host=127.0.0.1 port=1 dbname=window_down user=me sslmode=disable";
+    let mut s = world();
+    for (layer, database) in s.map_mut().layers.iter_mut().zip([dsn.as_str(), dsn.as_str(), down]) {
+        layer.source = Some(serde_json::from_value(json!({"postgis":{"database":database,"table":"roads","family":"Lines"}})).unwrap());
+    }
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":dsn})).unwrap();
+    t.run("project.openText", &json!({"text":text})).unwrap();
+    for layer in t.map().layers.iter().take(3) {
+        let source = layer.source.as_ref().unwrap();
+        assert!(source.error.is_none() && !source.is_open(), "{}: {:?}", layer.name, source.error);
+    }
+    land_databases(&mut t);
+    for layer in t.map().layers.iter().take(2) {
+        let source = layer.source.as_ref().unwrap();
+        assert!(source.error.as_deref().unwrap().contains("password missing"), "{:?}", source.error);
+        assert!(source.login);
+    }
+    // One login asked of the server for its two layers.
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let third = t.map().layers[2].source.as_ref().unwrap();
+    assert!(third.error.is_some() && !third.login);
+    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")));
+    // The database no saved connection reads says what it couldn't open.
+    assert!(t.notices.iter().any(|n| n.text.contains("1 layer(s) reading a database couldn't be opened")), "{:?}", t.notices);
+    assert_eq!(t.run("connection.list", &Value::Null).unwrap()["connections"][0]["waiting"], 2);
+}
+
+/// A stand-in PostgreSQL server that asks for a password and refuses every one, holding its
+/// first `held` connections until `release` is set; `passwords` are those it was sent, and
+/// `accepted` how many connections it took.
+#[cfg(not(target_arch = "wasm32"))]
+struct HeldPostgres {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    passwords: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeldPostgres {
+    fn start(held: usize) -> Self {
+        Self::starting(held, false)
+    }
+
+    /// As [`HeldPostgres::start`]; with `first_drops`, the first connection is closed without
+    /// an answer (an error that isn't the login's).
+    fn starting(held: usize, first_drops: bool) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let passwords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (released, sent, took) = (release.clone(), passwords.clone(), accepted.clone());
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().take(16).enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                took.fetch_add(1, Ordering::SeqCst);
+                let (released, sent) = (released.clone(), sent.clone());
+                std::thread::spawn(move || {
+                    while i < held && !released.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: held until the test lets it go
+                    }
+                    if first_drops && i == 0 {
+                        return;
+                    }
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    let mut length = [0; 4];
+                    if stream.read_exact(&mut length).is_err() {
+                        return;
+                    }
+                    let n = u32::from_be_bytes(length);
+                    if !(4..=65536).contains(&n) {
+                        return;
+                    }
+                    let mut startup = vec![0; (n - 4) as usize];
+                    if stream.read_exact(&mut startup).is_err() || stream.write_all(b"R\0\0\0\x08\0\0\0\x03").is_err() {
+                        return;
+                    }
+                    // A password sent, refused as wrong.
+                    let mut head = [0; 5];
+                    if stream.read_exact(&mut head).is_err() || head[0] != b'p' {
+                        return;
+                    }
+                    let n = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+                    let mut password = vec![0; (n.clamp(4, 4096) - 4) as usize];
+                    if stream.read_exact(&mut password).is_err() {
+                        return;
+                    }
+                    sent.lock().unwrap().push(String::from_utf8_lossy(&password).trim_end_matches('\0').to_string());
+                    let fields = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0";
+                    let mut refusal = vec![b'E'];
+                    refusal.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                    refusal.extend_from_slice(fields);
+                    let _ = stream.write_all(&refusal);
+                });
+            }
+        });
+        Self { port, accepted, release, passwords }
+    }
+
+    fn dsn(&self) -> String {
+        format!("postgres:host=127.0.0.1 port={} dbname=held user=me sslmode=disable", self.port)
+    }
+
+    /// Waits for the server to take `n` connections: an open's password is chosen before it connects.
+    fn wait_accepted(&self, n: usize) {
+        let start = std::time::Instant::now();
+        while self.accepted.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the server was never connected to");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the opens connect on their own thread; nothing signals it
+        }
+    }
+
+    fn let_go(&self) {
+        self.release.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A project of `layers` of `dsn`'s table, in a map after `before` others with none.
+#[cfg(not(target_arch = "wasm32"))]
+fn database_project(dsn: &str, layers: usize, before: usize) -> String {
+    let mut s = world();
+    for layer in s.map_mut().layers.iter_mut().take(layers) {
+        layer.source = Some(serde_json::from_value(json!({"postgis":{"database":dsn,"table":"roads","family":"Lines"}})).unwrap());
+    }
+    for i in 0..before {
+        s.project.maps.insert(i, rustgis_map::Map::new(format!("Before {i}")));
+    }
+    serde_json::to_string(&s.project).unwrap()
+}
+
+/// Lets the window's database opens land, taking them as each frame does.
+#[cfg(not(target_arch = "wasm32"))]
+fn land_databases(t: &mut Session) {
+    let start = std::time::Instant::now();
+    while !t.opening_databases.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "the layers never landed");
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the opens run on their own thread; nothing signals their landing
+        t.notice_landed_databases();
+    }
+}
+
+/// Layers still opening are told by their open, not where they were: a map removed before
+/// theirs while they open leaves them said as they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_layers_opening_are_said_after_their_map_moved() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 1)})).unwrap();
+    t.run("map.remove", &json!({"name":"Before 0"})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login)));
+    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")), "{:?}", t.notices);
+}
+
+/// A connection's layers reopened in place pass over those still opening off the frame: they
+/// aren't said to have opened before they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reopen_passes_over_database_layers_still_opening() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    server.wait_accepted(1);
+    // Another layer of the database, not opening: what reopens the connection's layers.
+    let mut other = t.map().layers[0].clone();
+    other.id = t.map().layers.iter().map(|l| l.id).max().unwrap() + 1;
+    let mut source: rustgis_map::source::SourceLayer =
+        serde_json::from_value(json!({"postgis":{"database":server.dsn(),"table":"other","family":"Lines"}})).unwrap();
+    source.error = Some("not read yet".into());
+    other.source = Some(source);
+    let key = {
+        let (_, db) = crate::connections::layer_database(other.source.as_ref().unwrap()).unwrap();
+        crate::connections::database_key(&crate::sources::redact(db)).unwrap()
+    };
+    t.map_mut().layers.push(other);
+    t.notices.clear();
+    crate::cmd::connections::resolve_keys(&mut t, &[key]);
+    assert!(!t.notices.iter().any(|n| n.text.contains("opened again")), "{:?}", t.notices);
+    assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.is_pending())));
+    server.let_go();
+    land_databases(&mut t);
+}
+
+/// A login given while the layers opened isn't rejected by the refusal of the one they opened
+/// with, nor tried on the frame as they land: they wait for a Log In, said once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refusal_landing_keeps_the_login_given_since() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    server.wait_accepted(1);
+    t.run("connection.login", &json!({"id":"Production GIS","password":"second"})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    // Nothing connects on the frame: the layers wait for a Log In, which the newer login opens.
+    assert_eq!(*server.passwords.lock().unwrap(), ["first"]);
+    assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login && !src.is_open())));
+    assert!(
+        t.notices
+            .iter()
+            .any(|n| n.text.starts_with("2 layer(s) reading the database of the connection 'Production GIS' were refused the login")),
+        "{:?}",
+        t.notices
+    );
+    let id = t.run("connection.list", &Value::Null).unwrap()["connections"][0]["id"].as_str().unwrap().to_string();
+    assert!(t.database_logins.session_password(&id).is_some_and(|pw| pw.expose() == "second"));
+}
+
+/// A project replaced within a command that fails comes back with its layers still opening,
+/// said as they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_layers_opening_come_back_with_their_project() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    // The held server takes the open, so it is in its connect, past the check a replacement
+    // cancels at, when the project is replaced: an open the replacement cancelled is said as
+    // stopped (`a_database_open_stopped_by_a_rolled_back_replacement_waits_for_a_login`), not here.
+    server.wait_accepted(1);
+    let other = serde_json::to_string(&Project::default()).unwrap();
+    let failed = t.guarded("Replace then fail", true, |s| {
+        s.run("project.openText", &json!({"text":other}))?;
+        Err("failed after".into())
+    });
+    assert!(failed.is_err());
+    assert!(!t.opening_databases.is_empty());
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")), "{:?}", t.notices);
+}
+
+/// A project of a server's tables opened in a window opens them off the frame, together, as
+/// the same project opened in place does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a PostGIS server: set RUSTGIS_TEST_POSTGIS"]
+fn postgis_live_project_reopens_off_the_frame() {
+    let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+    // A project keeps no password: each session logs in to its saved connection for this session.
+    // Split as a connection's address is, keeping any option after the password.
+    use rustgis_data::source::duckdb::Database;
+    // A URI or a labelled address as it is; a keyword DSN given its label.
+    let lower = dsn.to_ascii_lowercase();
+    let labelled = ["postgres://", "postgresql://", "postgres:"].iter().any(|p| lower.starts_with(p));
+    let given = if labelled { dsn.clone() } else { format!("postgres:{dsn}") };
+    let (database @ Database::Postgres(_), password) = Database::parse_secret(&given) else {
+        panic!("RUSTGIS_TEST_POSTGIS is not a PostgreSQL address");
+    };
+    // Labelled as a connection's address is, without its password.
+    let address = database.label();
+    let address = address.as_str();
+    let mut s = world();
+    for (layer, table) in s.map_mut().layers.iter_mut().zip(["cities", "wells", "mixed"]) {
+        layer.source = Some(serde_json::from_value(json!({"postgis":{"database":address,"table":table,"family":"Points"}})).unwrap());
+    }
+    let text = serde_json::to_string(&s.project).unwrap();
+    let logged_in = |in_place_wait: bool| {
+        let mut s = Session::new(Project::default());
+        s.in_place_wait = in_place_wait;
+        s.run("connection.new", &json!({"kind": "postgres", "name": "Live", "address": address})).unwrap();
+        // A server that asks for no password is opened without a login.
+        if let Some(password) = &password {
+            s.run("connection.login", &json!({"id": "Live", "password": password})).unwrap();
+        }
+        s
+    };
+    let opened = |s: &Session| {
+        s.map()
+            .layers
+            .iter()
+            .take(3)
+            .map(|l| (l.name.clone(), l.source.as_ref().map(|s| (s.is_open(), s.error.clone()))))
+            .collect::<Vec<_>>()
+    };
+    let mut here = logged_in(true);
+    here.run("project.openText", &json!({"text": text})).unwrap();
+    assert!(opened(&here).iter().all(|(_, s)| matches!(s, Some((true, None)))), "{:?}", opened(&here));
+    let mut window = logged_in(false);
+    window.run("project.openText", &json!({"text": text})).unwrap();
+    assert!(window.map().layers.iter().take(3).all(|l| l.source.as_ref().is_some_and(|s| !s.is_open() && s.is_pending())));
+    land_databases(&mut window);
+    assert_eq!(opened(&here), opened(&window));
+}
+
+/// A refusal landing after a newer login counts only the layers refused, and says the others'
+/// failure as a reopen does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refusal_landing_after_a_newer_login_says_the_other_failures() {
+    let server = HeldPostgres::starting(1, true);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    server.wait_accepted(1);
+    t.run("connection.login", &json!({"id":"Production GIS","password":"second"})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    let layers: Vec<_> = t.map().layers.iter().take(2).map(|l| l.source.as_ref().unwrap()).collect();
+    assert!(!layers[0].login && layers[0].error.is_some() && layers[1].login, "{:?}", layers.iter().map(|l| &l.error).collect::<Vec<_>>());
+    assert!(
+        t.notices
+            .iter()
+            .any(|n| n.text.starts_with("1 layer(s) reading the database of the connection 'Production GIS' were refused the login")),
+        "{:?}",
+        t.notices
+    );
+    assert!(
+        t.notices.iter().any(|n| n.error && n.text.starts_with("1 other layer(s) of the database still can't be read: ")),
+        "{:?}",
+        t.notices
+    );
+}
+
+/// An open the replacement stopped, in a project given back when the replacement fails, waits
+/// for a Log In rather than failing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_open_stopped_by_a_rolled_back_replacement_waits_for_a_login() {
+    // The first open fails on its own, so the second runs while the other project is in.
+    let server = HeldPostgres::starting(1, true);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    server.wait_accepted(1);
+    // A copy shares the second layer's open: what tells it has landed.
+    let second = t.map().layers[1].source.clone().unwrap();
+    let other = serde_json::to_string(&Project::default()).unwrap();
+    let failed = t.guarded("Replace then fail", true, |s| {
+        s.run("project.openText", &json!({"text":other}))?;
+        server.let_go();
+        let start = std::time::Instant::now();
+        while second.opening_progress().is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the open never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the open stops on its own thread; nothing signals it
+        }
+        Err("failed after".into())
+    });
+    assert!(failed.is_err());
+    t.notices.clear();
+    land_databases(&mut t);
+    let back = t.map().layers[1].source.as_ref().unwrap();
+    assert!(back.reconnect_required(), "{:?}", back.error);
+    assert!(
+        t.notices.iter().any(|n| n.text.starts_with("1 layer(s) stopped opening while another project replaced theirs")),
+        "{:?}",
+        t.notices
+    );
+    assert!(t.notices.iter().any(|n| n.text.contains("1 layer(s) reading a database couldn't be opened")), "{:?}", t.notices);
+}
+
+/// A database layer whose address has no key to group and log in by (a keyword DSN saved
+/// without its `postgres:` label) opens in place, as before, rather than being left unopened.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_layer_without_a_key_opens_in_place_in_a_window() {
+    let mut s = world();
+    s.map_mut().layers[0].source = Some(
+        serde_json::from_value(
+            json!({"postgis":{"database":"host=127.0.0.1 port=1 dbname=nokey user=me","table":"roads","family":"Lines"}}),
+        )
+        .unwrap(),
+    );
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("project.openText", &json!({"text":text})).unwrap();
+    let source = t.map().layers[0].source.as_ref().unwrap();
+    assert!(!source.is_pending() && source.error.is_some(), "{:?}", source.error);
+    assert!(t.opening_databases.is_empty());
+}
+
+/// A database no saved connection reads says both its refusals and its other failures.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_without_a_saved_connection_says_its_refusals_and_failures() {
+    // The first open fails on its own; the second is refused, having no password.
+    let server = HeldPostgres::starting(1, true);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    assert!(t.map().layers[1].source.as_ref().is_some_and(|src| src.login));
+    assert!(t.notices.iter().any(|n| n.text.starts_with("1 layer(s) reading a database were refused the login")), "{:?}", t.notices);
+    assert!(
+        t.notices.iter().any(|n| n.error && n.text.starts_with("1 other layer(s) reading a database couldn't be opened: ")),
+        "{:?}",
+        t.notices
+    );
+}
+
+/// Every copy of a layer duplicated while it opened takes what landed; each open is said once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_layers_duplicated_while_opening_all_land() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    let name = t.project.maps[0].name.clone();
+    t.run("map.duplicate", &json!({"map": name})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    for map in &t.project.maps {
+        assert!(map.layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login && !src.is_pending())), "{}", map.name);
+    }
+    // Both copies of each wait for its login.
+    assert!(t.notices.iter().any(|n| n.text.contains("4 layer(s)") && n.text.contains("Production GIS")), "{:?}", t.notices);
+}
+
+/// A database layer removed while it opened, and back with Undo after the others were said,
+/// comes back waiting to be connected again, with a notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_layer_back_with_undo_after_its_open_was_said_waits_for_a_login() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    let removed = t.map().layers[0].id;
+    t.run("layer.remove", &json!({"layer": removed})).unwrap();
+    server.let_go();
+    land_databases(&mut t);
+    t.notices.clear();
+    t.run("edit.undo", &json!({})).unwrap();
+    let back = t.map().layers.iter().find(|l| l.id == removed).unwrap().source.as_ref().unwrap();
+    assert!(back.reconnect_required() && !back.is_pending());
+    assert!(t.notices.iter().any(|n| n.text.contains("1 database layer(s)") && n.text.contains("came back with Undo")), "{:?}", t.notices);
 }

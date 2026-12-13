@@ -393,6 +393,24 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
     }
     read(&s, "table.statistics", &json!({"layer": "Cities", "field": "pop_max"}));
+    // Zooming to a layer read in place from a database with a definition query asks it for the
+    // extent of the features it shows (#4301).
+    {
+        let mut zoom = Session::new(s.project.clone());
+        let id = super::shown::sites_in_place(&mut zoom, "in place", true);
+        // A zoom of the view adds no Undo step, so the view is already where it goes: zoomed
+        // there by one query, then given another of the same matches, which is measured again.
+        let query = |zoom: &mut Session, text: &str| zoom.run("layer.definitionQuery", &json!({"layer": id, "where": text})).unwrap();
+        for (command, p) in [("layer.zoomTo", json!({"layer": id})), ("map.zoomFull", json!({}))] {
+            query(&mut zoom, "site >= 0");
+            zoom.run(command, &p).unwrap();
+            query(&mut zoom, "site >= -1");
+            read(&zoom, command, &p);
+        }
+        zoom.run("layout.new", &json!({"width": 50, "height": 50, "template": "map"})).unwrap();
+        read(&zoom, "layout.frameZoom", &json!({"to": "layer", "layer": id}));
+    }
+    read(&s, "info.chart", &json!({"layer": "Cities", "form": "scatter", "x": "pop_max", "y": "pop_max", "scope": "view"}));
     // Scoped to the view, so it marks its rows (with progress) before it tallies them.
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
     // The whole layer, with no rows to mark: it looks at Cancel as it tallies them.
@@ -570,6 +588,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     s.run("layer.addData", &json!({"path": out("towns.shp"), "name": "towns in place", "stream": true})).unwrap();
     read(&s, "layer.loadAll", &json!({"layer": "towns in place"}));
     read(&s, "labels.convert", &json!({"layer": "towns in place"}));
+    // The same on a layer held in memory: its labels are placed on the thread too.
+    read(&s, "labels.convert", &json!({"layer": "Cities"}));
     read(&s, "layer.reloadData", &json!({"layer": "towns in place"}));
     read(&s, "source.syncState", &json!({"layer": "towns"}));
     let graph = json!({"nodes": [

@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
@@ -2423,7 +2422,7 @@ fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<
             }
             Some(_) => {
                 drop(scan);
-                read_geojson_value_budget(Json::Object(rest), name, budget)
+                read_geojson_value_budget(Json::Object(rest), name, budget, Some(text))
             }
             None => Err(DataError::Format("GeoJSON: missing \"type\"".into())),
         },
@@ -3095,6 +3094,115 @@ impl<'de> serde::de::Visitor<'de> for Features<'_, '_> {
     }
 }
 
+/// The keys of a GeoJSON feature's `properties`, in the order its text gives them, where a parsed
+/// [`Json`] object holds them sorted (#4196): those of its last `properties` member, the one a
+/// parse keeps. None when the text isn't an object or its `properties` isn't one. Each value is
+/// skipped, not read.
+pub(crate) fn property_keys(raw: &str) -> Vec<Cow<'_, str>> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    serde::Deserializer::deserialize_map(&mut de, FeatureKeys).unwrap_or_default()
+}
+
+/// [`property_keys`] of a feature's text read from `r`, for one too long to hold: `None` when it
+/// can't be read as a feature.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn property_keys_from(r: impl std::io::Read) -> Option<Vec<String>> {
+    let mut de = serde_json::Deserializer::from_reader(r);
+    let keys = serde::Deserializer::deserialize_map(&mut de, FeatureKeys).ok()?;
+    Some(keys.into_iter().map(Cow::into_owned).collect())
+}
+
+/// A member name, borrowed from the text unless it has an escape.
+struct Key<'de>(Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for Key<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Name;
+        impl<'de> serde::de::Visitor<'de> for Name {
+            type Value = Key<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a member name")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Key<'de>, E> {
+                Ok(Key(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Key<'de>, E> {
+                Ok(Key(Cow::Owned(v.to_owned())))
+            }
+        }
+        d.deserialize_str(Name)
+    }
+}
+
+/// [`property_keys`]'s walk of a feature object.
+struct FeatureKeys;
+
+impl<'de> serde::de::Visitor<'de> for FeatureKeys {
+    type Value = Vec<Cow<'de, str>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a feature")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+        let mut keys = Vec::new();
+        while let Some(Key(member)) = map.next_key()? {
+            if member == "properties" {
+                keys = map.next_value::<PropertyKeys>()?.0;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(keys)
+    }
+}
+
+/// A `properties` member's keys in order: none when it isn't an object.
+struct PropertyKeys<'de>(Vec<Cow<'de, str>>);
+
+impl<'de> serde::Deserialize<'de> for PropertyKeys<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = PropertyKeys<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("properties")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut keys = Vec::new();
+                while let Some(Key(key)) = map.next_key()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(key);
+                }
+                Ok(PropertyKeys(keys))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(PropertyKeys(Vec::new()))
+            }
+        }
+        d.deserialize_any(Keys)
+    }
+}
+
 /// A GeoJSON layer's schema as features are read: the union of property keys in first-seen
 /// order. A type stays unknown until a non-null value is seen (so `[null, 1, 2]` is Integer),
 /// then widens; all-null columns become Text.
@@ -3164,6 +3272,12 @@ impl Schema {
         self.order.push((order_key, json_type(value)));
         self.names_bytes = self.names_bytes.saturating_add(names);
         Ok(())
+    }
+
+    /// How many fields have been seen.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
     }
 
     /// A property's field, once seen.
@@ -3690,15 +3804,29 @@ struct CollectionSummary {
 }
 
 impl CollectionSummary {
+    /// Counts `feature`'s properties and reads its geometry. `raw`, its text, gives the order of
+    /// the keys it names first.
     fn observe(
         &mut self,
         feature: &Json,
+        raw: Option<&str>,
         geometry_workspace: usize,
         check: &mut impl FnMut(usize) -> Result<()>,
         paste_budget: Option<usize>,
     ) -> Result<Option<Option<Geometry>>> {
         // Every feature's properties count, even when its geometry can't be read.
         let props = feature.get("properties").and_then(Json::as_object);
+        // Keys not seen before take their places in the order the text gives them (#4196); the
+        // rest, already placed, only have their types widened, in any order.
+        if let (Some(props), Some(raw)) = (props, raw)
+            && props.keys().any(|key| self.schema.index(key).is_none())
+        {
+            for key in property_keys(raw) {
+                if let Some(value) = props.get(&*key) {
+                    self.schema.see_checked(&key, value, check, paste_budget)?;
+                }
+            }
+        }
         for (key, value) in props.into_iter().flatten() {
             self.schema.see_checked(key, value, check, paste_budget)?;
         }
@@ -3746,7 +3874,7 @@ impl CollectionScan {
                     direct.make_room(limit, live);
                     Ok(())
                 };
-                if let Some(geometry) = self.summary.observe(&feature, geometry_workspace, &mut check, paste_budget)? {
+                if let Some(geometry) = self.summary.observe(&feature, Some(raw), geometry_workspace, &mut check, paste_budget)? {
                     self.direct.append(
                         limit,
                         fixed.saturating_add(self.summary.schema.bytes()),
@@ -3996,7 +4124,9 @@ fn settle_geojson(
 
 /// Reads a GeoJSON document already parsed: a FeatureCollection, Feature or bare geometry. Only a
 /// FeatureCollection's `crs` is read (a Feature's or a geometry's isn't part of the legacy text).
-fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
+/// `text`, the document's, gives a Feature's keys their order.
+fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>, text: Option<&str>) -> Result<(Dataset, ReadReport)> {
+    let mut feature_text = None;
     let mut top = Map::new();
     let rows = match root.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => {
@@ -4014,6 +4144,7 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) 
             if let Some(feature) = root.as_object_mut() {
                 feature.retain(|key, _| matches!(key.as_str(), "geometry" | "properties"));
             }
+            feature_text = text;
             vec![root]
         }
         Some(_) => {
@@ -4039,6 +4170,7 @@ fn read_geojson_value_budget(mut root: Json, name: &str, budget: Option<usize>) 
         crate::progress::check()?;
         let _ = summary.observe(
             row,
+            feature_text,
             geojson_geometry_workspace(row),
             &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget),
             budget,
@@ -4107,7 +4239,8 @@ pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
 /// first, by [`Dataset::in_lonlat`], which refuses, naming the feature, a place that can't be
 /// given there; a writer that adds a legacy `crs` member passes its own system's coordinates.
 pub fn to_geojson(ds: &Dataset) -> Json {
-    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&ds.fields, f)).collect();
+    let unique = unique_names(&ds.fields);
+    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&ds.fields, unique, f)).collect();
     json!({"type": "FeatureCollection", "name": ds.name, "features": features})
 }
 
@@ -4163,18 +4296,27 @@ fn write_geojson_of<'a>(
     Ok(())
 }
 
-/// A feature as a GeoJSON Feature, its attributes named by `fields`.
-fn feature_to_geojson(fields: &[Field], feature: crate::RowRef<'_>) -> Json {
+/// A feature as a GeoJSON Feature, its attributes named by `fields` ([`unique_names`] or not).
+fn feature_to_geojson(fields: &[Field], unique: bool, feature: crate::RowRef<'_>) -> Json {
     // Making a value can't fail: every key is text.
-    serde_json::to_value(GeoJsonFeature { fields, row: &Row::held(feature) }).unwrap_or_default()
+    serde_json::to_value(GeoJsonFeature { fields, unique, row: &Row::held(feature) }).unwrap_or_default()
+}
+
+/// Whether no two of `fields` share a name.
+fn unique_names(fields: &[Field]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    fields.iter().all(|f| seen.insert(f.name.as_str()))
 }
 
 /// [`feature_to_geojson`]'s object as it serializes, from the row itself: its geometry and text
 /// are written as they are walked, so a large feature is never held a second time, and a sink
 /// that refuses a write stops it there. Its members are in sorted order, as a [`Json`] object
-/// holds them.
+/// holds them, and its properties in the fields' order (#4196), which a [`Json`] made of it
+/// sorts again.
 struct GeoJsonFeature<'a> {
     fields: &'a [Field],
+    /// No two fields share a name ([`unique_names`]).
+    unique: bool,
     row: &'a Row<'a>,
 }
 
@@ -4182,15 +4324,45 @@ impl Serialize for GeoJsonFeature<'_> {
     /// The properties borrow their names and values from the fields and the row.
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let f = self.row;
-        // By name, in order; of two fields with one name, the last one's value.
-        let properties: BTreeMap<&str, Property> =
-            self.fields.iter().zip(f.values()).map(|(field, v)| (field.name.as_str(), Property(v))).collect();
         let mut object = s.serialize_map(Some(4))?;
         object.serialize_entry("geometry", &f.geometry.as_deref().map(GeoJsonGeometry))?;
         object.serialize_entry("id", &f.id)?;
-        object.serialize_entry("properties", &properties)?;
+        object.serialize_entry("properties", &Properties { fields: self.fields, unique: self.unique, row: f })?;
         object.serialize_entry("type", "Feature")?;
         object.end()
+    }
+}
+
+/// A feature's properties, in its fields' order (#4196). Of two fields with one name, the first
+/// one's place and the last one's value, the one a reader keeps.
+struct Properties<'a> {
+    fields: &'a [Field],
+    unique: bool,
+    row: &'a Row<'a>,
+}
+
+impl Serialize for Properties<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let pairs = self.fields.iter().map(|field| field.name.as_str()).zip(self.row.values());
+        if self.unique {
+            return s.collect_map(pairs.map(|(name, v)| (name, Property(v))));
+        }
+        let mut kept: Vec<(&str, &Value)> = Vec::new();
+        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (name, v) in pairs {
+            match at.get(name) {
+                Some(&i) => {
+                    if let Some(slot) = kept.get_mut(i) {
+                        slot.1 = v;
+                    }
+                }
+                None => {
+                    at.insert(name, kept.len());
+                    kept.push((name, v));
+                }
+            }
+        }
+        s.collect_map(kept.into_iter().map(|(name, v)| (name, Property(v))))
     }
 }
 
@@ -4218,6 +4390,8 @@ impl Serialize for Property<'_> {
 pub(crate) struct GeoJsonWriter<W: std::io::Write> {
     out: W,
     fields: Vec<Field>,
+    /// No two fields share a name ([`unique_names`]).
+    unique: bool,
     first: bool,
 }
 
@@ -4227,7 +4401,7 @@ impl<W: std::io::Write> GeoJsonWriter<W> {
         out.write_all(br#"{"type":"FeatureCollection","name":"#)?;
         serde_json::to_writer(&mut out, name).map_err(|e| DataError::Format(e.to_string()))?;
         out.write_all(br#","features":["#)?;
-        Ok(GeoJsonWriter { out, fields: fields.to_vec(), first: true })
+        Ok(GeoJsonWriter { out, fields: fields.to_vec(), unique: unique_names(fields), first: true })
     }
 
     /// Writes the next features.
@@ -4241,7 +4415,7 @@ impl<W: std::io::Write> GeoJsonWriter<W> {
         if !std::mem::take(&mut self.first) {
             self.out.write_all(b",")?;
         }
-        let feature = GeoJsonFeature { fields: &self.fields, row };
+        let feature = GeoJsonFeature { fields: &self.fields, unique: self.unique, row };
         serde_json::to_writer(&mut self.out, &feature).map_err(|e| DataError::Format(e.to_string()))
     }
 
@@ -9992,6 +10166,59 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// A GeoJSON file's fields come in the order its features first give them, not sorted as a
+    /// parsed object holds its members (#4196): a key's escapes are read, a feature left out for
+    /// its geometry still names fields, and a single Feature keeps its order too.
+    #[test]
+    fn geojson_fields_come_in_the_files_order() {
+        let names = |ds: &Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let text = r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"name":"a","zeta":1,"Beta":2,"alpha":3},"geometry":{"type":"Point","coordinates":[1,2]}},
+            {"type":"Feature","properties":{"omega":1,"name":"b"},"geometry":{"type":"Point","coordinates":["x",4]}},
+            {"type":"Feature","properties":{"Beta":5,"zed":1,"mu":null},"geometry":{"type":"Point","coordinates":[3,4]}}]}"#;
+        let (ds, _) = read_geojson(text, "t").unwrap();
+        assert_eq!(names(&ds), ["name", "zeta", "Beta", "alpha", "omega", "zed", "mu"]);
+        assert_eq!(ds.features.len(), 2);
+        assert_eq!(ds.value(0, 0), &Value::Text("a".into()));
+        assert_eq!(ds.value(0, 3), &Value::Int(3));
+        assert_eq!(ds.value(1, 2), &Value::Int(5));
+        assert_eq!(ds.value(1, 5), &Value::Int(1));
+        let feature = r#"{"type":"Feature","properties":{"zeta":1,"alpha":2},"geometry":{"type":"Point","coordinates":[1,2]}}"#;
+        assert_eq!(names(&read_geojson(feature, "f").unwrap().0), ["zeta", "alpha"]);
+    }
+
+    /// A feature's `properties` keys come in its text's order, as [`property_keys`] reads them for
+    /// the GeoJSON readers (#4196).
+    #[test]
+    fn property_keys_are_in_the_texts_order() {
+        let keys = |raw: &str| property_keys(raw).into_iter().map(|k| k.into_owned()).collect::<Vec<_>>();
+        // Escaped keys read, a key given twice listed twice, and a nested object's keys not.
+        assert_eq!(keys(r#"{"properties":{"zeta":1,"\u0041lpha":{"z":1,"a":2},"zeta":3},"type":"Feature"}"#), ["zeta", "Alpha", "zeta"]);
+        // Of two `properties` members, the last, which a parse keeps.
+        assert_eq!(keys(r#"{"properties":{"b":1},"geometry":null,"properties":{"z":1,"a":2}}"#), ["z", "a"]);
+        assert_eq!(keys(r#"{"properties":{"b":1},"properties":null}"#), Vec::<String>::new());
+        for raw in [r#"{"properties":[{"a":1}]}"#, r#"{"properties":"x"}"#, r#"{"properties":1.5}"#, r#"{"properties":true}"#, "[1]", "{"] {
+            assert_eq!(keys(raw), Vec::<String>::new(), "{raw}");
+        }
+    }
+
+    /// A layer is written to GeoJSON with its properties in its fields' order, so it reads back
+    /// in that order (#4196); of two fields with one name, the first one's place and the last
+    /// one's value, as a reader keeps.
+    #[test]
+    fn geojson_properties_are_written_in_the_layers_order() {
+        let fields = ["name", "zeta", "Beta", "alpha", "zeta"].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+        let mut ds = Dataset::new("t", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), (1..=5).map(Value::Int).collect());
+        let text = to_geojson_text(&ds).unwrap();
+        assert!(text.contains(r#""properties":{"name":1,"zeta":5,"Beta":3,"alpha":4}"#), "{text}");
+        let fields = ["name", "zeta", "Beta", "alpha"].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+        let mut ds = Dataset::new("t", GeometryType::Point, fields);
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), (1..=4).map(Value::Int).collect());
+        let back = read_geojson(&to_geojson_text(&ds).unwrap(), "t").unwrap().0;
+        assert_eq!(back.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["name", "zeta", "Beta", "alpha"]);
+    }
+
     /// A lock file another process removes between finding it there and opening it is created
     /// again, not an error; without `create`, a missing one stays an error, and one there opens.
     #[test]
@@ -11406,8 +11633,9 @@ mod tests {
         assert_eq!(back.value(1, 0), &Value::Text("B".into()));
     }
 
-    /// The text of every geometry shape and value type: keys sorted, the last of two fields of one
-    /// name kept, and a number that isn't finite written as null.
+    /// The text of every geometry shape and value type: properties in the fields' order (#4196),
+    /// sorted in a [`Json`] made of it, of two fields of one name the first one's place and the
+    /// last one's value, and a number that isn't finite written as null.
     #[test]
     fn geojson_text_of_every_geometry_and_value_is_pinned() {
         let fields = ["z", "int", "float \"q\"", "text", "bool", "day", "when", "z"].map(|n| Field::new(n, FieldType::Text));
@@ -11467,23 +11695,32 @@ mod tests {
             format!(r#"{{"coordinates":[[{ring}],[]],"type":"MultiPolygon"}}"#),
         ];
         let numbers = ["2.0", "null", "null", "-0.0", "1e+300", "5e-324"];
-        let features: Vec<String> = geometries
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                let float = numbers.get(i).unwrap_or(&"2.0");
-                let z = if (1..=5).contains(&i) { "7" } else { "null" };
-                let id = ds.features[i].id;
-                let properties = format!(
-                    r#"{{"bool":true,"day":"2026-03-05","float \"q\"":{float},"int":-9223372036854775808,"text":"a\"b\\c\n\t\u0001é€/","when":"2026-03-05T12:30:00.500+02:00","z":{z}}}"#
-                );
-                format!(r#"{{"geometry":{g},"id":{id},"properties":{properties},"type":"Feature"}}"#)
-            })
-            .collect();
-        let features = format!("[{}]", features.join(","));
-        let expected = format!(r#"{{"type":"FeatureCollection","name":"Shapes \"1\"\n","features":{features}}}"#);
+        let features = |sorted: bool| {
+            let features: Vec<String> = geometries
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let float = numbers.get(i).unwrap_or(&"2.0");
+                    let z = if (1..=5).contains(&i) { "7" } else { "null" };
+                    let id = ds.features[i].id;
+                    let (text, when) = (r#""a\"b\\c\n\t\u0001é€/""#, r#""2026-03-05T12:30:00.500+02:00""#);
+                    let properties = if sorted {
+                        format!(
+                            r#"{{"bool":true,"day":"2026-03-05","float \"q\"":{float},"int":-9223372036854775808,"text":{text},"when":{when},"z":{z}}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"z":{z},"int":-9223372036854775808,"float \"q\"":{float},"text":{text},"bool":true,"day":"2026-03-05","when":{when}}}"#
+                        )
+                    };
+                    format!(r#"{{"geometry":{g},"id":{id},"properties":{properties},"type":"Feature"}}"#)
+                })
+                .collect();
+            format!("[{}]", features.join(","))
+        };
+        let expected = format!(r#"{{"type":"FeatureCollection","name":"Shapes \"1\"\n","features":{}}}"#, features(false));
         assert_eq!(to_geojson_text(&ds).unwrap(), expected);
-        assert_eq!(to_geojson(&ds)["features"].to_string(), features);
+        assert_eq!(to_geojson(&ds)["features"].to_string(), features(true));
     }
 
     #[test]

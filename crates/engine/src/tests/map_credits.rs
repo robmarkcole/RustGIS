@@ -125,6 +125,25 @@ fn an_animation_says_it_once() {
     assert_eq!(credits_said(&s, mark), [format!("The animation: {SAID}")]);
 }
 
+/// Animation export writes a zip of PNG frames, so a name that isn't a zip is refused before any frame is drawn.
+#[test]
+fn an_animation_export_refuses_a_name_that_is_not_a_zip() {
+    let dir = Dir::new("map-animation-name");
+    let mut s = credited(&dir);
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("map.goToXY", &json!({"lon": 2.35, "lat": 48.85, "scale": 4_000_000})).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    for name in ["a.mp4", "a.gif"] {
+        let path = dir.0.join(name);
+        let err = s.run("animation.export", &json!({"path": path, "fps": 5, "width": 100, "height": 100})).unwrap_err();
+        assert!(err.contains("must end in .zip"), "{err}");
+        assert!(!path.exists(), "{name} was written");
+    }
+    let upper = dir.0.join("A.ZIP");
+    s.run("animation.export", &json!({"path": upper, "fps": 5, "width": 100, "height": 100})).unwrap();
+    assert!(upper.exists());
+}
+
 /// The project thumbnail is a fixed 240 × 160 picture the credit can't fit, and says so.
 #[test]
 fn the_project_thumbnail_says_it_too() {

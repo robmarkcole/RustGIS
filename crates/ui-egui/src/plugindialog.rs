@@ -68,8 +68,13 @@ pub fn open(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
     }
     // Defaults the field can show: one of another kind would be sent unseen (the manifest
     // refuses those already; this is a backstop).
-    let defaults: Map<String, Value> =
-        c.form.iter().filter_map(|f| f.default.clone().filter(|d| fits(f, d)).map(|d| (f.name.clone(), d))).collect();
+    // A file to write's default is only the name Save As starts with, never a path to run with.
+    let defaults: Map<String, Value> = c
+        .form
+        .iter()
+        .filter(|f| f.kind != "file")
+        .filter_map(|f| f.default.clone().filter(|d| fits(f, d)).map(|d| (f.name.clone(), d)))
+        .collect();
     // Kept values where they still fit the form, which a newer version of the plugin may have
     // changed: a field left empty stays empty, a field gone is dropped, and one of another kind,
     // or added since, starts at its default.
@@ -181,13 +186,29 @@ fn held<'a>(
 /// another kind, which [`form_params`] leaves out (a plugin replaced while its dialog is open
 /// may have changed the field's kind).
 fn unfilled(f: &ParamDecl, values: &Map<String, Value>) -> bool {
-    f.required && !values.get(&f.name).is_some_and(|v| fits(f, v) && v.as_str() != Some(""))
+    f.required && !values.get(&f.name).is_some_and(|v| fits(f, v) && !blank(f, v))
 }
 
 /// The parameters **Run** sends: the values of the form as it is now. The plugin may have been
 /// replaced since they were set, dropping a field or changing its kind.
+/// A folder or file to write is sent as it is (spaces may start or end a file's name), and not at
+/// all when it is only spaces.
 fn form_params(form: &[ParamDecl], values: &Map<String, Value>) -> Value {
-    Value::Object(form.iter().filter_map(|f| values.get(&f.name).filter(|v| fits(f, v)).map(|v| (f.name.clone(), v.clone()))).collect())
+    Value::Object(
+        form.iter()
+            .filter_map(|f| values.get(&f.name).filter(|v| fits(f, v) && !(is_path(f) && blank(f, v))).map(|v| (f.name.clone(), v.clone())))
+            .collect(),
+    )
+}
+
+/// Whether field `f` is a path: a `folder`, or a file to write.
+fn is_path(f: &ParamDecl) -> bool {
+    matches!(f.kind.as_str(), "folder" | "file")
+}
+
+/// Whether `v` is empty text, or for a path nothing but spaces.
+fn blank(f: &ParamDecl, v: &Value) -> bool {
+    v.as_str().is_some_and(|t| if is_path(f) { t.trim().is_empty() } else { t.is_empty() })
 }
 
 /// Whether `v` is a value field `f` gives: a number, a checkbox's bool, or a name or text.
@@ -590,6 +611,7 @@ fn field(
             }
             r
         }
+        "folder" | "file" => path_field(ui, f, values, m.translate(lang, &f.label)),
         // `text`.
         _ => {
             let mut s = values.get(&f.name).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -600,6 +622,56 @@ fn field(
             r
         }
     }
+}
+
+/// A `folder`, or a `file` to write (`mode` `save`): a path box, typed in or picked with the
+/// system's dialog (the desktop only, as only process plugins have these). The command gets the
+/// path alone, and none while the box is empty.
+fn path_field(ui: &mut Ui, f: &ParamDecl, values: &mut Map<String, Value>, label: &str) -> egui::Response {
+    let mut path = values.get(&f.name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let hint = if f.kind == "folder" { tl!("folder path") } else { tl!("file path") };
+    let button = if f.kind == "folder" { tl!("Browse") } else { tl!("Save As") };
+    let mut picked = None;
+    let r = ui
+        .horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut path).hint_text(hint).desired_width(220.0));
+            if cfg!(not(target_arch = "wasm32")) && ui.button(button).clicked() {
+                // A cancelled picker leaves the box as it was.
+                picked = pick(f, &path, label);
+            }
+            r
+        })
+        .inner;
+    if let Some(p) = picked {
+        path = p;
+    } else if !r.changed() {
+        return r;
+    }
+    if path.is_empty() {
+        values.remove(&f.name);
+    } else {
+        values.insert(f.name.clone(), json!(path));
+    }
+    r
+}
+
+/// The folder or the place to write the file that the system's dialog gives for `f`, or `None`
+/// when cancelled. Save As starts with the file name typed, else the field's `default`, else
+/// `output` with its first extension.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick(f: &ParamDecl, typed: &str, label: &str) -> Option<String> {
+    if f.kind == "folder" {
+        return crate::dialogs::pick_folder();
+    }
+    let exts: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+    let name = crate::panes::save_name(Some(&typed.to_string()), f.default.as_ref().and_then(Value::as_str), &exts);
+    crate::dialogs::pick_save(&name, &exts, label)
+}
+
+/// The browser has no file dialogs, and no process plugins to ask for one.
+#[cfg(target_arch = "wasm32")]
+fn pick(_: &ParamDecl, _: &str, _: &str) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -1095,5 +1167,66 @@ mod tests {
         let long = shown("é".repeat(40_000));
         assert!(long.len() < SHOWN + 100, "{}", long.len());
         assert!(long.ends_with("… 7232 more characters not shown"), "{}", &long[long.len() - 60..]);
+    }
+
+    /// A process plugin's dialog picks a folder and a file to write with the system's dialogs
+    /// (answered by `PICKED` here): a cancelled picker changes nothing, a save `default` only
+    /// names the picker's file, and Run waits for a required folder and sends the paths picked
+    /// (#3382).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_command_dialog_picks_a_folder_and_a_file_to_write() {
+        // The plugin is loaded for the whole process: in its own.
+        if crate::isolate_account_test("plugindialog::tests::a_command_dialog_picks_a_folder_and_a_file_to_write") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut m: Value = serde_json::from_str(&plugins::testing::process_manifest("pick-form", &["files"], &["prog".into()])).unwrap();
+        m["commands"] = json!([{"id": "c", "label": "Convert", "form": [
+            {"name": "models", "label": "Models", "kind": "folder", "required": true},
+            {"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"}
+        ]}]);
+        std::fs::write(dir.path().join("plugin.json"), m.to_string()).unwrap();
+        plugins::load(plugins::Package::from_dir(dir.path()).unwrap(), "test").unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            RustGisApp::with_sample(),
+        );
+        h.run();
+        h.state_mut().run_by_user("plugin:pick-form/c", Value::Null).unwrap();
+        h.run();
+        assert!(dialog(&h).values.is_empty(), "a save default is not a value: {:?}", dialog(&h).values);
+        // The required folder isn't picked: Run waits.
+        h.get_by_label("Run").click();
+        h.run();
+        assert!(dialog(&h).asked.is_none() && dialog(&h).result.is_none());
+        // A cancelled picker leaves the boxes as they were.
+        for button in ["Browse", "Save As"] {
+            h.get_by_label(button).click();
+            h.run();
+        }
+        assert!(dialog(&h).values.is_empty(), "{:?}", dialog(&h).values);
+        let folder = dir.path().display().to_string();
+        let file = dir.path().join("out.gpkg").display().to_string();
+        for (button, name, path) in [("Browse", "models", &folder), ("Save As", "out", &file)] {
+            crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.clone()));
+            h.get_by_label(button).click();
+            h.run();
+            assert_eq!(dialog(&h).values.get(name), Some(&json!(path)), "{button}");
+        }
+        // A box holding only spaces sends nothing, and a path is sent as it is: spaces may start
+        // or end a file's name.
+        let values = &mut h.state_mut().ui.plugin_dialog.open.as_mut().unwrap().values;
+        values.insert("out".into(), json!("  \t "));
+        values.insert("models".into(), json!(format!("{folder} ")));
+        h.run();
+        h.get_by_label("Run").click();
+        h.step();
+        assert_eq!(dialog(&h).asked, Some(json!({"models": format!("{folder} ")})));
+        plugins::unload("pick-form");
     }
 }

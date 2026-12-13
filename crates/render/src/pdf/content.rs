@@ -263,6 +263,12 @@ impl Writer<'_, '_> {
 
     /// Sets a run of glyphs in the document's fonts, each at its pen position.
     fn glyphs(&mut self, out: &mut Vec<u8>, st: &mut State, run: &GlyphRun) {
+        self.glyphs_as(out, st, run, false);
+    }
+
+    /// [`Writer::glyphs`]; with `clip`, the run set as a clip for what follows (rendering mode 7),
+    /// painting nothing.
+    fn glyphs_as(&mut self, out: &mut Vec<u8>, st: &mut State, run: &GlyphRun, clip: bool) {
         // A halo (#1815): in an embedded face, the same text filled and stroked (rendering mode
         // 2), so an editor sees it as text too, marked as an artifact; in outlines (a Type 3
         // glyph is filled only), its glyphs' outlines filled and stroked, as before.
@@ -275,6 +281,66 @@ impl Writer<'_, '_> {
             }
             return;
         }
+        // A hatch (#3459): the letters set as text and made the clip (rendering mode 7), so they
+        // stay text that can be searched and copied, and the lines stroked inside them in the
+        // text's colour; in outlines (a Type 3 glyph clips nothing), their outlines the clip and
+        // the letters not set. An outline is stroked over the lines.
+        if !clip && let Some(h) = run.drawn_hatch() {
+            let path = run.outline();
+            let real = self.fonts.is_real(run.font);
+            let lines = path.as_ref().and_then(|p| GlyphRun::hatch_lines(p, h));
+            // In outlines, the clip is the letters' outlines where the page has them.
+            let outlines_clip = if real { None } else { path.clone().and_then(|p| p.transform(run.transform)) };
+            let letters = GlyphRun { outline: None, hatch: None, glyphs: run.glyphs.clone(), ..*run };
+            let Some(lines) = lines.filter(|_| real || outlines_clip.is_some()) else {
+                // No lines (a run of spaces, or too many to draw), or nothing to clip them to: set
+                // filled, under its outline too, so it never vanishes.
+                let outline = run.outline.map(|o| crate::vector::GlyphOutline { fill: true, ..o });
+                self.glyphs_as(out, st, &GlyphRun { hatch: None, outline, glyphs: run.glyphs.clone(), ..*run }, false);
+                return;
+            };
+            let saved = st.clone();
+            out.extend_from_slice(b"q\n");
+            if real {
+                self.glyphs_as(out, st, &letters, true);
+            } else if let Some(at) = &outlines_clip {
+                path_ops(out, at);
+                out.extend_from_slice(b"W n\n");
+            }
+            // Written a hundred times larger and scaled back, so the coordinates' one decimal is
+            // a thousandth of a pixel: a close hatch's lines stay evenly spaced.
+            if let Some(lines) = lines.transform(Transform::from_scale(100.0, 100.0)) {
+                let stroke = Stroke { width: h.stroke_width() * 100.0, ..Stroke::default() };
+                self.stroke(out, st, &lines, run.color, &stroke, run.transform.pre_scale(0.01, 0.01));
+            }
+            out.extend_from_slice(b"Q\n");
+            *st = saved;
+            if let (Some(o), Some(path)) = (run.drawn_outline(), &path) {
+                self.stroke(out, st, path, o.color, &GlyphRun::halo_stroke(o.width), run.transform);
+            }
+            return;
+        }
+        // An outline (#3459): over filled letters, their glyphs' outlines stroked as a path over the
+        // text, which stays text, as a PNG strokes the whole line after filling it. (Mode 2 would
+        // fill and stroke each glyph in turn, so a letter's fill could cover the outline of the one
+        // before, and paints the two as a knockout group, so a translucent outline's inner half
+        // would show the page, not the fill.) Without a fill, in an embedded face, the text's own
+        // stroke (mode 1), so it stays text; in outlines, the path alone.
+        let outline = run.drawn_outline();
+        if let Some(o) = outline
+            && (!self.fonts.is_real(run.font) || o.fill)
+        {
+            if o.fill {
+                let filled = GlyphRun { outline: None, glyphs: run.glyphs.clone(), ..*run };
+                self.glyphs(out, st, &filled);
+            }
+            // A run of spaces has no outline to stroke, but is still set as text above, so copied
+            // text keeps it.
+            if let Some(path) = run.outline() {
+                self.stroke(out, st, &path, o.color, &GlyphRun::halo_stroke(o.width), run.transform);
+            }
+            return;
+        }
         let mut placed = Vec::with_capacity(run.glyphs.len());
         for g in &run.glyphs {
             if let Some(p) = self.fonts.place(self.doc, run.font, g.id, g.ch) {
@@ -284,7 +350,17 @@ impl Writer<'_, '_> {
         if placed.is_empty() {
             return;
         }
-        self.alpha(out, st, run.color.alpha());
+        match outline {
+            Some(o) => {
+                // Letters without a fill: only the outline's alpha.
+                self.alphas(out, st, 1.0, o.color.alpha());
+                let t = run.transform;
+                let scale = (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
+                set_color(out, &mut st.stroke, o.color, "RG");
+                stroke_state(out, st, &GlyphRun::halo_stroke(o.width * scale));
+            }
+            None => self.alpha(out, st, run.color.alpha()),
+        }
         set_color(out, &mut st.fill, run.color, "rg");
         if let Some(w) = halo {
             // A text's stroke is in user space, not the text matrix's: the run's scale applied.
@@ -301,8 +377,15 @@ impl Writer<'_, '_> {
             out.extend_from_slice(b"/Artifact BMC\n");
         }
         out.extend_from_slice(b"BT\n");
-        if halo.is_some() {
-            out.extend_from_slice(b"2 Tr\n");
+        // (A halo's copy is never outlined: it is drawn apart, under the text.)
+        let mode: Option<&[u8]> = match (halo, outline) {
+            _ if clip => Some(b"7 Tr\n"),
+            (Some(_), _) => Some(b"2 Tr\n"),
+            (None, Some(_)) => Some(b"1 Tr\n"),
+            (None, None) => None,
+        };
+        if let Some(mode) = mode {
+            out.extend_from_slice(mode);
         }
         // Glyph space is y up: flipped into the run's y-down space.
         write_matrix(out, run.transform.pre_scale(1.0, -1.0));
@@ -330,12 +413,12 @@ impl Writer<'_, '_> {
             let _ = if p.wide { write!(out, "<{:04X}>", p.code) } else { write!(out, "<{:02X}>", p.code) };
             pen = x + p.advance * size;
         }
-        // (The rendering mode is text state, kept past ET: set back for the text that follows.)
-        out.extend_from_slice(b"] TJ\n");
-        if halo.is_some() {
+        // (The rendering mode is text state, kept past ET: set back for the text that follows,
+        // after ET, as a reader such as PDFium takes the mode at ET for a clip's.)
+        out.extend_from_slice(b"] TJ\nET\n");
+        if mode.is_some() {
             out.extend_from_slice(b"0 Tr\n");
         }
-        out.extend_from_slice(b"ET\n");
         if decorative {
             out.extend_from_slice(b"EMC\n");
         }
@@ -513,9 +596,13 @@ impl Writer<'_, '_> {
 
     /// Sets the fill and stroke alpha to `a` where it isn't already.
     fn alpha(&mut self, out: &mut Vec<u8>, st: &mut State, a: f32) {
-        let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
-        let v = fnum(a);
-        let gs = self.res.state(format!("/ca {v} /CA {v}"));
+        self.alphas(out, st, a, a);
+    }
+
+    /// Sets the fill's alpha to `fill` and the stroke's to `stroke`, as [`Self::alpha`] sets both.
+    fn alphas(&mut self, out: &mut Vec<u8>, st: &mut State, fill: f32, stroke: f32) {
+        let held = |a: f32| fnum(if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 });
+        let gs = self.res.state(format!("/ca {} /CA {}", held(fill), held(stroke)));
         if st.gs != Some(gs) {
             let _ = writeln!(out, "/G{gs} gs");
             st.gs = Some(gs);
@@ -792,6 +879,8 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         });
         let mut pic = Pixmap::new(4, 4).unwrap();
         pic.fill(Color::from_rgba8(0, 160, 0, 200));
@@ -885,6 +974,8 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         });
         let objs = objects(&write(&[Page::drawing(d, 10.0, 10.0)], ""));
         let content = objs.iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).find(|c| c.contains("TJ")).unwrap();

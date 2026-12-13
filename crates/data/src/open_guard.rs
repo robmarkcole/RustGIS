@@ -141,6 +141,15 @@ impl Kept {
         with_guard(self.0.clone(), || check_sqlite(path))
     }
 
+    /// [`Kept::with`] for the rest of a scope: the kept guard, when one was kept, is this thread's
+    /// until what this returns is dropped. For a loop over layers each kept by a guard of its own.
+    /// Drop it in the scope it was made in, before any entered after it was: kept longer (returned
+    /// from a [`with_guard`], or forgotten), it leaves its guard on the thread.
+    #[must_use = "the guard is in place only until this is dropped"]
+    pub fn enter(&self) -> Entered {
+        Entered(self.0.as_ref().map(|guard| GUARD.with(|g| g.replace(Some(guard.clone())))), std::marker::PhantomData)
+    }
+
     /// Runs `f` under the kept guard, in place of this thread's, when one was kept: a later read
     /// of a layer's file, which starts reads of its own on other threads that carry it there. With
     /// none kept, this thread's stays: a run that names the file is checked by its own.
@@ -148,6 +157,31 @@ impl Kept {
         match &self.0 {
             Some(guard) => with_guard(Some(guard.clone()), f),
             None => f(),
+        }
+    }
+}
+
+/// Two kept guards are the same when neither keeps one, or one is a copy of the other (the same
+/// run's): a layer copied keeps comparing equal, and one put in its place by another run, alike in
+/// all else, doesn't, so a frame or scene drawn for the one isn't kept for the other.
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.roots, &b.roots) && Arc::ptr_eq(&a.bound, &b.bound),
+            _ => false,
+        }
+    }
+}
+
+/// The guard [`Kept::enter`] put in place: dropped, it gives the thread back the one before. It
+/// stays on the thread it was made on (`!Send`): dropped on another, it would change that one's.
+pub struct Entered(Option<Option<Guard>>, std::marker::PhantomData<*const ()>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            GUARD.with(|g| *g.borrow_mut() = before);
         }
     }
 }
@@ -911,6 +945,40 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// An MBTiles archive and the files SQLite keeps beside it are checked before each connection
+    /// to it is used, a pooled one too: one linked into a protected folder after the archive was
+    /// first read is refused at its next read, its metadata's and its tiles'.
+    #[test]
+    fn an_mbtiles_archive_and_its_companions_are_checked_at_each_read() {
+        let (_dir, protected, ordinary) = folders("mbtiles").unwrap();
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let folder = ordinary.join(suffix.trim_start_matches('-'));
+            std::fs::create_dir(&folder).unwrap();
+            let path = folder.join("map.mbtiles");
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE tiles(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);").unwrap();
+            drop(conn);
+            let guard = || Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&path), YOURSELF));
+            with_guard(guard(), || assert!(crate::mbtiles::open_path(&path).is_ok(), "{suffix}: nothing linked yet"));
+            let mut companion = path.clone().into_os_string();
+            companion.push(suffix);
+            let companion = PathBuf::from(companion);
+            link_into(&protected, &companion).unwrap();
+            let refused = protected_text(&companion);
+            with_guard(guard(), || {
+                let reads = [
+                    ("pooled", crate::mbtiles::open_path(&path).err()),
+                    ("fresh", crate::mbtiles::read_info_path(&path).err()),
+                    ("tile", crate::mbtiles::tile_path(&path, 0, 0, 0).err()),
+                ];
+                for (read, error) in reads {
+                    assert!(error.as_deref().is_some_and(|e| e.contains(&refused)), "{suffix}, {read}: {error:?}");
+                }
+            });
+            crate::mbtiles::close(&path);
+        }
     }
 
     /// A Shapefile read in place checks its `.dbf` under the guard it was opened under at each

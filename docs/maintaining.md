@@ -151,6 +151,10 @@ settings, where 0 and `null` are one light),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),
+`raster-classify-manual` (a saved `raster.symbology` step of type `classify` with `"method":
+"manual"` or `"breaks"`, which an older reader refuses, or runs as five Natural Breaks classes with
+at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
+nothing, as an older reader draws and keeps it as saved),
 `raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
 applied, stored as `scaled`, which an older reader would read as stored and save without; or a
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
@@ -428,10 +432,29 @@ Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow)
 saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
 saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout north arrow drawn from an SVG (`svg` on a north arrow) require
+`layout-north-arrow-svg`, so an older reader refuses them instead of drawing the built-in arrow and
+saving it again without the SVG (#4308). Saved commands require it as for a north arrow's font,
+and so does a saved `layout.update` with an `svg` text; one with a `path` doesn't, since it doesn't
+say what kind of element it changes.
+
 Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
 an older reader refuses them instead of drawing the text bare and saving it again without
 (#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
 for the reason given for a north arrow's font.
+
+Projects with a layout text that has an outline or a fill other than solid (`outline`, or `fill`
+`"none"`, on a text) require `layout-text-outline`, so an older reader refuses them instead of
+drawing the letters solid and saving them again so (#3459). Saved `layout.addElement` commands
+for a text or dynamic text that give an outline or `"fill": "none"` require it, and imported
+layouts as for a text's halo; a saved `layout.update` doesn't, for the reason given for a north
+arrow's font.
+
+Projects with a layout text whose letters are hatched (`fill` `{"hatch": {...}}` on a text) require
+`layout-text-hatch`, so an older reader refuses them instead of drawing the letters solid and
+saving them again so (#3459). Saved `layout.addElement` commands for a text or dynamic text that
+give a hatch (`{"hatch": ...}` or `"hatch"`) require it, and imported layouts as for a text's
+outline; a saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
 Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
@@ -443,6 +466,16 @@ Projects with a layout element anchored to a place on a map frame (`anchor` on t
 it was saved with, which the map no longer shows it at (#3925). Saved commands require it as for a
 scale bar's halo, and a saved `layout.update` that gives an anchor does too (`null` doesn't), as it
 does for a background.
+
+Projects with a soft shadow on a layout element (`shadow` on a rectangle or an ellipse) require
+`layout-element-shadow`, so an older reader refuses them instead of drawing the layout without
+the shadow and saving it again without (#3458). So does a saved `layout.update` that gives one
+(`null` doesn't), and a saved `layout.import`, `report.existingTemplate` or script step whose
+layout has one on a rectangle or an ellipse. A shadow on another kind needs nothing, as the read
+drops it. One on an ellipse also requires `layout-ellipse-shadow`, in a project and in such an
+import, since a reader whose rectangles alone cast one would drop it. A saved `layout.update`
+doesn't say which kind it changes, and needs no more: that reader refuses the shadow there, saying
+so.
 
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
@@ -627,6 +660,14 @@ instead of drawing the outlines unfilled and saving the frame again without the 
 object, require it when they give `fill` (`null` doesn't); a saved `layout.import` or
 `report.existingTemplate` requires it when the layout text it carries inline holds a filled
 indicator, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame shaped by a layer's polygons (`{"Layer": {"layer": …}}` as a map frame's
+`shape`) require `layout-frame-layer-shape`, so an older reader refuses them by name instead of failing on a
+shape it doesn't know (#3457). Saved `layout.addFrame` commands that give `shape` as an object
+require it too (a string shape needs nothing there), and so does a saved `layout.update` with any
+`shape`, which an older reader doesn't take at all. A saved `layout.import` or
+`report.existingTemplate` carrying such a frame requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving

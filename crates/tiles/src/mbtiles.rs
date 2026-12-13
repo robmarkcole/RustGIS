@@ -323,15 +323,19 @@ pub fn info_ready(archive: &str, timeout: Duration) -> Result<Option<Arc<Info>>,
             let address = archive.to_string();
             let worker_key = key.clone();
             let still = crate::cache::current_still();
+            // The file is read under the open guard of the run that asked (#4005).
+            let guard = rustgis_data::open_guard::current();
             // Under way until the read is over, as a tile is: an export waits for it.
             let counted = crate::cache::Counted::start();
             // Spawned unlocked: a thread that can't start drops `counted` inside `spawn`, and that
             // drop wakes the map, whose waker may ask for this file's metadata again.
             drop(all);
             let spawned = std::thread::Builder::new().name("rustgis-mbtiles-info".into()).spawn(move || {
-                crate::cache::with_optional_still(still, || {
-                    let result = crate::cache::check_still(&crate::cache::current_still()).and_then(|_| read_info(&address));
-                    remember_info(&address, &result, epoch);
+                rustgis_data::open_guard::with_guard(guard, || {
+                    crate::cache::with_optional_still(still, || {
+                        let result = crate::cache::check_still(&crate::cache::current_still()).and_then(|_| read_info(&address));
+                        remember_info(&address, &result, epoch);
+                    });
                 });
                 pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&worker_key);
                 ready.notify_all();
@@ -432,6 +436,70 @@ pub(crate) fn read_local(url: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-tile red MBTiles archive at `path`.
+    fn red_mbtiles(path: &std::path::Path) {
+        let mut red = tiny_skia::Pixmap::new(256, 256).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE metadata (name text, value text); CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+             INSERT INTO metadata VALUES ('name', 'Red'), ('format', 'png'), ('minzoom', '0'), ('maxzoom', '0');",
+        )
+        .unwrap();
+        c.execute("INSERT INTO tiles VALUES (0, 0, 0, ?1)", [red.encode_png().unwrap()]).unwrap();
+    }
+
+    /// `at` linked into `protected`, as another process may: a symbolic link to a file there on
+    /// Unix, a junction to the folder (which any user can make) on Windows.
+    fn link_into(protected: &std::path::Path, at: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            std::fs::write(protected.join("settings.json"), "{}").unwrap();
+            std::os::unix::fs::symlink(protected.join("settings.json"), at).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(protected).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    /// Removes a link made by [`link_into`] before its folder, so nothing is removed through it.
+    fn unlink(at: &std::path::Path) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(at);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(at);
+    }
+
+    /// An archive's metadata, read on a thread of its own, is read under the open guard of the
+    /// run that asked: a file SQLite keeps beside it, linked into a protected folder, is refused.
+    #[test]
+    fn an_archives_metadata_is_read_under_the_guard_of_the_run_that_asked() {
+        use rustgis_data::open_guard::{Guard, with_guard};
+        // Its metadata read stays in the cache till the assertion: no test clears it meanwhile.
+        let _turn = crate::cache::turn();
+        let dir = std::env::temp_dir().join(format!("rustgis-mbtiles-info-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (protected, ordinary) = (dir.join("protected"), dir.join("ordinary"));
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::create_dir_all(&ordinary).unwrap();
+        // Resolved, as the guard's roots are.
+        let protected = protected.canonicalize().unwrap();
+        let path = ordinary.join("red.mbtiles");
+        red_mbtiles(&path);
+        let journal = ordinary.join("red.mbtiles-journal");
+        link_into(&protected, &journal);
+        let archive = path.display().to_string();
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&path), "run it yourself in RustGIS");
+        let read = with_guard(Some(guard), || info_ready(&archive, Duration::from_secs(20)));
+        unlink(&journal);
+        rustgis_data::mbtiles::close(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = format!("{} is in, or links into, RustGIS's own settings, data or plugin folders", journal.display());
+        assert!(read.as_ref().is_err_and(|e| e.contains(&refused)), "{read:?}");
+    }
 
     /// A reentrant authority check may clear metadata; the old epoch must still reject its result.
     #[test]

@@ -257,7 +257,9 @@ fn a_lock_without_the_layers_labels_does_not_keep_them_from_being_placed() {
     let mark = s.notice_mark();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     assert!(assert_on_labels(&s, &before, "Cities Annotation") > 0);
-    assert_eq!(s.map().label_lock, Some(Vec::new()), "the map's lock is left as it was");
+    // The lock is taken again where the labels are placed next, the annotation's with them (#4265).
+    assert_eq!(s.map().label_lock, None, "the lock is emptied, to be taken again");
+    assert!(s.map().label_display.locked, "Lock stays on");
     assert!(said(&s, mark, "placed at 1:"));
 }
 
@@ -340,8 +342,13 @@ fn a_tilted_view_is_refused_before_a_layer_read_in_place_is_read() {
     s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
     s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
     s.map_mut().camera.pitch = 30.0;
+    // Its thread reads nothing for a refusal (it still runs, so a view no longer tilted when it
+    // lands is refused as changed): the file can go before it does.
     let read = crate::cmd::reads::read_ahead(&mut s, "labels.convert", &json!({"layer": "places"})).unwrap();
-    assert!(!read.reads(), "nothing to read for a refusal");
+    std::fs::remove_file(&path).unwrap();
+    let read = read.run(&rustgis_analysis::control::Control::new()).unwrap();
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("tilted"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -397,4 +404,310 @@ fn vertices_count_towards_what_a_frame_may_draw() {
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     crate::cmd::labels::PLACE_LIMIT.set(None);
     assert!(said(&s, mark, "too many features to place"));
+}
+
+/// Prepares `labels.convert` as the desktop does: the read made on its own thread under `control`.
+fn prepared_convert(
+    s: &mut Session,
+    params: &Value,
+    control: &std::sync::Arc<rustgis_analysis::control::Control>,
+) -> Result<crate::cmd::reads::Read, String> {
+    let read = crate::cmd::reads::read_ahead(s, "labels.convert", params)?;
+    assert!(read.reads(), "converting should prepare its labels in the background");
+    read.run(control)
+}
+
+#[test]
+fn a_conversion_prepared_in_the_background_gives_what_running_it_here_gives() {
+    let params = json!({"layer": "Cities"});
+    let mut here = world();
+    let mark = here.notice_mark();
+    here.run("labels.convert", &params).unwrap();
+    let mut ahead = world();
+    let ahead_mark = ahead.notice_mark();
+    let read = prepared_convert(&mut ahead, &params, &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut ahead, read).unwrap();
+    let points = |s: &Session| {
+        let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
+        ds.features.rows().map(|f| f.geometry().unwrap().label_point()).collect::<Vec<_>>()
+    };
+    assert!(!points(&here).is_empty());
+    assert_eq!(points(&here), points(&ahead));
+    let texts = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&here, mark), texts(&ahead, ahead_mark));
+}
+
+#[test]
+fn a_cancelled_preparation_changes_nothing() {
+    let mut s = world();
+    let (before, depth) = (s.map().layers.len(), s.undo_depth());
+    let labels = s.map().layer_by_name("Cities").unwrap().labels.clone();
+    let control = rustgis_analysis::control::Control::cancelled_once_started();
+    let result = prepared_convert(&mut s, &json!({"layer": "Cities"}), &control)
+        .and_then(|read| crate::cmd::reads::read_land(&mut s, read).map_err(|e| e.to_string()));
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert_eq!((s.map().layers.len(), s.undo_depth()), (before, depth));
+    assert!(s.map().layer_by_name("Cities Annotation").is_none());
+    assert!(s.map().layer_by_name("Cities").unwrap().labels == labels, "its own labels are as they were");
+}
+
+#[test]
+fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
+    let changes: [(&str, fn(&mut Session)); 9] = [
+        ("panned", |s| s.map_mut().camera.bearing = 25.0),
+        ("resized", |s| s.view_size = (s.view_size.0 + 40.0, s.view_size.1)),
+        ("edited", |s| {
+            s.run("edit.setValue", &json!({"layer": "Cities", "row": 0, "field": "name", "value": "Elsewhere"})).unwrap();
+        }),
+        ("paused", |s| s.map_mut().label_display.paused = true),
+        ("rescaled", |s| s.map_mut().layers.iter_mut().filter(|l| l.name == "Cities").for_each(|l| l.reference_scale = Some(1e6))),
+        // Another layer, which labels may follow along its lines by its name, even hidden.
+        ("renamed", |s| s.map_mut().layers.iter_mut().filter(|l| l.name != "Cities").take(1).for_each(|l| l.name.push('2'))),
+        ("timed", |s| s.map_mut().time = Some(rustgis_map::time::TimeSlider::default())),
+        ("transparent", |s| s.map_mut().layers.iter_mut().filter(|l| l.name == "Cities").for_each(|l| l.transparency = 1.0)),
+        ("hidden", |s| {
+            let other = s.map_mut().layers.iter_mut().find(|l| l.name != "Cities" && l.raster.is_none()).unwrap();
+            other.visible = false;
+        }),
+    ];
+    for (what, change) in changes {
+        let mut s = world();
+        let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+        change(&mut s);
+        let depth = s.undo_depth();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+        assert!(error.contains("changed while the labels were placed"), "{what}: {error}");
+        assert!(s.map().layer_by_name("Cities Annotation").is_none(), "{what}: made the annotation");
+        assert_eq!(s.undo_depth(), depth, "{what}: left a step in Undo");
+    }
+    // Left as it was, it lands.
+    let mut s = world();
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").is_some());
+}
+
+/// What the prepared conversion of `Cities` says when it lands after `change`, or `None` if it landed.
+fn landed_after(change: impl FnOnce(&mut Session)) -> Option<String> {
+    let mut s = world();
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    change(&mut s);
+    let depth = s.undo_depth();
+    match crate::cmd::reads::read_land(&mut s, read) {
+        Ok(_) => {
+            assert!(s.map().layer_by_name("Cities Annotation").is_some());
+            None
+        }
+        Err(e) => {
+            assert!(s.map().layer_by_name("Cities Annotation").is_none(), "made the annotation");
+            assert_eq!(s.undo_depth(), depth, "left a step in Undo");
+            Some(e.to_string())
+        }
+    }
+}
+
+#[test]
+fn a_label_locked_or_unlocked_while_the_labels_were_placed_is_refused() {
+    let place = rustgis_map::LockedPlace::default();
+    let locked = |s: &mut Session| {
+        let id = s.map().layer_by_name("Cities").unwrap().id;
+        s.map_mut().label_lock = Some(vec![((id, 1, 0, 0), place)]);
+    };
+    // Locked after, unlocked after, and another label locked after.
+    let error = landed_after(locked).expect("refused");
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    let mut s = world();
+    locked(&mut s);
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    s.map_mut().label_lock = None;
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    let mut s = world();
+    locked(&mut s);
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().label_lock.as_mut().unwrap().push(((id, 2, 0, 0), place));
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+}
+
+#[test]
+fn a_definition_query_changed_while_the_labels_were_placed_is_refused() {
+    let error = landed_after(|s| {
+        s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "name <> 'Elsewhere'"})).unwrap();
+    })
+    .expect("refused");
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    // Set before and left as it was, it lands.
+    let mut s = world();
+    s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "name <> 'Elsewhere'"})).unwrap();
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").is_some());
+}
+
+#[test]
+fn a_layer_read_in_place_reloaded_while_the_labels_were_placed_is_refused() {
+    let dir = std::env::temp_dir().join(format!("rustgis-4299-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("places.geojson");
+    let lima = json!({"type": "Feature", "properties": {"name": "Lima"}, "geometry": {"type": "Point", "coordinates": [-77.0, -12.0]}});
+    std::fs::write(&path, json!({"type": "FeatureCollection", "features": [lima]}).to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "places"})).unwrap();
+    s.run("labels.enable", &json!({"layer": "places", "on": true})).unwrap();
+    let params = json!({"layer": "places"});
+    let read = prepared_convert(&mut s, &params, &rustgis_analysis::control::Control::new()).unwrap();
+    s.run("layer.reloadData", &params).unwrap();
+    assert!(s.map().layer_by_name("places").unwrap().is_streamed());
+    let depth = s.undo_depth();
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    // The read's own check of the live source refuses it first; the stamp holds the same line.
+    assert!(error.contains("changed while the labels were placed") || error.contains("live source changed"), "{error}");
+    assert!(s.map().layer_by_name("places Annotation").is_none());
+    assert_eq!(s.undo_depth(), depth);
+    // Not reloaded, it lands.
+    let read = prepared_convert(&mut s, &params, &rustgis_analysis::control::Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layer_by_name("places Annotation").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_conversion_prepared_tilted_and_landing_straight_down_is_refused() {
+    let mut s = world();
+    s.map_mut().camera.pitch = 30.0;
+    let read = prepared_convert(&mut s, &json!({"layer": "Cities"}), &rustgis_analysis::control::Control::new()).unwrap();
+    // Straight down again before it lands: placed then, it would be placed on the app's thread.
+    s.map_mut().camera.pitch = 0.0;
+    let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err().to_string();
+    assert!(error.contains("changed while the labels were placed"), "{error}");
+    assert!(s.map().layer_by_name("Cities Annotation").is_none());
+}
+
+/// Each label of the layer in the command's view: its text, centre and drawn size.
+fn shown_labels(s: &Session, layer: &str) -> Vec<(String, (f32, f32), f32)> {
+    let mut map = s.map().detached();
+    let id = map.layer_by_name(layer).unwrap().id;
+    map.layer_mut(id).unwrap().labels.enabled = true;
+    let (width, height) = s.view_size;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+    frame.keyed_labels().filter(|(k, _)| k.0 == id).map(|(_, l)| (l.text.clone(), (l.center_x(), l.y), l.size)).collect()
+}
+
+/// Converts Countries with stacking and a smallest size; returns its labels as they were drawn.
+fn convert_reshaped(s: &mut Session, stack: bool, min_size: Value) -> Vec<(String, (f32, f32), f32)> {
+    s.run("labels.placement", &json!({"layer": "Countries", "stack": stack, "minSize": min_size})).unwrap();
+    let before = shown_labels(s, "Countries");
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    before
+}
+
+/// Every label has a point at its place with its text, and its size in SIZE, times `factor`
+/// (the layer's reference scale's), or else the class's.
+fn assert_same_form(s: &Session, before: &[(String, (f32, f32), f32)], factor: f32) {
+    let layer = s.map().layer_by_name("Countries Annotation").unwrap();
+    let (ds, labels) = (&layer.dataset, &layer.labels);
+    let points = points(s, "Countries Annotation");
+    let (size, class) = (ds.field_index("SIZE"), ds.field_index("CLASS"));
+    for (text, at, drawn) in before {
+        let row = points.iter().position(|(t, p)| t == text && near(*p, *at));
+        let row = row.unwrap_or_else(|| panic!("{text:?}: no point with its text at {at:?}"));
+        let of = class.and_then(|f| labels.classes.iter().find(|c| c.name == ds.value(row, f).to_string()));
+        let kept = size.and_then(|f| ds.value(row, f).as_f64()).map_or(of.unwrap_or(&labels.default).size, |v| v as f32);
+        assert!((kept * factor - drawn).abs() < 0.01, "{text:?}: {kept} for a label drawn at {drawn}");
+    }
+}
+
+fn class_size(s: &Session) -> f32 {
+    s.map().layer_by_name("Countries").unwrap().labels.default.size
+}
+
+#[test]
+fn a_shrunk_and_a_stacked_label_convert_as_drawn() {
+    let mut s = world();
+    let full = class_size(&s);
+    let before = convert_reshaped(&mut s, true, json!(4));
+    assert!(before.iter().any(|(t, ..)| t.contains('\n')), "the sample stacks some");
+    assert!(before.iter().any(|(.., z)| *z < full), "and shrinks some");
+    assert_same_form(&s, &before, 1.0);
+    // And the annotation draws them so (one the layer didn't place is at its label point).
+    let (mut smaller, mut broken) = (false, false);
+    for (text, at, size) in shown_labels(&s, "Countries Annotation") {
+        if let Some((.., was)) = before.iter().find(|(t, a, _)| *t == text && near(*a, at)) {
+            assert!((was - size).abs() < 0.01, "{text:?}: {size}, was {was}");
+            (smaller, broken) = (smaller || size < full, broken || text.contains('\n'));
+        }
+    }
+    assert!(smaller && broken, "some of each are drawn");
+}
+
+#[test]
+fn stacking_alone_adds_no_size_field() {
+    let mut s = world();
+    let before = convert_reshaped(&mut s, true, Value::Null);
+    assert!(before.iter().any(|(t, ..)| t.contains('\n')));
+    assert_same_form(&s, &before, 1.0);
+    assert!(s.map().layer_by_name("Countries Annotation").unwrap().dataset.field_index("SIZE").is_none());
+}
+
+#[test]
+fn a_shrunk_label_by_size_expression_keeps_the_smaller_size() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.default.by.size = Some("14".into());
+    let before = convert_reshaped(&mut s, false, json!(4));
+    assert!(before.iter().any(|(.., z)| *z < 14.0) && before.iter().any(|(.., z)| *z == 14.0));
+    assert_same_form(&s, &before, 1.0);
+}
+
+/// The annotation takes no reference scale, so SIZE is the size before the layer's.
+#[test]
+fn a_shrunk_label_under_a_reference_scale_keeps_its_unscaled_size() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let scale = s.map().scale();
+    s.map_mut().layer_mut(id).unwrap().reference_scale = Some(scale * 1.5);
+    let full = class_size(&s);
+    let before = convert_reshaped(&mut s, false, json!(4));
+    assert!(before.iter().any(|(.., z)| *z < full * 1.5));
+    assert!(before.iter().any(|(.., z)| (*z - full * 1.5).abs() < 0.01), "and some aren't shrunk");
+    assert_same_form(&s, &before, 1.5);
+}
+
+#[test]
+fn each_class_keeps_its_own_labels_sizes() {
+    let mut s = world();
+    s.run("labels.class.add", &json!({"layer": "Countries", "name": "Big", "where": "pop_est > 20000000"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let labels = &mut s.map_mut().layer_mut(id).unwrap().labels;
+    (labels.classes[0].size, labels.classes[0].by.size) = (20.0, Some("18".into()));
+    for c in std::iter::once(&mut labels.default).chain(labels.classes.iter_mut()) {
+        c.min_size = Some(4.0);
+    }
+    let full = labels.default.size;
+    let before = shown_labels(&s, "Countries");
+    assert!(before.iter().any(|(.., z)| *z == full) && before.iter().any(|(.., z)| *z == 18.0));
+    assert!(before.iter().any(|(.., z)| *z < full));
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    assert_same_form(&s, &before, 1.0);
+}
+
+/// Wrapping that leaves a name on one line keeps the stacking's break in TEXT; wrapping that breaks
+/// it is the annotation class's to do again, so TEXT stays whole.
+#[test]
+fn a_wrapped_label_keeps_its_text_whole() {
+    for (length, broken_in_text) in [(60, true), (5, false)] {
+        let mut s = world();
+        let id = s.map().layer_by_name("Countries").unwrap().id;
+        s.map_mut().layer_mut(id).unwrap().labels.default.wrap_length = length;
+        let before = convert_reshaped(&mut s, true, Value::Null);
+        assert!(before.iter().any(|(t, ..)| t.contains('\n')), "{length}");
+        let ds = &s.map().layer_by_name("Countries Annotation").unwrap().dataset;
+        let text = ds.field_index("TEXT").unwrap();
+        let broken = (0..ds.features.len()).any(|row| ds.value(row, text).to_string().contains('\n'));
+        assert_eq!(broken, broken_in_text, "{length}");
+        assert!(shown_labels(&s, "Countries Annotation").iter().any(|(t, ..)| t.contains('\n')), "{length}: drawn broken");
+    }
 }

@@ -17,6 +17,15 @@
 //! server decides it. That needs a long text and a pattern of many `%`s, and can only let a row
 //! through, which the layer's own filter then drops; but the server's count of rows is then not
 //! quite of the layer's matches.
+//!
+//! MySQL and MariaDB ([`Dialect::Mysql`]) and SQL Server ([`Dialect::SqlServer`]) take the same
+//! condition with their own SQL. Neither holds NaN or the infinities in a float column. Text is
+//! lowered by nested `REPLACE`s compared in a binary collation, which don't depend on the
+//! server's collation either, and compared byte for byte: as `BINARY` on MySQL, whose `=` would
+//! otherwise ignore trailing spaces, and with a character after it on SQL Server, whose `=` ignores
+//! them even so. MySQL's values are written into the statement (numbers RustGIS writes, text as
+//! hexadecimal), as its reads go by the text protocol; SQL Server binds text and writes numbers.
+//! SQL Server isn't sent a `LIKE`: its `_` counts a character past U+FFFF as two.
 
 use crate::Value;
 use crate::query::{Expr, Op};
@@ -49,10 +58,41 @@ pub(crate) enum Param {
     Text(String),
 }
 
+/// The SQL a condition is written in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Dialect {
+    #[default]
+    Postgres,
+    /// MySQL 8 or MariaDB 10.2 and later.
+    Mysql,
+    SqlServer,
+}
+
+impl Dialect {
+    /// The most values a condition binds or writes: a PostgreSQL statement takes at most 65,535
+    /// parameters, and a read binds its box's four besides; SQL Server's at most 2,100. MySQL binds
+    /// none (its values are written in): the limit keeps its statement to a size a server takes.
+    fn max_params(self) -> usize {
+        match self {
+            Dialect::Postgres | Dialect::Mysql => 10_000,
+            Dialect::SqlServer => 2_000,
+        }
+    }
+}
+
+/// How a parameter stands in the condition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role {
+    /// A value compared with a column's.
+    Value,
+    /// A `LIKE` pattern.
+    Pattern,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
     Sql(String),
-    Param(usize),
+    Param(usize, Role),
 }
 
 /// A condition and its parameters, which are numbered from where the statement places them.
@@ -62,26 +102,43 @@ pub(crate) struct Where {
     pub params: Vec<Param>,
     /// It holds a `LIKE`, which the expression may give up on where the server doesn't.
     like: bool,
+    dialect: Dialect,
 }
 
 impl Where {
-    /// The condition, its parameters numbered from `$first`.
+    /// The condition, the parameters it binds ([`Self::bound`]) numbered from `first`: `$first`
+    /// on PostgreSQL, `@Pfirst` on SQL Server.
     pub fn sql(&self, first: usize) -> String {
         let mut s = String::new();
+        let mut bound = 0;
         for p in &self.parts {
             match p {
                 Part::Sql(t) => s.push_str(t),
-                Part::Param(i) => {
-                    let cast = match self.params.get(*i) {
-                        Some(Param::Int(_)) => "int8",
-                        Some(Param::Float(_)) => "float8",
-                        Some(Param::Text(_)) | None => "text",
-                    };
-                    s.push_str(&format!("${}::{cast}", first + i));
+                Part::Param(i, role) => {
+                    let Some(param) = self.params.get(*i) else { continue };
+                    let n = first + bound;
+                    if self.binds(param) {
+                        bound += 1;
+                    }
+                    s.push_str(&self.dialect.value(param, *role, n));
                 }
             }
         }
         s
+    }
+
+    /// The parameters the statement binds, in the order [`Self::sql`] numbers them: every one on
+    /// PostgreSQL, the text on SQL Server, none on MySQL, which has them written in.
+    pub fn bound(&self) -> Vec<&Param> {
+        self.params.iter().filter(|p| self.binds(p)).collect()
+    }
+
+    fn binds(&self, p: &Param) -> bool {
+        match self.dialect {
+            Dialect::Postgres => true,
+            Dialect::Mysql => false,
+            Dialect::SqlServer => matches!(p, Param::Text(_)),
+        }
     }
 
     fn push(&mut self, t: &str) {
@@ -92,8 +149,17 @@ impl Where {
     }
 
     fn param(&mut self, p: Param) {
-        self.parts.push(Part::Param(self.params.len()));
+        self.role_param(p, Role::Value);
+    }
+
+    fn role_param(&mut self, p: Param, role: Role) {
+        self.parts.push(Part::Param(self.params.len(), role));
         self.params.push(p);
+    }
+
+    /// An empty condition in `dialect`.
+    fn new(dialect: Dialect) -> Where {
+        Where { dialect, ..Where::default() }
     }
 
     /// Adds `other` after this condition, its parameters numbered after this one's.
@@ -102,7 +168,7 @@ impl Where {
         for p in other.parts {
             match p {
                 Part::Sql(t) => self.push(&t),
-                Part::Param(i) => self.parts.push(Part::Param(first + i)),
+                Part::Param(i, role) => self.parts.push(Part::Param(first + i, role)),
             }
         }
         self.params.extend(other.params);
@@ -110,21 +176,35 @@ impl Where {
     }
 }
 
+/// The columns of a source's fields (`own`, compared on the server as `columns` says) for the
+/// fields a query was parsed against: one of another name or type, or past the source's, isn't
+/// compared.
+pub(crate) fn matched(own: &[crate::Field], columns: &[Option<Column>], fields: &[crate::Field]) -> Vec<Option<Column>> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let same = own.get(i).is_some_and(|g| g.name == f.name && g.ty == f.ty);
+            columns.get(i).filter(|_| same).cloned().flatten()
+        })
+        .collect()
+}
+
 /// The condition for `expr` (parsed against fields whose columns are `columns`, `None` for one the
-/// server can't compare): every top-level AND-term that translates exactly, and how much of `expr`
-/// that applies (every term with a `LIKE` among them is [`Applied::Rechecked`]). `None` when no
-/// term does.
-pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Where, Applied)> {
+/// server can't compare) in `dialect`: every top-level AND-term that translates exactly, and how
+/// much of `expr` that applies (every term with a `LIKE` among them is [`Applied::Rechecked`]). A
+/// term past the dialect's most values is left to the layer. `None` when no term translates.
+pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>], dialect: Dialect) -> Option<(Where, Applied)> {
     let terms: Vec<&Expr> = match expr {
         Expr::And(terms) => terms.iter().collect(),
         e => vec![e],
     };
-    let mut w = Where::default();
+    let mut w = Where::new(dialect);
     let mut all = true;
     let mut any = false;
     for t in terms {
-        let mut term = Where::default();
-        if !cond(t, columns, &mut term) || w.params.len() + term.params.len() > MAX_PARAMS {
+        let mut term = Where::new(dialect);
+        if !cond(t, columns, &mut term) || w.params.len() + term.params.len() > dialect.max_params() {
             all = false;
             continue;
         }
@@ -181,15 +261,19 @@ fn cond(e: &Expr, cols: &[Option<Column>], w: &mut Where) -> bool {
         },
         Expr::In { field, values, negate } => in_list(column(cols, *field), values, *negate, w),
         Expr::Like { field, pattern, negate } => {
-            let (Some(c), Some(p)) =
-                (column(cols, *field).filter(|c| c.kind == Kind::Text), pattern.ascii_lowered().filter(|p| !p.contains(&0)))
-            else {
+            let dialect = w.dialect;
+            // A backslash is a character in the expression's LIKE: PostgreSQL is told so
+            // (`ESCAPE ''`); MySQL, whose escape it is, isn't sent one.
+            let sent = |p: &&[u8]| !p.contains(&0) && (dialect != Dialect::Mysql || !p.contains(&b'\\'));
+            let (Some(c), Some(p)) = (column(cols, *field).filter(|c| c.kind == Kind::Text), pattern.ascii_lowered().filter(sent)) else {
                 return false;
             };
-            // `ESCAPE ''`: a backslash is a character, as in the expression's LIKE.
-            w.push(&format!("({} {}LIKE ", lowered(&c.sql), if *negate { "NOT " } else { "" }));
-            w.param(Param::Text(String::from_utf8_lossy(p).into_owned()));
-            w.push(" ESCAPE '')");
+            if dialect == Dialect::SqlServer {
+                return false;
+            }
+            w.push(&format!("({} {}LIKE ", lowered(dialect, &c.sql), if *negate { "NOT " } else { "" }));
+            w.role_param(Param::Text(String::from_utf8_lossy(p).into_owned()), Role::Pattern);
+            w.push(if dialect == Dialect::Postgres { " ESCAPE '')" } else { ")" });
             w.like = true;
             true
         }
@@ -236,17 +320,18 @@ fn symbol(op: Op) -> &'static str {
     }
 }
 
-/// The most values a condition binds: a statement takes at most 65,535 parameters, and a read
-/// binds its box's four besides. A term that would take it past this is applied by the layer.
-const MAX_PARAMS: usize = 10_000;
+/// The most values of a list of text sent to SQL Server ([`in_list`]).
+const SQL_SERVER_TEXT_LIST: usize = 10;
 
 /// The largest whole number a float holds exactly along with every smaller one: 2^53.
 const EXACT_FLOAT_INT: i64 = 1 << 53;
 
 /// The literal as a parameter compared with a column of `kind` exactly as the expression compares
-/// it with the column's values; `None` when no parameter would.
-fn literal(kind: Kind, v: &Value) -> Option<Param> {
+/// it with the column's values; `None` when no parameter would. A float too small to be normal is
+/// sent only to PostgreSQL: another server may read it as zero.
+fn literal(dialect: Dialect, kind: Kind, v: &Value) -> Option<Param> {
     match (kind, v) {
+        (Kind::Float, Value::Float(x)) if dialect != Dialect::Postgres && *x != 0.0 && x.abs() < f64::MIN_POSITIVE => None,
         (Kind::Int, Value::Int(i)) => Some(Param::Int(*i)),
         // A whole float compares with whole numbers as that integer; 2^63 itself doesn't fit.
         (Kind::Int, Value::Float(x)) if x.is_finite() && x.fract() == 0.0 && *x >= i64::MIN as f64 && *x < i64::MAX as f64 => {
@@ -267,8 +352,9 @@ fn compare(c: Option<&Column>, op: Op, lit: &Value, w: &mut Where) -> bool {
     if c.kind == Kind::Text && !matches!(op, Op::Eq | Op::Ne) {
         return false;
     }
-    let Some(p) = literal(c.kind, lit) else { return false };
-    if c.kind == Kind::Float {
+    let Some(p) = literal(w.dialect, c.kind, lit) else { return false };
+    // Only PostgreSQL holds NaN and the infinities in a float column.
+    if c.kind == Kind::Float && w.dialect == Dialect::Postgres {
         // The expression compares NaN and the infinities with a number as text ("NaN" > "1",
         // "-inf" > "-5"), which no operator of the server does: their answers, worked out here by
         // the expression's own comparison, are written in.
@@ -286,7 +372,7 @@ fn compare(c: Option<&Column>, op: Op, lit: &Value, w: &mut Where) -> bool {
         w.push(" END)");
         return true;
     }
-    let lhs = if c.kind == Kind::Text { lowered(&c.sql) } else { c.sql.clone() };
+    let lhs = if c.kind == Kind::Text { compared_text(w.dialect, &c.sql) } else { c.sql.clone() };
     w.push(&format!("({lhs} {} ", symbol(op)));
     w.param(p);
     w.push(")");
@@ -307,7 +393,7 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
     if values.is_empty() {
         return false;
     }
-    if c.kind == Kind::Float {
+    if c.kind == Kind::Float && w.dialect == Dialect::Postgres {
         // Each value compared as `=` compares it, with the expression's answers for NaN and the
         // infinities (an infinity equals 1e308 there, both written "inf").
         w.push(if negate { "(NOT (" } else { "(" });
@@ -322,9 +408,15 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
         w.push(if negate { "))" } else { ")" });
         return true;
     }
-    let params: Option<Vec<Param>> = values.into_iter().map(|v| literal(c.kind, v)).collect();
+    // SQL Server expands `IN` into one `=` per value, each against the lowered column (29 nested
+    // replacements), which it may work out again for each: at most 10 values, 290 `REPLACE`s of
+    // a row's text, a cost below reading the row; a longer list of text is left to the layer.
+    if c.kind == Kind::Text && w.dialect == Dialect::SqlServer && values.len() > SQL_SERVER_TEXT_LIST {
+        return false;
+    }
+    let params: Option<Vec<Param>> = values.into_iter().map(|v| literal(w.dialect, c.kind, v)).collect();
     let Some(params) = params else { return false };
-    let lhs = if c.kind == Kind::Text { lowered(&c.sql) } else { c.sql.clone() };
+    let lhs = if c.kind == Kind::Text { compared_text(w.dialect, &c.sql) } else { c.sql.clone() };
     w.push(&format!("({lhs} {}IN (", if negate { "NOT " } else { "" }));
     for (i, p) in params.into_iter().enumerate() {
         if i > 0 {
@@ -336,13 +428,81 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
     true
 }
 
+/// The letters lowered besides `A`–`Z`, which the expression's folding lowers to ASCII: `İ` (to
+/// `i` and U+0307, two characters, as `LIKE`'s `_` counts them), the Kelvin sign and the long s.
+const FOLDED: [(char, &str); 3] = [('\u{130}', "i\u{307}"), ('\u{212A}', "k"), ('\u{17F}', "s")];
+
 /// A text column lowered as the expression folds it, wherever the result can equal ASCII: ASCII
-/// letters, the Kelvin sign (to `k`), the long s (to `s`), and `İ` (to `i` and U+0307, two
-/// characters, as `LIKE`'s `_` counts them); compared in the `C` collation, byte for byte.
-fn lowered(sql: &str) -> String {
-    format!(
-        "translate(replace({sql}, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\""
-    )
+/// letters and [`FOLDED`]. On PostgreSQL by `translate` and `replace` compared in the `C`
+/// collation; on MySQL and SQL Server by nested `REPLACE`s in a binary collation, each of their
+/// non-ASCII letters written as code (hexadecimal, `NCHAR`) so the statement is ASCII.
+fn lowered(dialect: Dialect, sql: &str) -> String {
+    match dialect {
+        Dialect::Postgres => format!(
+            "translate(replace({sql}, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\""
+        ),
+        Dialect::Mysql => {
+            let text = |t: &str| format!("CONVERT(X'{}' USING utf8mb4)", hex(t));
+            let mut s = format!("(CONVERT({sql} USING utf8mb4) COLLATE utf8mb4_bin)");
+            for (from, to) in FOLDED {
+                s = format!("REPLACE({s}, {}, {})", text(&from.to_string()), text(to));
+            }
+            for c in 'A'..='Z' {
+                s = format!("REPLACE({s}, '{c}', '{}')", c.to_ascii_lowercase());
+            }
+            s
+        }
+        Dialect::SqlServer => {
+            let text = |t: &str| t.chars().map(|c| format!("NCHAR({})", u32::from(c))).collect::<Vec<_>>().join(" + ");
+            let mut s = format!("({sql} COLLATE Latin1_General_BIN2)");
+            for (from, to) in FOLDED {
+                s = format!("REPLACE({s}, {}, {})", text(&from.to_string()), text(to));
+            }
+            for c in 'A'..='Z' {
+                s = format!("REPLACE({s}, N'{c}', N'{}')", c.to_ascii_lowercase());
+            }
+            s
+        }
+    }
+}
+
+/// A text column as `=` and `IN` compare it with a value: [`lowered`], and byte for byte where the
+/// server's `=` ignores trailing spaces (as `BINARY` on MySQL; with a `.` after it on SQL Server,
+/// whose values get one too, [`Dialect::value`]).
+fn compared_text(dialect: Dialect, sql: &str) -> String {
+    let low = lowered(dialect, sql);
+    match dialect {
+        Dialect::Postgres => low,
+        Dialect::Mysql => format!("CAST({low} AS BINARY)"),
+        Dialect::SqlServer => format!("({low} + N'.')"),
+    }
+}
+
+/// UTF-8 bytes as hexadecimal digits.
+fn hex(t: &str) -> String {
+    t.bytes().map(|b| format!("{b:02X}")).collect()
+}
+
+impl Dialect {
+    /// A parameter as the statement has it, `n` its number among those bound.
+    fn value(self, p: &Param, role: Role, n: usize) -> String {
+        match (self, p) {
+            (Dialect::Postgres, Param::Int(_)) => format!("${n}::int8"),
+            (Dialect::Postgres, Param::Float(_)) => format!("${n}::float8"),
+            (Dialect::Postgres, Param::Text(_)) => format!("${n}::text"),
+            // Numbers RustGIS writes; a float with an exponent, so MySQL and SQL Server read it as
+            // a float (`1.5e0`), in as many digits as give it back exactly.
+            (_, Param::Int(i)) => i.to_string(),
+            (_, Param::Float(x)) => format!("{x:e}"),
+            (Dialect::Mysql, Param::Text(t)) => match role {
+                Role::Value => format!("X'{}'", hex(t)),
+                Role::Pattern => format!("(CONVERT(X'{}' USING utf8mb4) COLLATE utf8mb4_bin)", hex(t)),
+            },
+            // As `NVARCHAR(MAX)`: a text of 4,000 characters is bound as `NVARCHAR(4000)`, which
+            // would cut the `.` off.
+            (Dialect::SqlServer, Param::Text(_)) => format!("(CAST(@P{n} AS NVARCHAR(MAX)) + N'.')"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -374,7 +534,7 @@ mod tests {
 
     fn sql(text: &str) -> Option<(String, Vec<Param>, bool)> {
         let e = crate::query::parse(text, &ds()).unwrap();
-        translate(&e, &cols()).map(|(w, applied)| (w.sql(5), w.params, applied == Applied::Exactly))
+        translate(&e, &cols(), Dialect::Postgres).map(|(w, applied)| (w.sql(5), w.params, applied == Applied::Exactly))
     }
 
     const LOW: &str = "translate(replace(\"site\"::text, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\"";
@@ -438,7 +598,7 @@ mod tests {
         );
         assert!(!sql("week = 1 AND (site LIKE 'a%' OR week = 2)").unwrap().2);
         // Every term sent with a LIKE among them is rechecked by the layer; a term left out is part.
-        let applied = |text: &str| translate(&crate::query::parse(text, &ds()).unwrap(), &cols()).map(|(_, a)| a);
+        let applied = |text: &str| translate(&crate::query::parse(text, &ds()).unwrap(), &cols(), Dialect::Postgres).map(|(_, a)| a);
         assert_eq!(applied("week = 1 AND site LIKE 'a%'"), Some(Applied::Rechecked));
         assert_eq!(applied("upper(site) = 'A' AND site LIKE 'a%'"), Some(Applied::Part));
         assert_eq!(applied("week = 1"), Some(Applied::Exactly));
@@ -467,11 +627,18 @@ mod tests {
         // A list past the parameters a statement can bind stays local, the terms before it sent.
         // Built directly: the parser's length limit refuses one this long as text.
         let list = |n: usize| Expr::In { field: 0, values: (0..n as i64).map(Value::Int).collect(), negate: false };
-        let sent = |e: &Expr| translate(e, &cols()).map(|(w, applied)| (w.sql(5), w.params, applied == Applied::Exactly));
-        assert_eq!(sent(&list(MAX_PARAMS + 1)), None);
+        let sent =
+            |e: &Expr| translate(e, &cols(), Dialect::Postgres).map(|(w, applied)| (w.sql(5), w.params, applied == Applied::Exactly));
+        assert_eq!(sent(&list(Dialect::Postgres.max_params() + 1)), None);
         let first = crate::query::parse("week = 1", &ds()).unwrap();
-        assert_eq!(sent(&Expr::And(vec![first, list(MAX_PARAMS + 1)])), Some(("(\"week\" = $5::int8)".into(), vec![Param::Int(1)], false)));
-        assert_eq!(sent(&list(MAX_PARAMS)).map(|(_, p, all)| (p.len(), all)), Some((MAX_PARAMS, true)));
+        assert_eq!(
+            sent(&Expr::And(vec![first, list(Dialect::Postgres.max_params() + 1)])),
+            Some(("(\"week\" = $5::int8)".into(), vec![Param::Int(1)], false))
+        );
+        assert_eq!(
+            sent(&list(Dialect::Postgres.max_params())).map(|(_, p, all)| (p.len(), all)),
+            Some((Dialect::Postgres.max_params(), true))
+        );
         // The terms that translate are sent; the rest of the query stays to be applied.
         assert_eq!(sql("week = 49 AND upper(site) = 'A'"), Some(("(\"week\" = $5::int8)".into(), vec![Param::Int(49)], false)));
         assert_eq!(
@@ -493,5 +660,102 @@ mod tests {
                 _ => assert!(folded.chars().all(|f| !f.is_ascii()) && folded.chars().count() == 1, "{c:?} folds to {folded:?}"),
             }
         }
+    }
+
+    fn sent_in(dialect: Dialect, text: &str) -> Option<(String, Vec<Param>, Applied)> {
+        let cols: Vec<Option<Column>> = match dialect {
+            Dialect::Mysql => vec![
+                Some(Column { sql: "`week`".into(), kind: Kind::Int }),
+                Some(Column { sql: "(CAST(`area` AS CHAR) + 0e0)".into(), kind: Kind::Float }),
+                Some(Column { sql: "CAST(`site` AS CHAR)".into(), kind: Kind::Text }),
+                None,
+            ],
+            _ => vec![
+                Some(Column { sql: "CAST(t.[week] AS BIGINT)".into(), kind: Kind::Int }),
+                Some(Column { sql: "CAST(t.[area] AS FLOAT)".into(), kind: Kind::Float }),
+                Some(Column { sql: "CAST(t.[site] AS NVARCHAR(MAX))".into(), kind: Kind::Text }),
+                None,
+            ],
+        };
+        let e = crate::query::parse(text, &ds()).unwrap();
+        translate(&e, &cols, dialect).map(|(w, applied)| (w.sql(3), w.bound().into_iter().cloned().collect(), applied))
+    }
+
+    /// MySQL has its values written in, numbers as numbers and text as hexadecimal, its text
+    /// lowered by `REPLACE`s and compared as bytes; a float column has no NaN to answer for.
+    #[test]
+    fn mysql_writes_its_values_in() {
+        let (sql, bound, applied) = sent_in(Dialect::Mysql, "week = 49 AND area > -5 AND area IN (1.5, 2)").unwrap();
+        assert_eq!(sql, "(`week` = 49) AND ((CAST(`area` AS CHAR) + 0e0) > -5e0) AND ((CAST(`area` AS CHAR) + 0e0) IN (1.5e0, 2e0))");
+        assert!(bound.is_empty());
+        assert_eq!(applied, Applied::Exactly);
+        let (sql, bound, _) = sent_in(Dialect::Mysql, "site IN ('North', 'a''b')").unwrap();
+        let low = lowered(Dialect::Mysql, "CAST(`site` AS CHAR)");
+        assert_eq!(sql, format!("(CAST({low} AS BINARY) IN (X'6E6F727468', X'612762'))"));
+        assert!(bound.is_empty() && sql.is_ascii(), "{sql}");
+        // Every letter folded, the three past ASCII in hexadecimal UTF-8.
+        for part in [
+            "X'C4B0' USING utf8mb4), CONVERT(X'69CC87'",
+            "X'E284AA' USING utf8mb4), CONVERT(X'6B'",
+            "X'C5BF' USING utf8mb4), CONVERT(X'73'",
+            "'A', 'a'",
+            "'Z', 'z'",
+        ] {
+            assert!(low.contains(part), "{part}: {low}");
+        }
+        assert!(
+            low.starts_with(&"REPLACE(".repeat(29)) && low.contains("(CONVERT(CAST(`site` AS CHAR) USING utf8mb4) COLLATE utf8mb4_bin)"),
+            "{low}"
+        );
+        // A LIKE compares characters in a binary collation; one with a backslash, MySQL's escape,
+        // stays local.
+        let (sql, _, applied) = sent_in(Dialect::Mysql, "site LIKE 'No%'").unwrap();
+        assert_eq!(sql, format!("({low} LIKE (CONVERT(X'6E6F25' USING utf8mb4) COLLATE utf8mb4_bin))"));
+        assert_eq!(applied, Applied::Rechecked);
+        assert_eq!(sent_in(Dialect::Mysql, "site LIKE 'a\\b'"), None);
+    }
+
+    /// SQL Server binds text, numbered after the statement's own, with a `.` after it so trailing
+    /// spaces count, and writes numbers in; a LIKE stays local, as does a list past its 2,100
+    /// parameters.
+    #[test]
+    fn sql_server_binds_its_text() {
+        let (sql, bound, applied) = sent_in(Dialect::SqlServer, "week IN (1, 2) AND site = 'North' AND site <> 'x' AND area <= 2").unwrap();
+        let low = lowered(Dialect::SqlServer, "CAST(t.[site] AS NVARCHAR(MAX))");
+        assert_eq!(
+            sql,
+            format!(
+                "(CAST(t.[week] AS BIGINT) IN (1, 2)) AND (({low} + N'.') = (CAST(@P3 AS NVARCHAR(MAX)) + N'.')) AND (({low} + N'.') <> (CAST(@P4 AS NVARCHAR(MAX)) + N'.')) \
+                 AND (CAST(t.[area] AS FLOAT) <= 2e0)"
+            )
+        );
+        assert_eq!(bound, [Param::Text("north".into()), Param::Text("x".into())]);
+        assert_eq!(applied, Applied::Exactly);
+        assert!(
+            sql.is_ascii()
+                && low.contains(
+                    "REPLACE((CAST(t.[site] AS NVARCHAR(MAX)) COLLATE Latin1_General_BIN2), NCHAR(304), NCHAR(105) + NCHAR(775))"
+                ),
+            "{low}"
+        );
+        assert_eq!(sent_in(Dialect::SqlServer, "site LIKE 'No%'"), None);
+        assert_eq!(sent_in(Dialect::SqlServer, "week = 1 AND site LIKE 'No%'").map(|(_, _, a)| a), Some(Applied::Part));
+        let list = |n: usize, v: fn(usize) -> Value| Expr::In { field: 0, values: (0..n).map(v).collect(), negate: false };
+        let (int, text) = (|i: usize| Value::Int(i as i64), |i: usize| Value::Text(i.to_string()));
+        let cols = |kind| vec![Some(Column { sql: "c".into(), kind })];
+        assert!(translate(&list(2_000, int), &cols(Kind::Int), Dialect::SqlServer).is_some());
+        assert!(translate(&list(2_001, int), &cols(Kind::Int), Dialect::SqlServer).is_none());
+        assert!(translate(&list(10, text), &cols(Kind::Text), Dialect::SqlServer).is_some());
+        assert!(translate(&list(11, text), &cols(Kind::Text), Dialect::SqlServer).is_none());
+    }
+
+    /// A float too small to be normal is sent only to PostgreSQL, which reads it as it is.
+    #[test]
+    fn a_float_too_small_to_be_normal_stays_with_the_layer() {
+        for dialect in [Dialect::Mysql, Dialect::SqlServer] {
+            assert_eq!(sent_in(dialect, "area <> 1e-310"), None, "{dialect:?}");
+            assert!(sent_in(dialect, "area <> 1e-300").is_some(), "{dialect:?}");
+        }
+        assert!(sent_in(Dialect::Postgres, "area <> 1e-310").is_some());
     }
 }

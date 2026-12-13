@@ -12,7 +12,7 @@ workspace = true
 rustgis-ui-egui = { workspace = true }
 egui = { workspace = true }
 serde_json = { workspace = true }
-# Today's date and this moment, for the form's calendar.
+# This moment, for the form's calendar: Now, and the phone's offset for Today.
 web-time = { workspace = true }
 
 [dev-dependencies]

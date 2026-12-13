@@ -127,7 +127,10 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
+    "layout-north-arrow-svg",
     "layout-text-halo",
+    "layout-text-outline",
+    "layout-text-hatch",
     "layout-legend-halo",
     "layout-scale-bar-division-value",
     "layout-element-rotation",
@@ -164,6 +167,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-extent-fill",
+    "layout-frame-layer-shape",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -219,6 +223,9 @@ pub const CAPABILITIES: &[&str] = &[
     DISPLACEMENT_CENTRE_OUTLINE,
     SHARED_ITEM_REMOTE,
     "raster-class-style",
+    "raster-classify-manual",
+    "layout-element-shadow",
+    "layout-ellipse-shadow",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -1728,13 +1735,15 @@ impl Project {
 
     /// The same repairs with deferred translation for session-owned interface notices.
     pub(crate) fn normalize_text(&mut self) -> Vec<ReadNotice> {
-        self.normalize_after("while checking the project")
+        self.normalize_after("while checking the project", false)
     }
 
     /// [`Project::normalize_text`] after something was added to the project, its notices saying
     /// `when` the repairs were made ("while importing the map").
-    pub(crate) fn normalize_after(&mut self, when: &'static str) -> Vec<ReadNotice> {
-        self.repair(false, when, false).into_iter().map(|(_, n)| n).collect()
+    /// With `defer_databases`, its saved database layers are left for a window to open off the
+    /// frame (`connection_logins::resolve_project`).
+    pub(crate) fn normalize_after(&mut self, when: &'static str, defer_databases: bool) -> Vec<ReadNotice> {
+        self.repair(false, when, false, defer_databases).into_iter().map(|(_, n)| n).collect()
     }
 
     /// [`Project::normalize`] for a project read from its file, which also opens its plain COG
@@ -1745,7 +1754,7 @@ impl Project {
     /// something, and one for the presentation pages whose map the project doesn't have, each
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
-        let mut notices = self.repair(true, "while opening the project", defer_point_clouds);
+        let mut notices = self.repair(true, "while opening the project", defer_point_clouds, defer_point_clouds);
         // Frames centred where their map's projection can't show the centre (a pole on Web
         // Mercator) are drawn centred elsewhere: one counted notice for them all, as
         // `layout.import` says it (#2684). Said as the project opens only, not on each later
@@ -1761,8 +1770,9 @@ impl Project {
 
     /// Reports removed or shortened content, renamed items and repaired group display settings
     /// with their affected part, each saying `when` it was made. Table ids absent from older
-    /// formats are filled in for compatibility.
-    fn repair(&mut self, opened: bool, when: &'static str, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
+    /// formats are filled in for compatibility. The saved point clouds and database layers it is
+    /// told to defer are left for a window to open off the frame.
+    fn repair(&mut self, opened: bool, when: &'static str, defer_point_clouds: bool, defer_databases: bool) -> Vec<(ReadPart, ReadNotice)> {
         if self.maps.is_empty() {
             self.maps.push(Map::new("Map"));
         }
@@ -2036,7 +2046,9 @@ impl Project {
                     if !src.is_open()
                         && src.error.is_none()
                         && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
-                        && !(defer_point_clouds && src.reopens_assigned_point_cloud())
+                        // A window opens these off the frame once the project is in
+                        // (`connection_logins::resolve_project` for database layers).
+                        && !(defer_point_clouds && src.reopens_assigned_point_cloud() || defer_databases && crate::connections::defers_database(src))
                     {
                         match l.open_saved_source() {
                             Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
@@ -2261,14 +2273,16 @@ impl Project {
     }
 
     /// Repairs only the maps the import will retain, so excluded maps produce no notices, holding
-    /// their addresses within `reach`, as [`Project::from_json_within`].
+    /// their addresses within `reach`, as [`Project::from_json_within`]; with `defer_databases`,
+    /// its saved database layers are left for a window to open off the frame.
     pub(crate) fn from_import_maps_json_within(
         text: &str,
         dir: Option<&Path>,
         limit: usize,
         reach: Reach,
+        defer_databases: bool,
     ) -> Result<(Project, Named), String> {
-        Self::read_json(text, false, dir, true, Some(limit), Some(reach), false, false)
+        Self::read_json(text, false, dir, true, Some(limit), Some(reach), defer_databases, false)
     }
 
     /// Peer census must precede normalization: duplicate ids cannot become proof of a unique
@@ -2281,7 +2295,8 @@ impl Project {
     /// peer input stays unnormalized until its slot census has rejected ambiguous identities.
     /// With `held`, every address the project keeps is held within that reach
     /// ([`crate::received::hold`]) before its repair reads anything it names (rasters read in
-    /// place, streamed sources).
+    /// place, streamed sources). With `defer_point_clouds`, a window opens its saved point clouds
+    /// and database layers off the frame; maps imported (`map_limit`), their database layers only.
     fn read_json(
         text: &str,
         restore: bool,
@@ -2352,7 +2367,8 @@ impl Project {
         let repair_notices = match (normalize, map_limit) {
             (false, _) => Vec::new(),
             (true, None) => p.normalize_opened(defer_point_clouds),
-            (true, Some(_)) => p.repair(true, "while importing the maps", false),
+            // A map import defers only its database layers.
+            (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds),
         };
         p.read_notices = label_losses::notices_for_maps(text, &p, map_limit.is_some(), styles_only)?;
         // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
@@ -3240,7 +3256,7 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(

@@ -1069,7 +1069,7 @@ pub(crate) fn follow(app: &mut RustGisApp, step: Step, ctx: &egui::Context) {
 /// Runs `f` on the agent and the session; errors of the commands it ran show in the transcript,
 /// not as notices too.
 fn with_agent<T>(app: &mut RustGisApp, f: impl FnOnce(&mut Agent, &mut rustgis_engine::Session) -> T) -> Option<T> {
-    crate::panes::without_class_color_preview(app, true, |app| {
+    crate::panes::without_drag_previews(app, true, |app| {
         let mut agent = app.assistant.agent.take()?;
         let before = app.session.notices.len();
         let position = app.session.history_position();
