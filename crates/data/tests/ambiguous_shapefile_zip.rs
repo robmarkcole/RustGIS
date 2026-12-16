@@ -127,3 +127,16 @@ fn gathered_competing_companions_are_also_refused() {
     let error = io::read_zip(name, bytes).unwrap_err().to_string();
     assert!(error.contains("ambiguous Shapefile") && error.contains(".shx"), "{error}");
 }
+
+#[test]
+fn ambiguity_error_bounds_and_cleans_both_member_names() {
+    let stem = format!("p\x1b[2J\n{}", "橋".repeat(100));
+    let mut entries = parts(&stem, 120.0, "A");
+    entries.push((format!("{}.DBF", stem.to_ascii_uppercase()), vec![]));
+    let error = io::read_zip("names.zip", &zip::write(&entries).unwrap()).unwrap_err().to_string();
+    assert!(!error.chars().any(char::is_control));
+    for prefix in ["p[2J", "P[2J"] {
+        assert!(error.contains(&format!("'{prefix}{}…'", "橋".repeat(76))));
+    }
+    assert!(error.contains(".dbf") && error.contains("rename"));
+}

@@ -6622,6 +6622,8 @@ const SHAPEFILE_SIDECARS: [&str; 4] = ["dbf", "shx", "prj", "cpg"];
 /// same base name, ignoring case, and its `.shx`, `.prj`, `.cpg` and `.cst` when they are there. The zip,
 /// named after the `.shp`, takes its place; its parts go. Other files, and a `.shp` without its
 /// `.dbf`, pass through as they came. A standalone `.dbf` with a `.cpg` or `.cst` is zipped with it too.
+/// Extra spellings of a Shapefile sidecar become zero-byte entries so the ZIP reader can
+/// refuse competing matches unless an explicit override replaces that sidecar.
 /// Files whose parts are too large to read together (more than [`max_bytes`], or the zip
 /// reader's limit) are left out, with an explanation in the messages returned with the files.
 pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
@@ -7150,10 +7152,11 @@ fn read_zip_layers_budget(
     // Refuse before taking any parts: choosing the first matching DBF can silently assign
     // another layer's attributes when names collide after decoding or case folding (#4550).
     {
-        let mut seen = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeMap::<_, &str>::new();
         for (name, _) in entries.iter().flatten() {
             crate::progress::check()?;
             let ext = ext_of(name);
+            // Keep this in sync with the `wanted` filter and the sidecars read by `take` below.
             let used = match ext.as_str() {
                 "shp" | "dbf" | "shx" => true,
                 "prj" => crs.is_none(),
@@ -7167,7 +7170,9 @@ fn read_zip_layers_budget(
             let key = (base, ext);
             if let Some(first) = seen.get(&key) {
                 return Err(DataError::Format(format!(
-                    "{file_name}: ambiguous Shapefile members '{first}' and '{name}' match the same .{} component; rename each Shapefile and its sidecars to distinct matching basenames and re-zip the archive",
+                    "{file_name}: ambiguous Shapefile members '{}' and '{}' match the same .{} component; rename each Shapefile and its sidecars to distinct matching basenames and re-zip the archive",
+                    name_said(first),
+                    name_said(name),
                     key.1
                 )));
             }
