@@ -239,6 +239,47 @@ struct Stamp {
     layers: Vec<Drawn>,
 }
 
+/// The style and display settings of a vector layer that affect label placement or obstacle
+/// footprints in the drawn frame.
+#[derive(PartialEq)]
+struct DrawnStyle {
+    renderer: Renderer,
+    symbol_by: rustgis_map::symbol_by::SymbolBy,
+    size_by: Option<rustgis_map::symbol_by::SizeBy>,
+    line_strokes: Vec<rustgis_map::symbology::LineStroke>,
+    fill_layers: Vec<rustgis_map::fills::FillLayer>,
+    marker_rotation: Option<rustgis_map::symbology::MarkerRotation>,
+    diagram: Option<rustgis_map::diagram::DiagramSettings>,
+    mask: Option<String>,
+    display_filters: Vec<rustgis_map::effects::DisplayFilter>,
+    aggregation: Option<rustgis_map::effects::Aggregation>,
+    extrusion: Option<rustgis_map::effects::Extrusion>,
+    merged: bool,
+    inverted: bool,
+    graphics: bool,
+}
+
+impl DrawnStyle {
+    fn of(l: &Layer) -> Self {
+        DrawnStyle {
+            renderer: l.renderer.clone(),
+            symbol_by: l.symbol_by.clone(),
+            size_by: l.size_by.clone(),
+            line_strokes: l.line_strokes.clone(),
+            fill_layers: l.fill_layers.clone(),
+            marker_rotation: l.marker_rotation.clone(),
+            diagram: l.diagram.clone(),
+            mask: l.mask.clone(),
+            display_filters: l.display_filters.clone(),
+            aggregation: l.aggregation.clone(),
+            extrusion: l.extrusion.clone(),
+            merged: l.merged,
+            inverted: l.inverted,
+            graphics: l.graphics,
+        }
+    }
+}
+
 /// A vector layer of the map, as it was when the placement was prepared: one the frame draws, or a
 /// hidden one, which can still guide labels along its lines (by its name).
 struct Drawn {
@@ -255,8 +296,7 @@ struct Drawn {
     time: Option<String>,
     visible: bool,
     scales: (Option<f64>, Option<f64>),
-    /// Its symbology: symbol size and stroke determine obstacle footprints for label placement.
-    renderer: Renderer,
+    style: DrawnStyle,
     labels: Labeling,
     definition_query: Option<String>,
     /// `None` for the layer converted when it is read in place: its features are those of its
@@ -300,7 +340,7 @@ impl Stamp {
                     time: l.time.as_ref().and_then(|t| serde_json::to_string(t).ok()),
                     visible: l.visible,
                     scales: (l.min_scale, l.max_scale),
-                    renderer: l.renderer.clone(),
+                    style: DrawnStyle::of(l),
                     labels: l.labels.clone(),
                     definition_query: l.definition_query.clone(),
                     rows: (!in_place).then(|| (l.dataset.features.allocation_key(), l.geometry_rev)),
@@ -348,7 +388,7 @@ impl Stamp {
                 (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
                     && (&a.name, a.reference_scale, &a.time) == (&b.name, b.reference_scale, &b.time)
                     && a.transparency.to_bits() == b.transparency.to_bits()
-                    && a.renderer == b.renderer
+                    && a.style == b.style
                     && a.labels == b.labels
                     && a.definition_query == b.definition_query
                     && rows(&a.rows, &b.rows)
