@@ -2481,6 +2481,28 @@ mod tests {
         assert!(app.session.map().layer_by_name("Cities").unwrap().labels.enabled);
     }
 
+    #[test]
+    fn labels_without_text_still_route_through_the_worker_and_refuse_on_landing() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let id = app.session.map().layer_by_name("Cities").unwrap().id;
+        app.session.map_mut().layer_mut(id).unwrap().labels.default.field.clear();
+        let mark = app.session.notice_mark();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("no label field")));
+
+        let mark = app.session.notice_mark();
+        let started = app.run_by_user("labels.convert", json!({"layer": "Cities"})).unwrap();
+        assert_eq!(started["started"], "Convert To Annotation");
+        app.session.map_mut().layer_mut(id).unwrap().labels.default.field = "name".into();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Cities Annotation").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("changed while the labels were placed")));
+    }
+
     /// Convert To Annotation, clicked for a layer read in place (whose view holds none of its
     /// features), reads all of its source on a thread first: every feature gets its annotation.
     #[test]

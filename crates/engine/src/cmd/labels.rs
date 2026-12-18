@@ -255,6 +255,8 @@ struct Drawn {
     time: Option<String>,
     visible: bool,
     scales: (Option<f64>, Option<f64>),
+    /// Its symbology: symbol size and stroke determine obstacle footprints for label placement.
+    renderer: Renderer,
     labels: Labeling,
     definition_query: Option<String>,
     /// `None` for the layer converted when it is read in place: its features are those of its
@@ -298,6 +300,7 @@ impl Stamp {
                     time: l.time.as_ref().and_then(|t| serde_json::to_string(t).ok()),
                     visible: l.visible,
                     scales: (l.min_scale, l.max_scale),
+                    renderer: l.renderer.clone(),
                     labels: l.labels.clone(),
                     definition_query: l.definition_query.clone(),
                     rows: (!in_place).then(|| (l.dataset.features.allocation_key(), l.geometry_rev)),
@@ -345,6 +348,7 @@ impl Stamp {
                 (a.id, a.instance, a.visible, a.scales) == (b.id, b.instance, b.visible, b.scales)
                     && (&a.name, a.reference_scale, &a.time) == (&b.name, b.reference_scale, &b.time)
                     && a.transparency.to_bits() == b.transparency.to_bits()
+                    && a.renderer == b.renderer
                     && a.labels == b.labels
                     && a.definition_query == b.definition_query
                     && rows(&a.rows, &b.rows)
@@ -444,11 +448,13 @@ fn prepare_placing(
     (id, given): (u32, Given),
     pending: Option<super::whole::Pending>,
     stamp: Stamp,
+    refused: Option<&'static str>,
 ) -> ConvertAhead {
-    // No map for a tilted view, refused where the command lands (or the view changed by then):
-    // nothing to read or place for it.
+    // No map when the layer had no label text or the view was tilted, refused where the command
+    // lands (or if the layer or view changed by then): nothing to read or place for it.
     let Some(map) = map else {
-        return ConvertAhead { stamp, asked: given.name, built: Err("the view is tilted".into()), approximated: Vec::new() };
+        let why = refused.unwrap_or("the view is tilted");
+        return ConvertAhead { stamp, asked: given.name, built: Err(why.into()), approximated: Vec::new() };
     };
     // What this thread converted before isn't this preparation's.
     let _ = rustgis_data::raster::crs::take_converted();
@@ -473,17 +479,20 @@ fn prepare_placing(
 fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    // With no labels, the command can report that immediately. A tilted view prepares nothing
-    // either, but still goes through the thread: a queued command whose view is no longer tilted
-    // when it lands is refused as changed, rather than placing its labels on the app's thread.
-    let reads = has_label_text(layer, s.map().scale());
-    let work = reads.then(|| {
-        let tilted = refused_tilted(s);
-        let pending = if tilted { None } else { super::whole::Pending::of(layer) };
-        let (stamp, map) = (Stamp::of(s, id), (!tilted).then(|| s.map().detached()));
-        let given = Given::of(s, p);
-        super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, (id, given), pending, stamp))
-    });
+    // A layer with no label text or a tilted view prepares nothing, but still goes through the
+    // thread: a queued command whose labels are configured or whose view is no longer tilted when
+    // it lands is refused as changed, rather than placing its labels on the app's thread.
+    let refused = if !has_label_text(layer, s.map().scale()) {
+        Some("the layer has no label field")
+    } else if refused_tilted(s) {
+        Some("the view is tilted")
+    } else {
+        None
+    };
+    let pending = if refused.is_some() { None } else { super::whole::Pending::of(layer) };
+    let (stamp, map) = (Stamp::of(s, id), refused.is_none().then(|| s.map().detached()));
+    let given = Given::of(s, p);
+    let work = Some(super::reads::ahead(ctx.name, convert_key(layer), move || prepare_placing(map, (id, given), pending, stamp, refused)));
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
 
