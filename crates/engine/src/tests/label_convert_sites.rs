@@ -453,7 +453,7 @@ fn a_cancelled_preparation_changes_nothing() {
 
 #[test]
 fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
-    let changes: [(&str, fn(&mut Session)); 12] = [
+    let changes: [(&str, fn(&mut Session)); 14] = [
         ("panned", |s| s.map_mut().camera.bearing = 25.0),
         ("resized", |s| s.view_size = (s.view_size.0 + 40.0, s.view_size.1)),
         ("edited", |s| {
@@ -482,6 +482,12 @@ fn a_map_or_view_changed_while_the_labels_were_placed_is_refused() {
                     scaling: Default::default(),
                 });
             });
+        }),
+        ("priority", |s| {
+            s.map_mut().layers.iter_mut().filter(|l| l.name == "Cities").for_each(|l| l.priority = 5);
+        }),
+        ("stroke_levels", |s| {
+            s.map_mut().layers.iter_mut().filter(|l| l.name == "Cities").for_each(|l| l.stroke_levels = true);
         }),
         ("hidden", |s| {
             let other = s.map_mut().layers.iter_mut().find(|l| l.name != "Cities" && l.raster.is_none()).unwrap();
